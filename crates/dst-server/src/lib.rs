@@ -5,4 +5,5 @@ pub mod external;
 pub mod files;
 pub mod lua;
 pub mod model;
+pub mod mods;
 pub mod process;
