@@ -8,3 +8,4 @@ pub mod lua;
 pub mod model;
 pub mod mods;
 pub mod process;
+pub mod settings;
