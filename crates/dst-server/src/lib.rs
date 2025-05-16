@@ -2,10 +2,12 @@
 
 pub mod annotations;
 pub mod configuration;
+pub mod deployment;
 pub mod external;
 pub mod files;
 pub mod lua;
 pub mod model;
 pub mod mods;
 pub mod process;
+pub mod rooms;
 pub mod settings;
