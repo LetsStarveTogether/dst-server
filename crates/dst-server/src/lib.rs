@@ -1,6 +1,7 @@
 //! Native building blocks for the DST room agent.
 
 pub mod annotations;
+pub mod archive;
 pub mod configuration;
 pub mod deployment;
 pub mod external;
