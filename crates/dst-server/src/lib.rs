@@ -11,4 +11,5 @@ pub mod model;
 pub mod mods;
 pub mod process;
 pub mod rooms;
+pub mod scripts;
 pub mod settings;
