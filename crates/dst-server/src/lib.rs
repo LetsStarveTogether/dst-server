@@ -7,6 +7,7 @@ pub mod deployment;
 pub mod events;
 pub mod external;
 pub mod files;
+pub mod logs;
 pub mod lua;
 pub mod model;
 pub mod mods;
