@@ -12,6 +12,7 @@ pub mod lua;
 pub mod model;
 pub mod mods;
 pub mod observability;
+pub mod policy;
 pub mod process;
 pub mod rooms;
 pub mod scripts;
