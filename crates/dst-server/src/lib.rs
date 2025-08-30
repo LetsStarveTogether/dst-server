@@ -4,6 +4,7 @@ pub mod annotations;
 pub mod archive;
 pub mod configuration;
 pub mod deployment;
+pub mod driver;
 pub mod events;
 pub mod external;
 pub mod files;
