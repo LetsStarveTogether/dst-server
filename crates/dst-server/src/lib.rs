@@ -19,6 +19,7 @@ pub mod probe;
 pub mod process;
 pub mod recovery;
 pub mod rooms;
+pub mod rpc;
 pub mod scripts;
 pub mod settings;
 pub mod telemetry;
