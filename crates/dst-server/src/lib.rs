@@ -18,6 +18,7 @@ pub mod preloader;
 pub mod probe;
 pub mod process;
 pub mod recovery;
+pub mod room;
 pub mod rooms;
 pub mod rpc;
 pub mod scripts;
