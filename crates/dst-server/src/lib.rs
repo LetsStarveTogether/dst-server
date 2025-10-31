@@ -8,6 +8,8 @@ pub mod driver;
 pub mod events;
 pub mod external;
 pub mod files;
+pub mod host;
+pub mod host_operations;
 pub mod logs;
 pub mod lua;
 pub mod model;
