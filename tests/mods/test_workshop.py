@@ -1,19 +1,16 @@
 import asyncio
-import io
-import json
 import stat
 import threading
+import traceback
 import urllib.parse
-import urllib.request
 import zipfile
 from pathlib import Path
 from unittest.mock import AsyncMock
 
+import httpx2
 import pytest
 
-from dst_server import workshop
-from dst_server.steamcmd import SteamCMD
-from dst_server.workshop import WorkshopUpdater
+from dst_server.mods import SteamCMD, WorkshopUpdater, workshop
 
 
 def make_updater(tmp_path: Path) -> WorkshopUpdater:
@@ -57,9 +54,7 @@ async def test_retries_only_unconfirmed_items_and_preserves_them_until_success(
         assert (previous / "modinfo.lua").read_text() == 'version = "old"\n'
         return success(1, source)
 
-    monkeypatch.setattr(
-        updater.steamcmd, "execute_authenticated", AsyncMock(side_effect=execute)
-    )
+    monkeypatch.setattr(updater.steamcmd, "run", AsyncMock(side_effect=execute))
 
     with pytest.raises(RuntimeError, match=r"did not confirm.*\[2\]"):
         await updater.update([2, 1, 1], attempts=2)
@@ -87,7 +82,7 @@ async def test_retries_nonzero_exit_with_bounded_attempts(
     updater = make_updater(tmp_path)
     previous = old_mod(updater, 1)
     execute = AsyncMock(side_effect=ChildProcessError("SteamCMD failed"))
-    monkeypatch.setattr(updater.steamcmd, "execute_authenticated", execute)
+    monkeypatch.setattr(updater.steamcmd, "run", execute)
 
     with pytest.raises(ChildProcessError, match="SteamCMD failed"):
         await updater.update([1], attempts=3)
@@ -108,7 +103,7 @@ async def test_interrupted_publish_recovers_before_network_failure(
     target.rename(previous)
     monkeypatch.setattr(
         updater.steamcmd,
-        "execute_authenticated",
+        "run",
         AsyncMock(side_effect=ChildProcessError("SteamCMD failed")),
     )
     monkeypatch.setattr(
@@ -146,7 +141,7 @@ async def test_recovers_from_nonzero_exit_and_installs_both_content_formats(
             success(1, ugc) + success(2, legacy),
         ]
     )
-    monkeypatch.setattr(updater.steamcmd, "execute_authenticated", execute)
+    monkeypatch.setattr(updater.steamcmd, "run", execute)
 
     assert await updater.update([2, 1], attempts=2) == (1, 2)
 
@@ -172,7 +167,7 @@ async def test_rejects_success_path_outside_item_cache(
     source = cached_mod(updater, 2)
     monkeypatch.setattr(
         updater.steamcmd,
-        "execute_authenticated",
+        "run",
         AsyncMock(return_value=success(1, source)),
     )
 
@@ -275,7 +270,7 @@ async def test_update_unions_collection_items_with_explicit_items(
     collection_items = AsyncMock(return_value={1, 2})
     execute = AsyncMock(return_value=success(1, one) + success(2, two))
     monkeypatch.setattr(workshop, "_collection_items", collection_items)
-    monkeypatch.setattr(updater.steamcmd, "execute_authenticated", execute)
+    monkeypatch.setattr(updater.steamcmd, "run", execute)
 
     assert await updater.update([2], collections=[100, 100]) == (1, 2)
 
@@ -287,86 +282,6 @@ async def test_update_unions_collection_items_with_explicit_items(
         ],
         install_dir=updater.mods_directory / "ugc/steamcmd",
     )
-
-
-@pytest.mark.parametrize("proxy", [None, "http://user:secret@proxy.invalid:1080"])
-async def test_collections_expand_recursively_without_duplicate_requests(
-    monkeypatch: pytest.MonkeyPatch,
-    proxy: str | None,
-) -> None:
-    monkeypatch.setenv("https_proxy", "http://inherited.invalid")
-    monkeypatch.setenv("no_proxy", "*")
-    collections = {100: [(200, 2), (1, 0)], 200: [(100, 2), (1, 0), (2, 0)]}
-    requested = []
-
-    def urlopen(
-        _opener: urllib.request.OpenerDirector,
-        request: urllib.request.Request,
-        *,
-        timeout: int,
-    ) -> io.BytesIO:
-        assert isinstance(request.data, bytes)
-        data = urllib.parse.parse_qs(request.data.decode())
-        collection = int(data["publishedfileids[0]"][0])
-        requested.append(collection)
-        assert request.full_url == workshop.COLLECTION_URL
-        assert request.method == "POST"
-        assert timeout == 30
-        assert request.host == (
-            "proxy.invalid:1080" if proxy else "api.steampowered.com"
-        )
-        assert request.get_header("Proxy-authorization") == (
-            "Basic dXNlcjpzZWNyZXQ=" if proxy else None
-        )
-        payload = {
-            "response": {
-                "collectiondetails": [
-                    {
-                        "result": 1,
-                        "publishedfileid": str(collection),
-                        "children": [
-                            {"publishedfileid": str(item), "filetype": kind}
-                            for item, kind in collections[collection]
-                        ],
-                    }
-                ]
-            }
-        }
-        return io.BytesIO(json.dumps(payload).encode())
-
-    monkeypatch.setattr(urllib.request.OpenerDirector, "open", urlopen)
-
-    assert await workshop._collection_items({100, 200}, proxy) == {1, 2}
-    assert sorted(requested) == [100, 200]
-
-
-@pytest.mark.parametrize(
-    "detail",
-    [
-        {"result": 9, "publishedfileid": "100"},
-        {"result": 1, "publishedfileid": "999", "children": []},
-        {"result": 1, "publishedfileid": "100"},
-        {
-            "result": 1,
-            "publishedfileid": "100",
-            "children": [{"publishedfileid": "1", "filetype": 1}],
-        },
-    ],
-)
-async def test_collections_reject_unavailable_or_malformed_details(
-    monkeypatch: pytest.MonkeyPatch, detail: dict[str, object]
-) -> None:
-    response = io.BytesIO(
-        json.dumps({"response": {"collectiondetails": [detail]}}).encode()
-    )
-    monkeypatch.setattr(
-        urllib.request.OpenerDirector, "open", lambda *_args, **_kwargs: response
-    )
-
-    with pytest.raises(
-        ValueError, match="invalid or unavailable Workshop collection: 100"
-    ):
-        await workshop._collection_items({100})
 
 
 @pytest.mark.parametrize("fail_install", [False, True], ids=["success", "failure"])
@@ -388,7 +303,7 @@ async def test_cancellation_keeps_directory_locked_until_install_worker_finishes
     monkeypatch.setattr(workshop, "_install", install)
     monkeypatch.setattr(
         updater.steamcmd,
-        "execute_authenticated",
+        "run",
         AsyncMock(return_value=success(1, source)),
     )
     task = asyncio.create_task(updater.update([1]))
@@ -415,3 +330,232 @@ async def test_cancellation_keeps_directory_locked_until_install_worker_finishes
     else:
         assert cancellation.value.__cause__ is None
     assert await make_updater(tmp_path).update([]) == ()
+
+
+@pytest.mark.parametrize("proxy", [None, "http://user:secret@proxy.invalid:1080"])
+async def test_collections_expand_recursively_with_explicit_proxy_only(
+    monkeypatch: pytest.MonkeyPatch, proxy: str | None
+) -> None:
+    monkeypatch.setenv("https_proxy", "http://inherited.invalid")
+    monkeypatch.setenv("no_proxy", "*")
+    collections = {100: [(200, 2), (1, 0)], 200: [(100, 2), (1, 0), (2, 0)]}
+    requested = []
+    clients = []
+    original_client = httpx2.AsyncClient
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        collection = int(
+            urllib.parse.parse_qs(request.content.decode())["publishedfileids[0]"][0]
+        )
+        requested.append(collection)
+        assert str(request.url) == workshop.COLLECTION_URL
+        assert request.method == "POST"
+        return httpx2.Response(
+            200,
+            json={
+                "response": {
+                    "collectiondetails": [
+                        {
+                            "result": 1,
+                            "publishedfileid": str(collection),
+                            "children": [
+                                {"publishedfileid": str(item), "filetype": kind}
+                                for item, kind in collections[collection]
+                            ],
+                        }
+                    ]
+                }
+            },
+        )
+
+    def client(**options: object) -> httpx2.AsyncClient:
+        assert options == {"proxy": proxy, "trust_env": False, "timeout": 30}
+        value = original_client(
+            transport=httpx2.MockTransport(respond), trust_env=False
+        )
+        clients.append(value)
+        return value
+
+    monkeypatch.setattr(httpx2, "AsyncClient", client)
+    assert await workshop._collection_items({100, 200}, proxy) == {1, 2}
+    assert sorted(requested) == [100, 200]
+    assert len(clients) == 1
+    assert clients[0].is_closed
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        {"result": 9, "publishedfileid": "100"},
+        {"result": True, "publishedfileid": "100", "children": []},
+        {"result": 1, "publishedfileid": "999", "children": []},
+        {"result": 1, "publishedfileid": "100"},
+        *(
+            {
+                "result": 1,
+                "publishedfileid": "100",
+                "children": [{"publishedfileid": item, "filetype": kind}],
+            }
+            for item, kind in [
+                ("1", 1),
+                ("1", False),
+                ("01", 0),
+                ("0", 0),
+                ("18446744073709551616", 0),
+                ("\uff11\uff12", 0),
+            ]
+        ),
+    ],
+)
+async def test_collections_reject_unavailable_or_malformed_details(
+    monkeypatch: pytest.MonkeyPatch, detail: dict[str, object]
+) -> None:
+    original_client = httpx2.AsyncClient
+    transport = httpx2.MockTransport(
+        lambda _request: httpx2.Response(
+            200, json={"response": {"collectiondetails": [detail]}}
+        )
+    )
+    monkeypatch.setattr(
+        httpx2,
+        "AsyncClient",
+        lambda **_options: original_client(transport=transport, trust_env=False),
+    )
+    with pytest.raises(
+        ValueError, match="invalid or unavailable Workshop collection: 100"
+    ):
+        await workshop._collection_items({100})
+
+
+@pytest.mark.parametrize("cancel_request", [False, True], ids=["close", "request"])
+@pytest.mark.parametrize("fail_close", [False, True], ids=["closed", "close-failed"])
+async def test_repeated_collection_cancellation_finishes_transport_cleanup(
+    monkeypatch: pytest.MonkeyPatch, cancel_request: bool, fail_close: bool
+) -> None:
+    started = asyncio.Event()
+    closing = asyncio.Event()
+    release = asyncio.Event()
+    closed = asyncio.Event()
+    sensitive_detail = "synthetic-proxy-password"
+
+    class SlowCloseTransport(httpx2.AsyncBaseTransport):
+        async def handle_async_request(
+            self, request: httpx2.Request
+        ) -> httpx2.Response:
+            assert str(request.url) == workshop.COLLECTION_URL
+            started.set()
+            if cancel_request:
+                await asyncio.Event().wait()
+            return httpx2.Response(
+                200,
+                json={
+                    "response": {
+                        "collectiondetails": [
+                            {"result": 1, "publishedfileid": "100", "children": []}
+                        ]
+                    }
+                },
+            )
+
+        async def aclose(self) -> None:
+            closing.set()
+            await release.wait()
+            closed.set()
+            if fail_close:
+                raise httpx2.ProxyError(sensitive_detail)
+
+    client = httpx2.AsyncClient(transport=SlowCloseTransport(), trust_env=False)
+    monkeypatch.setattr(httpx2, "AsyncClient", lambda **_options: client)
+    task = asyncio.create_task(workshop._collection_items({100}))
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        if not cancel_request:
+            await asyncio.wait_for(closing.wait(), 1)
+        task.cancel("first cancellation")
+        await asyncio.wait_for(closing.wait(), 1)
+        task.cancel("second cancellation")
+        await asyncio.sleep(0)
+        finished_before_cleanup = task.done()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError) as cancellation:
+            await task
+
+    assert not finished_before_cleanup
+    assert closed.is_set()
+    assert client.is_closed
+    assert cancellation.value.args == ("first cancellation",)
+    assert sensitive_detail not in "".join(
+        traceback.format_exception(cancellation.value)
+    )
+
+
+@pytest.mark.parametrize("failure", ["proxy", "redirect", "close", "url"])
+async def test_collection_http_errors_do_not_expose_sensitive_details(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    sensitive_detail = "synthetic-proxy-password-or-location-token"
+    requested = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requested.append(request)
+        if failure == "proxy":
+            raise httpx2.ProxyError(sensitive_detail)
+        if failure == "redirect":
+            return httpx2.Response(
+                302,
+                headers={
+                    "Location": f"https://redirect.invalid/?token={sensitive_detail}"
+                },
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "response": {
+                    "collectiondetails": [
+                        {"result": 1, "publishedfileid": "100", "children": []}
+                    ]
+                }
+            },
+        )
+
+    transport = httpx2.MockTransport(respond)
+    client = httpx2.AsyncClient(transport=transport, trust_env=False)
+    if failure == "close":
+        monkeypatch.setattr(
+            transport,
+            "aclose",
+            AsyncMock(side_effect=httpx2.ProxyError(sensitive_detail)),
+        )
+
+    def create_client(**_options: object) -> httpx2.AsyncClient:
+        if failure == "url":
+            raise httpx2.InvalidURL(sensitive_detail)
+        return client
+
+    monkeypatch.setattr(httpx2, "AsyncClient", create_client)
+    try:
+        with pytest.raises(
+            RuntimeError, match="Workshop collection request failed"
+        ) as error:
+            await workshop._collection_items({100})
+
+        assert sensitive_detail not in "".join(traceback.format_exception(error.value))
+        assert len(requested) == (0 if failure == "url" else 1)
+        assert all("Authorization" not in request.headers for request in requested)
+        assert all(
+            "Proxy-Authorization" not in request.headers for request in requested
+        )
+        if failure != "url":
+            assert client.is_closed
+    finally:
+        await client.aclose()
+
+
+def test_workshop_rejects_symlinked_mod_directory(tmp_path: Path) -> None:
+    directory = tmp_path / "real"
+    directory.mkdir()
+    linked = tmp_path / "mods"
+    linked.symlink_to(directory, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        WorkshopUpdater(SteamCMD("steamcmd"), linked)

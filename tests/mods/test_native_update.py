@@ -5,10 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from dst_server.cluster import mods
-
-from .helpers import process_stopped
-from .test_mods_cleanup import write_updater
+from dst_server.mods import native as mods
+from tests.helpers import process_stopped
+from tests.mods.test_files import write_updater
 
 COMPLETE = (
     "[00:00:31]: FinishDownloadingServerMods Complete! Process trying to quit nicely.."

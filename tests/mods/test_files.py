@@ -3,10 +3,11 @@ from pathlib import Path
 
 import pytest
 
-from dst_server import steamcmd
-from dst_server.cluster import mods
-
-from .helpers import BlockingProcess, process_stopped
+from dst_server import mods
+from dst_server.configuration.overrides import WorkshopDownloads
+from dst_server.mods import native
+from dst_server.mods import process as mod_process
+from tests.helpers import BlockingProcess, process_stopped
 
 FAKE_UPDATER = r"""#!/usr/bin/env python3
 import os
@@ -160,7 +161,7 @@ def test_prepare_rejects_shard_override_symlink_before_mutation(
     assert outside.read_text(encoding="utf-8").endswith("true } }")
 
 
-def test_strict_setup_accepts_static_calls_and_empty_template(tmp_path: Path) -> None:
+def test_native_scan_accepts_static_calls_inside_native_setup(tmp_path: Path) -> None:
     setup = tmp_path / "setup.lua"
     setup.write_text(
         '-- ServerModSetup("100")\n'
@@ -169,7 +170,7 @@ def test_strict_setup_accepts_static_calls_and_empty_template(tmp_path: Path) ->
         encoding="utf-8",
     )
 
-    assert mods.setup_downloads(setup, strict=True) == ((7, 8, 42), (99,))
+    assert mods.scan_setup(setup) == ((7, 8, 42), (99,))
 
 
 @pytest.mark.parametrize(
@@ -180,7 +181,6 @@ def test_strict_setup_accepts_static_calls_and_empty_template(tmp_path: Path) ->
         'ServerModSetup("4" .. "2")',
         'OtherSetup("42")',
         'ServerModSetup("42", "43")',
-        "return",
     ],
 )
 def test_strict_setup_rejects_dynamic_or_unsupported_code(
@@ -190,18 +190,18 @@ def test_strict_setup_rejects_dynamic_or_unsupported_code(
     setup = tmp_path / "setup.lua"
     setup.write_text(source, encoding="utf-8")
 
-    assert mods.setup_downloads(setup) == ((), ())
-    with pytest.raises(ValueError, match="requires only static"):
-        mods.setup_downloads(setup, strict=True)
+    assert mods.scan_setup(setup) == ((), ())
+    with pytest.raises(ValueError, match=r"Workshop|literal|return"):
+        WorkshopDownloads.load(setup)
 
 
 def test_strict_setup_rejects_non_ascii_ids(tmp_path: Path) -> None:
     setup = tmp_path / "setup.lua"
     setup.write_text('ServerModSetup("\uff14\uff12")\n', encoding="utf-8")
 
-    assert mods.setup_downloads(setup) == ((), ())
+    assert mods.scan_setup(setup) == ((), ())
     with pytest.raises(ValueError, match="invalid Workshop ID"):
-        mods.setup_downloads(setup, strict=True)
+        WorkshopDownloads.load(setup)
 
 
 def write_updater(
@@ -250,13 +250,13 @@ async def test_update_chains_cleanup_failure(
         msg = "primary A"
         raise RuntimeError(msg)
 
-    monkeypatch.setattr(mods, "free_udp_ports", lambda _count: (1, 2))
+    monkeypatch.setattr(native, "free_udp_ports", lambda _count: (1, 2))
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr(steamcmd, "terminate_process", fail_cleanup)
+    monkeypatch.setattr(mod_process, "terminate_process", fail_cleanup)
     existing_tasks = asyncio.all_tasks()
 
     with pytest.raises(RuntimeError, match="primary A") as caught:
-        await mods.update(tmp_path / "updater", tmp_path, log_handler=fail_log)
+        await mods.update_native(tmp_path / "updater", tmp_path, log_handler=fail_log)
 
     assert isinstance(caught.value.__cause__, LookupError)
     assert str(caught.value.__cause__) == "cleanup B"
@@ -269,7 +269,7 @@ async def test_log_handler_failure_terminates_process_group(
 ) -> None:
     executable, ugc = write_updater(tmp_path)
     processes = (0, 0)
-    monkeypatch.setattr(steamcmd, "TERMINATE_GRACE_PERIOD", 0.01)
+    monkeypatch.setattr(mod_process, "TERMINATE_GRACE_PERIOD", 0.01)
 
     def fail(line: str) -> None:
         nonlocal processes
@@ -278,7 +278,7 @@ async def test_log_handler_failure_terminates_process_group(
         raise RuntimeError(msg)
 
     with pytest.raises(RuntimeError, match="log failed"):
-        await mods.update(executable, ugc, log_handler=fail)
+        await mods.update_native(executable, ugc, log_handler=fail)
 
     await assert_stopped(processes)
 
@@ -290,14 +290,16 @@ async def test_cancellation_terminates_process_group(
     executable, ugc = write_updater(tmp_path)
     ready = asyncio.Event()
     processes = (0, 0)
-    monkeypatch.setattr(steamcmd, "TERMINATE_GRACE_PERIOD", 0.01)
+    monkeypatch.setattr(mod_process, "TERMINATE_GRACE_PERIOD", 0.01)
 
     def handle_log(line: str) -> None:
         nonlocal processes
         processes = parse_processes(line)
         ready.set()
 
-    task = asyncio.create_task(mods.update(executable, ugc, log_handler=handle_log))
+    task = asyncio.create_task(
+        mods.update_native(executable, ugc, log_handler=handle_log)
+    )
     async with asyncio.timeout(2):
         await ready.wait()
 
@@ -320,7 +322,7 @@ async def test_leader_exit_terminates_descendant_holding_stdout(
 
     async def run() -> None:
         async with asyncio.timeout(2):
-            await mods.update(executable, ugc, log_handler=lines.append)
+            await mods.update_native(executable, ugc, log_handler=lines.append)
 
     if returncode:
         with pytest.raises(ChildProcessError, match=f"status {returncode}"):
@@ -333,3 +335,37 @@ async def test_leader_exit_terminates_descendant_holding_stdout(
         "FinishDownloadingServerMods Complete! Process trying to quit nicely..",
     ]
     await assert_stopped(parse_processes(lines[0]))
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "return",
+        'ServerModSetup("42")',
+        'ServerModSetup(""); return ServerModCollectionSetup("99")',
+    ],
+)
+def test_static_setup_uses_configuration_model(tmp_path: Path, source: str) -> None:
+    setup = tmp_path / "setup.lua"
+    setup.write_text(source, encoding="utf-8")
+    parsed = WorkshopDownloads.load(setup)
+    assert parsed.items == ({42} if '"42"' in source else set())
+    assert parsed.collections == ({99} if '"99"' in source else set())
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "ServerModSetup('42')",
+        "ServerModSetup([[42]])",
+        'return ServerModSetup("1"), ServerModSetup("2")',
+    ],
+)
+def test_native_scan_is_broader_than_static_configuration(
+    tmp_path: Path, source: str
+) -> None:
+    setup = tmp_path / "setup.lua"
+    setup.write_text(source, encoding="utf-8")
+    assert mods.scan_setup(setup)[0]
+    with pytest.raises(ValueError, match=r"string|return"):
+        WorkshopDownloads.load(setup)
