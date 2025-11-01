@@ -59,7 +59,7 @@ RPC_ADAPTERS: dict[str, ResponseAdapter[object]] = {
 
 
 def run_lua_contract(script: str, luajit: str) -> list[str]:
-    root = Path(__file__).parents[1]
+    root = Path(__file__).parents[2]
     result = subprocess.run(  # ruff:ignore[subprocess-without-shell-equals-true]
         [
             luajit,

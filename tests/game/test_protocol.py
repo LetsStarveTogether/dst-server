@@ -10,11 +10,12 @@ import pytest
 from pydantic import JsonValue
 
 from dst_server.game import GameClient, rpc
+from dst_server.lua_codec import lua_string, lua_value
 from dst_server.telemetry import TelemetrySettings
 from dst_server.telemetry.recorder import Recorder
 from tests.helpers import run_lua
 
-ROOT = Path(__file__).parents[1]
+ROOT = Path(__file__).parents[2]
 PREFIX = rpc.RESULT_PREFIX.encode()
 SUCCESS_OVERHEAD = len(PREFIX) + len(b'{"ok":true,"data":""}')
 SAFE_INTEGER = 2**53 - 1
@@ -61,14 +62,14 @@ def test_lua_package_path_rejects_control_syntax(character: str) -> None:
 
 @pytest.mark.parametrize("value", [TEXT, "", "\0" + "123", "\x1f" + "999"])
 def test_lua_string_preserves_every_byte(value: str, luajit: str) -> None:
-    output = run_lua(f"io.write({rpc.lua_string(value)})", luajit)
+    output = run_lua(f"io.write({lua_string(value)})", luajit)
     assert output == value.encode()
 
 
 @pytest.mark.parametrize("value", [chr(0xD800), chr(0xDFFF), "key\udc00value"])
 def test_lua_string_rejects_surrogates(value: str) -> None:
     with pytest.raises(ValueError, match="UTF-8"):
-        rpc.lua_string(value)
+        lua_string(value)
 
 
 def test_player_attribution_uses_native_follower_ownership(luajit: str) -> None:
@@ -118,7 +119,7 @@ def test_player_queries_accept_unselected_characters(
         'return require("dst_server.player_queries").get_players()',
         luajit,
         setup=(
-            f"GetPlayerClientTable=function() return {{{rpc.lua_value(client)}}} end;"
+            f"GetPlayerClientTable=function() return {{{lua_value(client)}}} end;"
             "LookupPlayerInstByUserID=function() return nil end;"
         ),
     )
@@ -150,12 +151,12 @@ def test_player_names_preserve_unicode_code_points(
         f'return require("dst_server.player_queries").{query}',
         luajit,
         setup=(
-            f"local client={rpc.lua_value(client)};"
+            f"local client={lua_value(client)};"
             'local player={userid=client.userid,prefab="wilson",components={},'
             "HasTag=function() return false end,"
             "GetDisplayName=function() return client.name end};"
             "GetPlayerClientTable=function() return "
-            f"{rpc.lua_value([] if source == 'display-name' else [client])} end;"
+            f"{lua_value([] if source == 'display-name' else [client])} end;"
             "LookupPlayerInstByUserID=function() return "
             f"{'nil' if source == 'lobby' else 'player'} end;"
         ),
@@ -179,7 +180,7 @@ def test_lua_text_limit_keeps_complete_utf8_code_points(
     text: str, budget: int, luajit: str
 ) -> None:
     _, envelope = response(
-        f'return require("dst_server.values").text({rpc.lua_string(text)},{budget})',
+        f'return require("dst_server.values").text({lua_string(text)},{budget})',
         luajit,
     )
     assert envelope == {
@@ -248,7 +249,7 @@ def test_mod_queries_accept_native_metadata(
         MODS_ROOT, MOD_API_VERSION = "/unused/", 10
         function kleiloadlua()
             return function()
-                name, version = {rpc.lua_string(name)}, {rpc.lua_string(version)}
+                name, version = {lua_string(name)}, {lua_string(version)}
                 description, author = "Test", "Test"
                 api_version, dst_compatible = 10, true
             end
@@ -290,7 +291,7 @@ def test_mod_queries_accept_native_metadata(
     ],
 )
 def test_lua_value_round_trips_json_values(value: Any, luajit: str) -> None:
-    _, envelope = response(f"return {rpc.lua_value(value)}", luajit)
+    _, envelope = response(f"return {lua_value(value)}", luajit)
     assert envelope == {"ok": True, "data": value}
     assert json.dumps(envelope["data"], sort_keys=True) == json.dumps(
         value, sort_keys=True
@@ -321,7 +322,7 @@ def test_lua_value_round_trips_json_values(value: Any, luajit: str) -> None:
 )
 def test_lua_value_rejects_values_outside_its_contract(value: Any) -> None:
     with pytest.raises((TypeError, ValueError)):
-        rpc.lua_value(value)
+        lua_value(value)
 
 
 def test_lua_value_rejects_cycles_and_accepts_shared_values(luajit: str) -> None:
@@ -331,10 +332,10 @@ def test_lua_value_rejects_cycles_and_accepts_shared_values(luajit: str) -> None
     cyclic_object["self"] = cyclic_object
     for cyclic in (cyclic_list, cyclic_object):
         with pytest.raises(ValueError, match=r"cyclic|circular|cycle"):
-            rpc.lua_value(cyclic)
+            lua_value(cyclic)
     shared = {"value": [None, False]}
     value = [shared, shared]
-    _, envelope = response(f"return {rpc.lua_value(value)}", luajit)
+    _, envelope = response(f"return {lua_value(value)}", luajit)
     assert envelope == {"ok": True, "data": value}
 
 
@@ -374,7 +375,7 @@ def test_wire_encoder_preserves_json_types(
 
 
 def test_wire_encoder_escapes_all_controls_in_values_and_keys(luajit: str) -> None:
-    literal = rpc.lua_string(TEXT)
+    literal = lua_string(TEXT)
     output = run_lua(
         'local wire=require("dst_server.wire");'
         f"io.write(wire.encode({{[{literal}]={literal}}}))",
@@ -453,7 +454,7 @@ def test_wire_rejects_invalid_utf8(
 ) -> None:
     value = f"string.char({bytes_})"
     if mixed:
-        value = f'{rpc.lua_string(UNICODE_INPUTS["emoji-zwj"])}..{value}.."tail"'
+        value = f'{lua_string(UNICODE_INPUTS["emoji-zwj"])}..{value}.."tail"'
     body = f"return {{[{value}]=true}}" if as_key else f"return {{nested={value}}}"
     _, envelope = response(body, luajit)
     assert envelope == {"ok": False, "error": "invalid_utf8"}
@@ -566,7 +567,7 @@ async def test_game_client_uses_safe_literals_and_bootstraps_the_wire_module(
         if operation == "install":
             for prefix in ("", "mod/?.lua;"):
                 source += (
-                    f";package.path={rpc.lua_string(prefix)}..package.path;"
+                    f";package.path={lua_string(prefix)}..package.path;"
                     f"local installed_path=package.path;{command};"
                     "assert(package.path==installed_path)"
                 )

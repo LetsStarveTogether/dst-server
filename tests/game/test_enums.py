@@ -6,7 +6,7 @@ import pytest
 from pydantic import JsonValue, TypeAdapter
 
 from dst_server.game import Emoji, Emote, EmoteType
-from dst_server.game.rpc import lua_value
+from dst_server.lua_codec import lua_value
 from tests.helpers import run_lua
 
 

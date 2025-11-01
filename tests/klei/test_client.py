@@ -278,3 +278,42 @@ async def test_room_queries_require_access_token() -> None:
 def test_klei_client_rejects_invalid_concurrency(value: int) -> None:
     with pytest.raises(ValueError, match="positive integer"):
         KleiClient(lobby_concurrency=value)
+
+
+@pytest.mark.parametrize(
+    "region", ["us-east-1.klei.com.attacker.invalid/path", "moon-base-1"]
+)
+@pytest.mark.parametrize("endpoint", ["lobby", "room"])
+async def test_region_is_validated_before_any_request(
+    region: str,
+    endpoint: str,
+) -> None:
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(503)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http:
+        credential = "local-audit-token"
+        client = KleiClient(access_token=credential, client=http)
+        request = (
+            client.room("row-1", region)
+            if endpoint == "room"
+            else client.lobby(region, Platform.STEAM)
+        )
+        with pytest.raises(ValueError, match="Region"):
+            await request
+
+    assert requests == []
+
+
+async def test_valid_region_string_is_normalized_for_request_and_response() -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        assert str(request.url) == LOBBY_URL
+        return httpx2.Response(200, json={"GET": [lobby_row()]})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http:
+        rows = await KleiClient(client=http).lobby("us-east-1", Platform.STEAM)
+
+    assert rows[0].region is Region.US_EAST

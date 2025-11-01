@@ -34,7 +34,7 @@ from dst_server.events import GAME_EVENT_ADAPTER
     ],
 )
 def test_lua_driver(scenario: str, lua_runtime: str) -> None:
-    root = Path(__file__).parents[1]
+    root = Path(__file__).parents[2]
     result = subprocess.run(  # ruff:ignore[subprocess-without-shell-equals-true]
         [
             lua_runtime,

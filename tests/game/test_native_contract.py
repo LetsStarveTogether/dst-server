@@ -192,7 +192,7 @@ CASES: dict[str, ExpectedEvents] = {
 @pytest.fixture(scope="module")
 def native_handlers(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Extract shipped callbacks without loading their unrelated prefab dependencies."""
-    native_root = Path(__file__).parents[1] / "dst-scripts/scripts"
+    native_root = Path(__file__).parents[2] / "dst-scripts/scripts"
     graph = ast.parse((native_root / "stategraphs/SGwilson.lua").read_text())
     handlers = [
         node
@@ -250,7 +250,7 @@ def test_native_components_emit_valid_events(
     profile: str,
     expected: ExpectedEvents,
 ) -> None:
-    root = Path(__file__).parents[1]
+    root = Path(__file__).parents[2]
     result = subprocess.run(  # ruff:ignore[subprocess-without-shell-equals-true]
         [
             luajit,

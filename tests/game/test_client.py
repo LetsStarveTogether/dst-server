@@ -7,8 +7,9 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import ValidationError
 
+from dst_server import commands as c
+from dst_server.errors import IndeterminateCommandError
 from dst_server.game import GameClient
-from dst_server.game.players import MAX_GIVE_ITEMS
 from dst_server.game.rpc import (
     BOOL_RESPONSE,
     DRIVER_RESPONSE,
@@ -30,11 +31,12 @@ from dst_server.game.rpc import (
     Success,
 )
 from dst_server.models import Item, Stat
-from dst_server.runtime import IndeterminateCommandError
 from dst_server.telemetry import TelemetrySettings
 from dst_server.telemetry.recorder import Recorder
 from dst_server.timeouts import DEFAULT_RELOAD_TIMEOUT
 from tests.helpers import run_lua, structured_result
+
+MAX_GIVE_ITEMS = 64
 
 type Invocation = Callable[[GameClient], Awaitable[object]]
 
@@ -77,18 +79,18 @@ def make_game(response: str = "") -> tuple[GameClient, list[str]]:
 
 ROUTES = [
     (lambda game: game.get_health(), "health", {}, DRIVER_RESPONSE),
-    (lambda game: game.world.room(), "get_room", {}, ROOM_RESPONSE),
-    (lambda game: game.world.state(), "get_world", {}, WORLD_RESPONSE),
-    (lambda game: game.world.runtime(), "get_runtime", {}, RUNTIME_RESPONSE),
+    (lambda game: game.invoke(c.Room()), "get_room", {}, ROOM_RESPONSE),
+    (lambda game: game.invoke(c.World()), "get_world", {}, WORLD_RESPONSE),
+    (lambda game: game.invoke(c.Runtime()), "get_runtime", {}, RUNTIME_RESPONSE),
     (
-        lambda game: game.world.snapshots(23, before=101),
+        lambda game: game.invoke(c.Snapshots(limit=23, before=101)),
         "get_snapshots",
         {"limit": 23, "before": 101},
         SNAPSHOTS_RESPONSE,
     ),
-    (lambda game: game.world.mods(), "get_mods", {}, MODS_RESPONSE),
+    (lambda game: game.invoke(c.Mods()), "get_mods", {}, MODS_RESPONSE),
     (
-        lambda game: game.world.shards(),
+        lambda game: game.invoke(c.ConnectedShards()),
         "get_shards",
         {"current_name": "Master"},
         SHARDS_RESPONSE,
@@ -107,39 +109,41 @@ ROUTES = [
         INVENTORY_RESPONSE,
     ),
     (
-        lambda game: game.world.announce("hello"),
+        lambda game: game.invoke(c.Announce(message="hello")),
         "announce",
         {"message": "hello"},
         BOOL_RESPONSE,
     ),
-    (lambda game: game.world.request_save(), "save", {}, BOOL_RESPONSE),
+    (lambda game: game.request_save(), "save", {}, BOOL_RESPONSE),
     (
-        lambda game: game.world.pause(True),
+        lambda game: game.invoke(c.Pause(paused=True)),
         "set_server_paused",
         {"paused": True},
         BOOL_RESPONSE,
     ),
-    (lambda game: game.world.reset(), "reset", {}, BOOL_RESPONSE),
+    (lambda game: game.invoke(c.Reset()), "reset", {}, BOOL_RESPONSE),
     (
-        lambda game: game.world.regenerate(),
+        lambda game: game.invoke(c.Regenerate()),
         "regenerate_world",
         {},
         BOOL_RESPONSE,
     ),
     (
-        lambda game: game.world.regenerate_shard(preserve_settings=False),
+        lambda game: game.invoke(c.RegenerateShard(preserve_settings=False)),
         "regenerate_shard",
         {"preserve_settings": False},
         BOOL_RESPONSE,
     ),
     (
-        lambda game: game.world.rollback(2),
+        lambda game: game.invoke(c.Rollback(count=2)),
         "rollback",
         {"count": 2},
         BOOL_RESPONSE,
     ),
     (
-        lambda game: game.world.rollback_to_snapshot("SESSION", 3),
+        lambda game: game.invoke(
+            c.RollbackToSnapshot(session_id="SESSION", snapshot_id=3)
+        ),
         "rollback_to_snapshot",
         {"session_id": "SESSION", "snapshot_id": 3},
         BOOL_RESPONSE,
@@ -170,19 +174,19 @@ ROUTES = [
         BOOL_RESPONSE,
     ),
     (
-        lambda game: game.players.is_whitelisted("KU_TEST"),
+        lambda game: game.invoke(c.IsWhitelisted(userid="KU_TEST")),
         "is_whitelisted",
         {"userid": "KU_TEST"},
         BOOL_RESPONSE,
     ),
     (
-        lambda game: game.players.whitelist("KU_TEST"),
+        lambda game: game.invoke(c.Whitelist(userid="KU_TEST")),
         "whitelist_player",
         {"userid": "KU_TEST"},
         BOOL_RESPONSE,
     ),
     (
-        lambda game: game.players.unwhitelist("KU_TEST"),
+        lambda game: game.invoke(c.Unwhitelist(userid="KU_TEST")),
         "unwhitelist_player",
         {"userid": "KU_TEST"},
         BOOL_RESPONSE,
@@ -224,13 +228,13 @@ ROUTES = [
         BOOL_RESPONSE,
     ),
     (
-        lambda game: game.players.migrate("KU_TEST", "2", 3),
+        lambda game: game.players.migrate("KU_TEST", "2", portal_id=3),
         "migrate_player",
         {"userid": "KU_TEST", "shard_id": "2", "portal_id": 3},
         BOOL_RESPONSE,
     ),
     (
-        lambda game: game.players.teleport("KU_TEST", 1, 0, -2.5),
+        lambda game: game.players.teleport("KU_TEST", x=1, y=0, z=-2.5),
         "teleport_player",
         {"userid": "KU_TEST", "x": 1.0, "y": 0.0, "z": -2.5},
         BOOL_RESPONSE,
@@ -248,7 +252,7 @@ ROUTES = [
         INT_RESPONSE,
     ),
     (
-        lambda game: game.world.execute("return {answer=42}"),
+        lambda game: game.invoke(c.ExecuteJson(source="return {answer=42}")),
         "execute_script",
         {"source": "return {answer=42}"},
         JSON_RESPONSE,
@@ -318,7 +322,7 @@ async def test_public_api_routes_typed_requests(
 async def test_request_escapes_untrusted_text_before_lua_execution() -> None:
     game, commands = make_game(structured_result(True))
 
-    await game.world.announce('hello");Shutdown()--\n你好')
+    await game.invoke(c.Announce(message='hello");Shutdown()--\n你好'))
 
     (command,) = commands
     assert "\n" not in command
@@ -384,7 +388,7 @@ async def test_snapshot_catalog_retains_unavailable_world_files() -> None:
         })
     )
 
-    catalog = await game.world.snapshots()
+    catalog = await game.invoke(c.Snapshots())
 
     assert catalog.session_id == "SESSION"
     assert not catalog.has_more
@@ -397,16 +401,16 @@ async def test_snapshot_catalog_retains_unavailable_world_files() -> None:
 @pytest.mark.parametrize(
     ("arguments", "message"),
     [
-        ({"limit": 0}, "positive"),
-        ({"limit": 101}, "must not exceed 100"),
-        ({"before": -1}, "non-negative"),
+        ({"limit": 0}, "limit"),
+        ({"limit": 101}, "limit"),
+        ({"before": -1}, "before"),
     ],
 )
 async def test_snapshot_page_bounds(arguments: dict[str, int], message: str) -> None:
     game, commands = make_game()
 
     with pytest.raises(ValueError, match=message):
-        await game.world.snapshots(**arguments)
+        await game.invoke(c.Snapshots(**arguments))
 
     assert commands == []
 
@@ -423,7 +427,7 @@ async def test_indeterminate_lua_mutation_does_not_wait_for_reload(
     monkeypatch.setattr(game, "wait_reload", wait)
 
     with pytest.raises(IndeterminateCommandError, match="may have been applied"):
-        await game.world.rollback()
+        await game.invoke(c.Rollback())
 
     wait.assert_not_awaited()
 
@@ -436,7 +440,7 @@ async def test_reload_wait_failure_is_indeterminate(
     monkeypatch.setattr(game, "wait_reload", wait)
 
     with pytest.raises(IndeterminateCommandError, match="could not be confirmed"):
-        await game.world.rollback()
+        await game.invoke(c.Rollback())
 
     wait.assert_awaited_once()
 
@@ -532,14 +536,14 @@ async def test_native_snapshot_rollback_checks_target_and_partial_mutation(
     monkeypatch.setattr(game, "wait_reload", wait)
 
     if scenario in {"success", "gapped", "older"}:
-        await game.world.rollback_to_snapshot("SESSION", 3)
+        await game.invoke(c.RollbackToSnapshot(session_id="SESSION", snapshot_id=3))
         wait.assert_awaited_once()
     else:
         partial = scenario in {"truncate", "noop", "reset"}
         expected = IndeterminateCommandError if partial else RuntimeError
         message = "may have been applied" if partial else "lua_error"
         with pytest.raises(expected, match=message):
-            await game.world.rollback_to_snapshot("SESSION", 3)
+            await game.invoke(c.RollbackToSnapshot(session_id="SESSION", snapshot_id=3))
         wait.assert_not_awaited()
 
 
@@ -558,10 +562,12 @@ async def test_admin_query_is_limited_to_connected_players(
 ) -> None:
     game, _ = make_game()
     get_player = AsyncMock(return_value=player)
-    monkeypatch.setattr(game.players, "get", get_player)
+    monkeypatch.setattr(game, "request", get_player)
 
     assert await game.players.is_admin("KU_TEST") is expected
-    get_player.assert_awaited_once_with("KU_TEST")
+    get_player.assert_awaited_once_with(
+        "get_player", {"userid": "KU_TEST"}, PLAYER_RESPONSE
+    )
 
 
 async def test_give_enforces_spawn_limit(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -576,7 +582,7 @@ async def test_give_enforces_spawn_limit(monkeypatch: pytest.MonkeyPatch) -> Non
         INT_RESPONSE,
     )
 
-    with pytest.raises(ValueError, match="must not exceed 64"):
+    with pytest.raises(ValueError, match="count"):
         await game.players.give("KU_TEST", "twigs", MAX_GIVE_ITEMS + 1)
 
 
@@ -642,7 +648,7 @@ def test_item_percent_is_bounded(field: str, value: float) -> None:
         ("unstructured output", RuntimeError, "structured result"),
     ],
 )
-async def test_response_contract_rejects_invalid_results(
+def test_response_contract_rejects_invalid_results(
     response: str,
     error: type[Exception],
     message: str,
@@ -650,70 +656,34 @@ async def test_response_contract_rejects_invalid_results(
     game, _ = make_game(response)
 
     with pytest.raises(error, match=message):
-        await game.world.request_save()
+        game.parse(response, BOOL_RESPONSE)
 
 
 @pytest.mark.parametrize(
-    ("invoke", "error", "message"),
+    "invoke",
     [
-        (lambda game: game.world.pause(1), TypeError, "boolean"),
-        (
-            lambda game: game.world.regenerate_shard(preserve_settings=1),
-            TypeError,
-            "boolean",
+        lambda game: game.invoke(c.Pause.model_validate({"paused": 1})),
+        lambda game: game.invoke(
+            c.RegenerateShard.model_validate({"preserve_settings": 1})
         ),
-        (lambda game: game.world.rollback(-1), ValueError, "non-negative"),
-        (
-            lambda game: game.world.rollback_to_snapshot("", 3),
-            ValueError,
-            "session_id",
+        lambda game: game.invoke(c.Rollback(count=-1)),
+        lambda game: game.invoke(c.RollbackToSnapshot(session_id="", snapshot_id=3)),
+        lambda game: game.invoke(
+            c.RollbackToSnapshot(session_id="SESSION", snapshot_id=0)
         ),
-        (
-            lambda game: game.world.rollback_to_snapshot("SESSION", 0),
-            ValueError,
-            "positive",
-        ),
-        (lambda game: game.world.execute(""), ValueError, "must not be empty"),
-        (
-            lambda game: game.players.set_vitals("KU_TEST"),
-            ValueError,
-            "at least one",
-        ),
-        (
-            lambda game: game.players.set_vitals("KU_TEST", health=2),
-            ValueError,
-            "between 0 and 1",
-        ),
-        (
-            lambda game: game.players.set_vitals("KU_TEST", temperature=math.inf),
-            ValueError,
-            "finite",
-        ),
-        (
-            lambda game: game.players.teleport("KU_TEST", math.nan, 0, 0),
-            ValueError,
-            "finite",
-        ),
-        (
-            lambda game: game.players.give("KU_TEST", "twigs", 0),
-            ValueError,
-            "positive",
-        ),
-        (
-            lambda game: game.players.remove("KU_TEST", ""),
-            ValueError,
-            "prefab",
-        ),
-        (lambda game: game.players.get(""), ValueError, "userid"),
+        lambda game: game.invoke(c.ExecuteJson(source="")),
+        lambda game: game.players.set_vitals("KU_TEST"),
+        lambda game: game.players.set_vitals("KU_TEST", health=2),
+        lambda game: game.players.set_vitals("KU_TEST", temperature=math.inf),
+        lambda game: game.players.teleport("KU_TEST", x=math.nan, y=0, z=0),
+        lambda game: game.players.give("KU_TEST", "twigs", 0),
+        lambda game: game.players.remove("KU_TEST", ""),
+        lambda game: game.players.get(""),
     ],
     ids=range(13),
 )
-async def test_public_api_rejects_invalid_values(
-    invoke: Invocation,
-    error: type[Exception],
-    message: str,
-) -> None:
-    game, _ = make_game()
-
-    with pytest.raises(error, match=message):
+async def test_public_api_rejects_invalid_values(invoke: Invocation) -> None:
+    game, executed = make_game()
+    with pytest.raises(ValidationError):
         await invoke(game)
+    assert executed == []
