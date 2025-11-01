@@ -1,35 +1,38 @@
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Literal, Never, Self, cast, get_args
 
-from luaparser import ast
-from luaparser.ast import SyntaxException
-from luaparser.astnodes import (
-    Call,
-    FalseExpr,
-    Name,
-    Node,
-    Number,
-    Return,
-    String,
-    StringDelimiter,
-    Table,
-    TrueExpr,
-    UMinusOp,
-)
+from luaparser.astnodes import Call, Name, Return, String
 from pydantic import (
     AfterValidator,
     BeforeValidator,
     ConfigDict,
     Field,
+    GetPydanticSchema,
+    SerializationInfo,
     SerializeAsAny,
+    SerializerFunctionWrapHandler,
     TypeAdapter,
     ValidationError,
+    ValidationInfo,
+    WrapSerializer,
     model_validator,
 )
 
-from dst_server.game.rpc import lua_string
+from dst_server.lua_codec import (
+    MAX_SAFE_LUA_INTEGER,
+    LuaKey,
+    LuaScalar,
+    LuaString,
+    LuaValue,
+    NonNegativeSafeLuaInteger,
+    SafeLuaInteger,
+    lua_string,
+    parse_statements,
+    render_literal,
+    validate_lua_string,
+)
 from dst_server.models.base import RevalidatedFrozenModel
 
 from .world import (
@@ -42,18 +45,6 @@ from .world import (
     WorldOverrides,
 )
 
-
-def _validate_lua_string(value: str) -> str:
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError as error:
-        msg = "Lua strings must contain valid UTF-8"
-        raise ValueError(msg) from error
-    return value
-
-
-type LuaString = Annotated[str, AfterValidator(_validate_lua_string)]
-type LuaKey = LuaString
 type NonEmptyLuaKey = Annotated[LuaString, Field(min_length=1)]
 type Preset = Annotated[
     LuaString,
@@ -67,12 +58,9 @@ LUA_NUMBER = re.compile(
     r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?)\s*\Z",
     re.IGNORECASE,
 )
-LUA_STRING_ESCAPE = re.compile(r'\\(?:(\r?\n)|([0-9]{1,3})|(["\\]))')
-KLEI_FILE_HEADER = re.compile(r"\AKLEI[ \t]+1[ \t]+(?=return\b)")
-MAX_SAFE_LUA_INTEGER = 2**53 - 1
 MAX_WORKSHOP_ID = 2**64 - 1
+SETUP_FUNCTIONS = {"ServerModSetup": 0, "ServerModCollectionSetup": 1}
 MAX_MOD_NAME_BYTES = 255
-MAX_LUA_BYTE = 255
 FOREST_PRESETS = frozenset((*get_args(ForestPreset.__value__), "MOD_MISSING"))
 CAVE_PRESETS = frozenset(get_args(CavePreset.__value__))
 _BUILTIN_OVERRIDE_TYPES: dict[str, type[WorldOverrides]] = {
@@ -145,32 +133,6 @@ type FrozenMapping[K, V] = Annotated[
 ]
 
 
-type SafeLuaInteger = Annotated[
-    int,
-    Field(ge=-MAX_SAFE_LUA_INTEGER, le=MAX_SAFE_LUA_INTEGER),
-]
-type NonNegativeSafeLuaInteger = Annotated[
-    int,
-    Field(ge=0, le=MAX_SAFE_LUA_INTEGER),
-]
-
-
-def _reject_integer_float(value: object) -> object:
-    if isinstance(value, int):
-        msg = "Lua integers cannot be coerced to floats"
-        raise ValueError(msg)  # ruff: ignore[type-check-without-type-error]
-    return value
-
-
-type LuaFloat = Annotated[
-    float,
-    BeforeValidator(_reject_integer_float),
-    Field(allow_inf_nan=False),
-]
-type LuaScalar = LuaString | bool | SafeLuaInteger | LuaFloat
-type LuaValue = LuaScalar | list[LuaValue] | dict[LuaKey, LuaValue]
-
-
 def _validate_mod_name(name: str) -> str:
     if (
         name.casefold() == "client_mods_disabled"
@@ -210,35 +172,6 @@ type ForceEnabledModName = Annotated[
 type WorkshopId = Annotated[int, Field(gt=0, le=MAX_WORKSHOP_ID)]
 
 
-def _lua_literal(value: LuaValue, level: int = 0) -> str:
-    if isinstance(value, str):
-        return lua_string(value)
-    if isinstance(value, bool):
-        return str(value).lower()
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, float):
-        return repr(value)
-    if isinstance(value, dict):
-        entries = (
-            (f"[{lua_string(key)}]", item) for key, item in sorted(value.items())
-        )
-    elif isinstance(value, list):
-        entries = ((f"[{index}]", item) for index, item in enumerate(value, 1))
-    else:
-        msg = f"unsupported Lua literal: {type(value).__name__}"
-        raise TypeError(msg)
-
-    indentation = "    " * (level + 1)
-    body = "".join(
-        f"{indentation}{key} = {_lua_literal(item, level + 1)},\n"
-        for key, item in entries
-    )
-    if not body:
-        return "{}"
-    return f"{{\n{body}{'    ' * level}}}"
-
-
 _WORLD_TABLE = TypeAdapter(dict[LuaKey, LuaScalar])
 
 
@@ -264,197 +197,9 @@ def _validated_world_values(overrides: WorldOverrides) -> dict[LuaKey, LuaValue]
     )
 
 
-def _lua_statements(path: Path, description: str) -> list[Node]:
-    if path.is_symlink():
-        msg = f"{description} cannot be a symlink: {path}"
-        raise ValueError(msg)
-    try:
-        with path.open(encoding="utf-8", newline="") as stream:
-            chunk = ast.parse(KLEI_FILE_HEADER.sub("", stream.read(), count=1))
-    except (OSError, SyntaxException, UnicodeError) as error:
-        msg = f"invalid {description}: {path}: {error}"
-        raise ValueError(msg) from error
-    return list(chunk.body.body)
-
-
-def _decode_lua_string(raw: str) -> str:
-    value = bytearray()
-    position = 0
-    for match in LUA_STRING_ESCAPE.finditer(raw):
-        literal = raw[position : match.start()]
-        if "\\" in literal:
-            msg = "unsupported Lua string escape"
-            raise ValueError(msg)
-        value.extend(literal.encode("utf-8"))
-        if match.group(1) is not None:
-            value.append(10)
-        elif decimal := match.group(2):
-            byte = int(decimal)
-            if byte > MAX_LUA_BYTE:
-                msg = "decimal Lua escape exceeds one byte"
-                raise ValueError(msg)
-            value.append(byte)
-        else:
-            value.extend(cast(str, match.group(3)).encode())
-        position = match.end()
-    literal = raw[position:]
-    if "\\" in literal:
-        msg = "unsupported Lua string escape"
-        raise ValueError(msg)
-    value.extend(literal.encode("utf-8"))
-    return value.decode("utf-8")
-
-
-def _lua_string_node(node: Node, description: str) -> str:
-    if (
-        not isinstance(node, String)
-        or node.delimiter is not StringDelimiter.DOUBLE_QUOTE
-    ):
-        msg = f"{description} must be a canonical double-quoted string"
-        raise ValueError(msg)
-    try:
-        return _decode_lua_string(node.raw)
-    except (UnicodeError, ValueError) as error:
-        msg = f"{description} is not a supported UTF-8 Lua string"
-        raise ValueError(msg) from error
-
-
-def _lua_key_node(node: Node | None, description: str) -> str:
-    if isinstance(node, Name):
-        return node.id
-    return _lua_string_node(cast(Node, node), description)
-
-
-def _lua_value_node(  # ruff: ignore[complex-structure, too-many-branches]
-    node: Node,
-    description: str,
-) -> LuaValue:
-    if isinstance(node, String):
-        return _lua_string_node(node, description)
-    if isinstance(node, TrueExpr | FalseExpr):
-        return isinstance(node, TrueExpr)
-    if isinstance(node, Number):
-        return node.n
-    if isinstance(node, UMinusOp) and isinstance(node.operand, Number):
-        return -node.operand.n
-    if not isinstance(node, Table):
-        msg = f"{description} must contain only literal Lua values"
-        raise ValueError(msg)  # ruff: ignore[type-check-without-type-error]
-    if not node.fields:
-        return {}
-
-    numeric: dict[int, LuaValue] = {}
-    mapping: dict[str, LuaValue] = {}
-    implicit_index = 0
-    for field in node.fields:
-        key = field.key
-        if key is None:
-            if mapping:
-                msg = f"{description} contains mixed table keys"
-                raise ValueError(msg)
-            implicit_index += 1
-            if implicit_index in numeric:
-                msg = f"{description} contains duplicate table keys"
-                raise ValueError(msg)
-            numeric[implicit_index] = _lua_value_node(field.value, description)
-            continue
-        if (
-            isinstance(key, Number)
-            and isinstance(key.n, int)
-            and not isinstance(key.n, bool)
-        ):
-            if mapping or key.n in numeric:
-                msg = f"{description} contains mixed or duplicate table keys"
-                raise ValueError(msg)
-            numeric[key.n] = _lua_value_node(field.value, description)
-            continue
-        if numeric:
-            msg = f"{description} contains mixed table keys"
-            raise ValueError(msg)
-        if isinstance(key, Name) and field.between_brackets:
-            msg = f"{description} table keys must be literal strings"
-            raise ValueError(msg)
-        name = _lua_key_node(key, f"{description} table key")
-        if name in mapping:
-            msg = f"{description} contains duplicate key {name!r}"
-            raise ValueError(msg)
-        mapping[name] = _lua_value_node(field.value, description)
-
-    if numeric:
-        if set(numeric) != set(range(1, len(numeric) + 1)):
-            msg = f"{description} array keys must be consecutive from 1"
-            raise ValueError(msg)
-        return [numeric[index] for index in range(1, len(numeric) + 1)]
-    return mapping
-
-
-def _literal_lua_value(source: str, description: str) -> LuaValue:
-    try:
-        statements = list(ast.parse(f"return {source}").body.body)
-    except (SyntaxException, UnicodeError) as error:
-        msg = f"invalid {description}: {error}"
-        raise ValueError(msg) from error
-    if (
-        len(statements) != 1
-        or not isinstance(statements[0], Return)
-        or len(statements[0].values) != 1
-    ):
-        msg = f"{description} must contain one literal Lua value"
-        raise ValueError(msg)
-    return _lua_value_node(statements[0].values[0], description)
-
-
-def _literal_return_table(
-    path: Path,
-    description: str,
-    *,
-    allow_empty: bool = False,
-) -> dict[str, LuaValue]:
-    statements = _lua_statements(path, description)
-    if allow_empty and not statements:
-        return {}
-    if (
-        len(statements) != 1
-        or not isinstance(statements[0], Return)
-        or len(statements[0].values) != 1
-        or not isinstance(statements[0].values[0], Table)
-    ):
-        msg = f"{description} must contain one literal return table"
-        raise ValueError(msg)
-    value = _lua_value_node(statements[0].values[0], description)
-    if not isinstance(value, dict):
-        msg = f"{description} top-level value must be a table with string keys"
-        raise ValueError(msg)  # ruff: ignore[type-check-without-type-error]
-    return value
-
-
-def _literal_call(
-    statement: Node,
-    description: str,
-) -> tuple[str, list[Node]]:
-    if not isinstance(statement, Call) or not isinstance(statement.func, Name):
-        msg = f"{description} supports only direct literal function calls"
-        raise ValueError(msg)  # ruff: ignore[type-check-without-type-error]
-    return statement.func.id, list(statement.args)
-
-
-def _literal_calls(path: Path, description: str) -> Iterator[tuple[str, list[Node]]]:
-    statements = _lua_statements(path, description)
-    for index, statement in enumerate(statements):
-        call = statement
-        if isinstance(statement, Return):
-            if index != len(statements) - 1 or len(statement.values) > 1:
-                msg = f"{description} permits only one final return value"
-                raise ValueError(msg)
-            if not statement.values:
-                return
-            call = statement.values[0]
-        yield _literal_call(call, description)
-
-
 class CustomWorldOverrides(WorldOverrides):
     __pydantic_extra__: dict[
-        Annotated[str, AfterValidator(_validate_lua_string)],
+        Annotated[str, AfterValidator(validate_lua_string)],
         LuaScalar,
     ] = Field(init=False)
     model_config = ConfigDict(extra="allow", revalidate_instances="never")
@@ -485,12 +230,70 @@ _LOCATION_OVERRIDES: dict[str, type[WorldOverrides]] = {
 }
 
 
+class _WorldPayload[Kind, Overrides](RevalidatedFrozenModel):
+    kind: Kind
+    values: Overrides
+
+
+type _TaggedWorld = Annotated[
+    _WorldPayload[Literal["world"], WorldOverrides]
+    | _WorldPayload[Literal["forest"], ForestOverrides]
+    | _WorldPayload[Literal["cave"], CaveOverrides]
+    | _WorldPayload[Literal["quagmire"], QuagmireOverrides]
+    | _WorldPayload[Literal["lavaarena"], LavaArenaOverrides]
+    | _WorldPayload[Literal["custom"], CustomWorldOverrides]
+    | _WorldPayload[Literal["loaded_forest"], _LoadedForestOverrides]
+    | _WorldPayload[Literal["loaded_cave"], _LoadedCaveOverrides],
+    Field(discriminator="kind"),
+]
+_WORLD_JSON = TypeAdapter(_TaggedWorld)
+_WORLD_KINDS = {
+    WorldOverrides: "world",
+    ForestOverrides: "forest",
+    CaveOverrides: "cave",
+    QuagmireOverrides: "quagmire",
+    LavaArenaOverrides: "lavaarena",
+    CustomWorldOverrides: "custom",
+    _LoadedForestOverrides: "loaded_forest",
+    _LoadedCaveOverrides: "loaded_cave",
+}
+
+
+def _decode_world(value: object, info: ValidationInfo) -> object:
+    if info.mode == "json":
+        return _WORLD_JSON.validate_python(value).values
+    return value
+
+
+def _encode_world(
+    value: WorldOverrides,
+    handler: SerializerFunctionWrapHandler,
+    _info: SerializationInfo,
+) -> dict[str, object]:
+    return {
+        "kind": _WORLD_KINDS.get(type(value), "custom"),
+        "values": handler(value),
+    }
+
+
+type _WorldValue = Annotated[
+    SerializeAsAny[WorldOverrides],
+    BeforeValidator(_decode_world, json_schema_input_type=_TaggedWorld),
+    WrapSerializer(_encode_world, when_used="json"),
+    GetPydanticSchema(
+        get_pydantic_json_schema=lambda _schema, handler: handler(
+            _WORLD_JSON.core_schema
+        ),
+    ),
+]
+
+
 class LevelDataOverride(RevalidatedFrozenModel):
     id: Preset
     name: LuaString
     desc: LuaString
     location: Preset
-    overrides: SerializeAsAny[WorldOverrides]
+    overrides: _WorldValue
     background_node_range: tuple[SafeLuaInteger, SafeLuaInteger] | None = None
     required_prefabs: tuple[Preset, ...] | None = None
     version: Annotated[int, Field(ge=1, le=MAX_SAFE_LUA_INTEGER)] | None = None
@@ -578,7 +381,9 @@ class LevelDataOverride(RevalidatedFrozenModel):
         *,
         overrides_type: type[WorldOverrides] | None = None,
     ) -> Self:
-        values = _literal_return_table(path, "DST level data override configuration")
+        from .files import load_lua_table
+
+        values = load_lua_table(path, "DST level data override configuration")
         if unknown := set(values).difference(cls.model_fields):
             msg = f"unknown level data override fields: {sorted(unknown)}"
             raise ValueError(msg)
@@ -625,7 +430,7 @@ class LevelDataOverride(RevalidatedFrozenModel):
             ),
         )
         values["overrides"] = _validated_world_values(validated.overrides)
-        return f"return {_lua_literal(values)}\n"
+        return f"return {render_literal(values)}\n"
 
 
 _WORLDGEN_FIELDS = frozenset({
@@ -685,7 +490,7 @@ class WorldgenOverride(RevalidatedFrozenModel):
     enabled: bool = True
     worldgen_preset: Preset | None = None
     settings_preset: Preset | None = None
-    overrides: SerializeAsAny[WorldOverrides] = Field(default_factory=WorldOverrides)
+    overrides: _WorldValue = Field(default_factory=WorldOverrides)
 
     @model_validator(mode="after")
     def _validate_builtin_presets(self) -> Self:
@@ -782,8 +587,10 @@ class WorldgenOverride(RevalidatedFrozenModel):
         *,
         overrides_type: type[WorldOverrides] | None = None,
     ) -> Self:
+        from .files import load_lua_table
+
         values = _upgrade_worldgen_v1(
-            _literal_return_table(path, "DST world override configuration")
+            load_lua_table(path, "DST world override configuration")
         )
         if (preset := values.pop("preset", None)) is not None:
             values.setdefault("worldgen_preset", preset)
@@ -841,7 +648,7 @@ class WorldgenOverride(RevalidatedFrozenModel):
 
     def render(self) -> str:
         validated = type(self).model_validate(self)
-        overrides = _lua_literal(_validated_world_values(validated.overrides), 1)
+        overrides = render_literal(_validated_world_values(validated.overrides), 1)
         lines = [
             "return {",
             f"    override_enabled = {str(validated.enabled).lower()},",
@@ -869,7 +676,9 @@ class ModOverrides(RevalidatedFrozenModel):
 
     @classmethod
     def load(cls, path: Path) -> Self:
-        raw = _literal_return_table(
+        from .files import load_lua_table
+
+        raw = load_lua_table(
             path,
             "DST Mod override configuration",
             allow_empty=True,
@@ -904,7 +713,7 @@ class ModOverrides(RevalidatedFrozenModel):
                 if options:
                     entry["configuration_options"] = options
             values[name] = entry
-        return f"return {_lua_literal(values)}\n"
+        return f"return {render_literal(values)}\n"
 
 
 class ModSettings(RevalidatedFrozenModel):
@@ -916,6 +725,8 @@ class ModSettings(RevalidatedFrozenModel):
 
     @classmethod
     def load(cls, path: Path) -> Self:
+        from .files import load_lua_calls
+
         force_enabled = set()
         enabled = {
             "EnableModDebugPrint": "debug_print",
@@ -924,7 +735,7 @@ class ModSettings(RevalidatedFrozenModel):
             "DisableLocalModWarning": "disable_local_mod_warning",
         }
         values: dict[str, object] = {}
-        for function, arguments in _literal_calls(
+        for function, arguments in load_lua_calls(
             path,
             "DST Mod settings configuration",
         ):
@@ -932,9 +743,11 @@ class ModSettings(RevalidatedFrozenModel):
                 if len(arguments) != 1:
                     msg = "ForceEnableMod requires one literal string"
                     raise ValueError(msg)
-                force_enabled.add(
-                    _lua_string_node(arguments[0], "ForceEnableMod argument")
-                )
+                argument = arguments[0]
+                if not isinstance(argument, str):
+                    msg = "ForceEnableMod requires one literal string"
+                    raise ValueError(msg)
+                force_enabled.add(argument)
             elif (field := enabled.get(function)) is not None:
                 if arguments:
                     msg = f"{function} does not accept arguments"
@@ -981,21 +794,23 @@ class WorkshopDownloads(RevalidatedFrozenModel):
 
     @classmethod
     def load(cls, path: Path) -> Self:
+        from .files import load_lua_calls
+
         values = {
             "ServerModSetup": set(),
             "ServerModCollectionSetup": set(),
         }
-        for function, arguments in _literal_calls(
+        for function, arguments in load_lua_calls(
             path,
             "DST Workshop download configuration",
         ):
             if function not in values or len(arguments) != 1:
                 msg = "Workshop setup supports one literal ID per setup call"
                 raise ValueError(msg)
-            identifier = _lua_string_node(
-                arguments[0],
-                f"{function} argument",
-            )
+            identifier = arguments[0]
+            if not isinstance(identifier, str):
+                msg = f"{function} argument must be a literal string"
+                raise ValueError(msg)  # ruff: ignore[type-check-without-type-error]
             if not identifier and function == "ServerModSetup":
                 continue
             if (
@@ -1020,3 +835,44 @@ class WorkshopDownloads(RevalidatedFrozenModel):
                 for collection in sorted(validated.collections)
             ]
         )
+
+
+def scan_setup(path: Path) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Extract obvious native declarations without interpreting dynamic Lua."""
+    # Configuration SDK and SteamCMD use WorkshopDownloads.load instead.
+    from .files import read_text
+
+    if not path.is_file():
+        return (), ()
+    values: tuple[set[int], set[int]] = (set(), set())
+    for statement in parse_statements(read_text(path), "DST Mod setup configuration"):
+        calls = statement.values if isinstance(statement, Return) else (statement,)
+        for call in calls or ():
+            if (
+                not isinstance(call, Call)
+                or not isinstance(call.func, Name)
+                or (index := SETUP_FUNCTIONS.get(call.func.id)) is None
+                or len(call.args) != 1
+                or not isinstance(call.args[0], String)
+            ):
+                continue
+            value = call.args[0].s.decode("ascii", errors="replace")
+            if not value.isascii() or (not value and index == 0):
+                continue
+            if not value.isdecimal() or value.startswith("0"):
+                msg = f"invalid Workshop ID: {value!r}"
+                raise ValueError(msg)
+            item = int(value)
+            if item > MAX_WORKSHOP_ID:
+                msg = f"Workshop ID exceeds uint64: {item}"
+                raise ValueError(msg)
+            values[index].add(item)
+    return tuple(sorted(values[0])), tuple(sorted(values[1]))
+
+
+def has_setup_code(path: Path) -> bool:
+    from .files import read_text
+
+    return path.is_file() and bool(
+        parse_statements(read_text(path), "DST Mod setup configuration")
+    )

@@ -6,21 +6,20 @@ import pytest
 from pydantic import SecretStr
 from ulid import ULID
 
-from dst_server.cluster.config import (
+from dst_server.configuration.models import (
     ClusterConfig,
     ClusterSettings,
     ShardConfig,
     ShardSettings,
 )
-from dst_server.cluster.configuration import (
-    ConfigurationSnapshot,
-    ConfigurationStore,
+from dst_server.configuration.store import ConfigurationStore
+from dst_server.errors import (
     ConfigurationWriteError,
     GamesRunningError,
-    InvalidConfiguration,
     RevisionConflictError,
     TopologyChangeError,
 )
+from dst_server.models.cluster import ConfigurationSnapshot, InvalidConfiguration
 
 
 def make_cluster() -> ClusterConfig:
@@ -60,7 +59,7 @@ def configured_store(tmp_path: Path) -> tuple[ConfigurationStore, ClusterConfig]
 async def snapshot(store: ConfigurationStore) -> ConfigurationSnapshot:
     result = await store.read()
     assert isinstance(result, ConfigurationSnapshot)
-    assert str(ULID.from_str(result.revision)) == result.revision
+    assert isinstance(result.revision, ULID)
     return result
 
 
@@ -345,4 +344,4 @@ async def test_three_consecutive_external_drifts_return_invalid(
 
     assert calls == 3
     assert isinstance(result, InvalidConfiguration)
-    assert result.paths == (("configuration",),)
+    assert result.fields == (("configuration",),)

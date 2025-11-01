@@ -2,7 +2,7 @@ from pydantic import Field, SecretStr
 
 from dst_server.models.base import FrozenModel, RevalidatedFrozenModel
 
-from .config import (
+from .models import (
     ClusterConfig,
     ClusterSettings,
     ShardConfig,

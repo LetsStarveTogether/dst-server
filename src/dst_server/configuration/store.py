@@ -1,17 +1,27 @@
 import asyncio
 import os
 import stat
-from configparser import ConfigParser
-from configparser import Error as ConfigError
-from dataclasses import dataclass
 from hashlib import file_digest, sha256
 from pathlib import Path
 
 from pydantic import TypeAdapter, ValidationError
 from ulid import ULID
 
-from .config import ClusterConfig, ShardName, ShardSettings
-from .layout import Shard, discover
+from dst_server.errors import (
+    ConfigurationWriteError,
+    GamesRunningError,
+    InvalidConfigurationError,
+    RevisionConflictError,
+    TopologyChangeError,
+)
+from dst_server.models.cluster import (
+    ConfigurationRead,
+    ConfigurationSnapshot,
+    InvalidConfiguration,
+)
+
+from .files import Shard, load_ini, shard_directories
+from .models import ClusterConfig, ShardName, ShardSettings
 
 type FieldPath = tuple[str, ...]
 type _Topology = dict[FieldPath, bool | int]
@@ -40,62 +50,12 @@ _SHARD_FILES = tuple(
 )
 
 
-@dataclass(frozen=True, slots=True)
-class ConfigurationSnapshot:
-    revision: str
-    configuration: ClusterConfig
-
-
-@dataclass(frozen=True, slots=True)
-class InvalidConfiguration:
-    revision: str
-    paths: tuple[FieldPath, ...]
-
-
-type ConfigurationRead = ConfigurationSnapshot | InvalidConfiguration
-
-
-class ConfigurationStoreError(RuntimeError):
-    pass
-
-
-class GamesRunningError(ConfigurationStoreError):
-    def __init__(self) -> None:
-        super().__init__("all game processes must be stopped")
-
-
-class RevisionConflictError(ConfigurationStoreError):
-    def __init__(self, revision: str) -> None:
-        self.revision = revision
-        super().__init__("configuration revision conflict")
-
-
-class InvalidConfigurationError(ConfigurationStoreError):
-    def __init__(self, revision: str, paths: tuple[FieldPath, ...]) -> None:
-        self.revision = revision
-        self.paths = paths
-        super().__init__("configuration is invalid")
-
-
-class TopologyChangeError(ConfigurationStoreError):
-    def __init__(self, paths: tuple[FieldPath, ...]) -> None:
-        self.paths = paths
-        super().__init__("configuration changes deployment topology")
-
-
-class ConfigurationWriteError(ConfigurationStoreError):
-    def __init__(self, revision: str, paths: tuple[FieldPath, ...]) -> None:
-        self.revision = revision
-        self.paths = paths
-        super().__init__("configuration write failed")
-
-
 class ConfigurationStore:
     def __init__(self, directory: Path) -> None:
         self.directory = directory
         self._lock = asyncio.Lock()
         self._fingerprint: bytes | None = None
-        self._revision = str(ULID())
+        self._revision = ULID()
         self.shards, self._topology = _deployment(directory)
 
     async def read(self) -> ConfigurationRead:
@@ -104,7 +64,7 @@ class ConfigurationStore:
 
     async def save(
         self,
-        expected_revision: str,
+        expected_revision: ULID,
         desired: ClusterConfig,
         *,
         all_stopped: bool,
@@ -141,11 +101,11 @@ class ConfigurationStore:
                     _error_paths(error),
                 ) from None
 
-            self._revision = str(ULID())
+            self._revision = ULID()
             self._fingerprint = _fingerprint(self.directory)
             saved = self._read()
             if isinstance(saved, InvalidConfiguration):
-                raise ConfigurationWriteError(saved.revision, saved.paths)
+                raise ConfigurationWriteError(saved.revision, saved.fields)
             return saved
 
     def validate_deployment(self, configuration: ClusterConfig) -> None:
@@ -179,7 +139,7 @@ class ConfigurationStore:
             self._fingerprint = fingerprint
         elif self._fingerprint != fingerprint:
             self._fingerprint = fingerprint
-            self._revision = str(ULID())
+            self._revision = ULID()
 
 
 def _managed_paths(root: Path) -> tuple[Path, ...]:
@@ -247,7 +207,31 @@ def _topology(configuration: ClusterConfig) -> _Topology:
 
 
 def _deployment(root: Path) -> tuple[tuple[Shard, ...], _Topology]:
-    shards = tuple(sorted(discover(root), key=lambda shard: not shard.master))
+    settings_by_name = {
+        path.name: load_ini(
+            path / "server.ini",
+            ShardSettings,
+            include=frozenset({"is_master", "server_port", "master_server_port"}),
+        )
+        for path in shard_directories(root)
+    }
+    shards = tuple(
+        sorted(
+            (
+                Shard(
+                    name,
+                    settings.is_master,
+                    root / "console" if settings.is_master else root / name / "console",
+                )
+                for name, settings in settings_by_name.items()
+            ),
+            key=lambda shard: not shard.master,
+        )
+    )
+    masters = [shard.name for shard in shards if shard.master]
+    if len(masters) != 1:
+        msg = f"expected exactly one master shard, found {len(masters)}: {masters}"
+        raise ValueError(msg)
     topology: _Topology = {}
     names: dict[str, str] = {}
     ports: dict[int, str] = {}
@@ -258,7 +242,7 @@ def _deployment(root: Path) -> tuple[tuple[Shard, ...], _Topology]:
             msg = f"duplicate DST shard directory names: {previous!r}, {shard.name!r}"
             raise ValueError(msg)
         names[folded] = shard.name
-        settings = _deployment_settings(root / shard.name / "server.ini")
+        settings = settings_by_name[shard.name]
         for field in ("is_master", "server_port", "master_server_port"):
             value = getattr(settings, field)
             topology["shards", shard.name, "settings", field] = value
@@ -270,45 +254,6 @@ def _deployment(root: Path) -> tuple[tuple[Shard, ...], _Topology]:
                 raise ValueError(msg)
             ports[value] = owner
     return shards, topology
-
-
-def _deployment_settings(path: Path) -> ShardSettings:
-    parser = ConfigParser(interpolation=None)
-    try:
-        with path.open(encoding="utf-8") as stream:
-            parser.read_file(stream)
-    except (ConfigError, OSError) as error:
-        msg = f"invalid DST deployment configuration: {path}: {error}"
-        raise ValueError(msg) from error
-
-    fields = {
-        "shard": ("is_master",),
-        "steam": ("master_server_port",),
-        "network": ("server_port",),
-    }
-    sections: dict[str, str] = {}
-    for section in parser.sections():
-        folded = section.casefold()
-        if folded in fields and folded in sections:
-            msg = f"duplicate DST INI section: {section}"
-            raise ValueError(msg)
-        sections[folded] = section
-    relevant = {field for names in fields.values() for field in names}
-    if relevant.intersection(parser.defaults()):
-        msg = f"deployment fields cannot be INI defaults: {path}"
-        raise ValueError(msg)
-    values = {
-        field: parser.get(section, field, raw=True)
-        for folded, names in fields.items()
-        if (section := sections.get(folded)) is not None
-        for field in names
-        if parser.has_option(section, field)
-    }
-    try:
-        return ShardSettings.model_validate_strings(values)
-    except ValidationError as error:
-        msg = f"invalid DST deployment configuration: {path}: {error}"
-        raise ValueError(msg) from error
 
 
 def _topology_changes(
