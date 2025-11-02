@@ -4,18 +4,13 @@ from pathlib import Path, PurePosixPath
 import pytest
 from pydantic import SecretStr, ValidationError
 
-from dst_server.cluster.config import (
+from dst_server.configuration.models import (
     ClusterConfig,
     ClusterSettings,
     ShardConfig,
     ShardSettings,
 )
-from dst_server.cluster.controller import (
-    AGENT_KILL_TIMEOUT,
-    AGENT_STOP_TIMEOUT,
-    CONTROLLER_CANCEL_TIMEOUT,
-)
-from dst_server.cluster.quadlet import (
+from dst_server.deployment import (
     CLUSTER_ENVIRONMENT,
     ContainerUnit,
     PodUnit,
@@ -24,7 +19,22 @@ from dst_server.cluster.quadlet import (
     RoomPortAllocation,
     VolumeMount,
 )
+from dst_server.deployment.models import UnitField
 from dst_server.timeouts import RPC_TIMEOUT_MARGIN
+
+
+@pytest.mark.parametrize("model", [PodUnit, ContainerUnit])
+def test_quadlet_native_keys_cover_each_serialized_field_once(
+    model: type[PodUnit | ContainerUnit],
+) -> None:
+    keys = []
+    for name, field in model.model_fields.items():
+        if name == "name":
+            continue
+        metadata = [item for item in field.metadata if isinstance(item, UnitField)]
+        assert len(metadata) == 1, name
+        keys.append((metadata[0].section, metadata[0].key))
+    assert len(keys) == len(set(keys))
 
 
 def make_cluster(*, caves: bool = True) -> ClusterConfig:
@@ -572,6 +582,12 @@ def test_room_port_allocation_supports_at_most_four_shards(
 def test_application_builds_master_secondary_lifecycle(
     application: QuadletApplication,
 ) -> None:
+    from dst_server.cluster.controller import (
+        AGENT_KILL_TIMEOUT,
+        AGENT_STOP_TIMEOUT,
+        CONTROLLER_CANCEL_TIMEOUT,
+    )
+
     (secondary,) = application.secondaries
     master_source = f"{application.master.name}.container"
 

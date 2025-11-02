@@ -4,8 +4,10 @@ from pathlib import Path
 
 import pytest
 
-from dst_server.cluster import console, layout, mods, service
-from dst_server.cluster.quadlet import DEFAULT_IMAGE, QuadletApplication
+from dst_server import mods
+from dst_server.cluster import console, service
+from dst_server.configuration import files as layout
+from dst_server.deployment import DEFAULT_IMAGE, QuadletApplication
 
 
 def write_shard(path: Path, *, is_master: bool, name: str) -> None:
@@ -31,7 +33,7 @@ def service_layout(tmp_path: Path) -> tuple[Path, Path]:
 
 
 def test_default_deployment_is_a_typed_pod_application() -> None:
-    deploy = Path(__file__).parents[1] / "deploy"
+    deploy = Path(__file__).parents[2] / "deploy"
     quadlet = deploy / "quadlet"
     application = QuadletApplication.load(
         quadlet,
@@ -82,7 +84,7 @@ def test_default_deployment_is_a_typed_pod_application() -> None:
 
 
 def test_netdata_deployment_contract_is_consistent() -> None:
-    deploy = Path(__file__).parents[1] / "deploy"
+    deploy = Path(__file__).parents[2] / "deploy"
     application = QuadletApplication.load(deploy / "quadlet", name="dst-000")
     address = dict(application.master.environment)[
         "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"
@@ -340,7 +342,7 @@ async def test_prepare_shared_updates_collection_only_setup(
         assert args[1] == cluster / "mods" / "ugc"
         calls.append((args, kwargs))
 
-    monkeypatch.setattr(mods, "update", update)
+    monkeypatch.setattr(mods, "update_native", update)
 
     await service.prepare_shared(install, cluster, update_mods=True)
 
@@ -382,7 +384,7 @@ async def test_mod_updater_uses_isolated_config_ports(tmp_path: Path) -> None:
     ugc.mkdir()
     lines: list[str] = []
 
-    await mods.update(
+    await mods.update_native(
         executable,
         ugc,
         log_handler=lines.append,

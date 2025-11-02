@@ -28,7 +28,7 @@ def test_steamcmd_install_retry(
     returncode: int,
     delays: tuple[int, ...],
 ) -> None:
-    containerfile = Path(__file__).parents[1] / "Containerfile"
+    containerfile = Path(__file__).parents[2] / "Containerfile"
     block = containerfile.read_text().split("# Install the DST server.\n", 1)[1]
     block = block.split("\n\n", 1)[0]
     script = block.split("RUN ", 1)[1].replace("\\\n", "")

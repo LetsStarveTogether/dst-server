@@ -1,26 +1,27 @@
+import json
+import subprocess  # ruff: ignore[suspicious-subprocess-import]
 import sys
 from pathlib import Path
 from typing import cast
 
 import pytest
-from luaparser.astnodes import Node, Number, Return, Table
 from pydantic import SecretStr, ValidationError
 
-sys.path.insert(0, str(Path(__file__).parents[1]))
+sys.path.insert(0, str(Path(__file__).parents[2]))
 
-from dst_server.cluster.config import ClusterConfig, ClusterSettings, ShardSettings
-from dst_server.cluster.overrides import (
-    LuaValue,
+from dst_server.configuration.models import (
+    ClusterConfig,
+    ClusterSettings,
+)
+from dst_server.configuration.overrides import (
     ModOverride,
     ModOverrides,
-    _lua_statements,
-    _lua_value_node,
 )
-from dst_server.cluster.quadlet import (
+from dst_server.configuration.world import LavaArenaOverrides, QuagmireOverrides
+from dst_server.deployment import (
     DEFAULT_IMAGE,
     QuadletApplication,
 )
-from dst_server.cluster.world import LavaArenaOverrides, QuagmireOverrides
 from scripts.generate_rooms import (
     CLUSTER_DESCRIPTION,
     NETDATA_ENVIRONMENT,
@@ -41,88 +42,78 @@ TOKEN = SecretStr("template-test-token")
 CLUSTER_KEY = SecretStr("template-test-cluster-key")
 
 TEMPLATES = (
-    (0, 0, {"forest", "cave"}, frozenset()),
-    (20, 10, {"forest", "cave"}, frozenset()),
+    (
+        0,
+        "forest",
+        {
+            "forest": ("SURVIVAL_TOGETHER", "SURVIVAL_TOGETHER"),
+            "cave": ("DST_CAVE", "DST_CAVE"),
+        },
+        frozenset(),
+    ),
+    (
+        20,
+        "forest",
+        {"forest": ("ENDLESS", "ENDLESS"), "cave": ("DST_CAVE", "DST_CAVE")},
+        frozenset(),
+    ),
     (
         50,
-        55,
-        {"forest", "cave"},
+        "forest",
+        {
+            "forest": ("SURVIVAL_TOGETHER", "SURVIVAL_TOGETHER"),
+            "cave": ("DST_CAVE", "DST_CAVE"),
+        },
         frozenset({1803285852, 2189004162, 2950657933, 3223103565, 3046339764}),
     ),
     (
         70,
-        55,
-        {"forest", "cave"},
+        "forest",
+        {"forest": ("ENDLESS", "ENDLESS"), "cave": ("DST_CAVE", "DST_CAVE")},
         frozenset({1803285852, 2189004162, 2950657933, 3223103565, 3046339764}),
     ),
-    (100, 90, {"afk"}, frozenset({1981709850})),
-    (110, 26, {"forest", "cave"}, frozenset()),
-    (115, 26, {"forest", "cave"}, frozenset()),
+    (100, "afk", {"afk": ("ENDLESS", "ENDLESS")}, frozenset({1981709850})),
+    (
+        110,
+        "forest",
+        {"forest": ("LIGHTS_OUT", "LIGHTS_OUT"), "cave": ("DST_CAVE", "DST_CAVE")},
+        frozenset(),
+    ),
+    (
+        115,
+        "forest",
+        {"forest": ("LIGHTS_OUT", "ENDLESS"), "cave": ("DST_CAVE", "DST_CAVE")},
+        frozenset(),
+    ),
     (
         120,
-        20,
-        {"shipwrecked", "volcano"},
+        "shipwrecked",
+        {
+            "shipwrecked": ("SHIPWRECKED_ENDLESS", "SHIPWRECKED_ENDLESS"),
+            "volcano": ("SURVIVAL_VOLCANO_CLASSIC", "SURVIVAL_VOLCANO_CLASSIC"),
+        },
         frozenset({1467214795, 3435352667}),
     ),
-    (125, 23, {"hamlet"}, frozenset({3322803908})),
+    (
+        125,
+        "hamlet",
+        {"hamlet": ("PORKLAND_DEFAULT", "PORKLAND_DEFAULT")},
+        frozenset({3322803908}),
+    ),
     (
         130,
-        29,
-        {"adventure"},
+        "adventure",
+        {"adventure": ("SURVIVAL_TOGETHER", "SURVIVAL_TOGETHER")},
         frozenset({756229217, 1847959350}),
     ),
-    (133, 30, {"gorge"}, frozenset({1918927570})),
+    (133, "gorge", {"gorge": ("QUAGMIRE", "QUAGMIRE")}, frozenset({1918927570})),
     (
         135,
-        33,
-        {"xforge"},
+        "xforge",
+        {"xforge": ("LAVAARENA", "LAVAARENA")},
         frozenset({1938752683, 2038128735, 2633870801, 2961923603}),
     ),
 )
-
-
-def _historical_mod_overrides(path: Path) -> dict[str, LuaValue]:
-    statements = _lua_statements(path, "historical Mod override configuration")
-    assert len(statements) == 1
-    statement = statements[0]
-    assert isinstance(statement, Return)
-    assert len(statement.values) == 1
-    root = statement.values[0]
-    assert isinstance(root, Table)
-
-    def number_implicit_arrays(node: Node) -> None:
-        if not isinstance(node, Table):
-            return
-        implicit = [field for field in node.fields if field.key is None]
-        if implicit:
-            assert len(implicit) == len(node.fields)
-            for index, field in enumerate(implicit, 1):
-                field.key = Number(index)
-        for field in node.fields:
-            number_implicit_arrays(field.value)
-
-    number_implicit_arrays(root)
-    return cast(
-        dict[str, LuaValue],
-        _lua_value_node(root, "historical Mod override configuration"),
-    )
-
-
-def _typed(value: object) -> object:
-    if isinstance(value, dict):
-        return {key: _typed(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [(_typed(item), type(item)) for item in value]
-    return value, type(value)
-
-
-def _historical_rooms() -> Path:
-    root = Path(__file__).parents[1] / "ref" / "dev"
-    if not root.is_dir():
-        root = root.with_name("dst")
-    if not root.is_dir():
-        pytest.skip("historical room fixtures are not part of the repository")
-    return root
 
 
 def test_room_plan_exactly_covers_the_requested_fleet() -> None:
@@ -141,98 +132,126 @@ def test_netdata_environment_is_logs_only() -> None:
     }
 
 
-@pytest.mark.parametrize(("number", "legacy_number", "shards", "downloads"), TEMPLATES)
-def test_templates_preserve_historical_settings_and_topology(
+@pytest.mark.parametrize(("number", "master", "shards", "downloads"), TEMPLATES)
+def test_template_settings_worlds_and_shard_roles(
     number: int,
-    legacy_number: int,
-    shards: set[str],
+    master: str,
+    shards: dict[str, tuple[str, str]],
     downloads: frozenset[int],
 ) -> None:
-    root = _historical_rooms()
-    kind, label, max_players = room(number)
+    _, label, max_players = room(number)
     cluster = build(number, token=TOKEN, cluster_key=CLUSTER_KEY)
-    legacy = ClusterSettings.load(root / str(legacy_number) / "cluster.ini")
-    legacy_shards = {
-        path.parent.name: ShardSettings.load(path)
-        for path in (root / str(legacy_number)).glob("*/server.ini")
+    expected = {
+        "cluster_name": f"LST-{number:03d}-{label}",
+        "cluster_description": CLUSTER_DESCRIPTION,
+        "max_snapshots": 9 if number == 100 else 999_999_999,
+        "steam_group_id": 45_524_458,
+        "max_players": max_players,
+        "master_port": 10888,
+        "game_mode": {133: "quagmire", 135: "lavaarena"}.get(number, "survival"),
+        "autosaver_enabled": number != 135,
+        "cluster_language": "zh",
+        "lan_only_cluster": False,
+        "offline_cluster": False,
+        "pause_when_empty": number not in {133, 135},
+        "pvp": False,
+        "shard_enabled": number not in {100, 125, 135},
+        "tick_rate": 1 if number in {100, 135} else 15,
+        "vote_enabled": number != 100,
     }
-
-    assert cluster.settings.cluster_name == f"LST-{number:03d}-{label}"
-    assert cluster.settings.cluster_description == legacy.cluster_description
-    assert cluster.settings.cluster_description == CLUSTER_DESCRIPTION
-    assert cluster.settings.max_snapshots == legacy.max_snapshots
-    assert cluster.settings.steam_group_id == legacy.steam_group_id == 45_524_458
-    assert cluster.settings.max_players == max_players
-    assert cluster.settings.master_port == 10888
-    if kind not in {RoomType.GORGE, RoomType.FORGE}:
-        assert cluster.settings.game_mode == "survival"
-    for field in (
-        "autosaver_enabled",
-        "cluster_language",
-        "lan_only_cluster",
-        "offline_cluster",
-        "pause_when_empty",
-        "pvp",
-        "shard_enabled",
-        "tick_rate",
-        "vote_enabled",
-    ):
-        assert getattr(cluster.settings, field) == getattr(legacy, field)
-    assert set(cluster.shards) == set(legacy_shards) == shards
+    assert cluster.settings.model_dump(include=set(expected)) == expected
+    assert set(cluster.shards) == set(shards)
     assert cluster.resolved_downloads().items == downloads
+    assert cluster.token == TOKEN
+    assert cluster.settings.cluster_key == CLUSTER_KEY
+    assert cluster.settings.cluster_name is not None
+    assert not cluster.settings.cluster_name.isascii()
 
-    for shard_name, shard in cluster.shards.items():
-        settings = shard.settings
-        assert settings.is_master == legacy_shards[shard_name].is_master
-        assert (settings.server_port, settings.master_server_port) == (
-            (10999, 27016) if settings.is_master else (11000, 27017)
+    for name, shard in cluster.shards.items():
+        assert shard.settings.is_master is (name == master)
+        assert (shard.settings.server_port, shard.settings.master_server_port) == (
+            (10999, 27016) if name == master else (11000, 27017)
         )
+        assert shard.settings.encode_user_path is True
+        assert shard.world is not None
+        assert (shard.world.worldgen_preset, shard.world.settings_preset) == shards[
+            name
+        ]
 
 
-@pytest.mark.parametrize(("number", "legacy_number", "shards", "downloads"), TEMPLATES)
-def test_historical_mod_options_match_generated_script(
+@pytest.mark.parametrize(("number", "_master", "shards", "downloads"), TEMPLATES)
+def test_template_mod_options_and_worlds_execute_in_native_lua(
     tmp_path: Path,
+    luajit: str,
     number: int,
-    legacy_number: int,
-    shards: set[str],
+    _master: str,
+    shards: dict[str, tuple[str, str]],
     downloads: frozenset[int],
 ) -> None:
-    root = _historical_rooms()
     cluster = build(number, token=TOKEN, cluster_key=CLUSTER_KEY)
-    assert cluster.resolved_downloads().items == downloads
     cluster.save(tmp_path)
+    expected_mods = {
+        f"workshop-{identifier}": {
+            "enabled": True,
+            **(
+                {"configuration_options": MOD_CONFIGURATIONS[identifier]}
+                if MOD_CONFIGURATIONS[identifier]
+                else {}
+            ),
+        }
+        for identifier in downloads
+    }
+    expected_worlds = {}
+    for name in shards:
+        generated = ModOverrides.load(tmp_path / name / "modoverrides.lua")
+        assert generated.render() == cluster.shards[name].mods.render()
+        world = cluster.shards[name].world
+        assert world is not None
+        values = world.model_dump(exclude_unset=True, exclude_none=True)
+        values["override_enabled"] = values.pop("enabled", True)
+        values.setdefault("overrides", {})
+        expected_worlds[name] = values
+    expected = tmp_path / "expected.json"
+    expected.write_text(
+        json.dumps(
+            {
+                "mods": expected_mods,
+                "worlds": expected_worlds,
+                "downloads": [str(identifier) for identifier in sorted(downloads)],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    repository = Path(__file__).parents[2]
+    result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+        [
+            luajit,
+            str(repository / "tests/lua/room_contract.lua"),
+            str(repository),
+            str(tmp_path),
+            str(expected),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
 
-    for shard_name in shards:
-        generated = ModOverrides.load(tmp_path / shard_name / "modoverrides.lua")
-        historical = _historical_mod_overrides(
-            root / str(legacy_number) / shard_name / "modoverrides.lua"
-        )
-        assert historical.keys() <= generated.entries.keys()
-        for mod_name, raw_value in historical.items():
-            generated_override = generated.entries[mod_name]
-            raw_override = cast(dict[str, LuaValue], raw_value)
-            assert generated_override.enabled is raw_override["enabled"]
-            raw_options = cast(
-                dict[str, LuaValue],
-                raw_override.get("configuration_options", {}),
-            )
-            configured = generated_override.configuration_options
-            actual = {} if configured is None else dict(configured)
-            assert _typed(actual) == _typed(raw_options)
 
-
-@pytest.mark.parametrize(("number", "_", "shards", "downloads"), TEMPLATES)
+@pytest.mark.parametrize(("number", "_master", "shards", "downloads"), TEMPLATES)
 def test_room_configuration_round_trip(
     tmp_path: Path,
     number: int,
-    _: int,
-    shards: set[str],
+    _master: str,
+    shards: dict[str, tuple[str, str]],
     downloads: frozenset[int],
 ) -> None:
     cluster = build(number, token=TOKEN, cluster_key=CLUSTER_KEY)
     kind, label, max_players = room(number)
 
-    assert set(cluster.shards) == shards
+    assert set(cluster.shards) == set(shards)
     assert cluster.resolved_downloads().items == downloads
     assert cluster.settings.cluster_name == f"LST-{number:03d}-{label}"
     assert cluster.settings.max_players == max_players
