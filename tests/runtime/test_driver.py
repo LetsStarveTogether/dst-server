@@ -5,9 +5,10 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from dst_server import commands as c
 from dst_server.events import GAME_EVENT_ADAPTER, GameEvent
 from dst_server.events import server as server_events
-from dst_server.game import DriverHealth
+from dst_server.models.driver import DriverHealth
 from dst_server.runtime import Server, ServerConfig
 from dst_server.runtime.console import Console
 from dst_server.runtime.driver import Driver
@@ -100,7 +101,7 @@ async def test_typed_request_waits_for_current_driver_generation() -> None:
 
     async with asyncio.timeout(1):
         server.driver.session_started(1)
-        request = asyncio.create_task(server.game.world.request_save())
+        request = asyncio.create_task(server.game.request_save())
         await server.install_started.wait()
 
         with pytest.raises(RuntimeError, match="not been installed"):
@@ -149,14 +150,14 @@ async def test_failed_reload_blocks_requests_without_retrying() -> None:
 
     async with asyncio.timeout(1):
         server.driver.session_started(1)
-        request = asyncio.create_task(server.game.world.request_save())
+        request = asyncio.create_task(server.game.request_save())
         await server.install_started.wait()
         server.release_install.set()
 
         with pytest.raises(RuntimeError, match="unavailable for generation 1"):
             await request
         with pytest.raises(RuntimeError, match="unavailable for generation 1"):
-            await server.game.world.request_save()
+            await server.game.request_save()
 
     with pytest.raises(RuntimeError, match="not been installed"):
         _ = server.driver_health
@@ -290,7 +291,7 @@ async def test_session_while_request_waits_for_console_installs_first(
 
     monkeypatch.setattr(server.driver, "wait_ready", observe_ready)
     await server.console.lock.acquire()
-    request = asyncio.create_task(server.game.world.request_save())
+    request = asyncio.create_task(server.game.request_save())
     await ready_checked.wait()
     server.lifecycle.handle(
         server_events.SessionEvent(session_id="NEW"),
@@ -404,7 +405,7 @@ async def test_get_health_updates_committed_health() -> None:
         structured_result(health(9).model_dump(mode="json")),
     ]).initialize()
 
-    observed = await server.game.get_health()
+    observed = await server.game.invoke(c.Health())
 
     assert observed.events_emitted == 9
     assert server.driver_health.events_emitted == 9
@@ -462,6 +463,36 @@ async def test_closed_driver_discards_cancel_suppressing_refresh() -> None:
     assert task.done()
     with pytest.raises(RuntimeError, match="not been installed"):
         _ = driver.health
+
+
+async def test_repeated_close_does_not_interrupt_install_cleanup() -> None:
+    started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def install(_: int) -> DriverHealth:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+            cleaned.set()
+        raise AssertionError
+
+    driver = Driver(install, "cluster", "shard")
+    installing = asyncio.create_task(driver.install(0))
+    await started.wait()
+    try:
+        driver.close()
+        await cleaning.wait()
+        driver.close()
+        release.set()
+        with pytest.raises(RuntimeError, match="closed"):
+            await installing
+        assert cleaned.is_set()
+    finally:
+        release.set()
+        await asyncio.gather(installing, return_exceptions=True)
 
 
 async def test_accepted_events_update_immutable_live_health() -> None:

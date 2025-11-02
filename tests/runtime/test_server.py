@@ -6,13 +6,17 @@ from typing import cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from pydantic import ValidationError
 
+from dst_server import commands as c
+from dst_server.errors import IndeterminateCommandError
 from dst_server.events import server as server_events
 from dst_server.events import world
-from dst_server.game import DriverHealth
-from dst_server.runtime import IndeterminateCommandError, Server, ServerConfig
+from dst_server.models.driver import DriverHealth
+from dst_server.runtime import Server, ServerConfig
 from dst_server.runtime.console import Console, StaleGenerationError
-from dst_server.runtime.lifecycle import Lifecycle, RequestState, RequestStatus
+from dst_server.runtime.lifecycle import Lifecycle
+from dst_server.runtime.request import RequestState
 from dst_server.telemetry import TelemetryProfile, TelemetrySettings
 from tests.helpers import FAKE_SERVER, StubServer, structured_result
 
@@ -119,6 +123,32 @@ def test_server_config() -> None:
     assert command[command.index("-shard") + 1] == "cave"
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("shard", ""),
+        ("shard", ".."),
+        ("shard", "../forest"),
+        ("shard", "forest\0cave"),
+        ("extra_args", ("-flag\0value",)),
+        ("monitor_parent_process", "false"),
+        ("telemetry", {"profile": "unknown"}),
+    ],
+)
+def test_server_configuration_rejects_invalid_boundaries(
+    field: str, value: object
+) -> None:
+    with pytest.raises(ValidationError):
+        ServerConfig.model_validate({"shard": "forest", field: value})
+
+
+def test_server_configuration_revalidates_copies_before_launch() -> None:
+    config = ServerConfig(shard="forest")
+    corrupted = config.model_copy(update={"extra_args": ("invalid\0argument",)})
+    with pytest.raises(ValidationError):
+        corrupted.command()
+
+
 async def test_telemetry_install_failure_keeps_core_driver_running(
     tmp_path: Path,
 ) -> None:
@@ -130,8 +160,8 @@ async def test_telemetry_install_failure_keeps_core_driver_running(
     async with server:
         assert server.driver_health.telemetry_status == "failed"
         assert server.returncode is None
-        assert await server.game.players.list() == ()
-        await server.game.world.request_save()
+        assert await server.game.invoke(c.ListPlayers()) == ()
+        await server.game.request_save()
         assert server.returncode is None
 
 
@@ -150,7 +180,7 @@ async def test_core_driver_install_failure_degrades_without_stopping_game(
         with pytest.raises(RuntimeError, match="has not been installed"):
             _ = server.driver_health
         with pytest.raises(RuntimeError, match="has not been installed"):
-            await server.game.players.list()
+            await server.game.invoke(c.ListPlayers())
         assert await server.execute('print("hello")') == 'result:print("hello")'
 
     assert server.returncode is not None
@@ -211,10 +241,106 @@ async def test_startup_timeout_cleans_up_process(tmp_path: Path) -> None:
     assert server.closed is True
 
 
+@pytest.mark.parametrize("phase", ["readiness", "driver"])
+@pytest.mark.parametrize("cancellations", [1, 3])
+async def test_cancelled_start_reaps_process_and_streams_before_propagating(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    cancellations: int,
+) -> None:
+    existing_tasks = asyncio.all_tasks()
+    server = make_fake_server(tmp_path, "startup-cancellation")
+    startup, reaping, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def blocked(*_: object) -> None:
+        startup.set()
+        await asyncio.Event().wait()
+
+    if phase == "readiness":
+        monkeypatch.setattr(server, "wait_ready", blocked)
+    else:
+        monkeypatch.setattr(server.driver, "install_driver", blocked)
+
+    starting = asyncio.create_task(server.start())
+    try:
+        async with asyncio.timeout(2):
+            await startup.wait()
+            wait = server.process.wait
+
+            async def slow_reap() -> int:
+                reaping.set()
+                await release.wait()
+                return await wait()
+
+            monkeypatch.setattr(server.process, "wait", slow_reap)
+            starting.cancel()
+            await reaping.wait()
+            for _ in range(cancellations):
+                starting.cancel()
+                await asyncio.sleep(0)
+                assert not starting.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await starting
+        assert server.returncode is not None
+        assert server.closed
+        assert server.console is not None
+        assert server.console.writer.is_closing()
+        assert all(transport.is_closing() for transport in server.read_transports)
+        assert asyncio.all_tasks() <= existing_tasks
+    finally:
+        release.set()
+        starting.cancel()
+        await asyncio.gather(starting, return_exceptions=True)
+        if server.child is not None:
+            await server.kill()
+
+
+async def test_startup_failure_after_spawn_reaps_child_and_closes_streams(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = make_fake_server(tmp_path, "startup-observation-failure")
+    observe = server._observe_operational
+
+    async def fail_once(event: str, *args: object, **kwargs: object) -> None:
+        if event == "dst.server.process_started":
+            message = "startup observation failed"
+            raise RuntimeError(message)
+        await observe(event, *args, **kwargs)  # ty: ignore[invalid-argument-type]
+
+    monkeypatch.setattr(server, "_observe_operational", fail_once)
+    try:
+        with pytest.raises(RuntimeError, match="startup observation failed"):
+            await server.start()
+        assert server.child is not None
+        assert server.returncode is not None
+        assert server.closed
+    finally:
+        if server.child is not None:
+            await server.kill()
+
+
+async def test_start_validates_configuration_before_allocating_pipes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = Server(ServerConfig(shard="forest"))
+    server.config = server.config.model_copy(
+        update={"extra_args": ("invalid\0argument",)}
+    )
+    allocate = Mock(side_effect=AssertionError("invalid config allocated pipes"))
+    monkeypatch.setattr("dst_server.runtime.server.open_pipes", allocate)
+
+    with pytest.raises(ValidationError):
+        await server.start()
+    allocate.assert_not_called()
+
+
 async def test_startup_timeout_must_be_positive() -> None:
     server = Server(ServerConfig(shard="timeout"))
 
-    with pytest.raises(ValueError, match="startup timeout must be positive"):
+    with pytest.raises(ValueError, match="greater than 0"):
         await server.start(startup_timeout=0)
 
     assert server.child is None
@@ -236,7 +362,7 @@ async def test_stop_timeout_must_be_positive_before_signalling() -> None:
     server = Server(ServerConfig(shard="stop-timeout"))
     server.child = cast("asyncio.subprocess.Process", process)
 
-    with pytest.raises(ValueError, match="grace period timeout must be positive"):
+    with pytest.raises(ValueError, match="greater than 0"):
         await server.stop(grace_period=0)
 
     process.terminate.assert_not_called()
@@ -316,7 +442,10 @@ async def test_cancelled_stop_reaps_its_wait_tasks(
     assert server.closed is True
 
 
-async def test_cancelled_kill_finishes_reaping_before_propagating() -> None:
+@pytest.mark.parametrize("cancellations", [1, 3])
+async def test_cancelled_kill_finishes_reaping_before_propagating(
+    cancellations: int,
+) -> None:
     class SlowWaitProcess:
         def __init__(self) -> None:
             self.returncode: int | None = None
@@ -338,34 +467,50 @@ async def test_cancelled_kill_finishes_reaping_before_propagating() -> None:
     server = Server(ServerConfig(shard="kill-cancel"))
     server.child = cast("asyncio.subprocess.Process", process)
     killing = asyncio.create_task(server.kill())
-    await process.wait_started.wait()
-    killing.cancel()
-    process.release_wait.set()
+    try:
+        await process.wait_started.wait()
+        for _ in range(cancellations):
+            killing.cancel()
+            await asyncio.sleep(0)
+            assert not killing.done()
+        process.release_wait.set()
+        with pytest.raises(asyncio.CancelledError):
+            await killing
+        assert process.killed is True
+        assert server.closed is True
+    finally:
+        process.release_wait.set()
+        await asyncio.gather(killing, return_exceptions=True)
 
-    with pytest.raises(asyncio.CancelledError):
-        await killing
-    assert process.killed is True
-    assert server.closed is True
 
+@pytest.mark.parametrize("phase", ["console", "tasks"])
+@pytest.mark.parametrize("cancellations", [1, 3])
+async def test_finish_reclaims_all_resources_before_propagating_cancellation(
+    phase: str,
+    cancellations: int,
+) -> None:
+    existing_tasks = asyncio.all_tasks()
+    entered, release = asyncio.Event(), asyncio.Event()
 
-async def test_cancelled_finish_can_retry_cleanup() -> None:
     class BlockingConsole:
         pending_result: asyncio.Task[str] | None = None
 
         def __init__(self) -> None:
-            self.close_started = asyncio.Event()
             self.close_calls = 0
 
         async def close(self) -> None:
             self.close_calls += 1
-            if self.close_calls == 1:
-                self.close_started.set()
-                await asyncio.Event().wait()
+            if phase == "console":
+                entered.set()
+                await release.wait()
 
     async def background(stopped: asyncio.Event) -> None:
         try:
             await asyncio.Event().wait()
         finally:
+            if phase == "tasks":
+                entered.set()
+                await release.wait()
             stopped.set()
 
     server = Server(ServerConfig(shard="finish-cancel"))
@@ -375,20 +520,31 @@ async def test_cancelled_finish_can_retry_cleanup() -> None:
     log_stopped = asyncio.Event()
     server.lifecycle_task = asyncio.create_task(background(lifecycle_stopped))
     server.log_task = asyncio.create_task(background(log_stopped))
+    transport = Mock()
+    server.read_transports = (transport,)
+    await asyncio.sleep(0)
     finishing = asyncio.create_task(server.finish())
-    await console.close_started.wait()
-    finishing.cancel()
-
-    with pytest.raises(asyncio.CancelledError):
-        await finishing
-    assert server.closed is False
-    assert lifecycle_stopped.is_set()
-    assert log_stopped.is_set()
-
-    await server.finish()
-
-    assert server.closed is True
-    assert console.close_calls == 2
+    try:
+        async with asyncio.timeout(1):
+            await entered.wait()
+            for _ in range(cancellations):
+                finishing.cancel()
+                await asyncio.sleep(0)
+                assert not finishing.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await finishing
+        assert server.closed
+        assert lifecycle_stopped.is_set()
+        assert log_stopped.is_set()
+        transport.close.assert_called_once()
+        await server.finish()
+        assert console.close_calls == 1
+        assert asyncio.all_tasks() <= existing_tasks
+    finally:
+        release.set()
+        await asyncio.gather(finishing, return_exceptions=True)
+        await server.finish()
 
 
 async def test_finish_closes_streams_when_pumps_never_started() -> None:
@@ -414,6 +570,43 @@ async def test_finish_closes_streams_when_pumps_never_started() -> None:
     assert server.lifecycle.eof is True
 
 
+async def test_finish_does_not_cancel_driver_cleanup_twice() -> None:
+    server = Server(ServerConfig(shard="driver-cleanup"))
+    started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def install(_: int) -> DriverHealth:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+            cleaned.set()
+        raise AssertionError
+
+    server.driver.install_driver = install
+    server.console = cast(
+        Console,
+        Mock(pending_result=None, close=AsyncMock(side_effect=cleaning.wait)),
+    )
+    installing = asyncio.create_task(server.driver.install(0))
+    await started.wait()
+    finishing = asyncio.create_task(server.finish())
+    try:
+        await cleaning.wait()
+        await asyncio.sleep(0)
+        release.set()
+        await finishing
+        with pytest.raises(RuntimeError, match="closed"):
+            await installing
+        assert cleaned.is_set()
+        assert server.closed
+    finally:
+        release.set()
+        await asyncio.gather(finishing, installing, return_exceptions=True)
+
+
 async def test_save_waits_for_fd5_completion() -> None:
     server = await StubServer([structured_result(data=True)]).initialize()
     reader = asyncio.StreamReader()
@@ -421,7 +614,7 @@ async def test_save_waits_for_fd5_completion() -> None:
         server.lifecycle.pump(reader, server.driver.session_started)
     )
     request_complete = asyncio.Event()
-    request_save = server.game.world.request_save
+    request_save = server.game.request_save
     request_state = RequestState()
 
     async def observe_request() -> None:
@@ -450,7 +643,7 @@ async def test_save_timeout_includes_request(
         request_started.set()
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(server.game.world, "request_save", request_save)
+    monkeypatch.setattr(server.game, "request_save", request_save)
 
     with pytest.raises(TimeoutError):
         await server.save(completion_timeout=0.01)
@@ -464,7 +657,7 @@ async def test_lifecycle_save_timeout_covers_every_wait(phase: str) -> None:
     if phase == "lock":
         await lifecycle.save_lock.acquire()
     elif phase == "barrier":
-        lifecycle._save_confirmation_barrier = RequestState(RequestStatus(sent=True))
+        lifecycle._save_confirmation_barrier = RequestState(sent=True)
     watchdog = asyncio.timeout(1)
 
     try:
@@ -627,16 +820,19 @@ async def test_save_keeps_first_confirmation_for_attempt() -> None:
     assert await lifecycle.wait_for_save(request, 1) == first
 
 
-async def test_shared_request_rejection_does_not_share_save_confirmation() -> None:
-    status = RequestStatus(sent=True)
-    first = RequestState(status)
-    second = RequestState(status)
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_requests_do_not_share_save_confirmation(rejected: bool) -> None:
+    first, second = RequestState(sent=True), RequestState(sent=True)
     first.resolved.set()
-    waiting = asyncio.create_task(second.wait_resolved())
+    waiting = asyncio.create_task(second.resolved.wait())
     await asyncio.sleep(0)
     assert not waiting.done()
 
-    status.rejected.set()
+    if rejected:
+        second.mark_rejected()
+        assert not second.sent
+    else:
+        second.resolved.set()
     await waiting
 
 
@@ -863,7 +1059,7 @@ async def test_reload_retries_only_before_write_and_waits_for_next_generation(
         return structured_result(data=True)
 
     monkeypatch.setattr(server, "_execute", execute)
-    resetting = asyncio.create_task(server.game.world.reset(completion_timeout=1))
+    resetting = asyncio.create_task(server.game.invoke(c.Reset(timeout=1)))
     await written.wait()
     await asyncio.sleep(0)
 
@@ -886,7 +1082,7 @@ async def test_reload_timeout_does_not_replay_written_command(
     monkeypatch.setattr(server, "_execute", execute)
 
     with pytest.raises(IndeterminateCommandError) as caught:
-        await server.game.world.reset(completion_timeout=0.01)
+        await server.game.invoke(c.Reset(timeout=0.01))
     assert isinstance(caught.value.__cause__, TimeoutError)
 
     execute.assert_awaited_once()
@@ -904,6 +1100,6 @@ async def test_failed_reload_response_is_reported_without_waiting(
     monkeypatch.setattr(server, "_execute", execute)
 
     with pytest.raises(RuntimeError, match="lua_error"):
-        await server.game.world.reset(completion_timeout=0.01)
+        await server.game.invoke(c.Reset(timeout=0.01))
 
     execute.assert_awaited_once()

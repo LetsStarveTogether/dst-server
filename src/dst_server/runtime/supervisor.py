@@ -5,7 +5,10 @@ from enum import StrEnum
 
 from logbook import Logger
 
-from dst_server.runtime import Server
+from dst_server.concurrency import cancel_tasks, complete
+from dst_server.models.cluster import ShardDesired, ShardPhase
+
+from .server import Server
 
 MAX_ATTEMPTS = 5
 RETRY_DELAY = 1.0
@@ -15,21 +18,6 @@ logger = Logger(__name__)
 type ServerFactory = Callable[[], Server]
 type Clock = Callable[[float], Coroutine[object, object, None]]
 type ServerHook = Callable[[Server], Awaitable[None]]
-
-
-class ShardDesired(StrEnum):
-    RUNNING = "running"
-    STOPPED = "stopped"
-
-
-class ShardPhase(StrEnum):
-    UNAVAILABLE = "unavailable"
-    STOPPED = "stopped"
-    STARTING = "starting"
-    RUNNING = "running"
-    STOPPING = "stopping"
-    RETRY_WAIT = "retry_wait"
-    FAILED = "failed"
 
 
 class _Action(StrEnum):
@@ -178,11 +166,14 @@ class ShardSupervisor:
                 name=f"dst-close-{self.shard}",
             )
         try:
-            await asyncio.shield(task)
-        except Exception:
-            if self._close_task is task:
+            await complete(task)
+        finally:
+            if (
+                self._close_task is task
+                and task.done()
+                and (task.cancelled() or task.exception() is not None)
+            ):
                 self._close_task = None
-            raise
 
     async def _close(self) -> None:
         async with self._condition:
@@ -209,8 +200,7 @@ class ShardSupervisor:
             runner = self._runner
             self._condition.notify_all()
         if runner is not None:
-            runner.cancel()
-            await asyncio.gather(runner, return_exceptions=True)
+            await cancel_tasks(runner)
         async with self._condition:
             self._phase = ShardPhase.UNAVAILABLE
             self._condition.notify_all()
@@ -337,12 +327,14 @@ class ShardSupervisor:
             self._start_server(server),
             name=f"dst-start-{self.shard}",
         )
-        if not await self._await_or_action(start_task):
+        try:
+            started = await self._await_or_action(start_task)
+        finally:
+            await cancel_tasks(start_task)
+        if not started:
             action = self._action
             if action is None:
                 raise RuntimeError
-            start_task.cancel()
-            await asyncio.gather(start_task, return_exceptions=True)
             await self._stop_attempt(server, action)
             return
         try:
@@ -382,14 +374,7 @@ class ShardSupervisor:
             await self._finish_attempt(server)
             await self._failed(returncode)
         finally:
-            for task in (exit_task, stable_task):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(
-                exit_task,
-                stable_task,
-                return_exceptions=True,
-            )
+            await cancel_tasks(exit_task, stable_task)
 
     async def _reset_when_stable(self, server: Server) -> None:
         await self._clock(STABLE_WINDOW)
@@ -410,7 +395,7 @@ class ShardSupervisor:
         await self._finish_attempt(server)
         await self._after_action(action, returncode)
 
-    async def _await_or_action(self, task: asyncio.Task[object]) -> bool:
+    async def _await_or_action[T](self, task: asyncio.Task[T]) -> bool:
         while True:
             if self._closed or self._action is not None:
                 return False
@@ -420,13 +405,13 @@ class ShardSupervisor:
             if self._closed or self._action is not None:
                 return False
             wake_task = asyncio.create_task(self._wake.wait())
-            done, _ = await asyncio.wait(
-                (task, wake_task),
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if wake_task not in done:
-                wake_task.cancel()
-            await asyncio.gather(wake_task, return_exceptions=True)
+            try:
+                await asyncio.wait(
+                    (task, wake_task),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                await cancel_tasks(wake_task)
 
     async def _after_action(
         self,
@@ -474,11 +459,12 @@ class ShardSupervisor:
             self._clock(RETRY_DELAY),
             name=f"dst-retry-{self.shard}",
         )
-        if await self._await_or_action(delay):
-            delay.result()
-            return
-        delay.cancel()
-        await asyncio.gather(delay, return_exceptions=True)
+        try:
+            if await self._await_or_action(delay):
+                delay.result()
+                return
+        finally:
+            await cancel_tasks(delay)
         await self._after_action(self._take_action())
 
     async def _report_failure(self) -> None:
@@ -516,25 +502,22 @@ class ShardSupervisor:
         try:
             while not stopping.done():
                 if self._action is _Action.KILL:
-                    stopping.cancel()
-                    await asyncio.gather(stopping, return_exceptions=True)
+                    await cancel_tasks(stopping)
                     return await self._terminate_now(server, force=True)
                 self._wake.clear()
                 if self._action is _Action.KILL:
                     continue
                 wake = asyncio.create_task(self._wake.wait())
-                done, _ = await asyncio.wait(
-                    (stopping, wake),
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if wake not in done:
-                    wake.cancel()
-                await asyncio.gather(wake, return_exceptions=True)
+                try:
+                    await asyncio.wait(
+                        (stopping, wake),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    await cancel_tasks(wake)
             return stopping.result()
         finally:
-            if not stopping.done():
-                stopping.cancel()
-                await asyncio.gather(stopping, return_exceptions=True)
+            await cancel_tasks(stopping)
 
     @staticmethod
     async def _terminate_now(server: Server, *, force: bool) -> int | None:

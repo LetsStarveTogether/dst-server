@@ -12,9 +12,9 @@ from dst_server.runtime.console import (
     IndeterminateCommandError,
     ResponseTooLargeError,
     StaleGenerationError,
-    track_request,
 )
 from dst_server.runtime.lifecycle import Lifecycle
+from dst_server.runtime.request import track_request
 from dst_server.telemetry.recorder import Recorder
 from dst_server.telemetry.stream import EventStream
 from tests.helpers import StubWriter, feed_frame, next_frame
@@ -164,6 +164,55 @@ async def test_timeout_after_write_cancels_reader_and_breaks_console() -> None:
     with pytest.raises(RuntimeError, match="console is unusable"):
         await console.execute("mutation()")
     assert len(writer.commands) == 1
+
+
+async def test_close_reclaims_the_pending_result_reader() -> None:
+    existing_tasks = asyncio.all_tasks()
+    console, writer, _ = make_console()
+    executing, _, _, _ = await start_command(console, writer, "pending")
+    reader = console.pending_result
+    assert reader is not None
+    try:
+        await console.close()
+        assert reader.done()
+        with pytest.raises(asyncio.CancelledError):
+            await executing
+        assert console.pending_result is None
+        assert asyncio.all_tasks() <= existing_tasks
+    finally:
+        executing.cancel()
+        reader.cancel()
+        await asyncio.gather(executing, reader, return_exceptions=True)
+
+
+@pytest.mark.parametrize("cancellations", [1, 3])
+async def test_close_finishes_writer_before_propagating_repeated_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+    cancellations: int,
+) -> None:
+    console, writer, _ = make_console()
+    entered, release, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def wait_closed() -> None:
+        entered.set()
+        await release.wait()
+        closed.set()
+
+    monkeypatch.setattr(writer, "wait_closed", wait_closed)
+    closing = asyncio.create_task(console.close())
+    try:
+        await entered.wait()
+        for _ in range(cancellations):
+            closing.cancel()
+            await asyncio.sleep(0)
+            assert not closing.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+        assert closed.is_set()
+    finally:
+        release.set()
+        await asyncio.gather(closing, return_exceptions=True)
 
 
 async def test_outer_deadline_after_write_breaks_console() -> None:
@@ -419,10 +468,13 @@ async def test_cancelled_result_reader_breaks_console_before_next_write(
     assert len(writer.commands) == 1
 
 
-async def test_incomplete_response_breaks_console_before_next_write() -> None:
+@pytest.mark.parametrize("payload", [b"", b"partial", b"partial\n", b"x" * 131072])
+async def test_incomplete_response_breaks_console_before_next_write(
+    payload: bytes,
+) -> None:
     console, writer, reader = make_console()
     first, _, _, _ = await start_command(console, writer, "first")
-    reader.feed_data(b"partial\n")
+    reader.feed_data(payload)
     reader.feed_eof()
 
     with pytest.raises(EOFError, match="response completed"):

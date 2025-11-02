@@ -8,16 +8,15 @@ from typing import cast
 import pytest
 from ulid import ULID
 
-from dst_server.cluster.supervisor import (
+from dst_server.models.cluster import ShardDesired, ShardPhase
+from dst_server.runtime import Server
+from dst_server.runtime.supervisor import (
     MAX_ATTEMPTS,
     RETRY_DELAY,
     STABLE_WINDOW,
-    ShardDesired,
-    ShardPhase,
     ShardSupervisor,
     ShardSupervisorStatus,
 )
-from dst_server.runtime import Server
 
 
 class Clock:
@@ -429,25 +428,78 @@ async def test_hook_failures_do_not_strand_the_supervisor(
         assert (await starting).phase is ShardPhase.FAILED
 
 
-async def test_close_is_cancellation_safe(
+@pytest.mark.parametrize("cancel_count", [1, 3])
+@pytest.mark.parametrize("phase", ["starting", "running", "stopping"])
+async def test_close_finishes_before_propagating_repeated_cancellation(
     managed_supervisor: Callable[..., ShardSupervisor],
+    cancel_count: int,
+    phase: str,
 ) -> None:
+    existing_tasks = asyncio.all_tasks()
     gate = asyncio.Event()
-    server = ProcessStub(kill_gate=gate)
+    server = ProcessStub(
+        start_gate=asyncio.Event() if phase == "starting" else None,
+        stop_gate=asyncio.Event() if phase == "stopping" else None,
+        kill_gate=gate,
+    )
     supervisor = managed_supervisor("Forest", Factory(server))
-    await supervisor.start()
+    starting = asyncio.create_task(supervisor.start())
+    await server.started.wait()
+    stopping: asyncio.Task[ShardSupervisorStatus] | None = None
+    if phase != "starting":
+        await starting
+    if phase == "stopping":
+        stopping = asyncio.create_task(supervisor.stop())
+        await server.stop_started.wait()
     closing = asyncio.create_task(supervisor.aclose())
     await server.kill_started.wait()
 
-    closing.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await closing
+    for _ in range(cancel_count):
+        closing.cancel()
+        await asyncio.sleep(0)
+        assert not closing.done()
     with pytest.raises(RuntimeError, match="unavailable"):
         await supervisor.start()
 
     gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    await starting
+    if stopping is not None:
+        await stopping
     await supervisor.aclose()
     assert supervisor.status.phase is ShardPhase.UNAVAILABLE
+    assert server.closed
+    assert supervisor.server is None
+    assert asyncio.all_tasks() <= existing_tasks
+
+
+@pytest.mark.parametrize("operation", ["wait_for_action", "terminate"])
+async def test_cancelled_operation_reclaims_temporary_waiters(
+    operation: str,
+) -> None:
+    server = ProcessStub(stop_gate=asyncio.Event())
+    supervisor = ShardSupervisor("Forest", Factory(server))
+    external = asyncio.create_task(asyncio.Event().wait())
+    existing_tasks = asyncio.all_tasks()
+    if operation == "wait_for_action":
+        pending = asyncio.create_task(supervisor._await_or_action(external))
+    else:
+        pending = asyncio.create_task(
+            supervisor._terminate(cast(Server, server), force=False)
+        )
+    await asyncio.sleep(0)
+    if operation == "terminate":
+        await server.stop_started.wait()
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    remaining_tasks = asyncio.all_tasks() - existing_tasks
+    external.cancel()
+    for task in remaining_tasks:
+        task.cancel()
+    await asyncio.gather(external, *remaining_tasks, return_exceptions=True)
+    assert not remaining_tasks
 
 
 def test_supervisor_rejects_empty_shard() -> None:
