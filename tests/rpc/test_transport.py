@@ -9,20 +9,23 @@ from typing import Any
 import pytest
 from ulid import ULID
 
+from dst_server.errors import (
+    DisconnectedError,
+    ErrorCode,
+    ErrorInfo,
+    IndeterminateError,
+    RemoteError,
+)
+from dst_server.models.cluster import ClusterStatus
 from dst_server.rpc import (
     SCHEMA_FINGERPRINT,
     ClusterClient,
-    DisconnectedError,
-    IndeterminateError,
-    RemoteError,
     filesystem_rpc_server,
     load_schema,
     rpc_runtime,
 )
 from dst_server.rpc import transport as rpc_transport
-from dst_server.rpc.codec import encode_model
-from dst_server.rpc.errors import ErrorCode, ErrorInfo, failure, success, unwrap_outcome
-from dst_server.rpc.models import ClusterStatus
+from dst_server.rpc.codec import encode_model, failure, success, unwrap_outcome
 from dst_server.rpc.transport import filesystem_socket
 
 capnp: Any = pytest.importorskip("capnp")
@@ -136,7 +139,8 @@ async def test_real_socket_handshake_success_error_and_root_cleanup(
     closed: list[asyncio.Event] = []
 
     class Cluster(schema.Cluster.Server):
-        async def status(self, _context: Any) -> None:
+        async def call(self, request: bytes, _context: Any) -> None:
+            assert request
             _context.results.result = success(encode_model(status))
 
         async def shard(self, shardName: str, _context: Any) -> None:
@@ -208,13 +212,11 @@ async def test_disconnect_classifies_queries_and_mutations(
     release = asyncio.Event()
 
     class Cluster(schema.Cluster.Server):
-        async def wait(self, _context: Any) -> None:
+        async def call(self, request: bytes, _context: Any) -> None:
+            assert request
             entered.set()
             await release.wait()
             _context.results.result = success()
-
-        status = wait
-        start = wait
 
     class Bootstrap(schema.Bootstrap.Server):
         async def connect(self, schemaFingerprint: str, _context: Any) -> None:

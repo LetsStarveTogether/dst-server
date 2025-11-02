@@ -6,22 +6,29 @@ import pytest
 from pydantic import BaseModel, JsonValue, SecretStr, ValidationError
 from ulid import ULID
 
-from dst_server.cluster.config import (
+from dst_server.configuration.models import (
     ClusterConfig,
     ClusterSettings,
     LevelDataOverride,
     ShardConfig,
     ShardSettings,
 )
-from dst_server.cluster.overrides import (
+from dst_server.configuration.overrides import (
     CustomWorldOverrides,
     ModOverride,
     ModOverrides,
     WorldgenOverride,
 )
-from dst_server.cluster.world import ForestOverrides, WorldOverrides
+from dst_server.configuration.world import ForestOverrides, WorldOverrides
 from dst_server.events import GAME_EVENT_ADAPTER
 from dst_server.events.server import SavedEvent
+from dst_server.models.cluster import (
+    GameEventRecord,
+    LifecycleRecord,
+    ShardDesired,
+    ShardPhase,
+    ShardRuntimeStatus,
+)
 from dst_server.models.snapshot import (
     Snapshot,
     SnapshotCatalog,
@@ -29,16 +36,19 @@ from dst_server.models.snapshot import (
     SnapshotSeasons,
     WorldSnapshotMetadata,
 )
+from dst_server.models.telemetry import DeliveryStatus
 from dst_server.rpc.codec import (
-    _payload_contract,
     decode_json_value,
     decode_model,
     encode_json_value,
     encode_model,
 )
-from dst_server.rpc.models import GameEventRecord, LifecycleRecord, ShardRuntimeStatus
-from dst_server.rpc.schema import SCHEMA_FINGERPRINT, _schema_fingerprint, load_schema
-from dst_server.telemetry.delivery import DeliveryStatus
+from dst_server.rpc.schema import (
+    SCHEMA_FINGERPRINT,
+    _payload_contract,
+    _schema_fingerprint,
+    load_schema,
+)
 
 
 class ModdedWorldOverrides(WorldOverrides):
@@ -52,7 +62,7 @@ def round_trip[ModelT: BaseModel](value: ModelT) -> ModelT:
 def test_rpc_schema_loads_and_has_a_stable_fingerprint() -> None:
     assert len(SCHEMA_FINGERPRINT) == 64
     payload = _payload_contract()
-    assert json.loads(payload)["wireFormat"] == 1
+    assert json.loads(payload)["wireFormat"] == 2
     assert _schema_fingerprint(payload) == SCHEMA_FINGERPRINT
     assert _schema_fingerprint(payload + b"changed") != SCHEMA_FINGERPRINT
     assert load_schema().Cluster is not None
@@ -142,8 +152,8 @@ def test_shard_status_with_telemetry_delivery_round_trip_and_validation() -> Non
     status = ShardRuntimeStatus(
         name="forest",
         is_master=True,
-        desired="running",
-        phase="running",
+        desired=ShardDesired.RUNNING,
+        phase=ShardPhase.RUNNING,
         ready=True,
         telemetry_profile="history",
         telemetry_delivery=DeliveryStatus(
@@ -267,19 +277,13 @@ def test_custom_world_and_event_discriminators_round_trip() -> None:
     assert tuple(round_trip(record) for record in records) == records
 
 
-def test_codec_rejects_unregistered_world_override_subclasses() -> None:
-    value = ModdedWorldOverrides(mod_option="hard")
-    with pytest.raises(TypeError, match="unsupported RPC world override type"):
-        encode_model(value)
-
-
-def test_world_discriminator_is_stable_and_checked() -> None:
-    encoded = json.loads(encode_model(ForestOverrides(day="onlynight")))
-    assert encoded == ["forest", {"day": "onlynight"}]
-    with pytest.raises(ValueError, match="unknown RPC world override type"):
-        decode_model(WorldOverrides, b'["future",{}]')
-    with pytest.raises(ValueError, match="is not ForestOverrides"):
-        decode_model(ForestOverrides, b'["cave",{}]')
+def test_configuration_world_discriminator_is_stable_and_checked() -> None:
+    value = WorldgenOverride.forest(overrides=ForestOverrides(day="onlynight"))
+    encoded = json.loads(encode_model(value))
+    assert encoded["overrides"] == {"kind": "forest", "values": {"day": "onlynight"}}
+    encoded["overrides"]["kind"] = "future"
+    with pytest.raises(ValidationError):
+        decode_model(WorldgenOverride, json.dumps(encoded).encode())
 
 
 @pytest.mark.parametrize(
@@ -295,11 +299,11 @@ def test_json_values_round_trip(value: JsonValue) -> None:
     [b'{"key":1,"key":2}', b'{"nested":{"key":1,"key":2}}'],
 )
 def test_codec_rejects_duplicate_json_keys(payload: bytes) -> None:
-    with pytest.raises(ValueError, match="duplicate RPC JSON object key"):
+    with pytest.raises(ValueError, match="duplicate JSON object key"):
         decode_json_value(payload)
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
 def test_codec_rejects_non_finite_numbers(value: float) -> None:
-    with pytest.raises(ValueError, match="non-finite"):
+    with pytest.raises(ValidationError):
         encode_json_value(value)
