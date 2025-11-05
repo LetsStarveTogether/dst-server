@@ -1,5 +1,4 @@
 import asyncio
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -9,19 +8,22 @@ import logbook
 import pytest
 from ulid import ULID
 
+from dst_server import commands as c
 from dst_server.cluster import agent as agent_module
 from dst_server.cluster.agent import ShardAgent
-from dst_server.cluster.layout import Shard
-from dst_server.cluster.supervisor import (
+from dst_server.configuration.files import Shard
+from dst_server.errors import IndeterminateError
+from dst_server.events.server import Event, SavedEvent, SessionEvent
+from dst_server.models.cluster import ObservationCursor
+from dst_server.models.snapshot import Snapshot, SnapshotCatalog, WorldSnapshotMetadata
+from dst_server.runtime import Server, ServerConfig
+from dst_server.runtime.lifecycle import ObservedLifecycleEvent
+from dst_server.runtime.supervisor import (
     ShardDesired,
     ShardPhase,
     ShardSupervisor,
     ShardSupervisorStatus,
 )
-from dst_server.events.server import Event, SavedEvent, SessionEvent
-from dst_server.models.snapshot import Snapshot, SnapshotCatalog, WorldSnapshotMetadata
-from dst_server.runtime import Server, ServerConfig
-from dst_server.runtime.lifecycle import ObservedLifecycleEvent
 from tests.helpers import FAKE_SERVER
 
 
@@ -122,9 +124,7 @@ def snapshot_catalog(
         has_more=True,
     )
     running_server.session_id = catalog.session_id
-    running_server.game = SimpleNamespace(
-        world=SimpleNamespace(snapshots=AsyncMock(return_value=catalog))
-    )
+    running_server.game = SimpleNamespace(invoke=AsyncMock(return_value=catalog))
     attach(agent, running_server)
     return catalog
 
@@ -136,7 +136,7 @@ async def test_list_snapshots_loads_native_metadata(
 ) -> None:
     catalog = await agent.list_snapshots(3, before=50)
 
-    running_server.game.world.snapshots.assert_awaited_once_with(3, before=50)
+    running_server.game.invoke.assert_awaited_once_with(c.Snapshots(limit=3, before=50))
     assert catalog.session_id == snapshot_catalog.session_id
     assert catalog.has_more
     snapshot = catalog.snapshots[0]
@@ -163,7 +163,7 @@ async def test_list_snapshots_missing_files_have_no_metadata(
         snapshot = snapshot.replace(world_file=None)
     else:
         (path if missing == "world" else path.with_suffix(".meta")).unlink()
-    running_server.game.world.snapshots.return_value = snapshot_catalog.replace(
+    running_server.game.invoke.return_value = snapshot_catalog.replace(
         snapshots=(snapshot,)
     )
 
@@ -189,7 +189,7 @@ async def test_list_snapshots_rejects_paths_outside_native_snapshot(
     session_id: str,
     world_file: str,
 ) -> None:
-    running_server.game.world.snapshots.return_value = snapshot_catalog.replace(
+    running_server.game.invoke.return_value = snapshot_catalog.replace(
         session_id=session_id,
         snapshots=(Snapshot(snapshot_id=31, world_file=world_file),),
     )
@@ -269,7 +269,7 @@ async def test_child_stdout_and_stderr_share_the_agent_log_output(
         encoding="utf-8",
     )
     executable.chmod(0o755)
-    agent.config = replace(agent.config, executable=executable)
+    agent.config = agent.config.replace(executable=executable)
     subscription = agent.logs.subscribe()
     with logbook.TestHandler() as output:
         server = agent._new_server()
@@ -293,28 +293,13 @@ async def test_child_stdout_and_stderr_share_the_agent_log_output(
     ] == ["Master: merged-source"] * 2
 
 
-@pytest.mark.parametrize(
-    ("phase", "rpc_phase"),
-    [
-        (ShardPhase.UNAVAILABLE, "unavailable"),
-        (ShardPhase.STOPPED, "stopped"),
-        (ShardPhase.STARTING, "starting"),
-        (ShardPhase.RUNNING, "running"),
-        (ShardPhase.STOPPING, "stopping"),
-        (ShardPhase.RETRY_WAIT, "retryWait"),
-        (ShardPhase.FAILED, "failed"),
-    ],
-)
-async def test_runtime_status_maps_every_phase(
+@pytest.mark.parametrize("phase", ShardPhase)
+async def test_runtime_status_uses_supervisor_phase(
     agent: ShardAgent,
     phase: ShardPhase,
-    rpc_phase: str,
 ) -> None:
     attach(agent, None, phase)
-
-    status = await agent.runtime_status()
-
-    assert status.phase == rpc_phase
+    assert (await agent.runtime_status()).phase is phase
 
 
 async def test_activate_is_idempotent_and_guards_start_and_restart(
@@ -378,10 +363,13 @@ async def test_unknown_markers_and_snapshot_mismatch_are_rejected(
 ) -> None:
     attach(agent, running_server)
 
-    with pytest.raises(ValueError, match="unknown save marker"):
-        await agent.wait_saved(-1, None, 1)
-    with pytest.raises(ValueError, match="unknown generation marker"):
-        await agent.wait_generation(-1, 1)
+    future = ObservationCursor(
+        attempt=ULID.from_str(running_server.game_events.nonce), sequence=1
+    )
+    with pytest.raises(ValueError, match="future save cursor"):
+        await agent.wait_saved(future, None, 1)
+    with pytest.raises(ValueError, match="future generation cursor"):
+        await agent.wait_generation(future, 1)
 
     marker = await agent.save_marker()
     saved = SavedEvent(path="session/8", snapshot=8)
@@ -392,29 +380,47 @@ async def test_unknown_markers_and_snapshot_mismatch_are_rejected(
     assert await agent.wait_saved(marker, None, 1) == saved
 
 
-async def test_marker_history_evicts_entries_older_than_64(
+async def test_cursors_do_not_require_a_marker_lookup_history(
     agent: ShardAgent,
     running_server: SimpleNamespace,
 ) -> None:
     attach(agent, running_server)
-    oldest_save = oldest_generation = 0
+    oldest_save = await agent.save_marker()
+    oldest_generation = await agent.generation_marker()
+    assert oldest_save.attempt == ULID.from_str(running_server.game_events.nonce)
+    assert oldest_save.sequence == 0
 
     for sequence in range(65):
-        save_marker = await agent.save_marker()
-        generation_marker = await agent.generation_marker()
-        if sequence == 0:
-            oldest_save = save_marker
-            oldest_generation = generation_marker
         await relay_lifecycle(
-            agent,
-            running_server,
-            SessionEvent(session_id=f"SESSION-{sequence}"),
+            agent, running_server, SessionEvent(session_id=f"SESSION-{sequence}")
         )
+    saved = SavedEvent(path="session/9", snapshot=9)
+    await relay_lifecycle(agent, running_server, saved)
+    assert await agent.wait_saved(oldest_save, None, 1) == saved
+    assert await agent.wait_generation(oldest_generation, 1) == 65
 
-    with pytest.raises(ValueError, match="unknown save marker"):
-        await agent.wait_saved(oldest_save, None, 1)
-    with pytest.raises(ValueError, match="unknown generation marker"):
-        await agent.wait_generation(oldest_generation, 1)
+
+@pytest.mark.parametrize("count", [63, 64, 65])
+async def test_save_cursor_detects_lost_confirmations(
+    agent: ShardAgent,
+    running_server: SimpleNamespace,
+    count: int,
+) -> None:
+    attach(agent, running_server)
+    cursor = await agent.save_marker()
+    await relay_lifecycle(
+        agent,
+        running_server,
+        *(
+            SavedEvent(path=f"session/{number}", snapshot=number)
+            for number in range(1, count + 1)
+        ),
+    )
+    if count > 64:
+        with pytest.raises(IndeterminateError):
+            await agent.wait_saved(cursor, None, 1)
+    else:
+        assert (await agent.wait_saved(cursor, None, 1)).snapshot == 1
 
 
 @pytest.mark.parametrize("kind", ["save", "generation"])

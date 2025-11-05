@@ -7,7 +7,7 @@ import pytest
 
 from dst_server.cluster import agent as agent_module
 from dst_server.cluster.agent import ShardAgent
-from dst_server.cluster.layout import Shard
+from dst_server.configuration.files import Shard
 from dst_server.runtime import Server, ServerConfig
 from dst_server.telemetry.otel import Pipeline
 
@@ -24,9 +24,11 @@ def agent(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ShardAgent:
     )
 
 
+@pytest.mark.parametrize("cancellations", [1, 3])
 async def test_cancelled_close_keeps_tail_relays_until_shared_cleanup_finishes(
     agent: ShardAgent,
     monkeypatch: pytest.MonkeyPatch,
+    cancellations: int,
 ) -> None:
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -54,17 +56,19 @@ async def test_cancelled_close_keeps_tail_relays_until_shared_cleanup_finishes(
     try:
         async with asyncio.timeout(1):
             await entered.wait()
+        for _ in range(cancellations):
             first.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await first
+            await asyncio.sleep(0)
+            assert not first.done()
         second = asyncio.create_task(agent.aclose())
         await asyncio.sleep(0)
-
         assert not tail.done()
         assert not second.done()
         pipeline.shutdown.assert_not_awaited()
         release.set()
         async with asyncio.timeout(1):
+            with pytest.raises(asyncio.CancelledError):
+                await first
             await second
         await agent.aclose()
 

@@ -1,12 +1,13 @@
 import asyncio
 
 import pytest
+from pydantic import ValidationError
 
 from dst_server.cluster.subscriptions import (
     MAX_BATCH_SIZE,
     Broadcast,
-    SubscriptionOverflowError,
 )
+from dst_server.errors import SubscriptionOverflowError
 
 
 async def test_subscription_waits_and_drains_bounded_batches() -> None:
@@ -74,8 +75,10 @@ async def test_concurrent_reads_are_rejected() -> None:
     assert await reading == ()
 
 
-@pytest.mark.parametrize("max_items", [0, MAX_BATCH_SIZE + 1])
-async def test_batch_size_is_validated(max_items: int) -> None:
-    subscription = Broadcast[int]().subscribe()
-    with pytest.raises(ValueError, match="max_items"):
-        await subscription.next(max_items)
+@pytest.mark.parametrize("max_items", [True, 1.5, "1", 0, MAX_BATCH_SIZE + 1])
+async def test_batch_size_is_validated(max_items: object) -> None:
+    broadcast = Broadcast[int]()
+    subscription = broadcast.subscribe()
+    broadcast.publish(1)
+    with pytest.raises(ValidationError):
+        await subscription.next(max_items)  # ty: ignore[invalid-argument-type]

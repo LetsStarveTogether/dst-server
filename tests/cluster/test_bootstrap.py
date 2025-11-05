@@ -1,6 +1,4 @@
 import asyncio
-import importlib.util
-import inspect
 import json
 import os
 import socket
@@ -14,7 +12,7 @@ from unittest.mock import Mock
 import pytest
 from ulid import ULID
 
-from dst_server.cluster import cli, daemon
+from dst_server.cluster import daemon
 
 HEAVY_MODULES = {
     "asyncio",
@@ -274,21 +272,6 @@ async def test_missing_notify_endpoint_fails_instead_of_running_unsupervised(
         await daemon._run_with_watchdog(operation, asyncio.Event())
 
 
-def test_old_file_heartbeat_api_is_removed() -> None:
-    assert importlib.util.find_spec("dst_server.health") is None
-    for method in (daemon.master, daemon.serve):
-        parameters = inspect.signature(method).parameters
-        assert "heartbeat_path" not in parameters
-        assert "heartbeat_interval" not in parameters
-    assert daemon.WATCHDOG_INTERVAL == 60
-
-
-def test_removed_healthcheck_command_is_rejected() -> None:
-    with pytest.raises(SystemExit) as error:
-        cli.main(("healthcheck",))
-    assert error.value.code == 2
-
-
 @pytest.mark.parametrize("module", ["dst_server", "dst_server.cluster"])
 def test_importing_a_package_does_not_initialize_its_subsystems(module: str) -> None:
     result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
@@ -315,7 +298,7 @@ def test_importing_a_package_does_not_initialize_its_subsystems(module: str) -> 
 
 def test_installed_help_runs_without_third_party_packages() -> None:
     entrypoint = Path(sys.executable).with_name("dst-server")
-    source = Path(__file__).parents[1] / "src"
+    source = Path(__file__).parents[2] / "src"
     result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
         [sys.executable, "-S", str(entrypoint), "--help"],
         env={**os.environ, "PYTHONPATH": str(source)},
