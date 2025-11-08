@@ -1,10 +1,12 @@
 import fcntl
 import os
 import sqlite3
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from itertools import starmap
 from pathlib import Path
 from threading import Lock
+
+from dst_server.models.telemetry import DeliveryStatus
 
 _SCHEMA_VERSION = 1
 _TABLE = """CREATE TABLE records (
@@ -21,14 +23,6 @@ _INDEX = "CREATE INDEX pending ON records(id) WHERE reason IS NULL"
 class PendingLog:
     id: int
     payload: bytes
-
-
-@dataclass(frozen=True, slots=True)
-class DeliveryStatus:
-    pending: int = 0
-    quarantined: int = 0
-    bytes: int = 0
-    last_error: str | None = None
 
 
 class OutboxFull(RuntimeError):  # ruff: ignore[error-suffix-on-exception-name]
@@ -104,7 +98,10 @@ class Outbox:
             "ORDER BY quarantine_order DESC LIMIT 1"
         ).fetchone()
         self._status = DeliveryStatus(
-            pending, quarantined, size, last[0] if last else None
+            pending=pending,
+            quarantined=quarantined,
+            bytes=size,
+            last_error=last[0] if last else None,
         )
 
     def _open_database(self) -> sqlite3.Connection:
@@ -127,8 +124,8 @@ class Outbox:
                 identity = database.execute(
                     "INSERT INTO records(payload) VALUES (?) RETURNING id", (payload,)
                 ).fetchone()[0]
-            self._status = replace(
-                status, pending=status.pending + 1, bytes=status.bytes + len(payload)
+            self._status = status.replace(
+                pending=status.pending + 1, bytes=status.bytes + len(payload)
             )
             return identity
 
@@ -158,8 +155,7 @@ class Outbox:
                     f"({','.join('?' for _ in identities)}) RETURNING length(payload)",
                     identities,
                 ).fetchall()
-            self._status = replace(
-                self._status,
+            self._status = self._status.replace(
                 pending=self._status.pending - len(removed),
                 bytes=self._status.bytes - sum(row[0] for row in removed),
             )
@@ -189,8 +185,7 @@ class Outbox:
                 ).fetchall()
             if changed:
                 self._quarantine_order += 1
-                self._status = replace(
-                    self._status,
+                self._status = self._status.replace(
                     pending=self._status.pending - len(changed),
                     quarantined=self._status.quarantined + len(changed),
                     last_error=reason,

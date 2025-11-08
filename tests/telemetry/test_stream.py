@@ -6,6 +6,8 @@ from pathlib import Path
 from unittest.mock import Mock, call
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 from ulid import ULID
 
 from dst_server.telemetry import stream
@@ -33,6 +35,37 @@ def event_line(nonce: str, sequence: int, **changes: object) -> str:
         | changes,
         ensure_ascii=False,
     )
+
+
+@given(st.lists(st.binary(max_size=128), max_size=40))
+async def test_arbitrary_bytes_cannot_poison_later_valid_events(
+    damaged_lines: list[bytes],
+) -> None:
+    events = EventStream(Recorder("cluster", "shard"))
+    try:
+        for index, line in enumerate(damaged_lines):
+            await events.accept(line, index)
+        assert await events.accept(event_line(events.nonce, 42), 123)
+    finally:
+        events.close()
+    observed = await events.read()
+    assert observed is not None
+    assert (observed.record.seq, observed.observed_timestamp_ns) == (42, 123)
+    assert await events.read() is None
+
+
+@given(st.text(alphabet=st.characters(exclude_categories=("Cs",)), max_size=64))
+async def test_unicode_event_data_survives_json_and_stream_validation(
+    session_id: str,
+) -> None:
+    events = EventStream(Recorder("cluster", "shard"))
+    await events.accept(
+        event_line(events.nonce, 1, session_id=session_id or "SESSION"), 1
+    )
+    events.close()
+    observed = await events.read()
+    assert observed is not None
+    assert observed.record.session_id == (session_id or "SESSION")
 
 
 @pytest.mark.parametrize("prefix", NATIVE_PREFIXES)
@@ -369,7 +402,7 @@ async def test_line_limit_counts_utf8_event_bytes_only() -> None:
 
 
 async def lua_driver_output(luajit: str, *arguments: str) -> list[bytes]:
-    root = Path(__file__).parents[1]
+    root = Path(__file__).parents[2]
     result = await asyncio.to_thread(
         subprocess.run,
         [

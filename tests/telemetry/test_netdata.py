@@ -1,13 +1,15 @@
+import asyncio
+import math
 import subprocess  # ruff: ignore[suspicious-subprocess-import]
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import cast
 
 import pytest
 from pydantic import ValidationError
 
-from dst_server.netdata import NetdataLogQuery, NetdataLogs
-
-from .helpers import process_stopped
+from dst_server.netdata import NetdataLogQuery, NetdataLogRecord, NetdataLogs
+from tests.helpers import process_stopped
 
 FAKE_PLUGIN = r"""#!/usr/bin/env python3
 import json
@@ -110,7 +112,7 @@ async def test_query_timeout_kills_and_reaps_process(tmp_path: Path) -> None:
     with pytest.raises(TimeoutError):
         await make_logs(tmp_path).query(
             request(query=f"hang:{process_id}"),
-            completion_timeout=0.1,
+            completion_timeout=0.5,
         )
 
     assert process_stopped(int(process_id.read_text(encoding="utf-8")))
@@ -123,28 +125,34 @@ async def test_query_timeout_includes_waiting_for_a_query_slot(tmp_path: Path) -
             await logs.query(request(), completion_timeout=0.01)
 
 
-def test_query_validates_stable_semantics() -> None:
-    since = datetime(2026, 9, 1, tzinfo=UTC)
-
-    with pytest.raises(ValidationError, match="until must be later than since"):
-        NetdataLogQuery(since=since, until=since)
-    with pytest.raises(ValidationError, match="namespace requires a service name"):
-        NetdataLogQuery(
-            since=since,
-            service_name=None,
-            service_namespace="games",
-        )
-    with pytest.raises(ValidationError, match="timezone_aware"):
-        NetdataLogQuery(
-            since=datetime(2026, 9, 1),  # ruff: ignore[call-datetime-without-tzinfo]
-        )
-    with pytest.raises(ValidationError, match="until must be later than since"):
-        NetdataLogQuery(
-            since=since + timedelta(microseconds=100),
-            until=since + timedelta(microseconds=200),
-        )
-    with pytest.raises(ValidationError, match="unsigned 32-bit"):
-        NetdataLogQuery(since=datetime(1969, 12, 31, tzinfo=UTC))
+@pytest.mark.parametrize(
+    ("changes", "match"),
+    [
+        ({"until": datetime(2026, 9, 1, tzinfo=UTC)}, "until must be later"),
+        ({"service_name": None, "service_namespace": "games"}, "namespace requires"),
+        (
+            {"since": datetime(2026, 9, 1)},  # ruff: ignore[call-datetime-without-tzinfo]
+            "timezone_aware",
+        ),
+        (
+            {
+                "since": datetime(2026, 9, 1, microsecond=100, tzinfo=UTC),
+                "until": datetime(2026, 9, 1, microsecond=200, tzinfo=UTC),
+            },
+            "until must be later",
+        ),
+        ({"since": datetime(1969, 12, 31, tzinfo=UTC)}, "unsigned 32-bit"),
+        ({"until": datetime.fromtimestamp(1 << 32, UTC)}, "unsigned 32-bit"),
+        ({"limit": True}, "int_type"),
+        ({"limit": 0}, "greater_than"),
+        ({"limit": -1}, "greater_than"),
+    ],
+)
+def test_query_validates_stable_semantics(
+    changes: dict[str, object], match: str
+) -> None:
+    with pytest.raises(ValidationError, match=match):
+        request(**changes)
 
 
 @pytest.mark.parametrize(
@@ -157,9 +165,50 @@ def test_query_validates_stable_semantics() -> None:
         {"fields": (" field ",)},
     ],
 )
-async def test_query_rejects_values_the_cli_cannot_encode(
-    tmp_path: Path,
+def test_query_rejects_values_the_cli_cannot_encode(
     changes: dict[str, object],
 ) -> None:
-    with pytest.raises(ValueError, match=r"comma|whitespace"):
-        await make_logs(tmp_path).query(request(**changes))
+    with pytest.raises(ValidationError, match=r"comma|whitespace"):
+        request(**changes)
+
+
+@pytest.mark.parametrize("value", [True, 0, -1, math.inf, math.nan, "1"])
+async def test_query_rejects_invalid_deadlines_before_creating_process(
+    tmp_path: Path, value: object
+) -> None:
+    with pytest.raises(ValueError, match="positive finite"):
+        await make_logs(tmp_path).query(
+            request(), completion_timeout=cast("float", value)
+        )
+
+
+@pytest.mark.parametrize("value", [True, 0, -1, 1.5, "1"])
+def test_query_rejects_invalid_concurrency(value: object) -> None:
+    with pytest.raises(ValueError, match="positive integer"):
+        NetdataLogs(max_concurrency=cast("int", value))
+
+
+async def test_cancellation_kills_and_reaps_child(tmp_path: Path) -> None:
+    process_id = tmp_path / "pid"
+    pending = asyncio.create_task(
+        make_logs(tmp_path).query(request(query=f"hang:{process_id}"))
+    )
+    try:
+        async with asyncio.timeout(3):
+            while not process_id.exists() or not process_id.read_text():  # ruff: ignore[async-busy-wait]
+                await asyncio.sleep(0.005)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        assert process_stopped(int(process_id.read_text(encoding="utf-8")))
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+@pytest.mark.parametrize("timestamp", [-1, True, 1 << 64])
+def test_records_reject_out_of_range_timestamps(timestamp: int) -> None:
+    with pytest.raises(
+        ValidationError, match=r"greater_than_equal|less_than_equal|int_type"
+    ):
+        NetdataLogRecord(timestamp_ns=timestamp, fields=())

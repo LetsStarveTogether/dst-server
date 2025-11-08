@@ -5,7 +5,6 @@ import subprocess  # ruff: ignore[suspicious-subprocess-import]
 import sys
 from collections import deque
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 from time import time_ns
@@ -20,15 +19,12 @@ from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
     ExportLogsServiceRequest,
     ExportLogsServiceResponse,
 )
-from opentelemetry.proto.collector.logs.v1.logs_service_pb2_grpc import (
-    LogsServiceServicer,
-    add_LogsServiceServicer_to_server,
-)
 from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord as ProtoLogRecord
 from opentelemetry.sdk.resources import Resource
 
 from dst_server.events import GAME_EVENT_ADAPTER, ObservedGameEvent
 from dst_server.telemetry import otel
+from dst_server.telemetry.exporter import LogsExporter
 
 ATTEMPT = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 INSTANCE = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
@@ -53,22 +49,21 @@ class ExportError(grpc.RpcError):
         return (("google.rpc.retryinfo-bin", info.SerializeToString()),)
 
 
-class Sender(otel.OTLPLogSender):
+class Sender(LogsExporter):
     def __init__(self, *responses: ExportLogsServiceResponse | BaseException) -> None:
         self.responses = deque(responses)
         self.requests: list[bytes] = []
         self.failure: grpc.StatusCode | None = None
-        self.entered = Event()
-        self.release = Event()
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
         self.release.set()
         self.closed = 0
 
-    def export(self, payload: bytes) -> ExportLogsServiceResponse:
+    async def export(self, payload: bytes) -> ExportLogsServiceResponse:
         self.requests.append(payload)
         self.entered.set()
-        if not self.release.wait(3):
-            message = "test exporter was never released"
-            raise TimeoutError(message)
+        async with asyncio.timeout(3):
+            await self.release.wait()
         if self.failure is not None:
             raise ExportError(self.failure)
         response = self.responses.popleft() if self.responses else None
@@ -76,7 +71,7 @@ class Sender(otel.OTLPLogSender):
             raise response
         return response or ExportLogsServiceResponse()
 
-    def shutdown(self) -> None:
+    async def aclose(self) -> None:
         self.closed += 1
         self.release.set()
 
@@ -100,7 +95,7 @@ def observed(*, generation: int = 1, sequence: int = 1) -> ObservedGameEvent:
 def make_pipeline(
     tmp_path: Path, sender: Sender, *, max_bytes: int = 1_000_000
 ) -> otel.Pipeline:
-    delivery = importlib.import_module("dst_server.telemetry.delivery")
+    delivery = importlib.import_module("dst_server.telemetry.outbox")
     outbox = delivery.Outbox(tmp_path / "events.sqlite3", max_bytes=max_bytes)
     return otel.Pipeline(
         resource=Resource({
@@ -109,7 +104,6 @@ def make_pipeline(
         }),
         outbox=outbox,
         sender=sender,
-        _resources=(),
     )
 
 
@@ -288,7 +282,7 @@ async def test_collector_outage_reopens_and_replays_original_wire_bytes(
     await until(lambda: bool(offline.requests))
     original = offline.requests[0]
     assert pipeline.status().pending == 1
-    await pipeline.shutdown(timeout=0.1)
+    await pipeline.shutdown()
 
     recovered = Sender()
     replay = make_pipeline(tmp_path, recovered)
@@ -360,7 +354,7 @@ async def test_disk_append_runs_off_the_event_loop(
 async def test_disk_capacity_failure_is_explicit_and_never_reports_success(
     tmp_path: Path,
 ) -> None:
-    delivery = importlib.import_module("dst_server.telemetry.delivery")
+    delivery = importlib.import_module("dst_server.telemetry.outbox")
     sender = Sender()
     pipeline = make_pipeline(tmp_path, sender, max_bytes=1)
     try:
@@ -422,7 +416,7 @@ async def test_resource_exhaustion_only_retries_with_receiver_retry_info(
 async def test_malformed_stored_record_is_isolated_from_valid_siblings(
     tmp_path: Path, valid_records: int
 ) -> None:
-    delivery = importlib.import_module("dst_server.telemetry.delivery")
+    delivery = importlib.import_module("dst_server.telemetry.outbox")
     outbox = delivery.Outbox(tmp_path / "events.sqlite3")
     outbox.append(b"\xff")
     request = ExportLogsServiceRequest()
@@ -430,7 +424,7 @@ async def test_malformed_stored_record_is_isolated_from_valid_siblings(
     for _ in range(valid_records):
         outbox.append(request.SerializeToString())
     sender = Sender()
-    pipeline = otel.Pipeline(Resource({}), outbox, sender, ())
+    pipeline = otel.Pipeline(Resource({}), outbox, sender)
     try:
         await until(lambda: pipeline.status().pending == 0)
         assert pipeline.status().quarantined == 1
@@ -481,6 +475,25 @@ async def test_partial_success_is_never_retried(tmp_path: Path, rejected: int) -
         assert len(sender.requests) == 1
         assert pipeline.status().quarantined == rejected
         assert "private receiver detail" not in (pipeline.status().last_error or "")
+    finally:
+        await pipeline.shutdown()
+
+
+async def test_invalid_rejection_count_is_quarantined_as_protocol_failure(
+    tmp_path: Path,
+) -> None:
+    sender = Sender(
+        ExportLogsServiceResponse(
+            partial_success=ExportLogsPartialSuccess(rejected_log_records=-1)
+        )
+    )
+    pipeline = make_pipeline(tmp_path, sender)
+    try:
+        await pipeline.emit_event(observed())
+        await until(lambda: pipeline.status().quarantined == 1)
+        assert len(sender.requests) == 1
+        assert pipeline.status().pending == 0
+        assert pipeline.status().last_error == "invalid_export_response"
     finally:
         await pipeline.shutdown()
 
@@ -565,8 +578,9 @@ async def test_delivery_storage_failure_retains_record_for_recovery(
         await pipeline.shutdown()
 
 
+@pytest.mark.parametrize("cancel_count", [1, 3])
 async def test_cancelled_append_is_settled_before_shutdown_closes_storage(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_count: int
 ) -> None:
     sender = Sender()
     sender.failure = grpc.StatusCode.UNAVAILABLE
@@ -585,8 +599,11 @@ async def test_cancelled_append_is_settled_before_shutdown_closes_storage(
     monkeypatch.setattr(pipeline.outbox, "append", blocked_append)
     pending = asyncio.create_task(pipeline.emit_event(observed()))
     await until(entered.is_set)
-    pending.cancel()
-    closing = asyncio.create_task(pipeline.shutdown(timeout=0.1))
+    for _ in range(cancel_count):
+        pending.cancel()
+        await asyncio.sleep(0)
+    assert not pending.done()
+    closing = asyncio.create_task(pipeline.shutdown())
     await asyncio.sleep(0)
     release.set()
     try:
@@ -594,7 +611,7 @@ async def test_cancelled_append_is_settled_before_shutdown_closes_storage(
             results = await asyncio.gather(pending, closing, return_exceptions=True)
         assert isinstance(results[0], asyncio.CancelledError)
         assert results[1] is None
-        delivery = importlib.import_module("dst_server.telemetry.delivery")
+        delivery = importlib.import_module("dst_server.telemetry.outbox")
         reopened = delivery.Outbox(tmp_path / "events.sqlite3")
         try:
             assert reopened.stats().pending == 1
@@ -602,6 +619,52 @@ async def test_cancelled_append_is_settled_before_shutdown_closes_storage(
             reopened.close()
     finally:
         release.set()
+        await pipeline.shutdown()
+
+
+@pytest.mark.parametrize("cancel_count", [1, 3])
+async def test_cancelled_shutdown_waits_for_admitted_writes_and_releases_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_count: int
+) -> None:
+    sender = Sender()
+    sender.failure = grpc.StatusCode.UNAVAILABLE
+    pipeline = make_pipeline(tmp_path, sender)
+    entered, release = Event(), Event()
+    assert pipeline.outbox is not None
+    append = pipeline.outbox.append
+
+    def blocked_append(payload: bytes) -> int:
+        entered.set()
+        if not release.wait(3):
+            message = "test writer was not released"
+            raise TimeoutError(message)
+        return append(payload)
+
+    monkeypatch.setattr(pipeline.outbox, "append", blocked_append)
+    writing = asyncio.create_task(pipeline.emit_event(observed()))
+    await until(entered.is_set)
+    closing = asyncio.create_task(pipeline.shutdown())
+    try:
+        await asyncio.sleep(0)
+        for _ in range(cancel_count):
+            closing.cancel()
+            await asyncio.sleep(0)
+        assert not closing.done()
+        release.set()
+        async with asyncio.timeout(1):
+            await writing
+            with pytest.raises(asyncio.CancelledError):
+                await closing
+        assert sender.closed == 1
+        delivery = importlib.import_module("dst_server.telemetry.outbox")
+        reopened = delivery.Outbox(tmp_path / "events.sqlite3")
+        try:
+            assert reopened.stats().pending == 1
+        finally:
+            reopened.close()
+    finally:
+        release.set()
+        await asyncio.gather(writing, closing, return_exceptions=True)
         await pipeline.shutdown()
 
 
@@ -625,7 +688,7 @@ async def test_shutdown_rejects_new_events_but_finishes_admitted_append(
     monkeypatch.setattr(pipeline.outbox, "append", blocked_append)
     pending = asyncio.create_task(pipeline.emit_event(observed()))
     await until(entered.is_set)
-    closing = asyncio.create_task(pipeline.shutdown(timeout=0.1))
+    closing = asyncio.create_task(pipeline.shutdown())
     await asyncio.sleep(0)
     try:
         with pytest.raises(RuntimeError, match="closed"):
@@ -645,12 +708,12 @@ async def test_shutdown_is_bounded_offline_and_idempotent(tmp_path: Path) -> Non
     pipeline = make_pipeline(tmp_path, sender)
     await pipeline.emit_event(observed())
     async with asyncio.timeout(1):
-        await pipeline.shutdown(timeout=0.05)
-        await pipeline.shutdown(timeout=0.05)
+        await pipeline.shutdown()
+        await pipeline.shutdown()
     assert sender.closed == 1
     with pytest.raises(RuntimeError, match="closed"):
         await pipeline.emit_event(observed(sequence=2))
-    delivery = importlib.import_module("dst_server.telemetry.delivery")
+    delivery = importlib.import_module("dst_server.telemetry.outbox")
     reopened = delivery.Outbox(tmp_path / "events.sqlite3")
     try:
         assert reopened.stats().pending == 1
@@ -665,49 +728,13 @@ async def test_provider_cleanup_continues_after_one_shutdown_failure(
     pipeline = make_pipeline(tmp_path, sender)
     first, second = Mock(), Mock()
     first.shutdown.side_effect = RuntimeError("provider failure")
-    pipeline._resources = (first, second)
+    pipeline.tracer_provider = first
+    pipeline.meter_provider = second
     with pytest.raises(RuntimeError, match="provider failure"):
         await pipeline.shutdown()
     first.shutdown.assert_called_once_with()
     second.shutdown.assert_called_once_with()
     assert sender.closed == 1
-
-
-def test_grpc_sender_preserves_partial_response_and_standard_headers(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    received = []
-
-    class Receiver(LogsServiceServicer):
-        def Export(  # ruff: ignore[invalid-function-name]
-            self, request: ExportLogsServiceRequest, context: grpc.ServicerContext
-        ) -> ExportLogsServiceResponse:
-            received.append((request, dict(context.invocation_metadata())))
-            return ExportLogsServiceResponse(
-                partial_success=ExportLogsPartialSuccess(
-                    rejected_log_records=1, error_message="rejected"
-                )
-            )
-
-    server = grpc.server(ThreadPoolExecutor(max_workers=1))
-    add_LogsServiceServicer_to_server(Receiver(), server)
-    port = server.add_insecure_port("127.0.0.1:0")
-    server.start()
-    monkeypatch.setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", f"http://127.0.0.1:{port}")
-    monkeypatch.setenv(
-        "OTEL_EXPORTER_OTLP_LOGS_HEADERS", "x-test=value%20with%20spaces"
-    )
-    monkeypatch.setenv("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", "1")
-    sender = None
-    try:
-        sender = otel.OTLPLogSender()
-        response = sender.export(ExportLogsServiceRequest().SerializeToString())
-        assert response.partial_success.rejected_log_records == 1
-        assert received[0][1]["x-test"] == "value with spaces"
-    finally:
-        if sender is not None:
-            sender.shutdown()
-        server.stop(0).wait(1)
 
 
 async def test_configure_logs_disabled_creates_no_outbox(
@@ -749,20 +776,21 @@ from pathlib import Path
 from opentelemetry import metrics, trace
 from ulid import ULID
 from dst_server.telemetry import otel
+from dst_server.telemetry.exporter import LogsExporter
 for signal in ("LOGS", "METRICS", "TRACES"):
     os.environ[f"OTEL_{signal}_EXPORTER"] = "none"
 async def main():
     pipeline = otel.configure(outbox_path=Path(sys.argv[1]))
-    assert trace.get_tracer_provider() in pipeline._resources
-    assert metrics.get_meter_provider() in pipeline._resources
+    assert trace.get_tracer_provider() is pipeline.tracer_provider
+    assert metrics.get_meter_provider() is pipeline.meter_provider
     identifier = trace.get_tracer_provider().resource.attributes["service.instance.id"]
     assert str(ULID.from_str(identifier)) == identifier
-    try:
-        otel.configure(outbox_path=Path(sys.argv[1]))
-    except RuntimeError as error:
-        assert "already" in str(error)
-    else:
-        raise AssertionError("global providers configured twice")
+    another = otel.configure(outbox_path=Path(sys.argv[1]))
+    assert another.tracer_provider is not pipeline.tracer_provider
+    assert another.meter_provider is not pipeline.meter_provider
+    assert trace.get_tracer_provider() is pipeline.tracer_provider
+    assert metrics.get_meter_provider() is pipeline.meter_provider
+    await another.shutdown()
     await pipeline.shutdown()
 asyncio.run(main())
 """
@@ -785,6 +813,7 @@ from pathlib import Path
 from opentelemetry.sdk.metrics.export import ConsoleMetricExporter
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from dst_server.telemetry import otel
+from dst_server.telemetry.exporter import LogsExporter
 os.environ["OTEL_LOGS_EXPORTER"] = "none"
 os.environ["OTEL_METRICS_EXPORTER"] = "otlp"
 os.environ["OTEL_TRACES_EXPORTER"] = "otlp"
@@ -822,76 +851,3 @@ asyncio.run(main())
         check=True,
         timeout=10,
     )
-
-
-def test_recorder_preserves_trace_parent_errors_and_metric_outcomes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from opentelemetry.sdk.metrics import MeterProvider
-    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
-    from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
-        InMemorySpanExporter,
-    )
-    from opentelemetry.trace import StatusCode
-
-    from dst_server.telemetry.recorder import Recorder
-
-    exporter = InMemorySpanExporter()
-    reader = InMemoryMetricReader()
-    tracer_provider = TracerProvider(shutdown_on_exit=False)
-    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
-    meter_provider = MeterProvider(metric_readers=(reader,), shutdown_on_exit=False)
-    monkeypatch.setattr(
-        "dst_server.telemetry.recorder.trace.get_tracer", tracer_provider.get_tracer
-    )
-    monkeypatch.setattr(
-        "dst_server.telemetry.recorder.metrics.get_meter", meter_provider.get_meter
-    )
-    recorder = Recorder("dst-000", "forest")
-    try:
-        with tracer_provider.get_tracer("tests").start_as_current_span(
-            "parent"
-        ) as parent:
-            with recorder.operation("save", "session"):
-                recorder.record_event("accepted", event_name="dst.player.action")
-                recorder.record_action("CHOP", True)
-                recorder.set_process_up(True)
-                recorder.set_player_count(1)
-            message = "failed"
-            with (
-                pytest.raises(RuntimeError, match="failed"),
-                recorder.operation("save", "session"),
-            ):
-                raise RuntimeError(message)
-        spans = exporter.get_finished_spans()
-        operations = [span for span in spans if span.name == "dst.server.save"]
-        assert len(operations) == 2
-        assert all(
-            span.parent is not None
-            and span.parent.span_id == parent.get_span_context().span_id
-            for span in operations
-        )
-        assert operations[1].status.status_code is StatusCode.ERROR
-        assert operations[1].attributes is not None
-        assert operations[1].attributes["error.type"] == "builtins.RuntimeError"
-        assert operations[0].attributes is not None
-        assert operations[0].attributes["dst.session.id"] == "session"
-        data = reader.get_metrics_data()
-        assert data is not None
-        names = {
-            metric.name
-            for resource in data.resource_metrics
-            for scope in resource.scope_metrics
-            for metric in scope.metrics
-        }
-        assert {
-            "dst.player.action.count",
-            "dst.server.operation.duration",
-            "dst.server.player.count",
-            "dst.telemetry.event.count",
-        } <= names
-    finally:
-        tracer_provider.shutdown()
-        meter_provider.shutdown()

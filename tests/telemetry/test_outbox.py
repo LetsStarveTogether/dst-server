@@ -1,24 +1,72 @@
-import importlib
 import sqlite3
 import subprocess  # ruff: ignore[suspicious-subprocess-import]
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
-from types import ModuleType
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from dst_server.models.telemetry import DeliveryStatus
+from dst_server.telemetry import outbox as delivery
+from dst_server.telemetry.outbox import Outbox, OutboxFull
 
 
-@pytest.fixture
-def delivery() -> ModuleType:
-    return importlib.import_module("dst_server.telemetry.delivery")
-
-
-def test_outbox_reopens_exact_committed_wire_bytes(
-    delivery: ModuleType, tmp_path: Path
+@given(
+    st.lists(
+        st.tuples(
+            st.sampled_from(("append", "acknowledge", "quarantine", "reopen")),
+            st.binary(min_size=1, max_size=32),
+            st.integers(min_value=0, max_value=32),
+        ),
+        min_size=1,
+        max_size=60,
+    )
+)
+def test_outbox_matches_committed_reference_model(
+    actions: list[tuple[str, bytes, int]],
 ) -> None:
+    with TemporaryDirectory() as directory, ExitStack() as cleanup:
+        path = Path(directory) / "events.sqlite3"
+        expected: dict[int, tuple[bytes, str | None]] = {}
+        last_error = None
+        outbox = Outbox(path, max_bytes=256)
+        # Resolve the final reopened handle when the test ends.
+        cleanup.callback(lambda: outbox.close())  # ruff: ignore[unnecessary-lambda]
+        for action, payload, identity in actions:
+            if action == "append":
+                if sum(len(row[0]) for row in expected.values()) + len(payload) > 256:
+                    with pytest.raises(OutboxFull):
+                        outbox.append(payload)
+                else:
+                    expected[outbox.append(payload)] = payload, None
+            elif action == "acknowledge":
+                outbox.acknowledge((identity,))
+                if identity in expected and expected[identity][1] is None:
+                    del expected[identity]
+            elif action == "quarantine":
+                outbox.quarantine((identity,), "rejected", rejected=1)
+                if identity in expected and expected[identity][1] is None:
+                    expected[identity] = expected[identity][0], "rejected"
+                    last_error = "rejected"
+            else:
+                outbox.close()
+                outbox = Outbox(path, max_bytes=256)
+            pending = {key: row[0] for key, row in expected.items() if row[1] is None}
+            assert {row.id: row.payload for row in outbox.read_batch()} == pending
+            assert outbox.stats() == DeliveryStatus(
+                pending=len(pending),
+                quarantined=len(expected) - len(pending),
+                bytes=sum(len(row[0]) for row in expected.values()),
+                last_error=last_error,
+            )
+
+
+def test_outbox_reopens_exact_committed_wire_bytes(tmp_path: Path) -> None:
     path = tmp_path / "events.sqlite3"
     outbox = delivery.Outbox(path)
     payloads = (b"\x00first\xff", b"second\x00")
@@ -35,16 +83,14 @@ def test_outbox_reopens_exact_committed_wire_bytes(
         reopened.close()
 
 
-def test_committed_events_survive_process_exit_without_cleanup(
-    delivery: ModuleType, tmp_path: Path
-) -> None:
+def test_committed_events_survive_process_exit_without_cleanup(tmp_path: Path) -> None:
     path = tmp_path / "events.sqlite3"
     source = """
 import os
 import sys
 from pathlib import Path
 from types import ModuleType
-from dst_server.telemetry.delivery import Outbox
+from dst_server.telemetry.outbox import Outbox
 outbox = Outbox(Path(sys.argv[1]))
 outbox.append(b"committed-before-crash")
 os._exit(0)
@@ -61,9 +107,7 @@ os._exit(0)
         outbox.close()
 
 
-def test_acknowledgement_only_removes_the_confirmed_batch(
-    delivery: ModuleType, tmp_path: Path
-) -> None:
+def test_acknowledgement_only_removes_the_confirmed_batch(tmp_path: Path) -> None:
     outbox = delivery.Outbox(tmp_path / "events.sqlite3")
     try:
         first = outbox.append(b"first")
@@ -77,9 +121,7 @@ def test_acknowledgement_only_removes_the_confirmed_batch(
         outbox.close()
 
 
-def test_unacknowledged_export_is_replayed_after_reopen(
-    delivery: ModuleType, tmp_path: Path
-) -> None:
+def test_unacknowledged_export_is_replayed_after_reopen(tmp_path: Path) -> None:
     path = tmp_path / "events.sqlite3"
     outbox = delivery.Outbox(path)
     identity = outbox.append(b"server-may-have-accepted-this")
@@ -99,7 +141,7 @@ def test_unacknowledged_export_is_replayed_after_reopen(
 
 
 def test_quarantine_survives_restart_and_does_not_block_new_records(
-    delivery: ModuleType, tmp_path: Path
+    tmp_path: Path,
 ) -> None:
     path = tmp_path / "events.sqlite3"
     outbox = delivery.Outbox(path)
@@ -114,14 +156,13 @@ def test_quarantine_survives_restart_and_does_not_block_new_records(
         assert status.pending == 1
         assert status.quarantined == 1
         assert status.bytes == len(b"partially-rejected-batchvalid")
+        assert status.last_error is not None
         assert "receiver rejected 1 record" in status.last_error
     finally:
         reopened.close()
 
 
-def test_capacity_never_evicts_unacknowledged_records(
-    delivery: ModuleType, tmp_path: Path
-) -> None:
+def test_capacity_never_evicts_unacknowledged_records(tmp_path: Path) -> None:
     outbox = delivery.Outbox(tmp_path / "events.sqlite3", max_bytes=8)
     try:
         identity = outbox.append(b"12345678")
@@ -136,9 +177,7 @@ def test_capacity_never_evicts_unacknowledged_records(
         outbox.close()
 
 
-def test_quarantine_counts_against_capacity(
-    delivery: ModuleType, tmp_path: Path
-) -> None:
+def test_quarantine_counts_against_capacity(tmp_path: Path) -> None:
     outbox = delivery.Outbox(tmp_path / "events.sqlite3", max_bytes=8)
     try:
         identity = outbox.append(b"12345678")
@@ -151,7 +190,7 @@ def test_quarantine_counts_against_capacity(
 
 
 def test_last_quarantine_reason_survives_out_of_order_rejections(
-    delivery: ModuleType, tmp_path: Path
+    tmp_path: Path,
 ) -> None:
     path = tmp_path / "events.sqlite3"
     outbox = delivery.Outbox(path)
@@ -168,9 +207,7 @@ def test_last_quarantine_reason_survives_out_of_order_rejections(
         outbox.close()
 
 
-def test_capacity_check_and_insert_are_atomic_across_threads(
-    delivery: ModuleType, tmp_path: Path
-) -> None:
+def test_capacity_check_and_insert_are_atomic_across_threads(tmp_path: Path) -> None:
     outbox = delivery.Outbox(tmp_path / "events.sqlite3", max_bytes=16)
 
     def append(_: int) -> bool:
@@ -190,7 +227,7 @@ def test_capacity_check_and_insert_are_atomic_across_threads(
         outbox.close()
 
 
-def test_outbox_has_one_exporting_owner(delivery: ModuleType, tmp_path: Path) -> None:
+def test_outbox_has_one_exporting_owner(tmp_path: Path) -> None:
     path = tmp_path / "events.sqlite3"
     outbox = delivery.Outbox(path)
     try:
@@ -202,9 +239,7 @@ def test_outbox_has_one_exporting_owner(delivery: ModuleType, tmp_path: Path) ->
     delivery.Outbox(path).close()
 
 
-def test_corrupt_storage_is_never_replaced(
-    delivery: ModuleType, tmp_path: Path
-) -> None:
+def test_corrupt_storage_is_never_replaced(tmp_path: Path) -> None:
     path = tmp_path / "events.sqlite3"
     original = b"corrupt data retained for recovery"
     path.write_bytes(original)
@@ -213,9 +248,7 @@ def test_corrupt_storage_is_never_replaced(
     assert path.read_bytes() == original
 
 
-def test_unknown_storage_schema_is_never_replaced(
-    delivery: ModuleType, tmp_path: Path
-) -> None:
+def test_unknown_storage_schema_is_never_replaced(tmp_path: Path) -> None:
     path = tmp_path / "events.sqlite3"
     with closing(sqlite3.connect(path)) as database, database:
         database.execute("CREATE TABLE retained(value TEXT)")
@@ -229,9 +262,7 @@ def test_unknown_storage_schema_is_never_replaced(
         )
 
 
-def test_unversioned_nonempty_storage_is_never_adopted(
-    delivery: ModuleType, tmp_path: Path
-) -> None:
+def test_unversioned_nonempty_storage_is_never_adopted(tmp_path: Path) -> None:
     path = tmp_path / "events.sqlite3"
     with closing(sqlite3.connect(path)) as database, database:
         database.execute("CREATE TABLE retained(value TEXT)")
@@ -244,9 +275,7 @@ def test_unversioned_nonempty_storage_is_never_adopted(
         )
 
 
-def test_initialization_failure_releases_owner_lock(
-    delivery: ModuleType, tmp_path: Path
-) -> None:
+def test_initialization_failure_releases_owner_lock(tmp_path: Path) -> None:
     path = tmp_path / "events.sqlite3"
     path.write_bytes(b"damaged database")
     for _ in range(2):
@@ -255,7 +284,7 @@ def test_initialization_failure_releases_owner_lock(
 
 
 def test_old_acknowledgement_cannot_remove_new_events_after_queue_drains(
-    delivery: ModuleType, tmp_path: Path
+    tmp_path: Path,
 ) -> None:
     path = tmp_path / "events.sqlite3"
     outbox = delivery.Outbox(path)
@@ -273,7 +302,7 @@ def test_old_acknowledgement_cannot_remove_new_events_after_queue_drains(
 
 
 def test_status_reads_committed_snapshot_without_waiting_for_commit(
-    delivery: ModuleType, tmp_path: Path
+    tmp_path: Path,
 ) -> None:
     outbox = delivery.Outbox(tmp_path / "events.sqlite3")
     committing = Event()
@@ -284,6 +313,7 @@ def test_status_reads_committed_snapshot_without_waiting_for_commit(
             committing.set()
             release.wait(3)
 
+    assert outbox._database is not None
     outbox._database.set_trace_callback(trace)
     try:
         with ThreadPoolExecutor(max_workers=2) as workers:
@@ -301,10 +331,9 @@ def test_status_reads_committed_snapshot_without_waiting_for_commit(
         outbox.close()
 
 
-def test_failed_commit_rolls_back_without_publishing_acceptance(
-    delivery: ModuleType, tmp_path: Path
-) -> None:
+def test_failed_commit_rolls_back_without_publishing_acceptance(tmp_path: Path) -> None:
     outbox = delivery.Outbox(tmp_path / "events.sqlite3")
+    assert outbox._database is not None
 
     def authorize(action: int, argument: str | None, *_: object) -> int:
         if action == sqlite3.SQLITE_TRANSACTION and argument == "COMMIT":
@@ -324,9 +353,7 @@ def test_failed_commit_rolls_back_without_publishing_acceptance(
         outbox.close()
 
 
-def test_close_is_idempotent_and_rejects_new_events(
-    delivery: ModuleType, tmp_path: Path
-) -> None:
+def test_close_is_idempotent_and_rejects_new_events(tmp_path: Path) -> None:
     outbox = delivery.Outbox(tmp_path / "events.sqlite3")
     outbox.close()
     outbox.close()
@@ -335,8 +362,6 @@ def test_close_is_idempotent_and_rejects_new_events(
 
 
 @pytest.mark.parametrize("limit", [0, -1, True])
-def test_storage_rejects_invalid_capacity(
-    delivery: ModuleType, tmp_path: Path, limit: int
-) -> None:
+def test_storage_rejects_invalid_capacity(tmp_path: Path, limit: int) -> None:
     with pytest.raises(ValueError, match="positive"):
         delivery.Outbox(tmp_path / "events.sqlite3", max_bytes=limit)

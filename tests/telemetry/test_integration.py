@@ -10,9 +10,9 @@ from ulid import ULID
 from dst_server.cluster import agent as agent_module
 from dst_server.cluster import cli, daemon, service
 from dst_server.cluster.agent import ShardAgent
-from dst_server.cluster.layout import Shard
-from dst_server.cluster.supervisor import ShardPhase
+from dst_server.configuration.files import Shard
 from dst_server.events import GAME_EVENT_ADAPTER, ObservedGameEvent
+from dst_server.models.cluster import ShardPhase
 from dst_server.runtime import Server, ServerConfig
 from dst_server.telemetry import otel
 
@@ -363,7 +363,7 @@ def test_child_log_routing_reaches_the_actual_cli_stdout(
 async def test_delivery_backlog_and_quarantine_are_visible_in_runtime_status(
     relay: ShardAgent,
 ) -> None:
-    from dst_server.telemetry.delivery import DeliveryStatus
+    from dst_server.models.telemetry import DeliveryStatus
 
     status = DeliveryStatus(
         pending=17, quarantined=2, bytes=4096, last_error="partial_rejection"
@@ -437,7 +437,7 @@ def test_local_mode_does_not_open_outbox_or_import_exporter(
 
 
 def test_netdata_accepts_replays_through_its_retention_window() -> None:
-    configuration = (Path(__file__).parents[1] / "deploy/netdata/otel.yaml").read_text(
+    configuration = (Path(__file__).parents[2] / "deploy/netdata/otel.yaml").read_text(
         encoding="utf-8"
     )
 
