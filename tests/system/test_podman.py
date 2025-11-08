@@ -19,47 +19,50 @@ import pytest
 from pydantic import JsonValue, SecretStr
 from ulid import ULID
 
-sys.path.insert(0, str(Path(__file__).parents[1]))
+sys.path.insert(0, str(Path(__file__).parents[2]))
 
+from dst_server import commands as c
+from dst_server.archive import export_cluster
 from dst_server.cluster.agent import ShardAgent
-from dst_server.cluster.archive import export_cluster
-from dst_server.cluster.config import (
+from dst_server.cluster.controller import AgentEndpoint, ClusterController
+from dst_server.configuration.models import (
     ClusterConfig,
     ClusterSettings,
     ShardConfig,
     ShardSettings,
 )
-from dst_server.cluster.configuration import ConfigurationStore
-from dst_server.cluster.controller import AgentEndpoint, ClusterController
-from dst_server.cluster.overrides import WorldgenOverride
-from dst_server.cluster.presets import FOREST_CAVES
-from dst_server.cluster.quadlet import QuadletApplication, RoomPortAllocation
-from dst_server.cluster.supervisor import MAX_ATTEMPTS
-from dst_server.cluster.world import ForestOverrides
-from dst_server.events import player
-from dst_server.events import server as server_events
-from dst_server.game.rpc import lua_string
-from dst_server.klei_id import encode_klei_id
-from dst_server.netdata import NetdataLogQuery, NetdataLogs
-from dst_server.rpc import (
-    ClusterClient,
-    ClusterStatus,
-    ConfigurationSnapshot,
+from dst_server.configuration.overrides import WorldgenOverride
+from dst_server.configuration.presets import FOREST_CAVES
+from dst_server.configuration.store import ConfigurationStore
+from dst_server.configuration.world import ForestOverrides
+from dst_server.deployment import QuadletApplication, RoomPortAllocation
+from dst_server.errors import (
     DisconnectedError,
     ErrorCode,
+    IndeterminateCommandError,
+    RemoteError,
+)
+from dst_server.events import player
+from dst_server.events import server as server_events
+from dst_server.game.rpc import LuaRequestError
+from dst_server.klei_id import encode_klei_id
+from dst_server.lua_codec import lua_string
+from dst_server.models.cluster import (
+    ClusterStatus,
+    ConfigurationSnapshot,
     GameEventRecord,
     LifecycleRecord,
     LogRecord,
-    RemoteError,
     ShardRuntimeStatus,
-    Subscription,
-    rpc_runtime,
 )
+from dst_server.netdata import NetdataLogQuery, NetdataLogs
+from dst_server.rpc import ClusterClient, Subscription, rpc_runtime
 from dst_server.runtime import Server, ServerConfig
+from dst_server.runtime.supervisor import MAX_ATTEMPTS
 from dst_server.telemetry import TelemetrySettings
 from scripts.generate_rooms import NETDATA_ENVIRONMENT, build
 
-REPOSITORY_ROOT = Path(__file__).parents[1]
+REPOSITORY_ROOT = Path(__file__).parents[2]
 IMAGE = os.environ.get("DST_SERVER_IMAGE", "")
 VOLUME_IDMAP = "uids=0-1000-1;gids=0-1000-1"
 
@@ -277,31 +280,40 @@ async def reap_server(server: Server, container_name: str) -> None:
 
 
 async def read_player(server: Server, userid: str) -> dict[str, JsonValue]:
-    await server.game.world.execute(
-        "DST_EXPORT_READ=nil;"
-        "local file=TheNet:GetUserSessionFile("
-        f"TheWorld.meta.session_identifier,{lua_string(userid)});"
-        "assert(file~=nil,'player session file missing');"
-        "TheNet:DeserializeUserSession(file,function(success,str)"
-        "assert(success and str~=nil,'player session unreadable');"
-        "local data,prefab=ParseUserSessionData(str);"
-        "assert(data~=nil and prefab~='','invalid player save');"
-        "DST_EXPORT_READ={file=file,prefab=prefab,x=data.x,z=data.z,"
-        "health=data.data.health.health,hunger=data.data.hunger.hunger,"
-        "inventory=data.data.inventory.items}"
-        "end);return true"
+    await server.game.invoke(
+        c.ExecuteJson(
+            source="DST_EXPORT_READ=nil;"
+            "local file=TheNet:GetUserSessionFile("
+            f"TheWorld.meta.session_identifier,{lua_string(userid)});"
+            "assert(file~=nil,'player session file missing');"
+            "TheNet:DeserializeUserSession(file,function(success,str)"
+            "assert(success and str~=nil,'player session unreadable');"
+            "local data,prefab=ParseUserSessionData(str);"
+            "assert(data~=nil and prefab~='','invalid player save');"
+            "DST_EXPORT_READ={file=file,prefab=prefab,x=data.x,z=data.z,"
+            "health=data.data.health.health,hunger=data.data.hunger.hunger,"
+            "inventory=data.data.inventory.items}"
+            "end);return true"
+        )
     )
     async with asyncio.timeout(OPERATION_TIMEOUT):
         while True:
-            value = await server.game.world.execute("return DST_EXPORT_READ")
+            value = await server.game.invoke(
+                c.ExecuteJson(source="return DST_EXPORT_READ")
+            )
             if isinstance(value, dict):
                 return value
             await asyncio.sleep(0.1)
 
 
 async def shutdown_without_save(server: Server) -> None:
-    await server.game.world.execute(
-        "TheWorld:DoStaticTaskInTime(0,function() c_shutdown(false) end);return true"
+    await server.game.invoke(
+        c.ExecuteJson(
+            source=(
+                "TheWorld:DoStaticTaskInTime(0,function() c_shutdown(false) end);"
+                "return true"
+            )
+        )
     )
     async with asyncio.timeout(OPERATION_TIMEOUT):
         assert await server.wait() == 0
@@ -328,17 +340,19 @@ async def test_export_restores_world_and_encoded_player_save(tmp_path: Path) -> 
     source = write_cluster(tmp_path / "source", encode_user_path=False)
     userid = "KU_1234567_"
     async with running_server(tmp_path, source) as server:
-        original = await server.game.world.runtime()
-        await server.game.world.execute(
-            "local player=SpawnPrefab('wilson');"
-            f"player.userid={lua_string(userid)};"
-            "player.Physics:Teleport(4,0,5);"
-            "player.components.health:SetCurrentHealth(63);"
-            "player.components.hunger:SetCurrent(71);"
-            "local item=SpawnPrefab('goldnugget');"
-            "item.components.stackable:SetStackSize(7);"
-            "player.components.inventory:GiveItem(item);"
-            "SerializeUserSession(player,true);return true"
+        original = await server.game.invoke(c.Runtime())
+        await server.game.invoke(
+            c.ExecuteJson(
+                source="local player=SpawnPrefab('wilson');"
+                f"player.userid={lua_string(userid)};"
+                "player.Physics:Teleport(4,0,5);"
+                "player.components.health:SetCurrentHealth(63);"
+                "player.components.hunger:SetCurrent(71);"
+                "local item=SpawnPrefab('goldnugget');"
+                "item.components.stackable:SetStackSize(7);"
+                "player.components.inventory:GiveItem(item);"
+                "SerializeUserSession(player,true);return true"
+            )
         )
         await server.save(completion_timeout=OPERATION_TIMEOUT)
         before = await read_player(server, userid)
@@ -360,30 +374,34 @@ async def test_export_restores_world_and_encoded_player_save(tmp_path: Path) -> 
     }
     (restored / "cluster_token.txt").write_text("", encoding="utf-8")
     async with running_server(tmp_path, restored) as server:
-        runtime = await server.game.world.runtime()
+        runtime = await server.game.invoke(c.Runtime())
         assert runtime.session_id == original.session_id
         assert runtime.seed == original.seed
-        assert await server.game.world.execute(
-            "return TheNet:GetDefaultEncodeUserPath()"
+        assert await server.game.invoke(
+            c.ExecuteJson(source="return TheNet:GetDefaultEncodeUserPath()")
         )
         after = await read_player(server, userid)
         assert f"/{encode_klei_id(userid)}/" in str(after.pop("file"))
         assert after.pop("hunger") == pytest.approx(71, abs=1)
         before.pop("file")
         assert after == before
-        await server.game.world.execute(
-            f"RestoreSnapshotUserSession(TheWorld.meta.session_identifier,{lua_string(userid)});"
-            "return true"
+        await server.game.invoke(
+            c.ExecuteJson(
+                source=f"RestoreSnapshotUserSession(TheWorld.meta.session_identifier,{lua_string(userid)});"
+                "return true"
+            )
         )
         async with asyncio.timeout(OPERATION_TIMEOUT):
             while True:
-                restored_player = await server.game.world.execute(
-                    "for _,player in pairs(Ents) do "
-                    f"if player.userid=={lua_string(userid)} "
-                    "and player.is_snapshot_user_session then "
-                    "return {prefab=player.prefab,"
-                    "health=player.components.health.currenthealth} "
-                    "end end;return nil"
+                restored_player = await server.game.invoke(
+                    c.ExecuteJson(
+                        source="for _,player in pairs(Ents) do "
+                        f"if player.userid=={lua_string(userid)} "
+                        "and player.is_snapshot_user_session then "
+                        "return {prefab=player.prefab,"
+                        "health=player.components.health.currenthealth} "
+                        "end end;return nil"
+                    )
                 )
                 if restored_player is not None:
                     break
@@ -459,35 +477,42 @@ async def test_rollback_to_day_restores_both_shards_and_player_saves(
     health = {"forest": 63, "cave": 74}
     async with running_sharded_cluster(tmp_path) as (controller, agents):
         sessions = {
-            shard: (await agent.runtime()).session_id for shard, agent in agents.items()
+            shard: (await agent.invoke(c.Runtime())).session_id
+            for shard, agent in agents.items()
         }
         for shard, agent in agents.items():
-            await agent.execute_json(
-                "TheWorld:PushEvent('ms_setautosaveenabled',false);"
-                "local clock=TheWorld.net.components.clock;"
-                "local data=clock:OnSave();data.cycles=9;clock:OnLoad(data);"
-                "DST_SNAPSHOT_PLAYER=SpawnPrefab('wilson');"
-                "local player=DST_SNAPSHOT_PLAYER;"
-                f"player.userid={lua_string(users[shard])};"
-                f"player.components.health:SetCurrentHealth({health[shard]});"
-                "player.Physics:Teleport(4,0,5);"
-                "local item=SpawnPrefab('goldnugget');"
-                "item.components.stackable:SetStackSize(7);"
-                "player.components.inventory:GiveItem(item);return true"
+            await agent.invoke(
+                c.ExecuteJson(
+                    source="TheWorld:PushEvent('ms_setautosaveenabled',false);"
+                    "local clock=TheWorld.net.components.clock;"
+                    "local data=clock:OnSave();data.cycles=9;clock:OnLoad(data);"
+                    "DST_SNAPSHOT_PLAYER=SpawnPrefab('wilson');"
+                    "local player=DST_SNAPSHOT_PLAYER;"
+                    f"player.userid={lua_string(users[shard])};"
+                    f"player.components.health:SetCurrentHealth({health[shard]});"
+                    "player.Physics:Teleport(4,0,5);"
+                    "local item=SpawnPrefab('goldnugget');"
+                    "item.components.stackable:SetStackSize(7);"
+                    "player.components.inventory:GiveItem(item);return true"
+                )
             )
         target = await controller.save()
         for shard, later_health in {"forest": 41, "cave": 42}.items():
-            await agents[shard].execute_json(
-                "DST_SNAPSHOT_PLAYER.components.health:SetCurrentHealth("
-                f"{later_health});return true"
+            await agents[shard].invoke(
+                c.ExecuteJson(
+                    source="DST_SNAPSHOT_PLAYER.components.health:SetCurrentHealth("
+                    f"{later_health});return true"
+                )
             )
         later_same_day = await controller.save()
         for agent in agents.values():
-            await agent.execute_json(
-                "DST_SNAPSHOT_PLAYER.components.health:SetCurrentHealth(17);"
-                "local clock=TheWorld.net.components.clock;"
-                "local data=clock:OnSave();data.cycles=19;"
-                "clock:OnLoad(data);return true"
+            await agent.invoke(
+                c.ExecuteJson(
+                    source="DST_SNAPSHOT_PLAYER.components.health:SetCurrentHealth(17);"
+                    "local clock=TheWorld.net.components.clock;"
+                    "local data=clock:OnSave();data.cycles=19;"
+                    "clock:OnLoad(data);return true"
+                )
             )
         missing = await controller.save()
         latest = await controller.save()
@@ -503,33 +528,37 @@ async def test_rollback_to_day_restores_both_shards_and_player_saves(
             ):
                 if path.is_file():
                     path.unlink()
-        page = await controller.list_snapshots(1)
+        page = await controller.list_snapshots(limit=1)
         assert page.has_more
         assert page.snapshots[0].snapshot_id == latest.snapshot
         assert page.snapshots[0].metadata is not None
         assert page.snapshots[0].metadata.day == 20
-        previous = await controller.list_snapshots(1, before=latest.snapshot)
+        previous = await controller.list_snapshots(limit=1, before=latest.snapshot)
         assert previous.snapshots[0].snapshot_id == later_same_day.snapshot
         assert previous.snapshots[0].metadata is not None
         assert previous.snapshots[0].metadata.day == 10
-        earliest = await controller.list_snapshots(1, before=later_same_day.snapshot)
+        earliest = await controller.list_snapshots(
+            limit=1, before=later_same_day.snapshot
+        )
         assert earliest.snapshots[0].snapshot_id == target.snapshot
         assert earliest.snapshots[0].metadata is not None
         assert earliest.snapshots[0].metadata.day == 10
         # Schedule a native autosave at the exact point rollback begins truncating.
-        await agents["forest"].execute_json(
-            "local methods=getmetatable(TheNet).__index;"
-            "local original=methods.TruncateSnapshots;"
-            "methods.TruncateSnapshots=function(self,session,count)"
-            "methods.TruncateSnapshots=original;"
-            "TheWorld:PushEvent('ms_save');"
-            "return original(self,session,count) end;return true"
+        await agents["forest"].invoke(
+            c.ExecuteJson(
+                source="local methods=getmetatable(TheNet).__index;"
+                "local original=methods.TruncateSnapshots;"
+                "methods.TruncateSnapshots=function(self,session,count)"
+                "methods.TruncateSnapshots=original;"
+                "TheWorld:PushEvent('ms_save');"
+                "return original(self,session,count) end;return true"
+            )
         )
         restored = await controller.rollback_to_day(10)
         assert restored.snapshot_id == target.snapshot
         for shard, agent in agents.items():
-            assert (await agent.runtime()).session_id == sessions[shard]
-            assert (await agent.world()).day == 10
+            assert (await agent.invoke(c.Runtime())).session_id == sessions[shard]
+            assert (await agent.invoke(c.World())).day == 10
             saved_player = await read_player(agent.server, users[shard])
             assert saved_player["health"] == health[shard]
             assert saved_player["inventory"] == [
@@ -638,43 +667,52 @@ async def test_sdk_real_game_core_contract(
         await server.start(startup_timeout=STARTUP_TIMEOUT)
         async with asyncio.timeout(OPERATION_TIMEOUT):
             assert server.driver_health.telemetry_status == "active"
-            assert (await server.game.world.room()).is_dedicated is True
-            assert await server.game.world.execute(
-                "return {"
-                "day=TheWorld.topology.overrides.day,"
-                "game_mode=TheNet:GetDefaultGameMode(),"
-                "max_players=TheNet:GetDefaultMaxPlayers(),"
-                "encode_user_path=TheNet:GetDefaultEncodeUserPath()"
-                "}"
+            assert (await server.game.invoke(c.Room())).is_dedicated is True
+            assert await server.game.invoke(
+                c.ExecuteJson(
+                    source="return {"
+                    "day=TheWorld.topology.overrides.day,"
+                    "game_mode=TheNet:GetDefaultGameMode(),"
+                    "max_players=TheNet:GetDefaultMaxPlayers(),"
+                    "encode_user_path=TheNet:GetDefaultEncodeUserPath()"
+                    "}"
+                )
             ) == {
                 "day": "onlyday",
                 "encode_user_path": True,
                 "game_mode": "survival",
                 "max_players": 16,
             }
-            runtime = await server.game.world.runtime()
+            runtime = await server.game.invoke(c.Runtime())
             assert runtime.session_id == server.session_id
             assert await server.game.players.list() == ()
-            assert await server.game.world.execute(
-                "local action; "
-                'action=BufferedAction(TheWorld,nil,{id="CHOP",fn=function(self) '
-                "assert(self==action and self.doer==TheWorld); "
-                'return true,"native-action" end}); '
-                "local ok,reason=action:Do(); return {ok=ok,reason=reason}"
+            assert await server.game.invoke(
+                c.ExecuteJson(
+                    source="local action; "
+                    'action=BufferedAction(TheWorld,nil,{id="CHOP",fn=function(self) '
+                    "assert(self==action and self.doer==TheWorld); "
+                    'return true,"native-action" end}); '
+                    "local ok,reason=action:Do(); return {ok=ok,reason=reason}"
+                )
             ) == {"ok": True, "reason": "native-action"}
             text = "before\u0085middle\u2028after\u2029"
-            assert await server.game.world.execute(f"return {lua_string(text)}") == text
-            with pytest.raises(
-                RuntimeError, match=r"^DST Lua request failed: lua_error$"
-            ):
-                await server.game.world.execute(
-                    'error("injected SDK request failure", 0)'
+            assert (
+                await server.game.invoke(
+                    c.ExecuteJson(source=f"return {lua_string(text)}")
                 )
-            assert (await server.game.world.room()).is_dedicated is True
+                == text
+            )
+            with pytest.raises(IndeterminateCommandError) as failure:
+                await server.game.invoke(
+                    c.ExecuteJson(source='error("injected SDK request failure", 0)')
+                )
+            assert isinstance(failure.value.__cause__, LuaRequestError)
+            assert failure.value.__cause__.code == "lua_error"
+            assert (await server.game.invoke(c.Room())).is_dedicated is True
             saved = await server.save(completion_timeout=OPERATION_TIMEOUT)
             assert saved.snapshot is None or saved.snapshot >= runtime.snapshot
             generation = server.lifecycle.session_generation
-            await server.game.world.reset(completion_timeout=OPERATION_TIMEOUT)
+            await server.game.invoke(c.Reset(timeout=OPERATION_TIMEOUT))
             assert server.lifecycle.session_generation > generation
             assert server.returncode is None
         await server.stop(grace_period=OPERATION_TIMEOUT)
@@ -740,11 +778,13 @@ async def test_real_game_driver_recovers_after_delayed_session(
             assert await server.driver.wait_ready() == 3
             assert server.driver.installed_generation == 3
             assert server.driver_error is None
-            health = await server.game.get_health()
+            health = await server.game.invoke(c.Health())
             assert health.generation == 3
             assert health.telemetry_status == "active"
-            assert (await server.game.world.room()).is_dedicated is True
-            assert (await server.game.world.runtime()).session_id == server.session_id
+            assert (await server.game.invoke(c.Room())).is_dedicated is True
+            assert (
+                await server.game.invoke(c.Runtime())
+            ).session_id == server.session_id
             assert server.returncode is None
     except BaseException as error:
         error.add_note("recent game logs:\n" + "\n".join(logs))
@@ -806,13 +846,13 @@ async def test_real_game_driver_degrades_safely(
                 assert diagnostic is not None
                 assert diagnostic.record.event == "dst.telemetry.error"
                 assert server.driver_health.telemetry_status == "failed"
-                assert (await server.game.world.room()).is_dedicated is True
+                assert (await server.game.invoke(c.Room())).is_dedicated is True
                 await server.save(completion_timeout=OPERATION_TIMEOUT)
             else:
                 assert server.driver_error is not None
                 assert server.driver_error == "DST Lua request failed: lua_error"
                 with pytest.raises(RuntimeError, match="has not been installed"):
-                    await server.game.world.room()
+                    await server.game.invoke(c.Room())
                 sentinel = str(ULID())
                 assert sentinel in await server.execute(
                     f'print(TheWorld~=nil and {lua_string(sentinel)} or "missing")'
@@ -829,7 +869,7 @@ async def test_real_game_driver_degrades_safely(
                 )
                 assert server.driver_error is None
                 assert server.driver_health.telemetry_status == "active"
-                assert (await server.game.world.room()).is_dedicated is True
+                assert (await server.game.invoke(c.Room())).is_dedicated is True
             assert server.returncode is None
         await server.stop(grace_period=OPERATION_TIMEOUT)
     except BaseException as error:
