@@ -3,24 +3,27 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from ulid import ULID
 
+from dst_server import commands as c
 from dst_server.cluster import daemon
-from dst_server.cluster.configuration import ConfigurationStore
-from dst_server.cluster.layout import Shard
-from dst_server.cluster.subscriptions import Broadcast
-from dst_server.rpc import ClusterClient, rpc_runtime
-from dst_server.rpc.models import (
+from dst_server.cluster.subscriptions import Broadcast, Subscription
+from dst_server.configuration.files import Shard
+from dst_server.configuration.store import ConfigurationStore
+from dst_server.models.cluster import (
     ClusterStatus,
     GameEventRecord,
     LifecycleRecord,
     LogRecord,
+    ShardDesired,
+    ShardPhase,
     ShardRuntimeStatus,
 )
+from dst_server.rpc import ClusterClient, rpc_runtime
 from dst_server.rpc.servants import WorkerRegistryServant
 from dst_server.rpc.transport import abstract_rpc_server
 
@@ -49,11 +52,15 @@ class AgentStub:
         return ShardRuntimeStatus(
             name=self.name,
             is_master=self.master,
-            desired="running",
-            phase="stopped",
+            desired=ShardDesired.RUNNING,
+            phase=ShardPhase.STOPPED,
             agent_incarnation=ULID.from_str(self.incarnation),
             telemetry_profile="critical",
         )
+
+    async def invoke[T](self, command: c.Request[T]) -> T:
+        assert isinstance(command, c.Status)
+        return cast(T, await self.runtime_status())
 
     async def next_failure(self) -> object:
         self.failure_waiting.set()
@@ -85,6 +92,18 @@ class ControllerStub:
         self.registered = asyncio.Event()
         self.unregistered = asyncio.Event()
         self.failure = asyncio.Event()
+        self.logs = Broadcast[LogRecord]()
+        self.lifecycle = Broadcast[LifecycleRecord]()
+        self.events = Broadcast[GameEventRecord]()
+
+    def subscribe_logs(self) -> Subscription[LogRecord]:
+        return self.logs.subscribe()
+
+    def subscribe_lifecycle(self) -> Subscription[LifecycleRecord]:
+        return self.lifecycle.subscribe()
+
+    def subscribe_events(self) -> Subscription[GameEventRecord]:
+        return self.events.subscribe()
 
     async def register(self, endpoint: Any) -> None:
         self.endpoint = endpoint
@@ -99,8 +118,9 @@ class ControllerStub:
         self.failure.set()
         return True
 
-    async def status(self) -> ClusterStatus:
-        return ClusterStatus(
+    async def invoke[T](self, command: c.Request[T]) -> T:
+        assert isinstance(command, c.ClusterStatusQuery)
+        status = ClusterStatus(
             epoch=ULID(),
             phase="waitingAgents",
             master="Master",
@@ -109,16 +129,20 @@ class ControllerStub:
                 ShardRuntimeStatus(
                     name="Master",
                     is_master=True,
-                    desired="running",
-                    phase="unavailable",
+                    desired=ShardDesired.RUNNING,
+                    phase=ShardPhase.UNAVAILABLE,
                     agent_incarnation=ULID(),
                     telemetry_profile="critical",
                 ),
             ),
         )
+        return cast(T, status)
 
     async def aclose(self) -> None:
         self.calls.append("controller.close")
+        self.logs.close()
+        self.lifecycle.close()
+        self.events.close()
 
 
 def write_deployment(root: Path) -> None:
@@ -296,7 +320,8 @@ async def test_master_socket_survives_without_a_master_game_process(
         while not socket_path.exists():  # ruff: ignore[async-busy-wait]
             await asyncio.sleep(0)
         async with await ClusterClient.connect(socket_path) as client:
-            assert (await client.status()).phase == "waitingAgents"
+            status = await client.invoke(c.ClusterStatusQuery())
+            assert status.phase == "waitingAgents"
             shutdown.set()
             await task
 
@@ -364,17 +389,84 @@ async def test_master_shutdown_wins_a_simultaneous_fatal_failure(
     assert calls == ["controller.close", "agent.close"]
 
 
-async def test_abstract_registry_registers_and_unregisters_remote_agent(
+@pytest.mark.parametrize("blocked", ["controller", "public_listener", "agent"])
+@pytest.mark.parametrize("cleanup_error", [False, True])
+async def test_master_repeated_cancellation_waits_for_all_resource_cleanup(
     monkeypatch: pytest.MonkeyPatch,
+    blocked: str,
+    cleanup_error: bool,
 ) -> None:
-    from dst_server.rpc import servants
+    existing_tasks = asyncio.all_tasks()
+    calls: list[str] = []
+    entered, release = asyncio.Event(), asyncio.Event()
 
+    async def close(name: str) -> None:
+        calls.append(name)
+        if name == blocked:
+            entered.set()
+            await release.wait()
+            if cleanup_error:
+                raise RuntimeError(name)
+
+    class Controller(ControllerStub):
+        async def aclose(self) -> None:
+            await close("controller")
+
+    class Agent(AgentStub):
+        async def aclose(self) -> None:
+            await close("agent")
+
+    @asynccontextmanager
+    async def registry_listener(*_: object) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            await close("registry_listener")
+
+    @asynccontextmanager
+    async def public_listener(*_: object) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            await close("public_listener")
+
+    monkeypatch.setattr(daemon, "abstract_rpc_server", registry_listener)
+    monkeypatch.setattr(daemon, "filesystem_rpc_server", public_listener)
+    controller = Controller(calls)
+    agent = Agent(calls, master=True)
+    serving = asyncio.create_task(
+        daemon._serve_master(
+            controller,  # ty: ignore[invalid-argument-type]
+            agent,  # ty: ignore[invalid-argument-type]
+            asyncio.Event(),
+        )
+    )
+    try:
+        async with asyncio.timeout(1):
+            await agent.failure_waiting.wait()
+            serving.cancel()
+            await entered.wait()
+            for _ in range(3):
+                serving.cancel()
+                await asyncio.sleep(0)
+                assert not serving.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await serving
+    finally:
+        release.set()
+        serving.cancel()
+        await asyncio.gather(serving, return_exceptions=True)
+
+    assert calls == ["controller", "public_listener", "registry_listener", "agent"]
+    assert asyncio.all_tasks() <= existing_tasks
+
+
+async def test_abstract_registry_registers_and_unregisters_remote_agent() -> None:
     calls: list[str] = []
     agent = AgentStub(calls)
     controller = ControllerStub(calls)
     address = f"dst-server-test-{ULID()}"
-    monkeypatch.setattr(servants, "ShardAgent", AgentStub)
-
     async with rpc_runtime():
         async with abstract_rpc_server(
             lambda: WorkerRegistryServant(controller),  # ty: ignore[invalid-argument-type]
@@ -440,6 +532,53 @@ async def test_registry_requests_time_out_and_release_connection(
     else:
         client.close.assert_called_once()
         stream.close.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["servant", "client", "stream", "construct"])
+async def test_registry_cleanup_failure_releases_remaining_transport_resources(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    existing_tasks = asyncio.all_tasks()
+    agent = AgentStub([])
+    servant = Mock(aclose=AsyncMock())
+    registry = Mock(register=AsyncMock(return_value=Mock(result=None)))
+    stream, client = Mock(), Mock()
+    client.bootstrap.return_value.cast_as.return_value = registry
+    disconnected = asyncio.get_running_loop().create_future()
+    disconnected.set_result(None)
+    client.on_disconnect.return_value = disconnected
+    construct = Mock(return_value=client)
+    operation = {
+        "servant": servant.aclose,
+        "client": client.close,
+        "stream": stream.close,
+        "construct": construct,
+    }[failure]
+    operation.side_effect = RuntimeError(failure)
+    connect = AsyncMock(return_value=stream)
+    monkeypatch.setattr(
+        daemon,
+        "capnp",
+        Mock(
+            AsyncIoStream=Mock(create_unix_connection=connect),
+            TwoPartyClient=construct,
+        ),
+    )
+    monkeypatch.setattr(daemon, "AgentServant", Mock(return_value=servant))
+    monkeypatch.setattr(daemon, "unwrap_outcome", Mock())
+
+    with pytest.raises(RuntimeError, match=failure):
+        await daemon._registered_cycle(agent, "registry")  # ty: ignore[invalid-argument-type]
+
+    connect.assert_awaited_once()
+    servant.aclose.assert_awaited_once()
+    stream.close.assert_called_once()
+    if failure == "construct":
+        client.close.assert_not_called()
+    else:
+        client.close.assert_called_once()
+    assert asyncio.all_tasks() <= existing_tasks
 
 
 async def test_local_agent_failure_is_reported_without_rpc() -> None:

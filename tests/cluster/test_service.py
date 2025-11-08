@@ -3,8 +3,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from dst_server import mods
 from dst_server.cluster import cli as cluster_cli
-from dst_server.cluster import daemon, mods, service
+from dst_server.cluster import daemon, service
 from dst_server.runtime import ServerConfig
 from dst_server.telemetry import TelemetrySettings, otel
 
@@ -132,7 +133,7 @@ async def test_prepare_keeps_native_as_default_and_accepts_dynamic_setup(
         monkeypatch.setenv("DST_SERVER_MOD_UPDATER", backend)
     update = AsyncMock()
     monkeypatch.setenv("DST_SERVER_MOD_PROXY", "http://download.invalid:1080")
-    monkeypatch.setattr(mods, "update", update)
+    monkeypatch.setattr(mods, "update_native", update)
 
     shards = await service.prepare_shared(install, cluster)
 
@@ -163,7 +164,7 @@ async def test_prepare_selects_steamcmd_and_passes_items_and_collections(
     directory: str | None,
     expected: str,
 ) -> None:
-    from dst_server import workshop
+    from dst_server.mods import workshop
 
     install, cluster = mod_service_paths(
         tmp_path, 'ServerModSetup("42"); return ServerModCollectionSetup("99")'
@@ -188,14 +189,16 @@ async def test_prepare_selects_steamcmd_and_passes_items_and_collections(
     factory = Mock(side_effect=updaters)
     monkeypatch.setattr(workshop, "WorkshopUpdater", factory)
     native = AsyncMock()
-    monkeypatch.setattr(mods, "update", native)
+    monkeypatch.setattr(mods, "update_native", native)
 
     await service.prepare_shared(install, cluster)
     await service.prepare_shared(install, cluster)
 
     assert factory.call_count == 2
     for updater, call in zip(updaters, factory.call_args_list, strict=True):
-        updater.update.assert_awaited_once_with((7, 42), collections=(99,))
+        updater.update.assert_awaited_once_with(
+            frozenset({7, 42}), collections=frozenset({99})
+        )
         client, destination = call.args
         assert client.executable == expected
         assert client.proxy == "http://download.invalid:1080"
@@ -226,7 +229,7 @@ async def test_prepare_rejects_unknown_mod_updater_before_mutation(
 @pytest.mark.parametrize(
     ("setup", "error", "message"),
     [
-        ('local id = "42"; ServerModSetup(id)', ValueError, "requires only static"),
+        ('local id = "42"; ServerModSetup(id)', ValueError, "literal"),
         ('ServerModSetup("42")', FileNotFoundError, "SteamCMD executable not found"),
     ],
 )
@@ -285,7 +288,7 @@ async def test_failed_steamcmd_update_preserves_previous_install_mods(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from dst_server import workshop
+    from dst_server.mods import workshop
 
     install, cluster = mod_service_paths(tmp_path, 'ServerModSetup("42")')
     previous_mods = install / "mods"

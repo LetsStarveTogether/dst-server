@@ -14,9 +14,9 @@ from pydantic import ConfigDict, Field, validate_call
 
 from dst_server.klei_id import encode_klei_id
 
-from .config import ClusterConfig, ClusterSettings, ShardSettings
-from .layout import PERMISSION_FILES, discover
-from .overrides import _literal_return_table, _lua_literal
+from .configuration.files import PERMISSION_FILES, discover
+from .configuration.models import ClusterConfig, ClusterSettings, ShardSettings
+from .lua_codec import parse_return_table, render_literal
 
 PUBLIC_PRIVACY = 0
 CLAN_PRIVACY = 3
@@ -145,7 +145,7 @@ def export_cluster(  # ruff: ignore[complex-structure, too-many-branches]
                     if target.parts[1:] == ("save", "shardindex"):
                         archive.writestr(
                             _export_shard_index(
-                                source, encode_user_path=encode_user_path
+                                saved.read(), encode_user_path=encode_user_path
                             ),
                             arcname,
                         )
@@ -244,12 +244,14 @@ def _validate_archive_path(path: Path) -> None:
         raise ValueError(msg)
 
 
-def _export_shard_index(path: Path, *, encode_user_path: bool = True) -> bytes:
+def _export_shard_index(source: bytes, *, encode_user_path: bool = True) -> bytes:
     """Keep the world index while removing credentials and Steam group settings."""
-    if not path.is_file():
-        msg = f"shard index must be a regular file: {path}"
-        raise ValueError(msg)
-    index = _literal_return_table(path, "shard index")
+    try:
+        text = source.decode("utf-8")
+    except UnicodeError as error:
+        msg = "shard index must contain valid UTF-8"
+        raise ValueError(msg) from error
+    index = parse_return_table(text, "shard index")
     server = index.get("server")
     if not isinstance(server, dict):
         msg = "shard index must contain a server table"
@@ -267,4 +269,4 @@ def _export_shard_index(path: Path, *, encode_user_path: bool = True) -> bytes:
         server["privacy_type"] = PUBLIC_PRIVACY
     if encode_user_path:
         server["encode_user_path"] = True
-    return f"KLEI     1 return {_lua_literal(index)}\n".encode()
+    return f"KLEI     1 return {render_literal(index)}\n".encode()

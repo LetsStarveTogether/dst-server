@@ -1,8 +1,7 @@
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from types import SimpleNamespace
-from typing import cast
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -10,45 +9,52 @@ from pydantic import SecretStr
 from ulid import ULID
 
 import dst_server.cluster.controller as controller_module
+from dst_server import commands as c
 from dst_server.cluster import service
-from dst_server.cluster.config import (
+from dst_server.cluster.controller import (
+    AgentEndpoint,
+    ClusterController,
+)
+from dst_server.cluster.subscriptions import Broadcast
+from dst_server.configuration.files import Shard
+from dst_server.configuration.models import (
     ClusterConfig,
     ClusterSettings,
     ShardConfig,
     ShardSettings,
 )
-from dst_server.cluster.configuration import (
-    ConfigurationSnapshot,
+from dst_server.configuration.store import (
     ConfigurationStore,
+)
+from dst_server.errors import (
+    ControllerOperationError,
+    DisconnectedError,
+    ErrorCode,
     GamesRunningError,
-    InvalidConfiguration,
+    IndeterminateError,
     InvalidConfigurationError,
+    PlayerLocationConflictError,
     TopologyChangeError,
 )
-from dst_server.cluster.controller import (
-    AgentEndpoint,
-    ClusterController,
-    ControllerOperationError,
-    PlayerLocationConflictError,
-)
-from dst_server.cluster.layout import Shard
-from dst_server.cluster.subscriptions import Broadcast
 from dst_server.events.server import SavedEvent
-from dst_server.models import Player, PlayerState
+from dst_server.models import Player, PlayerState, Runtime, World
+from dst_server.models.cluster import (
+    ConfigurationSnapshot,
+    GameEventRecord,
+    InvalidConfiguration,
+    LifecycleRecord,
+    LogRecord,
+    ObservationCursor,
+    ShardDesired,
+    ShardPhase,
+    ShardRuntimeStatus,
+)
 from dst_server.models.snapshot import (
     Snapshot,
     SnapshotCatalog,
     SnapshotClock,
     WorldSnapshotMetadata,
 )
-from dst_server.rpc.errors import DisconnectedError, IndeterminateError
-from dst_server.rpc.models import (
-    GameEventRecord,
-    LifecycleRecord,
-    LogRecord,
-    ShardRuntimeStatus,
-)
-from dst_server.rpc.models import ShardPhase as RpcShardPhase
 
 
 def configuration() -> ClusterConfig:
@@ -114,6 +120,53 @@ def player(userid: str, *, active: bool) -> Player:
     )
 
 
+def world(day: int = 8) -> World:
+    return World(
+        age=7.0,
+        cycles=day - 1,
+        day=day,
+        time=0.0,
+        time_in_phase=0.0,
+        phase="day",
+        is_day=True,
+        is_dusk=False,
+        is_night=False,
+        moon_phase="new",
+        is_waxing_moon=False,
+        is_full_moon=False,
+        is_new_moon=True,
+        season="autumn",
+        is_spring=False,
+        is_summer=False,
+        is_autumn=True,
+        is_winter=False,
+        elapsed_days_in_season=7,
+        season_progress=0.5,
+        remaining_days_in_season=7,
+        spring_length=20,
+        summer_length=20,
+        autumn_length=20,
+        winter_length=20,
+        temperature=20.0,
+        moisture=0.0,
+        moisture_ceiling=100.0,
+        precipitation_probability=0.0,
+        precipitation_rate=0.0,
+        precipitation="none",
+        is_raining=False,
+        is_snowing=False,
+        is_lunar_hailing=False,
+        is_acid_raining=False,
+        is_snow_covered=False,
+        snow_level=0.0,
+        lunar_hail_level=0.0,
+        lunar_hail_rate=0.0,
+        wetness=0.0,
+        is_wet=False,
+        is_cave=False,
+    )
+
+
 class EndpointStub:
     def __init__(
         self,
@@ -127,21 +180,40 @@ class EndpointStub:
         self.master = master
         self.incarnation = incarnation or str(ULID())
         self.calls = calls
-        self.phase: RpcShardPhase = "stopped"
+        self.requests: list[c.Request[Any]] = []
+        self.handlers: dict[type[c.Request[Any]], Callable[[Any], Awaitable[Any]]] = {}
+        self.phase = ShardPhase.STOPPED
         self.ready = False
         self.pid: int | None = None
         self.logs = Broadcast[LogRecord]()
         self.lifecycle = Broadcast[LifecycleRecord]()
         self.game_events = Broadcast[GameEventRecord]()
-        self.fail_activate = False
-        self.fail_pause = False
         self.fail_status = False
-        self.fail_stop = False
         self.stop_entered: asyncio.Event | None = None
         self.stop_release: asyncio.Event | None = None
         self.players: tuple[Player, ...] = ()
-        self.save_sequence = 10 if master else 20
-        self.generation = 30 if master else 40
+        self.attempt = ULID()
+        self.save_cursor = ObservationCursor(
+            attempt=self.attempt, sequence=10 if master else 20
+        )
+        self.generation_cursor = ObservationCursor(
+            attempt=self.attempt, sequence=30 if master else 40
+        )
+        self.runtime = Runtime(
+            session_id=name,
+            snapshot=91,
+            build_version="123",
+            save_version=1.0,
+            generated_on_save_version=1.0,
+            seed=1,
+            level_id="SURVIVAL_TOGETHER",
+            branch="release",
+            app_version="1",
+            shard_id=name,
+            is_master_shard=master,
+            is_cave=not master,
+        )
+        self.world = world()
 
     async def runtime_status(self) -> ShardRuntimeStatus:
         if self.fail_status:
@@ -150,7 +222,7 @@ class EndpointStub:
         return ShardRuntimeStatus(
             name=self.name,
             is_master=self.master,
-            desired="running",
+            desired=ShardDesired.RUNNING,
             phase=self.phase,
             agent_incarnation=ULID.from_str(self.incarnation),
             pid=self.pid,
@@ -158,64 +230,74 @@ class EndpointStub:
             telemetry_profile="critical",
         )
 
-    def __getattr__(self, operation: str) -> object:  # ruff: ignore[complex-structure]
-        async def invoke(  # ruff: ignore[complex-structure, too-many-branches]
-            *args: object,
-            **kwargs: object,
-        ) -> object:
-            del kwargs
-            rendered = ":".join(str(value) for value in args)
-            self.calls.append(
-                f"{operation.replace('_', '-')}:{self.name}"
-                + (f":{rendered}" if rendered else "")
-            )
-            if operation == "activate" and self.fail_activate:
-                message = "activation secret"
-                raise RuntimeError(message)
-            if operation == "pause" and self.fail_pause:
-                message = "pause secret"
-                raise RuntimeError(message)
-            if operation == "stop":
+    async def activate(self) -> None:
+        await self.invoke(c.Activate())
+
+    async def invoke[T](self, command: c.Request[T]) -> T:
+        c.operation("agent", command)
+        self.requests.append(command)
+        self.calls.append(f"{command.method.replace('_', '-')}:{self.name}")
+        result = (
+            await handler(command)
+            if (handler := self.handlers.get(type(command))) is not None
+            else await self.dispatch(command)
+        )
+        return c.operation("agent", command).response.validate_python(
+            result, strict=True
+        )
+
+    async def dispatch(self, command: c.Request[Any]) -> Any:  # ruff: ignore[complex-structure, too-many-branches]
+        match command:
+            case c.Start() | c.Restart():
+                self.phase, self.ready, self.pid = ShardPhase.RUNNING, True, 1
+            case c.Stop():
                 if self.stop_entered is not None:
                     self.stop_entered.set()
                 if self.stop_release is not None:
                     await self.stop_release.wait()
-                if self.fail_stop:
-                    message = "stop failed"
-                    raise RuntimeError(message)
-            if operation in {"start", "restart"}:
-                self.phase, self.ready, self.pid = "running", True, 1
-            elif operation in {"stop", "kill"}:
-                self.phase, self.ready, self.pid = "stopped", False, None
-            if operation == "execute":
-                return f"{self.name}:{args[0]}"
-            if operation == "save_marker":
-                return self.save_sequence
-            if operation == "save":
+                self.phase, self.ready, self.pid = ShardPhase.STOPPED, False, None
+            case c.Kill():
+                self.phase, self.ready, self.pid = ShardPhase.STOPPED, False, None
+            case c.Execute(source=source):
+                return f"{self.name}:{source}"
+            case c.SaveMarker():
+                return self.save_cursor
+            case c.Save():
                 return SavedEvent(path="session/7", snapshot=7)
-            if operation == "wait_saved":
-                snapshot = cast(int | None, args[1])
+            case c.WaitSaved(snapshot=snapshot):
                 return SavedEvent(path=f"{self.name}/{snapshot}", snapshot=snapshot)
-            if operation == "generation_marker":
-                return self.generation
-            if operation == "wait_generation":
-                return cast(int, args[0]) + 1
-            if operation == "pause":
-                return args[0]
-            if operation == "list_players":
+            case c.GenerationMarker():
+                return self.generation_cursor
+            case c.WaitGeneration(cursor=cursor):
+                return cursor.sequence + 1
+            case c.Pause(paused=paused):
+                return paused
+            case c.ListPlayers():
                 return self.players
-            if operation == "get_player":
+            case c.GetPlayer(userid=userid):
                 return next(
-                    (item for item in self.players if item.userid == args[0]),
-                    None,
+                    (item for item in self.players if item.userid == userid), None
                 )
-            if operation in {"is_whitelisted", "whitelist"}:
+            case c.IsWhitelisted() | c.Whitelist():
                 return True
-            if operation == "unwhitelist":
+            case c.Unwhitelist():
                 return False
-            return None
-
-        return invoke
+            case c.Runtime():
+                return self.runtime
+            case c.World():
+                return self.world
+            case (
+                c.Activate()
+                | c.Announce()
+                | c.Reset()
+                | c.Rollback()
+                | c.Regenerate()
+                | c.RollbackToSnapshot()
+            ):
+                return None
+            case _:
+                raise AssertionError(command)
+        return None
 
 
 async def controller(
@@ -240,9 +322,9 @@ async def controller(
     )
     master = EndpointStub("Master", True, calls)
     caves = EndpointStub("Caves", False, calls)
-    await instance.register(cast(AgentEndpoint, master))
+    await instance.register(master)
     assert not prepare.await_count
-    await instance.register(cast(AgentEndpoint, caves))
+    await instance.register(caves)
     await instance.wait_idle()
     return instance, master, caves, prepare, calls
 
@@ -290,11 +372,11 @@ async def test_registration_validates_canonical_identity(
         endpoint.runtime_status = AsyncMock(return_value=status.replace(**changes))
 
     if message is None:
-        await empty_controller.register(cast(AgentEndpoint, endpoint))
+        await empty_controller.register(endpoint)
         assert empty_controller.agent("Caves") is endpoint
     else:
         with pytest.raises((TypeError, ValueError), match=message):
-            await empty_controller.register(cast(AgentEndpoint, endpoint))
+            await empty_controller.register(endpoint)
         with pytest.raises(DisconnectedError):
             empty_controller.agent("Caves")
 
@@ -327,10 +409,10 @@ async def test_complete_roster_starts_without_an_external_client(
         await instance.aclose()
     assert master.phase == caves.phase == "stopped"
     kills = calls.count("kill:Master") + calls.count("kill:Caves")
-    assert not await instance.unregister(cast(AgentEndpoint, caves))
-    assert not await instance.failed(cast(AgentEndpoint, caves))
+    assert not await instance.unregister(caves)
+    assert not await instance.failed(caves)
     with pytest.raises(RuntimeError, match="closed"):
-        await instance.register(cast(AgentEndpoint, caves))
+        await instance.register(caves)
     assert calls.count("kill:Master") + calls.count("kill:Caves") == kills
 
 
@@ -418,7 +500,7 @@ async def test_restart_does_not_start_games_after_stop_or_update_failure(
     instance, master, caves, prepare, calls = await controller(tmp_path, monkeypatch)
     calls.clear()
     if stage == "stop":
-        caves.fail_stop = True
+        caves.handlers[c.Stop] = AsyncMock(side_effect=RuntimeError("stop failed"))
     else:
         prepare.side_effect = RuntimeError("mod update failed")
     try:
@@ -428,13 +510,13 @@ async def test_restart_does_not_start_games_after_stop_or_update_failure(
         assert prepare.await_count == (1 if stage == "stop" else 2)
         assert master.phase == caves.phase == "stopped"
         assert (await instance.status()).phase == "failed"
-        caves.fail_stop = False
+        caves.handlers.pop(c.Stop, None)
         prepare.side_effect = None
         previous_updates = prepare.await_count
         await instance.start()
         assert prepare.await_count == previous_updates + 1
     finally:
-        caves.fail_stop = False
+        caves.handlers.pop(c.Stop, None)
         await instance.aclose()
 
 
@@ -451,11 +533,11 @@ async def test_new_controller_adopts_already_running_agents(
     instance = ClusterController(ConfigurationStore(root))
     master = EndpointStub("Master", True, calls)
     caves = EndpointStub("Caves", False, calls)
-    master.phase = caves.phase = "running"
+    master.phase = caves.phase = ShardPhase.RUNNING
     master.ready = caves.ready = True
 
-    await instance.register(cast(AgentEndpoint, master))
-    await instance.register(cast(AgentEndpoint, caves))
+    await instance.register(master)
+    await instance.register(caves)
     await instance.wait_idle()
     try:
         assert master.phase == caves.phase == "running"
@@ -492,9 +574,11 @@ async def test_activation_failure_never_starts_a_game_process(
     instance = ClusterController(ConfigurationStore(root))
     master = EndpointStub("Master", True, calls)
     caves = EndpointStub("Caves", False, calls)
-    caves.fail_activate = True
-    await instance.register(cast(AgentEndpoint, master))
-    await instance.register(cast(AgentEndpoint, caves))
+    caves.handlers[c.Activate] = AsyncMock(
+        side_effect=RuntimeError("activation secret")
+    )
+    await instance.register(master)
+    await instance.register(caves)
     await instance.wait_idle()
     try:
         assert not any(call.startswith("start:") for call in calls)
@@ -503,7 +587,7 @@ async def test_activation_failure_never_starts_a_game_process(
         assert status.error == "cluster start failed"
         assert "secret" not in status.error
 
-        caves.fail_activate = False
+        caves.handlers.pop(c.Activate, None)
         await instance.start()
         assert prepare.await_count == 1
         assert master.phase == caves.phase == "running"
@@ -518,14 +602,14 @@ async def test_registry_fail_closes_and_new_incarnation_resumes_desired_state(
     instance, master, caves, prepare, calls = await controller(tmp_path, monkeypatch)
     try:
         with pytest.raises(RuntimeError, match="already registered"):
-            await instance.register(cast(AgentEndpoint, caves))
+            await instance.register(caves)
         unknown = EndpointStub("Unknown", False, calls)
         with pytest.raises(KeyError, match="unknown shard"):
-            await instance.register(cast(AgentEndpoint, unknown))
+            await instance.register(unknown)
 
         stale = EndpointStub("Caves", False, calls)
-        assert not await instance.unregister(cast(AgentEndpoint, stale))
-        assert await instance.unregister(cast(AgentEndpoint, caves))
+        assert not await instance.unregister(stale)
+        assert await instance.unregister(caves)
         assert calls[-1] == "stop:Master"
         assert "kill:Master" not in calls
         reconnected = EndpointStub(
@@ -534,18 +618,18 @@ async def test_registry_fail_closes_and_new_incarnation_resumes_desired_state(
             calls,
             incarnation=caves.incarnation,
         )
-        await instance.register(cast(AgentEndpoint, reconnected))
+        await instance.register(reconnected)
         await instance.wait_idle()
         assert master.phase == reconnected.phase == "running"
 
-        assert not await instance.failed(cast(AgentEndpoint, caves))
-        reconnected.phase = "failed"
-        assert await instance.failed(cast(AgentEndpoint, reconnected))
+        assert not await instance.failed(caves)
+        reconnected.phase = ShardPhase.FAILED
+        assert await instance.failed(reconnected)
         assert (await instance.status()).phase == "failed"
-        assert await instance.unregister(cast(AgentEndpoint, reconnected))
+        assert await instance.unregister(reconnected)
 
         replacement = EndpointStub("Caves", False, calls)
-        await instance.register(cast(AgentEndpoint, replacement))
+        await instance.register(replacement)
         await instance.wait_idle()
 
         assert prepare.await_count == 1
@@ -562,16 +646,16 @@ async def test_fail_close_kills_only_peers_that_cannot_stop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     instance, master, caves, _, calls = await controller(tmp_path, monkeypatch)
-    master.fail_stop = True
+    master.handlers[c.Stop] = AsyncMock(side_effect=RuntimeError("stop failed"))
     try:
-        assert await instance.unregister(cast(AgentEndpoint, caves))
+        assert await instance.unregister(caves)
         assert calls[-2:] == ["stop:Master", "kill:Master"]
         assert "kill:Caves" not in calls
         status = await instance.status()
         assert status.phase == "degraded"
         assert status.shards[0].desired == "running"
     finally:
-        master.fail_stop = False
+        master.handlers.pop(c.Stop, None)
         await instance.aclose()
 
 
@@ -580,24 +664,23 @@ async def test_fail_close_kill_failure_is_reported_and_retryable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     instance, master, caves, _, _ = await controller(tmp_path, monkeypatch)
-    original_kill = master.kill
     fail_kill = AsyncMock(side_effect=RuntimeError())
 
-    master.fail_stop = True
-    monkeypatch.setattr(master, "kill", fail_kill)
+    master.handlers[c.Stop] = AsyncMock(side_effect=RuntimeError("stop failed"))
+    master.handlers[c.Kill] = fail_kill
     try:
-        caves.phase = "failed"
+        caves.phase = ShardPhase.FAILED
         with pytest.RaisesGroup(RuntimeError):
-            await instance.failed(cast(AgentEndpoint, caves))
+            await instance.failed(caves)
         assert master.phase == "running"
 
-        master.fail_stop = False
-        monkeypatch.setattr(master, "kill", original_kill)
-        assert await instance.failed(cast(AgentEndpoint, caves))
+        master.handlers.pop(c.Stop, None)
+        master.handlers.pop(c.Kill, None)
+        assert await instance.failed(caves)
         assert master.phase == "stopped"
     finally:
-        master.fail_stop = False
-        monkeypatch.setattr(master, "kill", original_kill)
+        master.handlers.pop(c.Stop, None)
+        master.handlers.pop(c.Kill, None)
         await instance.aclose()
 
 
@@ -606,12 +689,12 @@ async def test_late_failure_cannot_fail_close_a_restarted_shard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     instance, _, caves, _, calls = await controller(tmp_path, monkeypatch)
-    caves.phase = "failed"
+    caves.phase = ShardPhase.FAILED
     await instance.restart()
     stops = calls.count("stop:Master") + calls.count("stop:Caves")
 
     try:
-        assert await instance.failed(cast(AgentEndpoint, caves))
+        assert await instance.failed(caves)
         assert calls.count("stop:Master") + calls.count("stop:Caves") == stops
     finally:
         await instance.aclose()
@@ -625,7 +708,7 @@ async def test_failure_report_fail_closes_when_status_is_unavailable(
     caves.fail_status = True
 
     try:
-        assert await instance.failed(cast(AgentEndpoint, caves))
+        assert await instance.failed(caves)
         assert master.phase == caves.phase == "stopped"
     finally:
         caves.fail_status = False
@@ -637,27 +720,26 @@ async def test_disconnect_cleanup_failure_blocks_automatic_restart(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     instance, master, caves, _, calls = await controller(tmp_path, monkeypatch)
-    original_kill = master.kill
     fail_kill = AsyncMock(side_effect=RuntimeError())
-    master.fail_stop = True
-    monkeypatch.setattr(master, "kill", fail_kill)
+    master.handlers[c.Stop] = AsyncMock(side_effect=RuntimeError("stop failed"))
+    master.handlers[c.Kill] = fail_kill
     try:
         with pytest.RaisesGroup(RuntimeError):
-            await instance.unregister(cast(AgentEndpoint, caves))
+            await instance.unregister(caves)
         assert master.phase == "running"
         with pytest.raises(DisconnectedError):
             instance.agent("Caves")
-        assert not await instance.unregister(cast(AgentEndpoint, caves))
+        assert not await instance.unregister(caves)
 
-        master.fail_stop = False
-        monkeypatch.setattr(master, "kill", original_kill)
+        master.handlers.pop(c.Stop, None)
+        master.handlers.pop(c.Kill, None)
         replacement = EndpointStub(
             "Caves",
             False,
             calls,
             incarnation=caves.incarnation,
         )
-        await instance.register(cast(AgentEndpoint, replacement))
+        await instance.register(replacement)
         await instance.wait_idle()
         assert master.phase == "running"
         assert replacement.phase == "stopped"
@@ -665,8 +747,8 @@ async def test_disconnect_cleanup_failure_blocks_automatic_restart(
         await instance.kill()
         assert master.phase == replacement.phase == "stopped"
     finally:
-        master.fail_stop = False
-        monkeypatch.setattr(master, "kill", original_kill)
+        master.handlers.pop(c.Stop, None)
+        master.handlers.pop(c.Kill, None)
         await instance.aclose()
 
 
@@ -675,18 +757,17 @@ async def test_close_kill_failure_does_not_seal_cleanup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     instance, master, caves, _, _ = await controller(tmp_path, monkeypatch)
-    original_kill = master.kill
     fail_kill = AsyncMock(side_effect=RuntimeError())
 
-    master.fail_stop = True
-    monkeypatch.setattr(master, "kill", fail_kill)
+    master.handlers[c.Stop] = AsyncMock(side_effect=RuntimeError("stop failed"))
+    master.handlers[c.Kill] = fail_kill
     with pytest.RaisesGroup(RuntimeError):
         await instance.aclose()
     assert master.phase == "running"
     assert caves.phase == "stopped"
 
-    master.fail_stop = False
-    monkeypatch.setattr(master, "kill", original_kill)
+    master.handlers.pop(c.Stop, None)
+    master.handlers.pop(c.Kill, None)
     await instance.aclose()
     assert master.phase == caves.phase == "stopped"
 
@@ -708,10 +789,10 @@ async def test_agent_status_deadline_releases_controller_lock(
     monkeypatch.setattr(controller_module, "AGENT_STATUS_TIMEOUT", 0.01)
     monkeypatch.setattr(master, "runtime_status", hang)
     with pytest.raises(TimeoutError):
-        await instance.register(cast(AgentEndpoint, master))
+        await instance.register(master)
 
     monkeypatch.setattr(master, "runtime_status", runtime_status)
-    await instance.register(cast(AgentEndpoint, master))
+    await instance.register(master)
     await instance.aclose()
 
 
@@ -810,7 +891,7 @@ async def test_known_offline_shard_is_unavailable_not_unknown(
     instance, _, caves, _, _ = await controller(tmp_path, monkeypatch)
     shard = instance.shard("Caves")
     try:
-        assert await instance.unregister(cast(AgentEndpoint, caves))
+        assert await instance.unregister(caves)
         with pytest.raises(DisconnectedError, match="unavailable"):
             await shard.status()
         with pytest.raises(KeyError, match="unknown"):
@@ -827,7 +908,7 @@ async def test_internal_relay_resubscribes_after_overflow(
     calls: list[str] = []
     instance = ClusterController(ConfigurationStore(root))
     master = EndpointStub("Master", True, calls)
-    await instance.register(cast(AgentEndpoint, master))
+    await instance.register(master)
     subscription = instance.subscribe_logs()
     await asyncio.sleep(0)
     attempt = ULID()
@@ -882,71 +963,82 @@ async def test_save_and_reload_coordinate_every_shard_from_master_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    instance, _, _, _, calls = await controller(tmp_path, monkeypatch)
+    instance, master, secondary, _, calls = await controller(tmp_path, monkeypatch)
     try:
-        saved = await instance.save(9)
+        saved = await instance.save(timeout=9)
         assert saved.snapshot == 7
         assert tuple(name for name, _ in saved.shards) == ("Master", "Caves")
-        assert calls.count("save:Master:9.0") == 1
-        assert "save:Caves:9.0" not in calls
-        assert "wait-saved:Master:10:7:9.0" in calls
-        assert "wait-saved:Caves:20:7:9.0" in calls
+        assert master.requests.count(c.Save(timeout=9)) == 1
+        assert c.Save(timeout=9) not in secondary.requests
+        for endpoint in (master, secondary):
+            assert (
+                c.WaitSaved(cursor=endpoint.save_cursor, snapshot=7, timeout=9)
+                in endpoint.requests
+            )
 
         assert tuple(
-            result.value for result in await instance.execute_all("return true", 4)
+            result.value
+            for result in await instance.execute_all("return true", timeout=4)
         ) == ("Master:return true", "Caves:return true")
         caves = instance.shard("Caves")
-        assert await caves.execute("return false", 6) == "Caves:return false"
-        assert await caves.save(8) == SavedEvent(path="session/7", snapshot=7)
-        assert "execute:Master:return true:4.0" in calls
-        assert "execute:Caves:return false:6.0" in calls
-        assert "save:Caves:8.0" in calls
+        assert await caves.execute("return false", timeout=6) == "Caves:return false"
+        assert await caves.save(timeout=8) == SavedEvent(path="session/7", snapshot=7)
+        assert c.Execute(source="return true", timeout=4) in master.requests
+        assert c.Execute(source="return false", timeout=6) in secondary.requests
+        assert c.Save(timeout=8) in secondary.requests
 
-        with pytest.raises(ValueError, match="positive"):
-            await instance.execute_all("return true", 0)
-        with pytest.raises(ValueError, match="positive"):
-            await caves.execute("return true", 0)
-        with pytest.raises(ValueError, match="positive"):
-            await caves.save(0)
+        with pytest.raises(ValueError, match="greater than 0"):
+            await instance.execute_all("return true", timeout=0)
+        with pytest.raises(ValueError, match="greater than 0"):
+            await caves.execute("return true", timeout=0)
+        with pytest.raises(ValueError, match="greater than 0"):
+            await caves.save(timeout=0)
 
-        await instance.reset(11)
-        await instance.rollback(2, 12)
-        await instance.regenerate(13)
-        assert "reset:Master:11.0" in calls
-        assert "rollback:Master:2:12.0" in calls
-        assert "regenerate:Master:13.0" in calls
-        assert not any(call.startswith("reset:Caves") for call in calls)
+        await instance.reset(timeout=11)
+        await instance.rollback(2, timeout=12)
+        await instance.regenerate(timeout=13)
+        for command in (
+            c.Reset(timeout=11),
+            c.Rollback(count=2, timeout=12),
+            c.Regenerate(timeout=13),
+        ):
+            assert command in master.requests
+            assert command not in secondary.requests
         assert calls.count("generation-marker:Master") == 3
         assert calls.count("generation-marker:Caves") == 3
     finally:
         await instance.aclose()
 
 
-@pytest.mark.parametrize("method", ["save", "reset"])
+@pytest.mark.parametrize(
+    ("command_type", "mutation", "confirmation"),
+    [(c.ClusterSave, c.Save, c.WaitSaved), (c.Reset, c.Reset, c.WaitGeneration)],
+)
 async def test_cluster_completion_timeout_covers_master_and_peer_waits(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    method: str,
+    command_type: type[c.ClusterSave | c.Reset],
+    mutation: type[c.Save | c.Reset],
+    confirmation: type[c.WaitSaved | c.WaitGeneration],
 ) -> None:
     instance, master, caves, _, _ = await controller(tmp_path, monkeypatch)
     completed = False
 
-    async def command(_: float) -> SavedEvent | None:
+    async def command(_: c.Request[Any]) -> SavedEvent | None:
         await asyncio.sleep(0.04)
-        return SavedEvent(path="session/7", snapshot=7) if method == "save" else None
+        return SavedEvent(path="session/7", snapshot=7) if mutation is c.Save else None
 
-    async def wait(*_: object) -> None:
+    async def wait(command: c.Request[Any]) -> object:
         nonlocal completed
         await asyncio.sleep(0.04)
         completed = True
+        return await caves.dispatch(command)
 
-    monkeypatch.setattr(master, method, command)
-    monkeypatch.setattr(
-        caves, "wait_saved" if method == "save" else "wait_generation", wait
-    )
+    master.handlers[mutation] = command
+    caves.handlers[confirmation] = wait
     try:
         with pytest.raises(IndeterminateError):
-            await getattr(instance, method)(0.06)
+            await instance.invoke(command_type(timeout=0.06))
         assert not completed
     finally:
         await instance.aclose()
@@ -956,19 +1048,22 @@ async def test_cluster_operation_defaults_allow_saving_and_reloading(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    instance, _, _, _, calls = await controller(tmp_path, monkeypatch)
+    instance, master, caves, _, _ = await controller(tmp_path, monkeypatch)
     try:
         await instance.execute_all("return true")
         await instance.save()
         await instance.reset()
         await instance.rollback()
         await instance.regenerate()
-        assert "execute:Master:return true:120.0" in calls
-        assert "save:Master:300.0" in calls
-        assert "wait-saved:Caves:20:7:300.0" in calls
-        assert "reset:Master:900.0" in calls
-        assert "rollback:Master:1:900.0" in calls
-        assert "regenerate:Master:900.0" in calls
+        assert c.Execute(source="return true", timeout=120) in master.requests
+        assert c.Save(timeout=300) in master.requests
+        assert (
+            c.WaitSaved(cursor=caves.save_cursor, snapshot=7, timeout=300)
+            in caves.requests
+        )
+        assert c.Reset(timeout=900) in master.requests
+        assert c.Rollback(count=1, timeout=900) in master.requests
+        assert c.Regenerate(timeout=900) in master.requests
     finally:
         await instance.aclose()
 
@@ -986,13 +1081,13 @@ async def test_cluster_operation_defaults_allow_saving_and_reloading(
         ("wrong_snapshot_same_day", IndeterminateError),
     ],
 )
-async def test_rollback_to_day_uses_earliest_complete_snapshot_and_verifies_reload(
+async def test_rollback_to_day_uses_earliest_complete_snapshot_and_verifies_reload(  # ruff: ignore[complex-structure]
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     scenario: str,
     error: type[Exception] | None,
 ) -> None:
-    instance, master, caves, _, calls = await controller(tmp_path, monkeypatch)
+    instance, master, caves, _, _ = await controller(tmp_path, monkeypatch)
     catalogs: dict[str, tuple[Snapshot, ...]] = {}
     for agent in (master, caves):
         catalogs[agent.name] = tuple(
@@ -1018,79 +1113,62 @@ async def test_rollback_to_day_uses_earliest_complete_snapshot_and_verifies_relo
         )
 
         def snapshots(
-            limit: int = 100,
-            *,
-            before: int | None = None,
+            command: c.Snapshots,
             endpoint: EndpointStub = agent,
         ) -> SnapshotCatalog:
             available = tuple(
                 item
                 for item in catalogs[endpoint.name]
-                if before is None or item.snapshot_id < before
+                if command.before is None or item.snapshot_id < command.before
             )
             return SnapshotCatalog(
                 session_id=(
                     "changed"
-                    if scenario == "session_changed" and before is not None
+                    if scenario == "session_changed" and command.before is not None
                     else endpoint.name
                 ),
-                snapshots=available[:limit],
-                has_more=len(available) > limit,
+                snapshots=available[: command.limit],
+                has_more=len(available) > command.limit,
             )
 
-        monkeypatch.setattr(agent, "list_snapshots", AsyncMock(side_effect=snapshots))
-        monkeypatch.setattr(
-            agent,
-            "runtime",
-            AsyncMock(return_value=SimpleNamespace(session_id=agent.name, snapshot=91)),
-        )
-        monkeypatch.setattr(
-            agent, "world", AsyncMock(return_value=SimpleNamespace(day=8))
-        )
+        agent.handlers[c.Snapshots] = AsyncMock(side_effect=snapshots)
 
-    def restore(session: str, snapshot: int, timeout: float) -> None:
+    def restore(command: c.RollbackToSnapshot) -> None:
         assert instance._lock.locked()
-        assert (session, snapshot, timeout) == ("Master", 90, 12.0)
+        assert command == c.RollbackToSnapshot(
+            session_id="Master", snapshot_id=90, timeout=12
+        )
         if scenario == "restore_failed":
             raise IndeterminateError
         if scenario == "wrong_day":
-            monkeypatch.setattr(
-                caves, "world", AsyncMock(return_value=SimpleNamespace(day=9))
-            )
+            caves.world = caves.world.replace(day=9)
         if scenario == "wrong_session":
-            monkeypatch.setattr(
-                caves,
-                "runtime",
-                AsyncMock(return_value=SimpleNamespace(session_id="changed")),
-            )
+            caves.runtime = caves.runtime.replace(session_id="changed")
         if scenario == "wrong_snapshot_same_day":
-            monkeypatch.setattr(
-                caves,
-                "runtime",
-                AsyncMock(
-                    return_value=SimpleNamespace(session_id="Caves", snapshot=92)
-                ),
-            )
+            caves.runtime = caves.runtime.replace(snapshot=92)
 
     operation = AsyncMock(side_effect=restore)
-    monkeypatch.setattr(master, "rollback_to_snapshot", operation)
+    master.handlers[c.RollbackToSnapshot] = operation
     try:
-        assert len((await instance.list_snapshots(2)).snapshots) == 2
-        assert (await instance.shard("Caves").list_snapshots(1, before=93)).snapshots[
-            0
-        ].snapshot_id < 92
+        assert len((await instance.list_snapshots(limit=2)).snapshots) == 2
+        assert (
+            await instance.shard("Caves").list_snapshots(limit=1, before=93)
+        ).snapshots[0].snapshot_id < 92
         for invalid in (0, -1, True):
-            with pytest.raises(ValueError, match="positive"):
+            with pytest.raises(ValueError, match="day"):
                 await instance.rollback_to_day(invalid)
         if error is None:
-            selected = await instance.rollback_to_day(8, 12)
+            selected = await instance.rollback_to_day(8, timeout=12)
             assert selected.snapshot_id == 90
-            assert "wait-generation:Master:30:12.0" in calls
-            assert "wait-generation:Caves:40:12.0" in calls
+            for endpoint in (master, caves):
+                assert (
+                    c.WaitGeneration(cursor=endpoint.generation_cursor, timeout=12)
+                    in endpoint.requests
+                )
         else:
             with pytest.raises(error):
                 await instance.rollback_to_day(
-                    100 if scenario == "missing_day" else 8, 12
+                    100 if scenario == "missing_day" else 8, timeout=12
                 )
         assert operation.await_count == (
             0
@@ -1106,35 +1184,21 @@ async def test_save_and_reload_disconnects_are_stage_aware(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     instance, master, caves, _, _ = await controller(tmp_path, monkeypatch)
-    generation_marker = master.generation_marker
-    save_marker = master.save_marker
     try:
-        monkeypatch.setattr(
-            master,
-            "generation_marker",
-            AsyncMock(side_effect=DisconnectedError()),
-        )
+        master.handlers[c.GenerationMarker] = AsyncMock(side_effect=DisconnectedError())
         with pytest.raises(ControllerOperationError):
             await instance.reset()
-        monkeypatch.setattr(master, "generation_marker", generation_marker)
-        monkeypatch.setattr(
-            caves,
-            "wait_generation",
-            AsyncMock(side_effect=DisconnectedError()),
-        )
+        master.handlers.pop(c.GenerationMarker)
+        caves.handlers[c.WaitGeneration] = AsyncMock(side_effect=DisconnectedError())
         with pytest.raises(IndeterminateError):
             await instance.reset()
 
-        monkeypatch.setattr(
-            master, "save_marker", AsyncMock(side_effect=DisconnectedError())
-        )
+        master.handlers[c.SaveMarker] = AsyncMock(side_effect=DisconnectedError())
         with pytest.raises(ControllerOperationError):
             await instance.save()
-        monkeypatch.setattr(master, "save_marker", save_marker)
-        monkeypatch.setattr(
-            caves,
-            "wait_saved",
-            AsyncMock(side_effect=RuntimeError("confirmation failed")),
+        master.handlers.pop(c.SaveMarker)
+        caves.handlers[c.WaitSaved] = AsyncMock(
+            side_effect=RuntimeError("confirmation failed")
         )
         with pytest.raises(IndeterminateError):
             await instance.save()
@@ -1149,13 +1213,15 @@ async def test_partial_results_players_and_whitelist_are_cluster_scoped(
     instance, master, caves, _, calls = await controller(tmp_path, monkeypatch)
     master.players = (player("KU_one", active=False),)
     caves.players = (player("KU_one", active=True),)
-    caves.fail_pause = True
+    caves.handlers[c.Pause] = AsyncMock(side_effect=RuntimeError("pause secret"))
     try:
         paused = await instance.pause(True)
         assert paused[0].value is True
         assert paused[0].error is None
         assert paused[1].value is None
-        assert isinstance(paused[1].error, RuntimeError)
+        assert paused[1].error is not None
+        assert paused[1].error.code is ErrorCode.INVALID_STATE
+        assert "secret" not in paused[1].error.message
 
         players = await instance.list_players()
         assert len(players) == 1
@@ -1166,7 +1232,7 @@ async def test_partial_results_players_and_whitelist_are_cluster_scoped(
         assert await instance.is_whitelisted("KU_one")
         assert await instance.whitelist("KU_one")
         assert not await instance.unwhitelist("KU_one")
-        assert "is-whitelisted:Caves:KU_one" not in calls
+        assert "is-whitelisted:Caves" not in calls
 
         master.players = (player("KU_one", active=True),)
         with pytest.raises(PlayerLocationConflictError):
@@ -1181,35 +1247,36 @@ async def test_indeterminate_shard_outcomes_are_preserved(
 ) -> None:
     instance, master, caves, _, _ = await controller(tmp_path, monkeypatch)
     failure = IndeterminateError()
-    original_kill = master.kill
-    monkeypatch.setattr(caves, "pause", AsyncMock(side_effect=failure))
+    caves.handlers[c.Pause] = AsyncMock(side_effect=failure)
     try:
         paused = await instance.pause(True)
-        assert paused[1].error is failure
+        assert paused[1].error == failure.error
 
-        monkeypatch.setattr(caves, "pause", AsyncMock(side_effect=TimeoutError()))
-        assert isinstance((await instance.pause(True))[1].error, TimeoutError)
+        caves.handlers[c.Pause] = AsyncMock(side_effect=TimeoutError())
+        timed_out = (await instance.pause(True))[1].error
+        assert timed_out is not None
+        assert timed_out.code is ErrorCode.TIMEOUT
 
-        def fail_start() -> None:
-            master.fail_stop = True
+        def fail_start(_: c.Start) -> None:
+            master.handlers[c.Stop] = AsyncMock(side_effect=RuntimeError("stop failed"))
             raise failure
 
         fail_kill = AsyncMock(side_effect=RuntimeError())
-        monkeypatch.setattr(master, "kill", fail_kill)
-        monkeypatch.setattr(caves, "start", AsyncMock(side_effect=fail_start))
+        master.handlers[c.Kill] = fail_kill
+        caves.handlers[c.Start] = AsyncMock(side_effect=fail_start)
         with pytest.raises(IndeterminateError) as caught:
             await instance.restart()
         assert caught.value is failure
         fail_kill.assert_awaited_once()
 
-        master.fail_stop = False
-        monkeypatch.setattr(master, "kill", original_kill)
-        monkeypatch.setattr(caves, "start", AsyncMock(side_effect=TimeoutError()))
+        master.handlers.pop(c.Stop, None)
+        master.handlers.pop(c.Kill, None)
+        caves.handlers[c.Start] = AsyncMock(side_effect=TimeoutError())
         with pytest.raises(IndeterminateError):
             await instance.restart()
     finally:
-        master.fail_stop = False
-        monkeypatch.setattr(master, "kill", original_kill)
+        master.handlers.pop(c.Stop, None)
+        master.handlers.pop(c.Kill, None)
         await instance.aclose()
 
 
@@ -1218,15 +1285,14 @@ async def test_shard_restart_has_a_separate_stop_and_start_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     instance, _, caves, _, _ = await controller(tmp_path, monkeypatch)
-    restart = cast(Callable[[], Awaitable[object]], caves.restart)
 
-    async def delayed_restart() -> None:
+    async def delayed_restart(command: c.Restart) -> None:
         await asyncio.sleep(0.02)
-        await restart()
+        await caves.dispatch(command)
 
     monkeypatch.setattr(controller_module, "AGENT_START_TIMEOUT", 0.001)
     monkeypatch.setattr(controller_module, "AGENT_RESTART_TIMEOUT", 0.1)
-    monkeypatch.setattr(caves, "restart", delayed_restart)
+    caves.handlers[c.Restart] = delayed_restart
     try:
         await instance.shard("Caves").restart()
     finally:
@@ -1269,8 +1335,8 @@ async def test_failed_shard_with_live_pid_is_not_treated_as_stopped(
     instance, master, caves, _, _ = await controller(tmp_path, monkeypatch)
     current = await instance.read_configuration()
     assert isinstance(current, ConfigurationSnapshot)
-    master.phase, master.ready, master.pid = "failed", False, 123
-    caves.phase, caves.ready, caves.pid = "stopped", False, None
+    master.phase, master.ready, master.pid = ShardPhase.FAILED, False, 123
+    caves.phase, caves.ready, caves.pid = ShardPhase.STOPPED, False, None
     try:
         with pytest.raises(GamesRunningError):
             await instance.save_configuration(current.revision, current.configuration)
@@ -1310,7 +1376,6 @@ async def test_start_rejects_external_deployment_port_drift(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     instance, master, _, prepare, _ = await controller(tmp_path, monkeypatch)
-    original_kill = master.kill
     try:
         await instance.stop()
         server_ini = tmp_path / "cluster" / "Caves" / "server.ini"
@@ -1322,23 +1387,23 @@ async def test_start_rejects_external_deployment_port_drift(
             encoding="utf-8",
         )
 
-        master.fail_stop = True
+        master.handlers[c.Stop] = AsyncMock(side_effect=RuntimeError("stop failed"))
         fail_kill = AsyncMock(side_effect=RuntimeError())
-        monkeypatch.setattr(master, "kill", fail_kill)
+        master.handlers[c.Kill] = fail_kill
         with pytest.raises(TopologyChangeError):
             await instance.start()
 
         fail_kill.assert_awaited_once()
         timeout_kill = AsyncMock(side_effect=TimeoutError())
-        monkeypatch.setattr(master, "kill", timeout_kill)
+        master.handlers[c.Kill] = timeout_kill
         with pytest.raises(IndeterminateError):
             await instance.start()
 
         assert prepare.await_count == 1
         assert (await instance.status()).error == "cluster start failed"
     finally:
-        master.fail_stop = False
-        monkeypatch.setattr(master, "kill", original_kill)
+        master.handlers.pop(c.Stop, None)
+        master.handlers.pop(c.Kill, None)
         await instance.aclose()
 
 
@@ -1369,15 +1434,15 @@ server_port = 11000
     instance = ClusterController(ConfigurationStore(root))
     master = EndpointStub("Master", True, calls)
     caves = EndpointStub("Caves", False, calls)
-    await instance.register(cast(AgentEndpoint, master))
-    await instance.register(cast(AgentEndpoint, caves))
+    await instance.register(master)
+    await instance.register(caves)
     await instance.wait_idle()
     try:
         invalid = await instance.read_configuration()
         assert isinstance(invalid, InvalidConfiguration)
         status = await instance.status()
         assert status.revision is not None
-        assert status.revision == ULID.from_str(invalid.revision)
+        assert status.revision == invalid.revision
         with pytest.raises(InvalidConfigurationError):
             await instance.start()
 
@@ -1386,4 +1451,102 @@ server_port = 11000
         await instance.start()
         assert master.phase == caves.phase == "running"
     finally:
+        await instance.aclose()
+
+
+async def test_gather_failure_waits_for_peer_cancellation_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instance, master, caves, _, _ = await controller(tmp_path, monkeypatch)
+    entered = asyncio.Event()
+    cleaning = asyncio.Event()
+    release = asyncio.Event()
+
+    async def operation(agent: AgentEndpoint) -> None:
+        if agent is master:
+            await entered.wait()
+            message = "peer failed"
+            raise RuntimeError(message)
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+
+    gathering = asyncio.create_task(instance._gather((master, caves), operation))
+    try:
+        await cleaning.wait()
+        assert not gathering.done()
+        release.set()
+        with pytest.RaisesGroup(pytest.RaisesExc(RuntimeError, match="peer failed")):
+            await gathering
+    finally:
+        release.set()
+        await asyncio.gather(gathering, return_exceptions=True)
+        await instance.aclose()
+
+
+async def test_concurrent_close_survives_repeated_caller_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instance, master, caves, _, calls = await controller(tmp_path, monkeypatch)
+    calls.clear()
+    master.stop_entered = asyncio.Event()
+    master.stop_release = asyncio.Event()
+    closing = asyncio.create_task(instance.aclose())
+    await master.stop_entered.wait()
+    other = asyncio.create_task(instance.aclose())
+    try:
+        closing.cancel("first cancellation")
+        await asyncio.sleep(0)
+        closing.cancel("second cancellation")
+        await asyncio.sleep(0)
+        assert not closing.done()
+        assert not other.done()
+        master.stop_release.set()
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await closing
+        assert caught.value.args == ("first cancellation",)
+        await other
+        assert master.phase == caves.phase == ShardPhase.STOPPED
+        assert calls == ["stop:Master", "stop:Caves"]
+    finally:
+        master.stop_release.set()
+        await asyncio.gather(closing, other, return_exceptions=True)
+        await instance.aclose()
+
+
+async def test_cancelled_failed_close_can_retry_cleanup_immediately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instance, master, caves, _, _ = await controller(tmp_path, monkeypatch)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fail_stop(_: c.Stop) -> None:
+        entered.set()
+        await release.wait()
+        message = "stop failed"
+        raise RuntimeError(message)
+
+    master.handlers[c.Stop] = fail_stop
+    master.handlers[c.Kill] = AsyncMock(side_effect=RuntimeError("kill failed"))
+    closing = asyncio.create_task(instance.aclose())
+    await entered.wait()
+    try:
+        closing.cancel("caller cancelled")
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await closing
+        assert caught.value.args == ("caller cancelled",)
+        assert isinstance(caught.value.__cause__, ExceptionGroup)
+        master.handlers.clear()
+        await instance.aclose()
+        assert master.phase == caves.phase == ShardPhase.STOPPED
+    finally:
+        release.set()
+        master.handlers.clear()
+        await asyncio.gather(closing, return_exceptions=True)
         await instance.aclose()
