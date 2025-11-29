@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod annotations;
 pub mod archive;
+pub mod cli;
 pub mod configuration;
 pub mod deployment;
 pub mod driver;
