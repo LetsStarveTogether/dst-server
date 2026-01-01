@@ -28,3 +28,8 @@ pub mod rpc;
 pub mod scripts;
 pub mod settings;
 pub mod telemetry;
+
+#[allow(clippy::all, dead_code)]
+pub(crate) mod room_capnp {
+    include!(concat!(env!("OUT_DIR"), "/room_capnp.rs"));
+}
