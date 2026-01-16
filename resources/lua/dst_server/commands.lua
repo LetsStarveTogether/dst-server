@@ -18,10 +18,14 @@ function commands.announce(args)
     return true
 end
 
-function commands.save()
+function commands.save(args)
     if TheWorld == nil or not TheWorld.ismastershard
         or require("dst_server.state").sim_paused or TheNet:IsServerPaused() then
         wire.reject()
+    end
+    if args.session_id ~= nil and (TheWorld.meta.session_identifier ~= args.session_id
+        or TheNet:GetCurrentSnapshot() ~= args.snapshot_id) then
+        wire.stale_reference()
     end
     c_save()
     return true
@@ -84,7 +88,8 @@ function commands.rollback_to_snapshot(args)
         if target == nil and not has_more then
             wire.reject()
         end
-        fetch = fetch * 2
+        if fetch >= 6400 then error("snapshot catalog exceeds 6400 entries") end
+        fetch = math.min(6400, fetch * 2)
     end
 
     local current_snapshot = TheNet:GetCurrentSnapshot()
@@ -178,6 +183,11 @@ function commands.unwhitelist(args)
     local userid = values.required_string(args, "userid")
     TheNet:RemoveFromWhiteList(userid)
     return TheNet:IsWhiteListed(userid) ~= true
+end
+
+function commands.reload_permissions()
+    TheNet:LoadPermissionLists()
+    return true
 end
 
 function commands.set_vitals(args)

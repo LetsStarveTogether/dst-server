@@ -67,6 +67,7 @@ function driver.install(options)
     state.generation = generation
     state.requested_profile = profile
     state.action_allowlist = action_allowlist
+    require("dst_server.save_observer").refresh()
 
     local original = Networking_ModOutOfDateAnnouncement
     if type(original) ~= "function" then
@@ -120,11 +121,23 @@ function driver.call(name, args)
     if not state.installed then
         error("driver is not installed")
     end
+    require("dst_server.save_observer").refresh()
     local method = methods[name]
     if method == nil then
         error("unknown driver method: " .. tostring(name))
     end
-    return method(args or {})
+    args = args or {}
+    if args._expected_session_id ~= nil or args._expected_guid ~= nil then
+        local player = type(args.userid) == "string" and LookupPlayerInstByUserID(args.userid) or nil
+        if TheWorld == nil or TheWorld.meta == nil
+            or TheWorld.meta.session_identifier ~= args._expected_session_id
+            or state.generation ~= args._expected_generation
+            or player == nil or not player:IsValid() or player._despawning
+            or player.GUID ~= args._expected_guid then
+            require("dst_server.wire").stale_reference()
+        end
+    end
+    return method(args)
 end
 
 return driver

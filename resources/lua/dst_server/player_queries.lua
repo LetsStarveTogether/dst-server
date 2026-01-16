@@ -14,6 +14,7 @@ end
 function queries.get_player(args)
     local userid = values.required_string(args, "userid")
     local player = LookupPlayerInstByUserID(userid)
+    if player ~= nil and not player:IsValid() then player = nil end
     local client = nil
     for _, item in ipairs(GetPlayerClientTable()) do
         if item.userid == userid then
@@ -32,6 +33,18 @@ function queries.get_player(args)
         moderator = false,
     }
     return player_values.player(client, player)
+end
+
+-- A location observation is rechecked atomically by driver.call before a routed mutation.
+function queries.locate_player(args)
+    local player = LookupPlayerInstByUserID(values.required_string(args, "userid"))
+    if player ~= nil and not player:IsValid() then player = nil end
+    return {
+        player = queries.get_player(args),
+        guid = player ~= nil and player.GUID or json.null,
+        departing = player ~= nil and player._despawning == true,
+        session_id = TheWorld.meta.session_identifier,
+    }
 end
 
 function queries.inventory(args)

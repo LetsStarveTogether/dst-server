@@ -52,7 +52,8 @@ function queries.list_snapshots(args)
             while #result > limit do table.remove(result) end
             return { session_id = session_id, snapshots = result, has_more = has_more }
         end
-        fetch = fetch * 2
+        if fetch >= 6400 then error("snapshot catalog exceeds 6400 entries") end
+        fetch = math.min(6400, fetch * 2)
     end
 end
 

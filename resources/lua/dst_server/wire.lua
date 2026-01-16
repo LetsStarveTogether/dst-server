@@ -3,6 +3,7 @@ local wire = {}
 local object_marker = {}
 local indeterminate = {}
 local rejected = {}
+local stale_reference = {}
 local success_prefix = '{"ok":true,"data":'
 local maximum_line_bytes = 64 * 1024
 local escapes = { ['"'] = '\\"', ["\\"] = "\\\\" }
@@ -26,6 +27,10 @@ end
 
 function wire.indeterminate()
     error(indeterminate, 0)
+end
+
+function wire.stale_reference()
+    error(stale_reference, 0)
 end
 
 function wire.reject()
@@ -309,7 +314,8 @@ function wire.response(callback, limit)
         end
     else
         failure = data == indeterminate and "indeterminate"
-            or data == rejected and "rejected" or "lua_error"
+            or data == rejected and "rejected"
+            or data == stale_reference and "stale_reference" or "lua_error"
     end
     if failure ~= nil then
         payload = '{"ok":false,"error":"' .. failure .. '"}'
