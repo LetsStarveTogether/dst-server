@@ -1,8 +1,12 @@
 //! CLI adapters for the shared local log readers.
 
-use crate::logs::{JournalQuery, NetdataLogQuery};
+use std::{io::Write, path::PathBuf};
+
+use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
-use std::path::PathBuf;
+use serde_json::json;
+
+use crate::logs::{JournalLogs, JournalQuery, NetdataLogQuery, NetdataLogs};
 
 #[derive(Args)]
 pub struct Arguments {
@@ -56,4 +60,110 @@ enum Command {
         #[command(flatten)]
         limits: Limits,
     },
+}
+
+pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let cancelled = async {
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
+        }
+    };
+    tokio::pin!(cancelled);
+    match arguments.command {
+        Command::Journal {
+            units,
+            query,
+            follow,
+            executable,
+            limits,
+        } => {
+            let mut value = super::input(&query)?;
+            let fields = value
+                .as_object_mut()
+                .context("journal query must be a JSON object")?;
+            if follow {
+                fields.entry("direction").or_insert(json!("forward"));
+                fields.entry("limit").or_insert(json!(0));
+            }
+            let query: JournalQuery = serde_json::from_value(value)?;
+            let units = (!units.is_empty()).then_some(units.as_slice());
+            let reader = JournalLogs {
+                executable,
+                max_record_bytes: limits.max_record_bytes,
+                max_output_bytes: limits.max_output_bytes,
+            };
+            let duration = crate::host_operations::duration(limits.timeout)?;
+            if !follow {
+                super::emit(
+                    &reader
+                        .query_cancellable(units, &query, duration, &mut cancelled)
+                        .await?,
+                    compact,
+                )?;
+                return Ok(true);
+            }
+
+            let mut stream = reader.follow(units, &query).await?;
+            let result: Result<()> = async {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut cancelled => break,
+                        record = stream.next_record() => {
+                            let Some(record) = record? else { break };
+                            super::emit(&record, compact)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            let closed = stream.close().await;
+            let diagnostics = stream.diagnostics();
+            if !diagnostics.is_empty() || stream.diagnostics_truncated() {
+                writeln!(
+                    std::io::stderr().lock(),
+                    "{}",
+                    json!({
+                        "diagnostics": diagnostics,
+                        "diagnostics_truncated": stream.diagnostics_truncated(),
+                    })
+                )?;
+            }
+            result?;
+            closed?;
+        }
+        Command::Telemetry {
+            query,
+            executable,
+            stock_config,
+            config,
+            max_concurrency,
+            limits,
+        } => {
+            let query: NetdataLogQuery = serde_json::from_value(super::input(&query)?)?;
+            let reader = NetdataLogs::new(
+                executable,
+                stock_config,
+                config,
+                max_concurrency,
+                limits.max_record_bytes,
+                limits.max_output_bytes,
+            )?;
+            let result = reader
+                .query_cancellable(
+                    &query,
+                    crate::host_operations::duration(limits.timeout)?,
+                    &mut cancelled,
+                )
+                .await?;
+            let mut value = serde_json::to_value(&result)?;
+            value["truncated"] = json!(result.truncated());
+            super::emit(&value, compact)?;
+        }
+    }
+    Ok(true)
 }
