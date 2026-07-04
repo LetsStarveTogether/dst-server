@@ -1,0 +1,37 @@
+[package]
+name = "dst-assets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform Don't Starve Together asset extraction, indexing, rendering, and bidirectional codec support."
+
+[dependencies]
+color_quant.workspace = true
+full_moon.workspace = true
+gif.workspace = true
+hex.workspace = true
+image.workspace = true
+ogg = "0.9"
+once_cell.workspace = true
+png.workspace = true
+quick-xml.workspace = true
+rayon.workspace = true
+rubato = { version = "5.1", default-features = false }
+rusty-opus = "1.2"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+symphonia-bundle-mp3 = "0.6"
+symphonia-codec-vorbis = "0.6"
+symphonia-core = "0.6"
+tempfile.workspace = true
+texpresso = "2"
+thiserror.workspace = true
+zip.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+crc32fast = "1"
+image = { workspace = true, features = ["gif"] }
