@@ -9,85 +9,123 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout_at};
 
+use crate::operation::OperationContext;
+
 use crate::configuration::{self, Cluster};
 use crate::driver::{DriverOptions, DriverState, TelemetryProfile};
-use crate::files::RoomLock;
+use crate::files::RoomReader;
 use crate::model::{Error, ErrorCode, Result};
 use crate::recovery::{
-    self, Catalog, Catalogs, FixedTarget, RecoveryErrorReason as Reason, Snapshot, TargetPhase,
-    native_path,
+    self, Catalog, Catalogs, FixedTarget, RecoveryErrorReason as Reason, Snapshot,
 };
-use crate::room::{Room, StoppedOperation};
+use crate::room::{Room, StoppedOperation, file_error};
 
-/// A cancelled caller stops waiting; native children are killed, reaped and drained
-/// before the background owner releases the room's mutation permit.
+/// The worker keeps the room stopped until every native child has been reaped,
+/// including when its caller drops the future.
+async fn while_stopped<T: Send + 'static, F: Future<Output = Result<T>> + Send + 'static>(
+    room: Arc<Room>,
+    work: impl FnOnce(StoppedOperation, oneshot::Receiver<()>) -> F,
+) -> Result<T> {
+    let stopped = room.while_stopped().await?;
+    let (_cancel, cancelled) = oneshot::channel();
+    tokio::spawn(work(stopped, cancelled))
+        .await
+        .map_err(|error| {
+            Error::new(
+                ErrorCode::Internal,
+                format!("native preloader worker stopped: {error}"),
+            )
+        })?
+}
+
 pub async fn catalog(room: Arc<Room>, duration: Duration) -> Result<Catalogs> {
-    let stopped = room.while_stopped().await?;
-    let deadline = deadline(duration)?;
-    let (cancel, mut cancelled) = oneshot::channel();
-    let (reply, receive) = oneshot::channel();
-    tokio::spawn(async move {
-        let result = catalog_stopped(&stopped, deadline, &mut cancelled).await;
-        drop(stopped);
-        if let Err(Err(error)) = reply.send(result) {
-            eprintln!("native catalog cleanup: {error}");
-        }
-    });
-    let _cancel = cancel;
-    receive
-        .await
-        .map_err(|_| Error::new(ErrorCode::Internal, "native catalog worker stopped"))?
+    while_stopped(room, move |stopped, mut cancelled| async move {
+        let cluster = configuration::launch_topology(stopped.reader())?;
+        catalog_stopped(&stopped, &cluster, duration, &mut cancelled).await
+    })
+    .await
 }
 
-/// Every mutation uses the persisted target; interrupted preparation rechecks all shards.
-pub async fn apply(room: Arc<Room>, target: FixedTarget, duration: Duration) -> Result<()> {
-    let stopped = room.while_stopped().await?;
-    let deadline = deadline(duration)?;
-    let (cancel, mut cancelled) = oneshot::channel();
-    let (reply, receive) = oneshot::channel();
-    tokio::spawn(async move {
-        let result = apply_stopped(&stopped, target, deadline, &mut cancelled).await;
-        drop(stopped);
-        if let Err(Err(error)) = reply.send(result) {
-            eprintln!("native recovery cleanup: {error}");
-        }
-    });
-    let _cancel = cancel;
-    receive
+pub(crate) async fn recover(
+    room: Arc<Room>,
+    duration: Duration,
+    context: Option<OperationContext>,
+) -> Result<()> {
+    while_stopped(room, move |stopped, mut cancelled| async move {
+        let cluster = configuration::launch_topology(stopped.reader())?;
+        let required: BTreeSet<_> = cluster
+            .shards
+            .iter()
+            .map(|shard| shard.name.clone())
+            .collect();
+        let pinned = match stopped
+            .with_lock(|lock| Ok(recovery::for_start(lock).map_err(configuration::launch_error)?))?
+        {
+            recovery::RecoveryState::Pinned { target } => Some(target),
+            recovery::RecoveryState::Confirmed { .. } => None,
+            _ => return Ok(()),
+        };
+        let catalogs = catalog_stopped(&stopped, &cluster, duration, &mut cancelled).await?;
+        stopped.check_interrupted()?;
+        let (target, pending) = match pinned {
+            Some(target) => {
+                let pending = recovery::replay_shards(stopped.reader(), &target, &catalogs)
+                    .map_err(configuration::launch_error)?;
+                (target, pending)
+            }
+            None => {
+                let Some(target) = stopped.with_lock(|lock| {
+                    Ok(recovery::select_target(lock, &required, &catalogs)
+                        .map_err(configuration::launch_error)?)
+                })?
+                else {
+                    return Ok(());
+                };
+                // The room stayed stopped since both signatures were measured.
+                let pending = target
+                    .shards
+                    .iter()
+                    .filter(|(_, shard)| {
+                        shard.original.snapshot_id != target.snapshot_id
+                            || shard.before != shard.after
+                    })
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                (target, pending)
+            }
+        };
+        stopped.record_target(&target, context.as_ref());
+        apply_stopped(
+            &stopped,
+            &cluster,
+            target,
+            pending,
+            duration,
+            &mut cancelled,
+        )
         .await
-        .map_err(|_| Error::new(ErrorCode::Internal, "native recovery worker stopped"))?
-}
-
-fn deadline(duration: Duration) -> Result<Instant> {
-    if duration.is_zero() {
-        return Err(Error::invalid(
-            "timeout",
-            "preloader timeout must be positive",
-        ));
-    }
-    Instant::now()
-        .checked_add(duration)
-        .ok_or_else(|| Error::invalid("timeout", "preloader timeout is too large"))
+    })
+    .await
 }
 
 async fn catalog_stopped(
     stopped: &StoppedOperation,
-    deadline: Instant,
+    cluster: &Cluster,
+    duration: Duration,
     cancelled: &mut oneshot::Receiver<()>,
 ) -> Result<Catalogs> {
-    let cluster = configuration::discover(stopped.directory()).map_err(internal)?;
     let mut catalogs = Catalogs::new();
     for shard in &cluster.shards {
         let record = native(
             stopped,
-            &cluster,
+            cluster,
             &shard.name,
             json!({"mode":"catalog"}),
-            deadline,
+            duration,
             cancelled,
         )
         .await?;
-        let catalog = stopped.with_lock(|lock| parse_catalog(lock, &shard.name, &record))?;
+        let catalog = parse_catalog(stopped.reader(), &shard.name, &record).map_err(file_error)?;
         catalogs.insert(shard.name.clone(), catalog);
     }
     Ok(catalogs)
@@ -95,52 +133,41 @@ async fn catalog_stopped(
 
 async fn apply_stopped(
     stopped: &StoppedOperation,
+    cluster: &Cluster,
     target: FixedTarget,
-    deadline: Instant,
+    pending: BTreeSet<String>,
+    duration: Duration,
     cancelled: &mut oneshot::Receiver<()>,
 ) -> Result<()> {
-    let cluster = configuration::discover(stopped.directory()).map_err(internal)?;
-    stopped.with_lock(|lock| {
-        let state = recovery::load(lock)?;
-        ensure!(state.closed.is_none(), "recovery incident is closed");
-        ensure!(
-            target.phase == TargetPhase::Preparing && state.target.as_ref() == Some(&target),
-            "requested recovery target differs from the persisted target"
-        );
-        let expected: BTreeSet<_> = cluster
-            .shards
-            .iter()
-            .map(|shard| shard.name.as_str())
-            .collect();
-        ensure!(
-            expected == target.shards.keys().map(String::as_str).collect(),
-            "persisted recovery target differs from native shard topology"
-        );
-        for (shard, saved) in &target.shards {
-            recovery::require_target_file(lock, shard, &saved.session_id, &saved.world_file)?;
-        }
-        Ok(())
-    })?;
-    for shard in &cluster.shards {
-        let saved = &target.shards[&shard.name];
-        // Repeating an already-applied shard is safe: native recovery verifies the
-        // exact target and reports changed=false, even after an Agent crash.
+    for shard in cluster
+        .shards
+        .iter()
+        .filter(|shard| pending.contains(&shard.name))
+    {
+        let plan = &target.shards[&shard.name];
+        let saved = &plan.target;
         let record = native(
             stopped,
-            &cluster,
+            cluster,
             &shard.name,
             json!({
                 "mode":"apply", "session_id":saved.session_id,
                 "snapshot_id":saved.snapshot_id, "world_file":saved.world_file,
+                "original_id":plan.original.snapshot_id, "original_file":plan.original.world_file,
             }),
-            deadline,
+            duration,
             cancelled,
         )
         .await?;
+        let file_id = record["world_file"].as_str().and_then(|file| {
+            crate::saves::snapshot_file(&shard.name, &saved.session_id, file)
+                .ok()
+                .map(|(id, _)| id)
+        });
         if record["event"] != "recovery_applied"
             || record["session_id"].as_str() != Some(&saved.session_id)
             || record["snapshot_id"].as_u64() != Some(saved.snapshot_id)
-            || record["world_file"].as_str() != Some(&saved.world_file)
+            || file_id != Some(saved.snapshot_id)
             || !record["changed"].is_boolean()
         {
             return Err(Error::new(
@@ -149,8 +176,10 @@ async fn apply_stopped(
             )
             .with_details(json!({"shard":shard.name, "reason":Reason::InvalidEvidence})));
         }
+        recovery::verify_applied(stopped.reader(), &shard.name, plan)
+            .map_err(configuration::launch_error)?;
     }
-    stopped.record_prepared()
+    stopped.record_prepared(&target)
 }
 
 async fn native(
@@ -158,7 +187,7 @@ async fn native(
     cluster: &Cluster,
     shard: &str,
     request: Value,
-    deadline: Instant,
+    duration: Duration,
     cancelled: &mut oneshot::Receiver<()>,
 ) -> Result<Value> {
     stopped.check_interrupted()?;
@@ -168,17 +197,21 @@ async fn native(
     ) {
         return Err(Error::shutdown(ErrorCode::Unknown));
     }
-    if Instant::now() >= deadline {
-        return Err(Error::new(
-            ErrorCode::Timeout,
-            "native preloader deadline expired",
+    if duration.is_zero() {
+        return Err(Error::invalid(
+            "timeout",
+            "preloader timeout must be positive",
         ));
     }
+    let deadline = Instant::now()
+        .checked_add(duration)
+        .ok_or_else(|| Error::invalid("timeout", "preloader timeout is too large"))?;
     let options = DriverOptions {
         profile: TelemetryProfile::Off,
         control: json!({"recovery":request}),
         extra_args: vec!["-skip_update_server_mods".into(), "-offline".into()],
     };
+    let command = request["mode"].clone();
     let nonce = stopped.with_lock(|lock| options.save(lock, [shard]))?;
     let driver = stopped.spawn_driver(cluster, shard, &nonce, options.extra_args)?;
     let outcome = tokio::select! {
@@ -199,6 +232,10 @@ async fn native(
     // Driver owns its process supervisor. Always await it here before releasing the
     // stopped-operation guard, including on timeout or cancellation.
     let cleanup = driver.kill().await;
+    if let Err(error) = &outcome {
+        let state = driver.snapshot();
+        stopped.record_native_error(shard, &command, error, state.exit.as_ref());
+    }
     match (outcome, cleanup) {
         (result, Ok(_)) => result,
         (Ok(_), Err(cleanup)) => Err(Error::new(
@@ -234,10 +271,12 @@ fn validate_result(state: &DriverState) -> Result<Value> {
     if record["event"] == "recovery_failed" {
         let reason: Reason =
             serde_json::from_value(record["error"].clone()).unwrap_or(Reason::NativeRecoveryFailed);
-        return Err(
-            Error::new(ErrorCode::Conflict, "native recovery refused the request")
-                .with_details(json!({"shard":state.shard,"reason":reason})),
-        );
+        return Err(native_error(
+            ErrorCode::Conflict,
+            "native recovery refused the request",
+            &state.shard,
+            reason,
+        ));
     }
     if !matches!(
         record["event"].as_str(),
@@ -254,11 +293,18 @@ fn validate_result(state: &DriverState) -> Result<Value> {
     Ok(record.clone())
 }
 
-fn parse_catalog(lock: &RoomLock, shard: &str, record: &Value) -> anyhow::Result<Catalog> {
-    let invalid = |reason: Reason, message: &str| {
-        Error::new(ErrorCode::Protocol, message)
-            .with_details(json!({"reason":reason, "shard":shard}))
-    };
+fn native_error(code: ErrorCode, message: &str, shard: &str, reason: Reason) -> Error {
+    let error = Error::new(code, message).with_details(json!({"shard":shard,"reason":reason}));
+    if reason.requires_repair() {
+        error.requiring_repair()
+    } else {
+        error
+    }
+}
+
+fn parse_catalog(room: &RoomReader, shard: &str, record: &Value) -> anyhow::Result<Catalog> {
+    let invalid =
+        |reason: Reason, message: &str| native_error(ErrorCode::Protocol, message, shard, reason);
     ensure!(
         record["event"] == "recovery_catalog" && record["has_more"].is_boolean(),
         invalid(
@@ -282,15 +328,14 @@ fn parse_catalog(lock: &RoomLock, shard: &str, record: &Value) -> anyhow::Result
         )
     })?;
     let path = |file: &str| {
-        native_path(shard, session, file)
+        crate::saves::snapshot_file(shard, session, file)
             .map_err(|error| invalid(Reason::InvalidPath, &error.to_string()))
     };
-    path(latest)?;
+    let (latest_id, _) = path(latest)?;
     let mut has_latest = false;
     let mut snapshots: Vec<Snapshot> = serde_json::from_value(record["snapshots"].clone())
         .map_err(|_| invalid(Reason::InvalidCatalog, "invalid native snapshot entries"))?;
     let mut ids = BTreeSet::new();
-    let mut paths = BTreeSet::new();
     for snapshot in &mut snapshots {
         ensure!(
             snapshot.snapshot_id > 0
@@ -302,13 +347,16 @@ fn parse_catalog(lock: &RoomLock, shard: &str, record: &Value) -> anyhow::Result
             )
         );
         if let Some(file) = &snapshot.world_file {
-            let world = path(file)?;
-            let usable = recovery::nonempty_world_file(lock, &world);
+            let (id, world) = path(file)?;
             ensure!(
-                paths.insert(world),
-                invalid(Reason::InvalidCatalog, "duplicate native world file")
+                id == snapshot.snapshot_id,
+                invalid(
+                    Reason::InvalidCatalog,
+                    "native world file and snapshot number disagree"
+                )
             );
-            if file == latest {
+            let usable = recovery::nonempty_world_file(room, &world);
+            if id == latest_id {
                 ensure!(
                     usable,
                     invalid(
@@ -319,6 +367,14 @@ fn parse_catalog(lock: &RoomLock, shard: &str, record: &Value) -> anyhow::Result
                 has_latest = true;
             } else if !usable {
                 snapshot.world_file = None;
+            } else {
+                ensure!(
+                    id < latest_id,
+                    invalid(
+                        Reason::InvalidCatalog,
+                        "native catalog has world files newer than the selected snapshot"
+                    )
+                );
             }
         }
     }
@@ -340,17 +396,10 @@ fn valid_text(value: &str, limit: usize) -> bool {
     !value.is_empty() && value.len() <= limit && !value.chars().any(char::is_control)
 }
 
-fn internal(error: impl std::fmt::Display) -> Error {
-    Error::new(ErrorCode::Internal, error.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        recovery::{RecoveryState, SavedShard},
-        rpc::EventHub,
-    };
+    use crate::{recovery::RecoveryState, rpc::EventHub};
     use std::{
         fs,
         os::unix::fs::{PermissionsExt, symlink},
@@ -370,14 +419,28 @@ scenario = (directory / 'scenario').read_text()
 (directory / 'pid.tmp').write_text(str(os.getpid()))
 (directory / 'pid.tmp').replace(directory / 'pid')
 with (directory / 'calls').open('a') as output: output.write(request['mode'] + '\n')
+hold = directory / ('hold-' + request['mode'])
+if hold.exists():
+    (directory / ('waiting-' + request['mode'])).touch()
+    while hold.exists(): time.sleep(0.005)
 if scenario == 'sleep':
     time.sleep(30)
     sys.exit(0)
 if scenario == 'empty': sys.exit(0)
-if scenario in ('refuse', 'shutdown_refusal'): record = {'event':'recovery_failed', 'error':'shutdown' if scenario == 'shutdown_refusal' else 'fixture refusal'}
+if scenario in ('shutdown_refusal','refuse') or (scenario == 'refuse_apply' and request['mode'] == 'apply'): record = {'event':'recovery_failed', 'error':'shutdown' if scenario == 'shutdown_refusal' else 'fixture refusal'}
 elif request['mode'] == 'catalog':
     record = json.loads((directory / 'catalog').read_text())
 else:
+    catalog = json.loads((directory / 'catalog').read_text())
+    assert request['original_file'] == catalog['latest_world_file']
+    catalog['latest_world_file'] = request['world_file']
+    catalog['snapshots'] = [s for s in catalog['snapshots'] if s['snapshot_id'] <= request['snapshot_id']]
+    (directory / 'catalog').write_text(json.dumps(catalog))
+    session = directory / 'save/session' / request['session_id']
+    for path in session.rglob('*'):
+        number = path.name.removesuffix('.meta')
+        if number.isdecimal() and int(number) > request['snapshot_id']:
+            if scenario != 'retain_player' or path.parent == session: path.unlink()
     changed = not (directory / 'applied').exists()
     (directory / 'applied').write_text(str(request['snapshot_id']))
     record = dict(request, event='recovery_applied', changed=changed)
@@ -415,6 +478,11 @@ if scenario == 'ready': os.write(5, b'DST_Master_Ready\n')
                 let session = format!("SESSION{index}");
                 let directory = path.join("save/session").join(&session);
                 fs::create_dir_all(&directory).unwrap();
+                fs::write(
+                    path.join("save/shardindex"),
+                    format!(r#"return {{session_id="{session}",server={{}}}}"#),
+                )
+                .unwrap();
                 for id in 1..=3 {
                     fs::write(directory.join(format!("{id:010}")), b"native world").unwrap();
                     fs::write(directory.join(format!("{id:010}.meta")), META).unwrap();
@@ -454,41 +522,146 @@ if scenario == 'ready': os.write(5, b'DST_Master_Ready\n')
             fs::write(self.root.join(name).join("scenario"), scenario).unwrap();
         }
 
-        fn fix_target(&self, catalogs: &Catalogs) -> FixedTarget {
-            let target = FixedTarget {
-                snapshot_id: 1,
-                shards: catalogs
+        fn fail_load(&self, names: &[&str]) {
+            let failure = recovery::Failure::LoadFailure {
+                shards: names
                     .iter()
-                    .map(|(name, catalog)| {
-                        let snapshot = &catalog.snapshots[0];
+                    .map(|name| {
+                        let catalog: Value = serde_json::from_slice(
+                            &fs::read(self.root.join(name).join("catalog")).unwrap(),
+                        )
+                        .unwrap();
                         (
-                            name.clone(),
-                            SavedShard {
-                                session_id: catalog.session_id.clone(),
-                                snapshot_id: snapshot.snapshot_id,
-                                world_file: snapshot.world_file.clone().unwrap(),
+                            name.to_string(),
+                            recovery::FailedLoad {
+                                session_id: catalog["session_id"].as_str().unwrap().into(),
+                                world_file: catalog["latest_world_file"].as_str().unwrap().into(),
                             },
                         )
                     })
                     .collect(),
-                phase: TargetPhase::Preparing,
             };
+            self.room
+                .with_lock(|lock| recovery::observe_failure(lock, &failure))
+                .unwrap();
+        }
+
+        fn confirm(&self) {
+            self.fail_load(&["Master"]);
+            self.fail_load(&["Master"]);
             self.room
                 .with_lock(|lock| {
                     lock.update_state(|state| {
-                        state.insert(
-                            "recovery".into(),
-                            serde_json::to_value(RecoveryState {
-                                target: Some(target.clone()),
-                                ..Default::default()
-                            })?,
-                        );
                         state.insert("policy_fixture".into(), json!({"retained":true}));
                         Ok(())
                     })
                 })
                 .unwrap();
-            target
+        }
+
+        async fn recover(&self) -> Result<()> {
+            recover(self.room.clone(), Duration::from_secs(5), None).await
+        }
+
+        fn state(&self) -> RecoveryState {
+            self.room.with_lock(|lock| recovery::load(lock)).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn replacing_one_failed_world_invalidates_both_before_any_rollback() {
+        let fixture = Fixture::new(&["Master", "Caves"]);
+        let caves = fixture.root.join("Caves/save/session/SESSION1/0000000003");
+        let master = fixture.root.join("Master/save/session/SESSION0/0000000003");
+        fixture.fail_load(&["Master", "Caves"]);
+        fs::write(&caves, b"fixed world!").unwrap(); // Same name and size as "native world".
+        fixture.fail_load(&["Master", "Caves"]);
+        assert!(matches!(fixture.state(), RecoveryState::Observed { files } if files.len() == 2));
+        fixture.fail_load(&["Master", "Caves"]);
+        assert!(
+            matches!(fixture.state(), RecoveryState::Confirmed { files, .. } if files.len() == 2)
+        );
+
+        fs::write(&caves, b"other world!").unwrap();
+        fs::remove_file(&master).unwrap();
+        let error = fixture.recover().await.unwrap_err();
+        assert!(error.message.contains(master.to_str().unwrap()), "{error}");
+        assert!(matches!(fixture.state(), RecoveryState::Confirmed { .. }));
+        fs::write(&master, b"native world").unwrap();
+        fixture.recover().await.unwrap();
+        assert_eq!(fixture.state(), RecoveryState::Clear {});
+        assert_eq!(fs::read(&caves).unwrap(), b"other world!");
+        assert_eq!(fs::read(&master).unwrap(), b"native world");
+        for name in ["Master", "Caves"] {
+            assert!(!fixture.root.join(name).join("calls").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn replacement_after_catalog_must_still_cancel_before_pinning() {
+        let fixture = Fixture::new(&["Master", "Caves"]);
+        fixture.confirm();
+        let catalogs = catalog(fixture.room.clone(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        let world = fixture.root.join("Master/save/session/SESSION0/0000000003");
+        fs::write(&world, b"fixed world!").unwrap();
+        let target = fixture
+            .room
+            .with_lock(|lock| {
+                recovery::select_target(lock, &catalogs.keys().cloned().collect(), &catalogs)
+            })
+            .unwrap();
+        assert!(target.is_none());
+        assert_eq!(fixture.state(), RecoveryState::Clear {});
+        assert_eq!(fs::read(&world).unwrap(), b"fixed world!");
+    }
+
+    #[tokio::test]
+    async fn a_shard_that_failed_once_cannot_supply_the_selected_rollback_target() {
+        for (both_first, repaired) in [(false, true), (true, true), (false, false), (true, false)] {
+            let fixture = Fixture::new(&["Master", "Caves"]);
+            let caves = fixture.root.join("Caves/save/session/SESSION1");
+            for suffix in ["", ".meta"] {
+                fs::remove_file(caves.join(format!("0000000003{suffix}"))).unwrap();
+            }
+            let cave_catalog = fixture.root.join("Caves/catalog");
+            let mut catalog: Value =
+                serde_json::from_slice(&fs::read(&cave_catalog).unwrap()).unwrap();
+            catalog["snapshots"].as_array_mut().unwrap().pop();
+            catalog["latest_world_file"] = catalog["snapshots"][1]["world_file"].clone();
+            fs::write(cave_catalog, catalog.to_string()).unwrap();
+
+            let single = ["Master"].as_slice();
+            let both = ["Master", "Caves"].as_slice();
+            fixture.fail_load(if both_first { both } else { single });
+            let master_catalog = fixture.root.join("Master/catalog");
+            let mut catalog: Value =
+                serde_json::from_slice(&fs::read(&master_catalog).unwrap()).unwrap();
+            catalog["latest_world_file"] = json!("save/session/SESSION0/0000000003");
+            fs::write(master_catalog, catalog.to_string()).unwrap();
+            fixture.fail_load(if both_first { single } else { both });
+            assert!(
+                matches!(fixture.state(), RecoveryState::Confirmed {files, rollback_before: Some(3)} if files.len() == 2)
+            );
+
+            let cave_world = caves.join("0000000002");
+            if repaired {
+                fs::write(&cave_world, b"fixed world!").unwrap();
+                fixture.recover().await.unwrap();
+                assert_eq!(fixture.state(), RecoveryState::Clear {});
+                assert_eq!(fs::read(cave_world).unwrap(), b"fixed world!");
+                assert!(!fixture.root.join("Master/calls").exists());
+            } else {
+                let error = fixture.recover().await.unwrap_err();
+                assert!(
+                    error.message.contains(cave_world.to_str().unwrap()),
+                    "{error}"
+                );
+                assert!(matches!(fixture.state(), RecoveryState::Confirmed { .. }));
+                assert!(!fixture.root.join("Master/applied").exists());
+                assert!(!fixture.root.join("Caves/applied").exists());
+            }
         }
     }
 
@@ -546,62 +719,44 @@ if scenario == 'ready': os.write(5, b'DST_Master_Ready\n')
             .await
             .unwrap();
         assert!(catalogs["Master"].snapshots[1].world_file.is_none());
-        let current = &catalogs["Master"];
-        let failed = recovery::FailedLoad {
-            session_id: current.session_id.clone(),
-            world_file: current.latest_world_file.clone(),
-        };
-        let decision = fixture
+        fixture.confirm();
+        let error = fixture
             .room
             .with_lock(|lock| {
-                lock.update_state(|state| {
-                    state.insert(
-                        "recovery".into(),
-                        json!({"restarts_used":recovery::CURRENT_RESTARTS}),
-                    );
-                    Ok(())
-                })?;
-                recovery::on_failure(
-                    lock,
-                    recovery::Failure::LoadFailure {
-                        shards: [("Master".into(), failed)].into(),
-                    },
-                    &catalogs.keys().cloned().collect(),
-                    &catalogs,
-                    1,
-                )
+                recovery::select_target(lock, &catalogs.keys().cloned().collect(), &catalogs)
             })
-            .unwrap();
-        assert!(
-            matches!(decision, recovery::Decision::Restore { target, .. } if target.snapshot_id == 1)
-        );
+            .unwrap_err();
+        assert!(error.message.contains("regular file"));
+        fs::remove_file(&world).unwrap();
         fs::write(world.with_file_name("0000000003"), b"").unwrap();
         let error = catalog(fixture.room.clone(), Duration::from_secs(5))
             .await
             .unwrap_err();
-        assert_eq!(error.details["reason"], "missing_world_file");
+        assert!(error.message.contains("empty world snapshot"));
     }
 
     #[tokio::test]
     async fn interrupted_preparation_rechecks_the_fixed_target_before_starting() {
         let fixture = Fixture::new(&["Master", "Caves"]);
+        fixture.confirm();
         let catalogs = catalog(fixture.room.clone(), Duration::from_secs(5))
             .await
             .unwrap();
-        let target = fixture.fix_target(&catalogs);
-        let cave_file = fixture.root.join("Caves/save/session/SESSION1/0000000001");
-        fs::write(&cave_file, b"").unwrap();
-        let unusable = catalog(fixture.room.clone(), Duration::from_secs(5))
-            .await
+        let target = fixture
+            .room
+            .with_lock(|lock| {
+                recovery::select_target(lock, &catalogs.keys().cloned().collect(), &catalogs)
+            })
+            .unwrap()
             .unwrap();
-        assert!(unusable["Caves"].snapshots[0].world_file.is_none());
+        let cave_file = fixture.root.join("Caves/save/session/SESSION1/0000000002");
         for missing in [false, true] {
             if missing {
                 fs::remove_file(&cave_file).unwrap();
+            } else {
+                fs::write(&cave_file, b"").unwrap();
             }
-            let error = apply(fixture.room.clone(), target.clone(), Duration::from_secs(5))
-                .await
-                .unwrap_err();
+            let error = fixture.recover().await.unwrap_err();
             assert_eq!(
                 error.details,
                 json!({"shard":"Caves","reason":"missing_world_file"})
@@ -610,56 +765,40 @@ if scenario == 'ready': os.write(5, b'DST_Master_Ready\n')
             assert!(!fixture.root.join("Caves/applied").exists());
         }
         fs::write(&cave_file, b"native world").unwrap();
-        fixture.scenario("Caves", "refuse");
-        assert!(
-            apply(fixture.room.clone(), target.clone(), Duration::from_secs(5))
-                .await
-                .is_err()
-        );
-        let state = fixture.room.with_lock(|lock| recovery::load(lock)).unwrap();
-        let partial = state.target.unwrap();
-        assert_eq!(partial.phase, TargetPhase::Preparing);
-        assert_eq!(partial.shards, target.shards);
-        fixture.scenario("Caves", "wrong_receipt");
-        assert!(
-            apply(
-                fixture.room.clone(),
-                partial.clone(),
-                Duration::from_secs(5)
-            )
-            .await
-            .is_err()
-        );
+        fixture.scenario("Caves", "refuse_apply");
+        assert!(fixture.recover().await.is_err());
         assert_eq!(
+            fixture.state(),
+            RecoveryState::Pinned {
+                target: target.clone()
+            }
+        );
+        let player = fixture.root.join("Master/save/session/SESSION0/player");
+        fs::create_dir(&player).unwrap();
+        fs::write(player.join("0000000002"), b"new progress").unwrap();
+        assert!(
             fixture
-                .room
-                .with_lock(|lock| recovery::load(lock))
-                .unwrap()
-                .target
-                .unwrap()
-                .phase,
-            TargetPhase::Preparing
+                .recover()
+                .await
+                .unwrap_err()
+                .message
+                .contains("progress")
         );
+        assert!(!fixture.root.join("Caves/applied").exists());
+        fs::remove_dir_all(player).unwrap();
+        fixture.scenario("Caves", "wrong_receipt");
+        assert!(fixture.recover().await.is_err());
+        assert_eq!(fixture.state(), RecoveryState::Pinned { target });
         fixture.scenario("Caves", "ok");
-        apply(
-            fixture.room.clone(),
-            partial.clone(),
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
-        let completed = fixture
-            .room
-            .with_lock(|lock| recovery::load(lock))
-            .unwrap()
-            .target
-            .unwrap();
-        assert_eq!(completed.phase, TargetPhase::Starting);
-        assert_eq!(completed.shards, partial.shards);
+        fixture.recover().await.unwrap();
         assert_eq!(
-            fs::read_to_string(fixture.root.join("Master/calls")).unwrap(),
-            "catalog\ncatalog\napply\napply\napply\n"
+            fixture.state(),
+            RecoveryState::Used {
+                shards: BTreeSet::from(["Master".into(), "Caves".into()])
+            }
         );
+        let calls = fs::read_to_string(fixture.root.join("Master/calls")).unwrap();
+        assert_eq!(calls.lines().filter(|&mode| mode == "apply").count(), 1);
         fixture
             .room
             .with_lock(|lock| {
@@ -667,6 +806,67 @@ if scenario == 'ready': os.write(5, b'DST_Master_Ready\n')
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn verifies_player_files_even_after_a_valid_native_receipt() {
+        let fixture = Fixture::new(&["Master", "Caves"]);
+        fixture.confirm();
+        let player = fixture.root.join("Master/save/session/SESSION0/player");
+        fs::create_dir(&player).unwrap();
+        fs::write(player.join("0000000003"), "player save").unwrap();
+        fixture.scenario("Master", "retain_player");
+        assert!(
+            fixture
+                .recover()
+                .await
+                .unwrap_err()
+                .message
+                .contains("expected rollback result")
+        );
+        assert!(matches!(fixture.state(), RecoveryState::Pinned { .. }));
+        assert!(!fixture.root.join("Caves/applied").exists());
+        assert!(
+            fixture
+                .recover()
+                .await
+                .unwrap_err()
+                .message
+                .contains("recorded rollback")
+        );
+    }
+
+    #[tokio::test]
+    async fn every_native_load_gets_its_own_timeout_and_catalog_is_read_once() {
+        let fixture = Fixture::new(&["Master", "Caves"]);
+        fixture.confirm();
+        for name in ["Master", "Caves"] {
+            fs::write(fixture.root.join(name).join("hold-catalog"), "").unwrap();
+        }
+        let room = fixture.room.clone();
+        let worker =
+            tokio::spawn(async move { recover(room, Duration::from_secs(120), None).await });
+        for name in ["Master", "Caves"] {
+            let directory = fixture.root.join(name);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !directory.join("waiting-catalog").exists() {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap();
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(85)).await;
+            tokio::time::resume();
+            fs::remove_file(directory.join("hold-catalog")).unwrap();
+        }
+        worker.await.unwrap().unwrap();
+        for name in ["Master", "Caves"] {
+            assert_eq!(
+                fs::read_to_string(fixture.root.join(name).join("calls")).unwrap(),
+                "catalog\napply\n"
+            );
+        }
     }
 
     #[tokio::test]

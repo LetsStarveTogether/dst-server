@@ -1,7 +1,7 @@
 //! Destructive integration checks restricted to explicitly marked disposable rooms.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::ffi::OsString;
+#[cfg(test)]
 use std::fs;
 use std::future::{Future, poll_fn};
 use std::path::Path;
@@ -15,10 +15,12 @@ use ulid::Ulid;
 
 use crate::configuration::{self, Cluster};
 use crate::process::{
-    EventKind, GameProcess, ProcessOutput, ProcessSpec, StreamKind, native_message,
-    sdk_frame_summary,
+    EventKind, GameProcess, ProcessOutput, StreamKind, native_message, sdk_frame_summary,
 };
-use crate::{driver::DriverOptions, files::RoomLock};
+use crate::{
+    driver::{DriverOptions, shard_process},
+    files::{RoomLock, RoomReader},
+};
 
 struct Shard {
     name: String,
@@ -65,15 +67,15 @@ pub async fn run(cluster: &Path, executable: &Path, timeout: u64, rounds: usize)
         timeout > 0 && rounds > 0,
         "timeout and rounds must be positive"
     );
-    let cluster = disposable(cluster)?;
     let executable = executable
         .canonicalize()
         .context("resolve game executable")?;
     let mut reports = Vec::new();
     let mut previous_sessions: Option<Vec<Value>> = None;
     for round in 1..=rounds {
+        let (lock, cluster) = disposable(cluster)?;
         let mut room = Room {
-            lock: RoomLock::try_acquire(&cluster.directory)?,
+            lock,
             shards: Vec::new(),
             cursor: 0,
             recovering: false,
@@ -110,7 +112,7 @@ pub async fn run(cluster: &Path, executable: &Path, timeout: u64, rounds: usize)
         reports.push(report);
     }
     Ok(
-        json!({"cluster": cluster.directory, "shard_count": cluster.shards.len(),
+        json!({"cluster": std::path::absolute(cluster)?, "shard_count": previous_sessions.unwrap().len(),
         "rounds": reports, "passed": true}),
     )
 }
@@ -124,8 +126,7 @@ pub async fn recovery(
     targets: Option<&BTreeMap<String, Value>>,
 ) -> Result<Value> {
     ensure!(timeout > 0, "timeout must be positive");
-    let cluster = disposable(cluster)?;
-    let lock = RoomLock::try_acquire(&cluster.directory)?;
+    let (lock, cluster) = disposable(cluster)?;
     let requests = recovery_requests(&lock, &cluster, targets)?;
     let executable = executable
         .canonicalize()
@@ -210,12 +211,12 @@ pub async fn player_fixture(
         timeout > 0 && health.is_none_or(|health| (1..=150).contains(&health)),
         "invalid timeout or Wilson health"
     );
-    let cluster = disposable(cluster)?;
+    let (lock, cluster) = disposable(cluster)?;
     let executable = executable
         .canonicalize()
         .context("resolve game executable")?;
     let mut room = Room {
-        lock: RoomLock::try_acquire(&cluster.directory)?,
+        lock,
         shards: Vec::new(),
         cursor: 0,
         recovering: false,
@@ -234,19 +235,21 @@ pub async fn player_fixture(
     room.finish(result, "native player probe failed").await
 }
 
-fn disposable(path: &Path) -> Result<Cluster> {
-    let cluster = configuration::discover(path)?;
-    ensure!(
-        cluster.directory.parent().is_some(),
-        "cannot probe a filesystem root"
-    );
-    let marker = fs::symlink_metadata(cluster.directory.join(".dst-rust-probe"))
-        .context("probe requires a .dst-rust-probe marker in a disposable room")?;
-    ensure!(
-        marker.file_type().is_file(),
-        "probe marker must be a regular file"
-    );
-    Ok(cluster)
+fn disposable(path: &Path) -> Result<(RoomLock, Cluster)> {
+    let reader = RoomReader::open(std::path::absolute(path)?)?;
+    let marker = Path::new(".dst-rust-probe");
+    let check_marker = |reader: &RoomReader| {
+        ensure!(
+            reader.entry_type(marker)? == Some(libc::S_IFREG),
+            "probe requires a regular .dst-rust-probe marker in a disposable room"
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+    check_marker(&reader)?;
+    let lock = RoomLock::from_reader(reader)?;
+    check_marker(&lock)?;
+    let cluster = configuration::launch_topology(&lock)?;
+    Ok((lock, cluster))
 }
 
 fn recovery_requests(
@@ -298,7 +301,9 @@ fn recovery_requests(
                     .is_some_and(|id| (1..=9_007_199_254_740_991).contains(&id)),
                 "recovery snapshot_id must be a positive Lua-safe integer"
             );
-            crate::recovery::require_target_file(lock, name, session, file)?;
+            crate::recovery::require_target_file(lock.directory(), name, session, file, |path| {
+                crate::recovery::nonempty_world_file(lock, path)
+            })?;
             let mut target = target.clone();
             target["mode"] = json!("apply");
             requests.insert(name.clone(), target);
@@ -348,29 +353,14 @@ impl Room {
             cluster.shards.iter().map(|shard| shard.name.as_str()),
         )?;
         for shard in &cluster.shards {
-            let args: Vec<OsString> = vec![
-                "-persistent_storage_root".into(),
-                cluster.directory.parent().unwrap().into(),
-                "-conf_dir".into(),
-                ".".into(),
-                "-cluster".into(),
-                cluster.directory.file_name().unwrap().into(),
-                "-shard".into(),
-                shard.name.clone().into(),
-                "-ugc_directory".into(),
-                cluster.directory.join("mods/ugc").into(),
-                "-monitor_parent_process".into(),
-                std::process::id().to_string().into(),
-                "-skip_update_server_mods".into(),
-                "-offline".into(),
-                "-cloudserver".into(),
-            ];
-            let (process, output) = GameProcess::spawn(ProcessSpec {
-                program: executable.to_owned(),
-                args,
-                cwd: executable.parent().unwrap().to_owned(),
-            })
-            .with_context(|| format!("spawn {}", shard.name))?;
+            let spec = shard_process(
+                cluster,
+                executable,
+                &shard.name,
+                vec!["-skip_update_server_mods".into(), "-offline".into()],
+            )?;
+            let (process, output) =
+                GameProcess::spawn(spec).with_context(|| format!("spawn {}", shard.name))?;
             self.shards.push(Shard {
                 name: shard.name.clone(),
                 process,
@@ -885,6 +875,7 @@ mod tests {
         .unwrap();
         let cluster = configuration::discover(dir.path()).unwrap();
         assert!(disposable(dir.path()).is_err());
+        assert!(!dir.path().join(crate::files::ROOM_LOCK_FILE).exists());
         fs::write(dir.path().join(".dst-rust-probe"), "disposable").unwrap();
         assert!(disposable(dir.path()).is_ok());
         for result in [

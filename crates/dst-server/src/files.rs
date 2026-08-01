@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
 
-use crate::{configuration, lua};
+use crate::{configuration, lua, policy};
 
 pub const ROOM_LOCK_FILE: &str = ".dst-room.lock";
 pub const STATE_FILE: &str = ".dst-server.json";
@@ -107,6 +107,67 @@ impl RoomReader {
         &self.directory
     }
 
+    pub(crate) fn try_clone(&self) -> Result<Self> {
+        Ok(Self {
+            directory: self.directory.clone(),
+            root: self.root.duplicate()?,
+        })
+    }
+
+    fn check_current_directory(&self) -> Result<()> {
+        let opened = self.root.0.metadata()?;
+        let current = match Directory::open(self.directory()) {
+            Ok(current) => Some(current.0.metadata()?),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        ensure!(
+            current.is_some_and(
+                |current| (current.dev(), current.ino()) == (opened.dev(), opened.ino())
+            ),
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "room directory changed while acquiring its lock"
+            )
+        );
+        Ok(())
+    }
+
+    pub(crate) fn check_game_storage_access(&self) -> Result<()> {
+        for name in [c".", c"trash", c"Agreements"] {
+            // SAFETY: the room owns the directory descriptor and each name is NUL-terminated.
+            if unsafe {
+                libc::faccessat(
+                    self.root.0.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::W_OK | libc::X_OK,
+                    libc::AT_EACCESS,
+                )
+            } == 0
+            {
+                continue;
+            }
+            let error = std::io::Error::last_os_error();
+            if name != c"." && error.kind() == std::io::ErrorKind::NotFound {
+                continue;
+            }
+            let path = self.directory.join(name.to_str()?);
+            return Err(error).with_context(|| {
+                format!(
+                    "game storage directory {} must be writable and searchable",
+                    path.display()
+                )
+            });
+        }
+        Ok(())
+    }
+
     pub fn read_text(&self, relative: impl AsRef<Path>) -> Result<String> {
         let relative = relative.as_ref();
         let (parent, name) = self.root.parent(relative, false)?;
@@ -114,10 +175,15 @@ impl RoomReader {
     }
 
     pub fn read_optional_text(&self, relative: impl AsRef<Path>) -> Result<Option<String>> {
-        self.read_optional_bytes(relative)?
-            .map(String::from_utf8)
-            .transpose()
-            .context("read UTF-8 configuration text")
+        let relative = relative.as_ref();
+        self.read_optional_bytes(relative)
+            .and_then(|bytes| {
+                bytes
+                    .map(String::from_utf8)
+                    .transpose()
+                    .context("read UTF-8 configuration text")
+            })
+            .with_context(|| format!("read {}", self.directory.join(relative).display()))
     }
 
     pub fn read_optional_bytes(&self, relative: impl AsRef<Path>) -> Result<Option<Vec<u8>>> {
@@ -135,11 +201,15 @@ impl RoomReader {
         parent.open_file(&name, libc::O_RDONLY, 0)
     }
 
-    pub(crate) fn has_file(&self, relative: &Path) -> Result<bool> {
+    pub(crate) fn entry_type(&self, relative: &Path) -> Result<Option<libc::mode_t>> {
         let Some((parent, name)) = self.root.existing_parent(relative)? else {
-            return Ok(false);
+            return Ok(None);
         };
-        match parent.kind(&name)? {
+        parent.kind(&name)
+    }
+
+    pub(crate) fn has_file(&self, relative: &Path) -> Result<bool> {
+        match self.entry_type(relative)? {
             None => Ok(false),
             Some(libc::S_IFREG) => Ok(true),
             Some(_) => bail!("{} must be a regular file", relative.display()),
@@ -165,9 +235,44 @@ impl RoomReader {
             if name.starts_with('.') || name == "mods" {
                 continue;
             }
+            let storage_directory = configuration::is_game_storage_directory(&name);
+            if configuration::reserved_game_storage(&name) {
+                let marker = Path::new(&name).join("server.ini");
+                if kind.is_dir()
+                    && self
+                        .entry_type(&marker)
+                        .with_context(|| {
+                            format!(
+                                "inspect game storage at {}",
+                                self.directory.join(&marker).display()
+                            )
+                        })?
+                        .is_some()
+                {
+                    bail!(
+                        "{} defines a shard at a reserved game storage path",
+                        self.directory.join(&marker).display()
+                    );
+                }
+                if storage_directory {
+                    ensure!(
+                        kind.is_dir(),
+                        "{} must be a directory for game storage",
+                        self.directory.join(&name).display()
+                    );
+                } else {
+                    ensure!(
+                        kind.is_file(),
+                        "{} must be a regular file for the game's Mod ban list",
+                        self.directory.join(&name).display()
+                    );
+                }
+                continue;
+            }
             ensure!(
                 !kind.is_symlink(),
-                "managed directory entries cannot be symlinks"
+                "managed directory entries cannot be symlinks: {}",
+                self.directory.join(&name).display()
             );
             if kind.is_dir() {
                 names.push(name);
@@ -190,8 +295,11 @@ impl RoomReader {
 
     pub fn read_ini(&self, relative: impl AsRef<Path>) -> Result<IniDocument> {
         let relative = relative.as_ref();
-        let source = self.read_text(relative)?;
-        Ok(configuration::Ini::parse(relative, &source, ini_kind(relative))?.into_sections())
+        let path = self.directory.join(relative);
+        let source = self
+            .read_text(relative)
+            .with_context(|| format!("read {}", path.display()))?;
+        Ok(configuration::Ini::parse(&path, &source, ini_kind(relative))?.into_sections())
     }
 
     /// Static data only: executable Lua produces an error here without affecting
@@ -229,9 +337,21 @@ impl Drop for RoomLock {
 
 impl RoomLock {
     pub fn try_acquire(directory: impl AsRef<Path>) -> Result<Self> {
-        let directory = directory.as_ref();
-        let root = Directory::open(directory)?;
-        let lock = root.open_file(ROOM_LOCK_FILE, libc::O_RDWR | libc::O_CREAT, 0o600)?;
+        Self::from_reader(RoomReader::open(directory)?)
+    }
+
+    pub(crate) fn from_reader(reader: RoomReader) -> Result<Self> {
+        let lock = match reader
+            .root
+            .open_file(ROOM_LOCK_FILE, libc::O_RDWR | libc::O_CREAT, 0o600)
+        {
+            Ok(lock) => lock,
+            Err(error) => {
+                // Import may have exchanged and already removed our opened directory.
+                reader.check_current_directory()?;
+                return Err(error);
+            }
+        };
         lock.try_lock()
             .map_err(|error| match error {
                 TryLockError::WouldBlock => std::io::Error::from_raw_os_error(libc::EWOULDBLOCK),
@@ -239,19 +359,11 @@ impl RoomLock {
             })
             .context("room is busy or cannot be locked")?;
         let room = Self {
-            reader: RoomReader {
-                directory: directory.to_owned(),
-                root,
-            },
+            reader,
             _lock: lock,
             owner_pid: std::process::id(),
         };
-        let current = Directory::open(directory)?.0.metadata()?;
-        let opened = room.root.0.metadata()?;
-        ensure!(
-            (current.dev(), current.ino()) == (opened.dev(), opened.ino()),
-            "room directory changed while acquiring its lock"
-        );
+        room.check_current_directory()?;
         Ok(room)
     }
 
@@ -281,7 +393,7 @@ impl RoomLock {
     }
 
     pub(crate) fn write_driver_options(&self, shard: &str, encoded: &[u8]) -> Result<()> {
-        configuration::validate_shard_name(shard)?;
+        configuration::validate_configured_shard_name(shard)?;
         let directory = self.root.child(shard, false, 0o755)?;
         ensure!(
             directory.kind("server.ini")? == Some(libc::S_IFREG),
@@ -554,12 +666,23 @@ fn reconcile_mod_configuration(
     room: &mut RoomLock,
     before: &BTreeMap<String, Option<ConfiguredMods>>,
 ) -> Result<()> {
-    let mut state = crate::policy::PolicyState::load(room)?;
-    if state.mods.targets.is_empty() || state.mods.phase == crate::policy::ModPhase::Updating {
+    let maintenance = policy::PolicyState::load(room)?.mods;
+    if maintenance.targets.is_empty() || maintenance.phase == policy::ModPhase::Updating {
         return Ok(());
     }
     let after = configured_mods(room)?;
-    for (id, target) in &mut state.mods.targets {
+    policy::ModMaintenance::update_offline(room, |mods| {
+        reconcile_mod_targets(mods, before, &after);
+        Ok(())
+    })
+}
+
+fn reconcile_mod_targets(
+    mods: &mut policy::ModMaintenance,
+    before: &BTreeMap<String, Option<ConfiguredMods>>,
+    after: &BTreeMap<String, Option<ConfiguredMods>>,
+) {
+    for (id, target) in &mut mods.targets {
         target
             .shards
             .retain(|shard| match (before.get(shard), after.get(shard)) {
@@ -569,7 +692,7 @@ fn reconcile_mod_configuration(
                 }
                 _ => true,
             });
-        for (shard, current) in &after {
+        for (shard, current) in after {
             let Some(current) = current else { continue };
             let newly_enabled = match before.get(shard) {
                 None => true,
@@ -581,14 +704,10 @@ fn reconcile_mod_configuration(
             }
         }
     }
-    state
-        .mods
-        .targets
-        .retain(|_, target| !target.shards.is_empty());
-    if state.mods.targets.is_empty() {
-        state.mods = Default::default();
+    mods.targets.retain(|_, target| !target.shards.is_empty());
+    if mods.targets.is_empty() {
+        *mods = Default::default();
     }
-    state.save(room)
 }
 
 fn validate_changes(
@@ -1254,6 +1373,24 @@ mod tests {
         });
         parent.read_exact(&mut [0]).unwrap();
         (parent, launched)
+    }
+
+    #[test]
+    fn locking_a_replaced_directory_retries_even_after_import_removed_the_old_root() {
+        let staging = tempfile::tempdir().unwrap();
+        let path = staging.path().join("room");
+        std::fs::create_dir(&path).unwrap();
+        let old = RoomReader::open(&path).unwrap();
+        let removed = staging.path().join("previous-room");
+        std::fs::rename(&path, &removed).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::remove_dir(&removed).unwrap();
+        let error = RoomLock::from_reader(old).err().unwrap();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(RoomLock::try_acquire(&path).is_ok());
     }
 
     #[test]
