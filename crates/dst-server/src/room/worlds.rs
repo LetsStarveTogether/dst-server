@@ -9,24 +9,22 @@ struct SnapshotPage {
     has_more: bool,
 }
 
-fn world_file(session: &str, id: u64) -> String {
-    format!("session/{session}/{id:010}")
-}
-
-fn world_path(shard: &str, file: &str) -> PathBuf {
-    Path::new(shard).join("save").join(file)
-}
-
 fn clock_day(metadata: &Value) -> Option<u64> {
     metadata["clock"]["cycles"].as_u64()?.checked_add(1)
 }
 
-fn snapshot_metadata(lock: &RoomLock, shard: &str, snapshot: &Snapshot) -> Option<Value> {
-    let path = world_path(shard, snapshot.world_file.as_deref()?);
-    if !recovery::nonempty_world_file(lock, &path) {
+fn snapshot_metadata(
+    room: &RoomReader,
+    shard: &str,
+    session: &str,
+    snapshot: &Snapshot,
+) -> Option<Value> {
+    let (_, path) =
+        crate::saves::snapshot_file(shard, session, snapshot.world_file.as_deref()?).ok()?;
+    if !recovery::nonempty_world_file(room, &path) {
         return None;
     }
-    let source = lock
+    let source = room
         .read_optional_text(path.with_extension("meta"))
         .ok()??;
     let mut metadata = crate::lua::parse_return_table(&source).ok()?;
@@ -42,20 +40,17 @@ fn snapshot_record(snapshot: &Snapshot, metadata: Option<Value>) -> Value {
 
 impl Room {
     pub(super) async fn save(&self) -> Result<Value> {
-        self.require_ready()?;
+        let initial = self.ready_worlds()?;
         let master = self.master();
         let runtime = self.native(&master, "runtime", json!({})).await?;
         let target = runtime["snapshot"]
             .as_u64()
             .ok_or_else(|| Error::new(ErrorCode::Protocol, "runtime snapshot is missing"))?;
-        for (name, driver) in self.drivers() {
-            if name == master {
+        for name in initial.keys() {
+            if name == &master {
                 continue;
             }
-            let runtime = driver
-                .request("runtime", json!({}), COMMAND)
-                .await
-                .map_err(driver_error)?;
+            let runtime = self.native(name, "runtime", json!({})).await?;
             let snapshot = runtime["snapshot"]
                 .as_u64()
                 .ok_or_else(|| Error::new(ErrorCode::Protocol, "runtime snapshot is missing"))?;
@@ -69,12 +64,17 @@ impl Room {
                 ));
             }
         }
-        self.native(
-            &master,
-            "save",
-            json!({"session_id":runtime["session_id"],"snapshot_id":target}),
-        )
-        .await
+        self.require_current_worlds(&initial)?;
+        let reply = self
+            .driver(&master)?
+            .submit_now(
+                "save",
+                json!({"session_id":runtime["session_id"],"snapshot_id":target}),
+                COMMAND,
+            )
+            .await
+            .map_err(driver_error)?;
+        reply.await.map_err(driver_error)
     }
 
     async fn snapshot_page(
@@ -84,18 +84,18 @@ impl Room {
         limit: u64,
         before: Option<u64>,
     ) -> Result<SnapshotPage> {
-        let driver = self.driver(shard)?;
-        let reply = driver
-            .request(
+        let reply = self
+            .native(
+                shard,
                 "list_snapshots",
-                native_arguments(json!({"limit":limit,"before":before})),
-                COMMAND,
+                json!({"limit":limit,"before":before}),
             )
-            .await
-            .map_err(driver_error)?;
+            .await?;
         let page: SnapshotPage = serde_json::from_value(reply)
             .map_err(|_| Error::new(ErrorCode::Protocol, "invalid native snapshot catalog"))?;
-        if page.session_id != expected.session_id || identity(&driver.snapshot())? != *expected {
+        if page.session_id != expected.session_id
+            || identity(&self.driver(shard)?.snapshot())? != *expected
+        {
             return Err(Error::new(
                 ErrorCode::StaleReference,
                 "snapshot catalog belongs to another world session",
@@ -109,8 +109,8 @@ impl Room {
                 ));
             }
             if let Some(file) = &snapshot.world_file
-                && (*file != world_file(&page.session_id, snapshot.snapshot_id)
-                    || recovery::native_path(shard, &page.session_id, file).is_err())
+                && !crate::saves::snapshot_file(shard, &page.session_id, file)
+                    .is_ok_and(|(id, _)| id == snapshot.snapshot_id)
             {
                 return Err(Error::new(
                     ErrorCode::Protocol,
@@ -127,17 +127,19 @@ impl Room {
         limit: u64,
         before: Option<u64>,
     ) -> Result<Value> {
-        let driver = self.driver(shard)?;
-        let initial = identity(&driver.snapshot())?;
+        let initial = identity(&self.driver(shard)?.snapshot())?;
         let page = self.snapshot_page(shard, &initial, limit, before).await?;
-        let snapshots: Vec<_> = self.with_lock(|lock| {
-            Ok(page
-                .snapshots
-                .iter()
-                .map(|snapshot| snapshot_record(snapshot, snapshot_metadata(lock, shard, snapshot)))
-                .collect())
-        })?;
-        if identity(&driver.snapshot())? != initial {
+        let snapshots: Vec<_> = page
+            .snapshots
+            .iter()
+            .map(|snapshot| {
+                snapshot_record(
+                    snapshot,
+                    snapshot_metadata(self.reader(), shard, &page.session_id, snapshot),
+                )
+            })
+            .collect();
+        if identity(&self.driver(shard)?.snapshot())? != initial {
             return Err(Error::new(
                 ErrorCode::StaleReference,
                 "world changed while reading snapshot metadata",
@@ -166,28 +168,24 @@ impl Room {
                 return Ok(false);
             };
             if let Some(day) = day
-                && self.with_lock(|lock| {
-                    Ok(snapshot_metadata(lock, name, snapshot)
-                        .as_ref()
-                        .and_then(clock_day))
-                })? != Some(day)
+                && snapshot_metadata(self.reader(), name, &identity.session_id, snapshot)
+                    .as_ref()
+                    .and_then(clock_day)
+                    != Some(day)
             {
                 return Ok(false);
             }
         }
-        self.has_snapshot_files(id, sessions)
+        Ok(self.has_snapshot_files(id, sessions))
     }
 
-    fn has_snapshot_files(
-        &self,
-        id: u64,
-        sessions: &BTreeMap<String, SessionIdentity>,
-    ) -> Result<bool> {
-        self.with_lock(|lock| {
-            Ok(sessions.iter().all(|(name, identity)| {
-                let file = world_file(&identity.session_id, id);
-                recovery::nonempty_world_file(lock, &world_path(name, &file))
-            }))
+    fn has_snapshot_files(&self, id: u64, sessions: &BTreeMap<String, SessionIdentity>) -> bool {
+        sessions.iter().all(|(name, identity)| {
+            let file = Path::new(name)
+                .join("save/session")
+                .join(&identity.session_id)
+                .join(format!("{id:010}"));
+            recovery::nonempty_world_file(self.reader(), &file)
         })
     }
     async fn select_snapshot(
@@ -211,7 +209,7 @@ impl Room {
                 // Each native page is newest first. Keep only its earliest complete match.
                 for snapshot in candidates.rev() {
                     let metadata =
-                        self.with_lock(|lock| Ok(snapshot_metadata(lock, &master, snapshot)))?;
+                        snapshot_metadata(self.reader(), &master, &page.session_id, snapshot);
                     if metadata.as_ref().and_then(clock_day) == Some(day)
                         && self
                             .complete_snapshot(snapshot.snapshot_id, sessions, Some(day))
@@ -236,12 +234,10 @@ impl Room {
                             "requested snapshot is missing from a configured shard",
                         ));
                     }
-                    return self.with_lock(|lock| {
-                        Ok(snapshot_record(
-                            snapshot,
-                            snapshot_metadata(lock, &master, snapshot),
-                        ))
-                    });
+                    return Ok(snapshot_record(
+                        snapshot,
+                        snapshot_metadata(self.reader(), &master, &page.session_id, snapshot),
+                    ));
                 }
             }
             if !page.has_more {
@@ -272,16 +268,92 @@ impl Room {
             "snapshot selection exceeds 6400 entries",
         ))
     }
-    fn identities(&self) -> Result<BTreeMap<String, SessionIdentity>> {
-        self.drivers()
-            .into_iter()
-            .map(|(name, driver)| identity(&driver.snapshot()).map(|identity| (name, identity)))
-            .collect()
+    fn require_current_worlds(&self, expected: &BTreeMap<String, SessionIdentity>) -> Result<()> {
+        if self.ready_worlds()? == *expected {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorCode::StaleReference,
+                "world changed before command dispatch",
+            ))
+        }
     }
 
-    pub(super) async fn reload(&self, target: &Target, request: &Request) -> Result<Value> {
-        self.require_ready()?;
-        let initial = self.identities()?;
+    pub(crate) async fn sample_presence(
+        &self,
+        status: &RoomStatus,
+        inputs: &mut crate::policy::Inputs,
+    ) -> Result<()> {
+        let deadline = Instant::now() + SAMPLE_TIMEOUT;
+        let replies = join_all(
+            status
+                .shards
+                .iter()
+                .map(|shard| self.native_until(&shard.name, "presence", json!({}), deadline)),
+        )
+        .await;
+        let mut first_error = None;
+        for (shard, reply) in status.shards.iter().zip(replies) {
+            let recorded = reply.and_then(|value| {
+                let identity = shard.identity.as_ref().ok_or_else(|| {
+                    Error::new(ErrorCode::NotReady, "native world session is unavailable")
+                })?;
+                inputs
+                    .record_presence(&shard.name, &identity.session_id, shard.is_master, value)
+                    .map_err(|error| {
+                        Error::new(
+                            ErrorCode::Protocol,
+                            format!("invalid {} presence: {error}", shard.name),
+                        )
+                    })
+            });
+            if let Err(error) = recorded {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    async fn confirm_empty_for_regeneration(
+        &self,
+        worlds: &BTreeMap<String, SessionIdentity>,
+        idle: Option<&IdleRegeneration>,
+    ) -> Result<bool> {
+        let mut inputs = crate::policy::Inputs {
+            game_running: true,
+            expected_shards: worlds.keys().cloned().collect(),
+            ..Default::default()
+        };
+        let sample = self.sample_presence(&self.status(), &mut inputs).await;
+        let current = self.require_current_worlds(worlds);
+        inputs.all_ready = current.is_ok();
+        if let Some(idle) = idle {
+            return idle
+                .clock
+                .lock()
+                .unwrap()
+                .confirm_regeneration(chrono::Utc::now(), &inputs, &idle.expected_sessions)
+                .map_err(|error| Error::new(ErrorCode::Protocol, error.to_string()));
+        }
+        sample?;
+        current?;
+        if inputs.reliable_empty() {
+            Ok(true)
+        } else {
+            Err(Error::new(
+                ErrorCode::Conflict,
+                "regeneration requires a current empty observation from every shard",
+            ))
+        }
+    }
+
+    pub(super) async fn reload(
+        &self,
+        target: &Target,
+        request: &Request,
+        idle: Option<&IdleRegeneration>,
+    ) -> Result<Value> {
+        let initial = self.ready_worlds()?;
         let mut shard = self.master();
         let mut method = request.method();
         let mut args = request.arguments()?;
@@ -323,23 +395,6 @@ impl Room {
                 }
                 snapshot_id = Some(*id);
             }
-            Request::Regenerate {
-                require_empty: Some(true),
-                ..
-            } => {
-                for name in initial.keys() {
-                    let presence = self.native(name, "presence", json!({})).await?;
-                    if presence["reliable"] != true
-                        || presence["client_count"] != 0
-                        || presence["player_count"] != 0
-                    {
-                        return Err(Error::new(
-                            ErrorCode::Conflict,
-                            "regeneration requires every shard to be empty",
-                        ));
-                    }
-                }
-            }
             Request::RegenerateShard { .. } => {
                 if let Target::Shard(name) = target {
                     shard = name.clone();
@@ -347,92 +402,113 @@ impl Room {
             }
             _ => {}
         }
-        if let Some(id) = snapshot_id {
-            if self.identities()? != initial {
-                return Err(Error::new(
-                    ErrorCode::StaleReference,
-                    "world changed during snapshot selection",
-                ));
+        if snapshot_id.is_some_and(|id| !self.has_snapshot_files(id, &initial)) {
+            return Err(Error::new(
+                ErrorCode::NotFound,
+                "rollback target is incomplete",
+            ));
+        }
+        if matches!(
+            request,
+            Request::Regenerate {
+                require_empty: Some(true),
+                ..
             }
-            if !self.has_snapshot_files(id, &initial)? {
-                return Err(Error::new(
-                    ErrorCode::NotFound,
-                    "rollback target is incomplete",
-                ));
+        ) {
+            if !self.confirm_empty_for_regeneration(&initial, idle).await? {
+                return Ok(Value::Bool(false));
             }
+        } else {
+            self.require_current_worlds(&initial)?;
         }
         let deadline = Instant::now() + Duration::from_secs_f64(RELOAD_TIMEOUT);
-        match self
+        let reply = self
             .driver(&shard)?
-            .request(method, native_arguments(args), COMMAND)
+            .submit_now(method, native_arguments(args), COMMAND)
             .await
+            .map_err(driver_error)?;
+        // After the frame is written, cancellation can discard the reply but not the reset.
+        if let Some(idle) = idle
+            && let Some(last) = &mut idle.clock.lock().unwrap().last
+            && last.sessions == idle.expected_sessions
         {
-            Ok(_) => {}
+            last.last_active_at = last.last_active_at.max(chrono::Utc::now());
+        }
+        let dispatch_error = match reply.await {
+            Ok(_) => None,
             Err(error)
                 if error.written
                     && matches!(
                         error.code,
-                        DriverErrorCode::Unknown | DriverErrorCode::Timeout
-                    ) => {}
-            Err(error) => return Err(driver_error(error)),
-        }
-        self.set_phase(Phase::Starting, None);
-        loop {
-            let drivers = self.drivers();
-            let all_ready = drivers.iter().all(|(name, driver)| {
-                let state = driver.snapshot();
-                let changed = matches!(request, Request::RegenerateShard { .. }) && name != &shard
-                    || state
-                        .generation
-                        .is_some_and(|generation| generation > initial[name].generation);
-                state.running && state.ready && changed
-            });
-            if drivers.values().any(|driver| !driver.snapshot().running) {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "shard exited while reloading the world",
-                ));
-            }
-            if all_ready {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "new world generation did not become ready",
-                ));
-            }
-            sleep(Duration::from_millis(100)).await;
-        }
-        self.wait_ready(
-            deadline.saturating_duration_since(Instant::now()),
-            snapshot_id.is_some(),
-        )
-        .await?;
-        for (name, driver) in self.drivers() {
-            let state = driver.snapshot();
-            let current = identity(&state)?;
-            let runtime = state.runtime.as_ref().ok_or_else(|| {
-                Error::new(ErrorCode::Protocol, "reloaded world runtime is unavailable")
-            })?;
-            let regenerating = matches!(request, Request::Regenerate { .. })
-                || matches!(request, Request::RegenerateShard { .. }) && name == shard;
-            if regenerating && current.session_id == initial[&name].session_id
-                || !regenerating && current.session_id != initial[&name].session_id
+                        DriverErrorCode::Unknown
+                            | DriverErrorCode::Timeout
+                            | DriverErrorCode::Transport
+                            | DriverErrorCode::Protocol
+                    ) =>
             {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "reloaded world has an unexpected session identity",
-                ));
+                Some(driver_error(error))
             }
-            if snapshot_id.is_some_and(|id| runtime["snapshot"].as_u64() != Some(id + 1)) {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "reloaded world did not confirm the requested snapshot",
-                ));
-            }
-        }
+            Err(error) => return Err(driver_error(error)),
+        };
+        self.set_phase(Phase::Starting, None);
+        self.confirm_reload(request, &shard, &initial, snapshot_id, deadline)
+            .await
+            .map_err(|cause| {
+                let mut error = unconfirmed(method, &shard, cause);
+                if let Some(dispatch) = dispatch_error {
+                    error.details["dispatch"] = json!(dispatch);
+                }
+                error
+            })?;
         self.set_phase(Phase::Running, None);
         Ok(selected.unwrap_or(Value::Null))
+    }
+
+    async fn confirm_reload(
+        &self,
+        request: &Request,
+        shard: &str,
+        initial: &BTreeMap<String, SessionIdentity>,
+        snapshot_id: Option<u64>,
+        deadline: Instant,
+    ) -> Result<()> {
+        let drivers = self.drivers();
+        futures::future::try_join_all(drivers.iter().map(|(name, driver)| async move {
+            let reloading = !matches!(request, Request::RegenerateShard { .. }) || name == shard;
+            let generation = reloading.then(|| initial[name].generation);
+            driver
+                .ready_after(generation, deadline)
+                .await
+                .map(drop)
+                .map_err(|error| shard_check(name, "ready", driver_error(error)))
+        }))
+        .await?;
+        self.wait_ready(deadline, snapshot_id.is_some()).await?;
+        for (name, driver) in drivers {
+            let state = driver.snapshot();
+            let context = |error| shard_check(&name, "runtime", error);
+            let current = identity(&state).map_err(context)?;
+            let regenerating = matches!(request, Request::Regenerate { .. })
+                || matches!(request, Request::RegenerateShard { .. }) && name == shard;
+            if (current.session_id != initial[&name].session_id) != regenerating {
+                return Err(context(Error::new(
+                    ErrorCode::StaleReference,
+                    "reloaded world has an unexpected session identity",
+                )));
+            }
+            if let Some(id) = snapshot_id
+                && state
+                    .runtime
+                    .as_ref()
+                    .and_then(|runtime| runtime["snapshot"].as_u64())
+                    != Some(id + 1)
+            {
+                return Err(context(Error::new(
+                    ErrorCode::Conflict,
+                    "reloaded world did not confirm the requested snapshot",
+                )));
+            }
+        }
+        Ok(())
     }
 }

@@ -5,7 +5,7 @@ use crate::{
     bounded::{self, TrySendError},
     rpc::{EventHub, StreamKind},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     io::{self, Write},
@@ -49,19 +49,19 @@ pub(crate) struct LocalOutput {
     finished: watch::Receiver<bool>,
 }
 
-#[derive(Clone, Copy, Default, Serialize)]
-pub(crate) struct LocalOutputStats {
-    pub(crate) queued_records: usize,
-    pub(crate) pending_records: usize,
-    pub(crate) pending_bytes: usize,
-    pub(crate) closed: bool,
-    pub(crate) accepted: u64,
-    pub(crate) written: u64,
-    pub(crate) dropped: u64,
-    pub(crate) queue_full: u64,
-    pub(crate) byte_full: u64,
-    pub(crate) closed_dropped: u64,
-    pub(crate) write_failed: u64,
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct LocalOutputStats {
+    pub queued_records: usize,
+    pub pending_records: usize,
+    pub pending_bytes: usize,
+    pub closed: bool,
+    pub accepted: u64,
+    pub written: u64,
+    pub dropped: u64,
+    pub queue_full: u64,
+    pub byte_full: u64,
+    pub closed_dropped: u64,
+    pub write_failed: u64,
 }
 
 impl LocalOutput {
