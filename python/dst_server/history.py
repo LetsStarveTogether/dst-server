@@ -28,6 +28,7 @@ __all__ = [
     "HistorySelection",
     "ShardRun",
     "count_by",
+    "observation_from_journal",
     "participants",
     "read_history",
     "replay_by_run",
@@ -145,19 +146,7 @@ class HistoryRecord(_Observation):
         entry: JournalRecord, *, user: bool = False
     ) -> HistoryRecord | None:
         """Read one gameplay fact. Malformed observations raise ValueError."""
-        unit = entry.emitting_unit(user=user)
-        if unit is None:
-            return None
-        uid = entry.fields.get("_UID")
-        raw = decode_room_message(
-            entry.fields.get("MESSAGE"),
-            unit,
-            user,
-            uid if isinstance(uid, str) else None,
-        )
-        if raw is None:
-            return None
-        observation = _observation(raw, unit, entry.timestamp, entry.cursor)
+        observation = observation_from_journal(entry, user=user)
         return observation if isinstance(observation, HistoryRecord) else None
 
 
@@ -196,6 +185,20 @@ class CoverageChange(_Observation):
         return ShardRun(
             self.unit, self.cluster, self.shard, self.nonce, self.generation
         )
+
+
+def observation_from_journal(
+    entry: JournalRecord, *, user: bool = False
+) -> HistoryRecord | CoverageChange | None:
+    """Read a gameplay or coverage observation from its emitting room unit."""
+    unit = entry.emitting_unit(user=user)
+    if unit is None:
+        return None
+    uid = entry.fields.get("_UID")
+    raw = decode_room_message(
+        entry.fields.get("MESSAGE"), unit, user, uid if isinstance(uid, str) else None
+    )
+    return _observation(raw, unit, entry.timestamp, entry.cursor) if raw else None
 
 
 def replay_by_run(

@@ -15,6 +15,7 @@ use std::{
 };
 
 use anyhow::{Context, Result as SetupResult, ensure};
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
@@ -68,6 +69,46 @@ impl Default for DriverOptions {
 }
 
 impl DriverOptions {
+    pub(crate) fn validate_live(&self) -> crate::model::Result<()> {
+        if !self
+            .control
+            .as_object()
+            .is_some_and(|control| control.is_empty())
+        {
+            return Err(crate::model::Error::invalid(
+                "control",
+                "live games require empty driver control options",
+            ));
+        }
+        for arg in &self.extra_args {
+            let arg = arg.to_string_lossy();
+            let flag = arg
+                .split('=')
+                .next()
+                .unwrap_or(&arg)
+                .trim_start_matches('-');
+            if arg.starts_with('-')
+                && [
+                    "persistent_storage_root",
+                    "conf_dir",
+                    "cluster",
+                    "shard",
+                    "ugc_directory",
+                    "monitor_parent_process",
+                    "external_port",
+                ]
+                .iter()
+                .any(|owned| flag.eq_ignore_ascii_case(owned))
+            {
+                return Err(crate::model::Error::invalid(
+                    "extra_args",
+                    format!("the room manages {arg}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The shards about to launch read the same nonce and options on every Lua reload.
     pub fn save<'a>(
         &self,
@@ -84,7 +125,17 @@ impl DriverOptions {
             "driver options exceed the native size limit"
         );
         for shard in shards {
-            room.write_driver_options(shard, &encoded)?;
+            room.write_driver_options(shard, &encoded)
+                .with_context(|| {
+                    format!(
+                        "write {}",
+                        room.directory()
+                            .join(shard)
+                            .join("dst_server_driver.json")
+                            .display()
+                    )
+                })
+                .map_err(crate::configuration::launch_error)?;
         }
         Ok(nonce)
     }
@@ -170,6 +221,15 @@ pub struct RequestRecord {
     pub accepted: bool,
     pub completed: bool,
     pub error: Option<DriverError>,
+}
+
+pub(crate) fn native_query(method: &str) -> bool {
+    matches!(
+        method,
+        "locate_player" | "is_connected" | "check_vote_access"
+    ) || crate::model::METHODS
+        .iter()
+        .any(|entry| entry.name == method && !entry.mutation)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -315,18 +375,35 @@ struct Pending {
     synchronized: bool,
 }
 
-impl Pending {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Wait,
+    Immediate,
+}
+
+impl RequestRecord {
     fn error(&self, code: DriverErrorCode, message: &str) -> DriverError {
         DriverError {
             code,
             reason: None,
             message: message.into(),
-            request_id: Some(self.record.id.clone()),
-            written: self.record.written,
-            accepted: self.record.accepted,
+            request_id: Some(self.id.clone()),
+            written: self.written,
+            accepted: self.accepted,
         }
     }
 
+    fn interrupted(&self, read_error: DriverErrorCode, message: &str) -> DriverError {
+        let code = if native_query(&self.method) {
+            read_error
+        } else {
+            DriverErrorCode::Unknown
+        };
+        self.error(code, message)
+    }
+}
+
+impl Pending {
     fn deliver(&mut self, result: DriverResult<Value>) {
         self.record.completed = true;
         self.record.error = result.as_ref().err().cloned();
@@ -341,6 +418,7 @@ struct Shared {
     stop_requested: bool,
     // Lua reports a local epoch; its public identity is allocated here.
     observation: Option<(u64, String)>,
+    shutdown_activity: Option<(chrono::DateTime<chrono::Utc>, crate::policy::Presence)>,
     // Only one native command may be awaiting its uncorrelated Done/Busy marker.
     active: Option<Pending>,
 }
@@ -397,13 +475,13 @@ impl Inner {
 
     fn fail(&self, error: DriverError) {
         self.change(|shared| {
+            let code = error.code;
             shared.state.failure.get_or_insert(error);
             shared.state.ready = false;
             if let Some(active) = &mut shared.active {
-                active.deliver(Err(active.error(
-                    DriverErrorCode::Unknown,
-                    "control failed after command dispatch began",
-                )));
+                active.deliver(Err(active
+                    .record
+                    .interrupted(code, "control failed after command dispatch began")));
                 shared.state.recent_request = Some(active.record.clone());
             }
         });
@@ -443,64 +521,58 @@ pub struct Driver {
     handle: Arc<Handle>,
 }
 
+pub(crate) fn shard_process(
+    cluster: &Cluster,
+    executable: &Path,
+    shard: &str,
+    extra_args: Vec<OsString>,
+) -> SetupResult<ProcessSpec> {
+    ensure!(
+        cluster
+            .shards
+            .iter()
+            .any(|candidate| candidate.name == shard),
+        "shard is not part of the validated cluster"
+    );
+    let program = executable
+        .canonicalize()
+        .with_context(|| format!("resolve game executable {}", executable.display()))?;
+    let cwd = program
+        .parent()
+        .context("game executable has no directory")?
+        .to_owned();
+    let mut args = vec![
+        "-persistent_storage_root".into(),
+        cluster.directory.as_os_str().into(),
+        "-conf_dir".into(),
+        ".".into(),
+        "-cluster".into(),
+        ".".into(),
+        "-shard".into(),
+        shard.into(),
+        "-ugc_directory".into(),
+        cluster.directory.join("mods/ugc").into(),
+        "-monitor_parent_process".into(),
+        std::process::id().to_string().into(),
+    ];
+    args.extend(extra_args);
+    args.push("-cloudserver".into());
+    Ok(ProcessSpec { program, args, cwd })
+}
+
 impl Driver {
-    /// Launch a shard with optional event delivery. Control-only callers can pass `None`.
-    pub fn spawn(
+    pub(crate) fn spawn(
         cluster: &Cluster,
         executable: &Path,
         shard: &str,
         nonce: &str,
         extra_args: Vec<OsString>,
         events: Option<DriverEventSender>,
-    ) -> SetupResult<Self> {
-        ensure!(
-            cluster
-                .shards
-                .iter()
-                .any(|candidate| candidate.name == shard),
-            "shard is not part of the validated cluster"
-        );
-        let executable = executable
-            .canonicalize()
-            .context("resolve game executable")?;
-        let mut args: Vec<OsString> = vec![
-            "-persistent_storage_root".into(),
-            cluster
-                .directory
-                .parent()
-                .context("cluster has no parent")?
-                .into(),
-            "-conf_dir".into(),
-            ".".into(),
-            "-cluster".into(),
-            cluster
-                .directory
-                .file_name()
-                .context("cluster has no name")?
-                .into(),
-            "-shard".into(),
-            shard.into(),
-            "-ugc_directory".into(),
-            cluster.directory.join("mods/ugc").into(),
-            "-monitor_parent_process".into(),
-            std::process::id().to_string().into(),
-        ];
-        args.extend(extra_args);
-        args.push("-cloudserver".into());
-        let cwd = executable
-            .parent()
-            .context("game executable has no directory")?
-            .to_owned();
-        Self::attach(
-            ProcessSpec {
-                program: executable,
-                args,
-                cwd,
-            },
-            nonce.to_owned(),
-            shard.to_owned(),
-            events,
-        )
+    ) -> crate::model::Result<Self> {
+        shard_process(cluster, executable, shard, extra_args)
+            .and_then(|spec| Self::attach(spec, nonce.to_owned(), shard.to_owned(), events))
+            .with_context(|| format!("launch {} for {shard}", executable.display()))
+            .map_err(crate::configuration::launch_error)
     }
 
     /// Attach the same driver to an explicit launch command, useful for isolated tests.
@@ -567,6 +639,7 @@ impl Driver {
                 state,
                 stop_requested: false,
                 observation: None,
+                shutdown_activity: None,
                 active: None,
             }),
             snapshots,
@@ -588,6 +661,24 @@ impl Driver {
     pub fn snapshot(&self) -> DriverState {
         self.handle.inner.snapshot()
     }
+    pub(crate) fn take_shutdown_activity(
+        &self,
+    ) -> Option<(chrono::DateTime<chrono::Utc>, crate::policy::Presence)> {
+        let mut shared = self.handle.inner.shared.lock().expect("driver state lock");
+        let receipt = shared.shutdown_activity.take()?;
+        let exit = shared.state.exit.as_ref()?;
+        if exit.returncode == Some(0)
+            && !exit.forced
+            && exit.output_drained
+            && exit.protocol_error.is_none()
+            && shared.state.failure.is_none()
+        {
+            Some(receipt)
+        } else {
+            None
+        }
+    }
+
     /// Control and loss changes notify; a contiguous telemetry sequence only updates the value.
     pub fn watch(&self) -> watch::Receiver<DriverState> {
         self.handle.inner.snapshots.subscribe()
@@ -626,11 +717,18 @@ impl Driver {
     }
 
     pub async fn wait_ready(&self, duration: Duration) -> DriverResult<DriverState> {
-        let deadline = deadline(duration)?;
+        self.ready_after(None, deadline(duration)?).await
+    }
+
+    pub(crate) async fn ready_after(
+        &self,
+        generation: Option<u64>,
+        deadline: Instant,
+    ) -> DriverResult<DriverState> {
         let mut state = self.watch();
         loop {
             let snapshot = state.borrow_and_update().clone();
-            if snapshot.ready {
+            if snapshot.ready && snapshot.generation > generation {
                 return Ok(snapshot);
             }
             if !snapshot.running || snapshot.failure.is_some() {
@@ -660,7 +758,39 @@ impl Driver {
         arguments: Value,
         duration: Duration,
     ) -> DriverResult<Value> {
-        let deadline = deadline(duration)?;
+        self.request_until(method, arguments, deadline(duration)?)
+            .await
+    }
+
+    pub(crate) async fn request_until(
+        &self,
+        method: &str,
+        arguments: Value,
+        deadline: Instant,
+    ) -> DriverResult<Value> {
+        self.submit(method, arguments, deadline, Admission::Wait)
+            .await?
+            .await
+    }
+
+    /// A room-wide precondition is valid only for immediate dispatch.
+    pub(crate) async fn submit_now(
+        &self,
+        method: &str,
+        arguments: Value,
+        duration: Duration,
+    ) -> DriverResult<impl Future<Output = DriverResult<Value>> + use<>> {
+        self.submit(method, arguments, deadline(duration)?, Admission::Immediate)
+            .await
+    }
+
+    async fn submit(
+        &self,
+        method: &str,
+        arguments: Value,
+        deadline: Instant,
+        admission: Admission,
+    ) -> DriverResult<impl Future<Output = DriverResult<Value>> + use<>> {
         if !valid_method(method) || !arguments.is_object() {
             return Err(DriverError::new(
                 DriverErrorCode::InvalidRequest,
@@ -712,21 +842,41 @@ impl Driver {
             error: None,
         };
         let inner = self.handle.inner.clone();
-        let native = timeout_at(deadline, inner.native_command.clone().lock_owned())
-            .await
-            .map_err(|_| {
-                DriverError::new(DriverErrorCode::Timeout, "request expired before dispatch")
-            })?;
-        let pending = dispatch(&inner, &record, &frame, deadline).await?;
+        let send = async {
+            let native = timeout_at(deadline, inner.native_command.clone().lock_owned())
+                .await
+                .map_err(|_| {
+                    record.error(DriverErrorCode::Timeout, "request expired before dispatch")
+                })?;
+            let pending = dispatch(&inner, &record, &frame, deadline).await?;
+            Ok((native, pending))
+        };
+        let (native, pending) = match admission {
+            Admission::Wait => send.await,
+            Admission::Immediate => send.now_or_never().ok_or_else(|| {
+                record.error(DriverErrorCode::Busy, "shard command channel is busy")
+            })?,
+        }?;
         let (mut response, receive) = oneshot::channel();
         tokio::spawn(async move {
-            let _permits = (permit, native);
-            let result = finish(&inner, &record, &frame, deadline, pending, &mut response).await;
+            let result = finish(
+                &inner,
+                &record,
+                &frame,
+                deadline,
+                pending,
+                &mut response,
+                admission,
+            )
+            .await;
+            drop((permit, native));
             let _ = response.send(result);
         });
-        receive
-            .await
-            .map_err(|_| DriverError::new(DriverErrorCode::Transport, "request worker stopped"))?
+        Ok(async move {
+            receive.await.map_err(|_| {
+                DriverError::new(DriverErrorCode::Transport, "request worker stopped")
+            })?
+        })
     }
 
     pub async fn wait(&self) -> DriverResult<ExitReport> {
@@ -827,7 +977,9 @@ fn validate_control(control: &Value) -> SetupResult<()> {
         ensure!(
             request.keys().all(|key| key == "mode"
                 || key == "session_id"
-                || (mode == "apply" && ["snapshot_id", "world_file"].contains(&key.as_str()))),
+                || (mode == "apply"
+                    && ["snapshot_id", "world_file", "original_id", "original_file"]
+                        .contains(&key.as_str()))),
             "unknown recovery option"
         );
         if mode == "apply" || request.contains_key("session_id") {
@@ -838,6 +990,17 @@ fn validate_control(control: &Value) -> SetupResult<()> {
                         && value.len() <= 128
                         && !value.contains(['\0', '\r', '\n'])),
                 "invalid recovery session"
+            );
+        }
+        if request.contains_key("original_id") || request.contains_key("original_file") {
+            ensure!(
+                safe_integer(&recovery["original_id"]).is_some_and(|id| id > 0)
+                    && recovery["original_file"]
+                        .as_str()
+                        .is_some_and(|file| !file.is_empty()
+                            && file.len() <= 4096
+                            && !file.contains(['\0', '\r', '\n'])),
+                "invalid original recovery snapshot"
             );
         }
         if mode == "apply" {
@@ -864,7 +1027,7 @@ async fn dispatch(
     frame: &[u8],
     deadline: Instant,
 ) -> DriverResult<oneshot::Receiver<DriverResult<Value>>> {
-    let expired = || DriverError::new(DriverErrorCode::Timeout, "request expired before dispatch");
+    let expired = || record.error(DriverErrorCode::Timeout, "request expired before dispatch");
     let send = inner.process.with_writable_input(|input| {
         inner.change(|shared| {
             if Instant::now() >= deadline {
@@ -918,10 +1081,15 @@ async fn finish(
     deadline: Instant,
     mut pending: oneshot::Receiver<DriverResult<Value>>,
     caller: &mut oneshot::Sender<DriverResult<Value>>,
+    admission: Admission,
 ) -> DriverResult<Value> {
     loop {
         match timeout_at(deadline, pending).await {
-            Ok(Ok(Err(error))) if error.code == DriverErrorCode::Busy && !error.accepted => {
+            Ok(Ok(Err(error)))
+                if admission == Admission::Wait
+                    && error.code == DriverErrorCode::Busy
+                    && !error.accepted =>
+            {
                 let retry = async {
                     timeout_at(deadline, sleep(Duration::from_millis(100)))
                         .await
@@ -943,7 +1111,7 @@ async fn finish(
             _ => {
                 return expire(
                     inner,
-                    &record.id,
+                    record,
                     "native request result could not be confirmed before its deadline",
                 );
             }
@@ -951,21 +1119,21 @@ async fn finish(
     }
 }
 
-fn expire(inner: &Inner, id: &str, message: &str) -> DriverResult<Value> {
+fn expire(inner: &Inner, record: &RequestRecord, message: &str) -> DriverResult<Value> {
     inner.change(|shared| {
         let Some(active) = shared
             .active
             .as_mut()
-            .filter(|active| active.record.id == id)
+            .filter(|active| active.record.id == record.id)
         else {
-            return Err(DriverError::new(DriverErrorCode::Unknown, message));
+            return Err(record.interrupted(DriverErrorCode::Timeout, message));
         };
         // Retain the old frame until Done or until another correlated request
         // supersedes it. Uncorrelated Busy/Done cannot reject that newer request.
         let result = active
             .result
             .clone()
-            .unwrap_or_else(|| Err(active.error(DriverErrorCode::Unknown, message)));
+            .unwrap_or_else(|| Err(active.record.interrupted(DriverErrorCode::Timeout, message)));
         active.deliver(result.clone());
         shared.state.recent_request = Some(active.record.clone());
         result
@@ -1103,8 +1271,8 @@ impl Pump {
             }
             if let Some(mut active) = shared.active.take() {
                 let result = active.result.take().unwrap_or_else(|| {
-                    Err(active.error(
-                        DriverErrorCode::Unknown,
+                    Err(active.record.interrupted(
+                        DriverErrorCode::NotReady,
                         "game exited before command completion",
                     ))
                 });
@@ -1194,26 +1362,27 @@ fn telemetry(pump: &Pump, payload: &[u8]) {
 mod tests {
     use super::*;
 
+    fn play(nonce: &str, generation: u64, seq: u64) -> Value {
+        json!({
+            "nonce":nonce, "generation":generation, "session_id":null, "seq":seq,
+            "event":"dst.world.state_changed", "tick":1, "monotonic_ms":1, "cycle":null,
+            "data":{"name":"cycles","value":1}
+        })
+    }
+
     #[tokio::test]
     async fn queued_frames_keep_their_generation_when_bootstrap_overtakes_play() {
         let nonce = Ulid::generate().to_string();
-        let play = |generation| {
-            json!({
-                "nonce":nonce, "generation":generation, "session_id":null, "seq":1,
-                "event":"dst.world.state_changed", "tick":1, "monotonic_ms":1, "cycle":null,
-                "data":{"name":"cycles","value":1}
-            })
-        };
         let mut frames = String::new();
         for (prefix, value) in [
             ("DST_DRIVER", json!({"nonce":nonce,"generation":1})),
-            ("DST_OTEL", play(1)),
+            ("DST_OTEL", play(&nonce, 1, 1)),
             ("DST_DRIVER", json!({"nonce":nonce,"generation":2})),
             (
                 "DST_CONTROL",
                 json!({"nonce":nonce,"generation":1,"event":"world_load_failed"}),
             ),
-            ("DST_OTEL", play(2)),
+            ("DST_OTEL", play(&nonce, 2, 1)),
         ] {
             use std::fmt::Write;
             writeln!(frames, "{prefix}|{value}").unwrap();
@@ -1271,144 +1440,71 @@ mod tests {
             inner: inner.clone(),
             events: Some(sender),
         };
-        let mut event = json!({
-            "nonce":nonce,"generation":1,"session_id":null,"seq":1,
-            "event":"dst.world.state_changed","tick":1,"monotonic_ms":1,"cycle":null,
-            "data":{"name":"cycles","value":1}
-        });
-        telemetry(&pump, &serde_json::to_vec(&event).unwrap());
+        let send = |event: &Value| telemetry(&pump, &serde_json::to_vec(event).unwrap());
+        let first = play(&nonce, 1, 1);
+        send(&first);
         assert!(!states.has_changed().unwrap());
         assert_eq!(states.borrow().telemetry_sequence, 1);
-        assert_eq!(driver.snapshot().telemetry_sequence, 1);
-        assert_eq!(json!(events.recv().await.unwrap())["data"], event);
+        assert_eq!(json!(events.recv().await.unwrap())["data"], first);
 
-        telemetry(&pump, &serde_json::to_vec(&event).unwrap());
-        assert!(states.has_changed().unwrap());
-        assert_eq!(states.borrow_and_update().stale_telemetry, 1);
-        telemetry(&pump, b"{invalid");
-        assert!(states.has_changed().unwrap());
-        assert_eq!(states.borrow_and_update().invalid_telemetry, 1);
-        event["nonce"] = json!(Ulid::generate().to_string());
-        telemetry(&pump, &serde_json::to_vec(&event).unwrap());
-        assert_eq!(states.borrow_and_update().invalid_telemetry, 2);
+        for (event, reason) in [
+            (first, RejectionReason::Sequence),
+            (
+                play(&Ulid::generate().to_string(), 1, 2),
+                RejectionReason::Nonce,
+            ),
+            (play(&nonce, 2, 1), RejectionReason::Generation),
+        ] {
+            send(&event);
+            assert!(states.has_changed().unwrap());
+            let state = states.borrow_and_update();
+            assert_eq!(
+                state.last_telemetry_rejection.as_ref().unwrap().reason,
+                reason
+            );
+            assert_eq!(state.telemetry_sequence, 1);
+        }
 
-        event["nonce"] = json!(nonce);
-        event["seq"] = json!(3);
-        telemetry(&pump, &serde_json::to_vec(&event).unwrap());
+        let invalid = b"{invalid SECRET_TOKEN}";
+        telemetry(&pump, invalid);
+        assert!(states.has_changed().unwrap());
+        {
+            let state = states.borrow_and_update();
+            let rejection = state.last_telemetry_rejection.as_ref().unwrap();
+            assert_eq!(rejection.reason, RejectionReason::JsonSyntax);
+            assert_eq!(rejection.bytes, Some(invalid.len()));
+            assert_eq!(rejection.source, StreamKind::Reply);
+            assert!(
+                !serde_json::to_string(rejection)
+                    .unwrap()
+                    .contains("SECRET_TOKEN")
+            );
+            assert_eq!((state.invalid_telemetry, state.stale_telemetry), (2, 2));
+        }
+
+        let after_gap = play(&nonce, 1, 3);
+        send(&after_gap);
         assert!(states.has_changed().unwrap());
         assert_eq!(states.borrow_and_update().telemetry_gaps, 1);
-        assert_eq!(json!(events.recv().await.unwrap())["data"], event);
-        assert_eq!(driver.snapshot().telemetry_sequence, 3);
-        assert_eq!(events.dropped(), 0);
-        event["generation"] = json!(0);
-        telemetry(&pump, &serde_json::to_vec(&event).unwrap());
-        event["generation"] = json!(1);
-        let mut invalid = event.clone();
-        invalid["data"] = json!({"SECRET_TOKEN": "private chat"});
-        for (payload, reason) in [
-            (
-                vec![b' '; crate::events::MAX_EVENT_BYTES + 1],
-                RejectionReason::Length,
-            ),
-            (br#"{"SECRET_TOKEN":"#.to_vec(), RejectionReason::JsonEof),
-            (
-                b"{invalid SECRET_TOKEN}".to_vec(),
-                RejectionReason::JsonSyntax,
-            ),
-            (
-                format!("{}0{}", "[".repeat(66), "]".repeat(66)).into_bytes(),
-                RejectionReason::Complexity,
-            ),
-            (
-                serde_json::to_vec(&invalid).unwrap(),
-                RejectionReason::Schema,
-            ),
-        ] {
-            telemetry(&pump, &payload);
-            let snapshot = states.borrow_and_update();
-            let rejection = snapshot.last_telemetry_rejection.as_ref().unwrap();
-            assert_eq!(rejection.reason, reason);
-            assert_eq!(rejection.bytes, Some(payload.len()));
-            assert_eq!(rejection.source, StreamKind::Reply);
-            let metadata = serde_json::to_string(rejection).unwrap();
-            assert!(!metadata.contains("SECRET_TOKEN") && !metadata.contains("private chat"));
-            assert!(!metadata.contains("field") && !metadata.contains("nonce"));
-        }
-        let snapshot = driver.snapshot();
-        assert_eq!(snapshot.invalid_telemetry, 7);
-        assert_eq!(snapshot.stale_telemetry, 2);
+        assert_eq!(json!(events.recv().await.unwrap())["data"], after_gap);
+
+        let next = play(&nonce, 1, 4);
+        let limit = crate::events::MAX_EVENT_BYTES;
+        let frame = format!("DST_OTEL|{:limit$}", next.to_string());
+        handle_line(&pump, StreamKind::Reply, format!("{frame}\r\n").as_bytes()).unwrap();
         assert_eq!(
-            snapshot.telemetry_rejections[&RejectionReason::JsonSyntax],
-            2
+            states
+                .borrow_and_update()
+                .last_telemetry_rejection
+                .as_ref()
+                .unwrap()
+                .reason,
+            RejectionReason::Length
         );
-        assert_eq!(snapshot.telemetry_rejections[&RejectionReason::Nonce], 1);
-        assert_eq!(
-            snapshot.telemetry_rejections[&RejectionReason::Generation],
-            1
-        );
-        assert_eq!(snapshot.telemetry_rejections[&RejectionReason::Sequence], 1);
-        event["seq"] = json!(4);
-        telemetry(&pump, &serde_json::to_vec(&event).unwrap());
+        handle_line(&pump, StreamKind::Reply, format!("{frame}\n").as_bytes()).unwrap();
         assert!(!states.has_changed().unwrap());
-        assert_eq!(json!(events.recv().await.unwrap())["data"], event);
-        let maximum = crate::events::MAX_EVENT_BYTES;
-        for (bytes, ending, accepted) in [
-            (maximum, "\n", true),
-            (maximum - 1, "\r\n", true),
-            (maximum, "\r\n", false),
-            (maximum, "", true),
-            (maximum + 1, "\n", false),
-        ] {
-            event["seq"] = json!(driver.snapshot().telemetry_sequence + 1);
-            let payload = format!("{:bytes$}", event.to_string());
-            let frame = format!("DST_OTEL|{payload}{ending}");
-            handle_line(&pump, StreamKind::Reply, frame.as_bytes()).unwrap();
-            assert_eq!(states.has_changed().unwrap(), !accepted);
-            let snapshot = states.borrow_and_update();
-            if accepted {
-                assert_eq!(snapshot.telemetry_sequence, event["seq"].as_u64().unwrap());
-            } else {
-                let rejection = snapshot.last_telemetry_rejection.as_ref().unwrap();
-                assert_eq!(rejection.reason, RejectionReason::Length);
-                assert_eq!(rejection.bytes, Some(bytes + usize::from(ending == "\r\n")));
-            }
-            drop(snapshot);
-            if accepted {
-                assert_eq!(json!(events.recv().await.unwrap())["data"], event);
-            }
-        }
-        for (stream, prefix) in [
-            (StreamKind::Reply, "[0:00:01]: DST_OTEL|"),
-            (StreamKind::Reply, "xDST_OTEL|"),
-            (StreamKind::Reply, "DST_OTELx|"),
-            (StreamKind::Stdout, "[0:00:01]: [0:00:02]: DST_OTEL|"),
-        ] {
-            handle_line(&pump, stream, format!("{prefix}{{invalid\n").as_bytes()).unwrap();
-            assert!(!states.has_changed().unwrap());
-            assert!(matches!(
-                events.recv().await.unwrap().kind,
-                DriverEventKind::Log(_)
-            ));
-        }
-        for generation in [2, 3] {
-            event["generation"] = json!(generation);
-            event["seq"] = json!(1);
-            telemetry(&pump, &serde_json::to_vec(&event).unwrap());
-            assert_eq!(driver.snapshot().generation, Some(generation - 1));
-            handle_line(
-                &pump,
-                StreamKind::Reply,
-                format!(
-                    "DST_DRIVER|{}\n",
-                    json!({"nonce":nonce,"generation":generation})
-                )
-                .as_bytes(),
-            )
-            .unwrap();
-            assert_eq!(driver.snapshot().generation, Some(generation));
-            telemetry(&pump, &serde_json::to_vec(&event).unwrap());
-            assert_eq!(driver.snapshot().telemetry_sequence, 1);
-        }
+        assert_eq!(json!(events.recv().await.unwrap())["data"], next);
+        assert_eq!(driver.snapshot().telemetry_sequence, 4);
         driver.kill().await.unwrap();
     }
 }

@@ -377,6 +377,30 @@ assert(observed.truncated_snapshots[1] == "SESSION" and observed.truncated_snaps
 assert(observed.snapshot_rollback == 0)
 assert(observed.paused == true)
 assert(observed.regenerated_shard == false)
+local native_regenerate = c_regenerateworld
+do
+    local calls = 0
+    c_regenerateworld = function() calls = calls + 1 end
+    local function request_empty_room()
+        return json.decode(require("dst_server.wire").response(function()
+            return driver.call("regenerate", { require_empty = true })
+        end))
+    end
+    GetPlayerClientTable = function() return {} end
+    assert(request_empty_room().error == "rejected" and calls == 0)
+    AllPlayers = {}
+    GetPlayerClientTable = native_clients
+    assert(request_empty_room().error == "rejected" and calls == 0)
+    GetPlayerClientTable = function() return {} end
+    assert(request_empty_room().ok and calls == 1)
+    AllPlayers, GetPlayerClientTable = original_players, native_clients
+end
+c_regenerateworld = function() error("lost result after regeneration began") end
+local regeneration = json.decode(require("dst_server.wire").response(function()
+    return driver.call("regenerate", {})
+end))
+assert(not regeneration.ok and regeneration.error == "indeterminate")
+c_regenerateworld = native_regenerate
 assert(observed.rollback == 1)
 assert(observed.kicked == "KU_TEST")
 assert(observed.banned[1] == "KU_TEST" and observed.banned[2] == 60)
@@ -479,3 +503,61 @@ local accepted = pcall(driver.call, "give", {
     count = 65,
 })
 assert(not accepted and observed.spawned == spawned + 64)
+
+local function reply(method, args)
+    return json.decode(require("dst_server.wire").response(function()
+        return driver.call(method, args)
+    end))
+end
+
+local saves = 0
+c_save = function()
+    saves = saves + 1
+    error("Mod callback after scheduling save")
+end
+assert(reply("save", {}).error == "rejected" and saves == 0)
+observed.paused = false
+assert(reply("save", {session_id = "previous", snapshot_id = snapshot}).error == "stale_reference" and saves == 0)
+assert(reply("save", {}).error == "indeterminate" and saves == 1)
+
+local items = #inventory.itemslots
+function inventory:GiveItem(value)
+    table.insert(self.itemslots, value)
+    error("Mod callback after the inventory slot was filled")
+end
+assert(reply("give", {userid = "KU_TEST", item = "twigs", count = 0}).error == "lua_error")
+assert(#inventory.itemslots == items)
+assert(reply("give", {userid = "KU_TEST", item = "twigs", count = 2}).error == "indeterminate")
+assert(#inventory.itemslots == items + 1)
+
+require("class")
+MAXUINT = 4294967295
+local twigs = { prefab = "twigs", components = {}, Remove = function() end }
+local stack = setmetatable({ inst = twigs, stacksize = 10 }, { __index = require("components/stackable") })
+twigs.components.stackable = stack
+local carried = setmetatable({
+    maxslots = 1,
+    itemslots = { twigs },
+    GetOverflowContainer = function() return nil end,
+    GetSpecializedContainers = function() error("Mod failed to list pouches") end,
+    RemoveItem = function(self, used)
+        self.itemslots[1] = nil
+        return used
+    end,
+}, { __index = require("components/inventory") })
+player.components.inventory = carried
+local remove_twigs = { userid = "KU_TEST", item = "twigs", count = 2 }
+carried.Has = function() error("Mod failed to count items") end
+assert(reply("remove", remove_twigs).error == "lua_error" and stack:StackSize() == 10)
+carried.Has = nil
+function twigs:PushEvent(event)
+    assert(event == "stacksizechange")
+    error("Mod failed after the stack changed")
+end
+assert(reply("remove", remove_twigs).error == "indeterminate" and stack:StackSize() == 8)
+twigs.PushEvent = function() end
+assert(reply("remove", remove_twigs).data == 2 and stack:StackSize() == 6)
+
+remove_twigs.count = 7
+assert(reply("remove", remove_twigs).error == "indeterminate" and carried.itemslots[1] == nil)
+assert(reply("remove", remove_twigs).error == "lua_error")

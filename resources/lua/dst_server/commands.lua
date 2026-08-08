@@ -3,6 +3,13 @@ local wire = require("dst_server.wire")
 local commands = {}
 local MAX_GIVE_ITEMS = 64
 
+-- Native writes can take effect before a Mod callback raises an error.
+local function apply_change(change, ...)
+    local ok, result = pcall(change, ...)
+    if not ok then wire.indeterminate() end
+    return result
+end
+
 function commands.announce(args)
     local message = values.required_string(args, "message")
     local count = args.count == nil and 1 or values.required_integer(args, "count", 1)
@@ -27,7 +34,7 @@ function commands.save(args)
         or TheNet:GetCurrentSnapshot() ~= args.snapshot_id) then
         wire.stale_reference()
     end
-    c_save()
+    apply_change(c_save)
     return true
 end
 
@@ -49,16 +56,17 @@ function commands.regenerate(args)
             wire.reject()
         end
     end
-    if args.require_empty ~= nil and values.required_boolean(args, "require_empty")
-        and #GetPlayerClientTable() > 0 then
-        wire.reject()
+    if args.require_empty ~= nil and values.required_boolean(args, "require_empty") then
+        local clients, players = require("dst_server.connections").occupancy()
+        if clients > 0 or players > 0 then wire.reject() end
     end
-    c_regenerateworld()
+    apply_change(c_regenerateworld)
     return true
 end
 
 function commands.regenerate_shard(args)
-    c_regenerateshard(not values.required_boolean(args, "preserve_settings"))
+    local erase = not values.required_boolean(args, "preserve_settings")
+    if not pcall(c_regenerateshard, erase) then wire.indeterminate() end
     return true
 end
 
@@ -101,7 +109,7 @@ function commands.rollback_to_snapshot(args)
     local ok = pcall(function()
         -- The live API resolves a negative argument relative to the current snapshot.
         TheNet:TruncateSnapshots(session_id, snapshot_id - current_snapshot)
-        if TheNet:GetWorldSessionFile(session_id) ~= target then
+        if not values.same_world_file(TheNet:GetWorldSessionFile(session_id), target) then
             error("snapshot truncation did not select the requested world file")
         end
         WorldRollbackFromSim(0)
@@ -349,29 +357,35 @@ function commands.give(args)
     if not PrefabExists(prefab) then
         return 0
     end
-    local created = 0
-    for _ = 1, count do
-        local item = SpawnPrefab(prefab)
-        if item ~= nil and item.components.inventoryitem ~= nil then
-            player.components.inventory:GiveItem(item)
-            created = created + 1
-        elseif item ~= nil then
-            item:Remove()
+    return apply_change(function()
+        local created = 0
+        for _ = 1, count do
+            local item = SpawnPrefab(prefab)
+            if item ~= nil and item.components.inventoryitem ~= nil then
+                player.components.inventory:GiveItem(item)
+                created = created + 1
+            elseif item ~= nil then
+                item:Remove()
+            end
         end
-    end
-    return created
+        return created
+    end)
 end
 
-local function consume(storage, prefab, count, readonly_overflow)
-    local _, found = storage:Has(prefab, count)
-    if readonly_overflow then
-        -- Inventory:Has counts read-only backpack slots that ConsumeByName skips.
-        local _, locked = readonly_overflow:Has(prefab, count)
-        found = found - locked
+local function visit_carried(inventory, consume)
+    local overflow = inventory:GetOverflowContainer()
+    local readonly = overflow and overflow.readonlycontainer
+    if consume(inventory, readonly and overflow) then return end
+    -- Native inventory consumption includes loose backpack contents. GiveItem also uses its pouches.
+    local carried = { inventory, not readonly and overflow or nil }
+    for _, storage in ipairs(carried) do
+        for _, pouch in ipairs(storage:GetSpecializedContainers() or {}) do
+            if not pouch.readonlycontainer then
+                if consume(pouch) then return end
+                carried[#carried + 1] = pouch
+            end
+        end
     end
-    local removed = math.min(found, count)
-    storage:ConsumeByName(prefab, removed)
-    return removed
 end
 
 function commands.remove(args)
@@ -381,21 +395,27 @@ function commands.remove(args)
     end
     local prefab = string.lower(values.required_string(args, "item"))
     local count = values.required_integer(args, "count", 1)
-    local inventory = player.components.inventory
-    local overflow = inventory:GetOverflowContainer()
-    local readonly = overflow and overflow.readonlycontainer
-    local removed = consume(inventory, prefab, count, readonly and overflow)
-    if removed == count then return removed end
-    -- Native inventory consumption includes loose backpack contents. GiveItem also uses its pouches.
-    local carried = { inventory, not readonly and overflow or nil }
-    for _, storage in ipairs(carried) do
-        for _, pouch in ipairs(storage:GetSpecializedContainers() or {}) do
-            if not pouch.readonlycontainer then
-                removed = removed + consume(pouch, prefab, count - removed)
-                if removed == count then return removed end
-                carried[#carried + 1] = pouch
-            end
+    local removed = 0
+    local function consume(storage, readonly_overflow)
+        local needed = count - removed
+        local _, found = storage:Has(prefab, needed)
+        if readonly_overflow then
+            -- Inventory:Has counts read-only backpack slots that ConsumeByName skips.
+            local _, locked = readonly_overflow:Has(prefab, needed)
+            found = found - locked
         end
+        local amount = math.min(found, needed)
+        if amount > 0 then
+            -- A Mod can raise after changing the stack inside ConsumeByName.
+            removed = removed + amount
+            storage:ConsumeByName(prefab, amount)
+        end
+        return removed == count
+    end
+    local ok, err = pcall(visit_carried, player.components.inventory, consume)
+    if not ok then
+        if removed > 0 then wire.indeterminate() end
+        error(err, 0)
     end
     return removed
 end
