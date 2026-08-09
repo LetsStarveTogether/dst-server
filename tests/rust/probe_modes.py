@@ -302,7 +302,7 @@ async def exercise(
         await client.close()
         assert not (root / "cluster/.dst-agent.sock").exists()
         stopped = json.loads((root / "cluster/.dst-server.json").read_text())
-        assert stopped["agent_run"]["active"] is False
+        assert not stopped.get("recovery", {}).get("target")
         with (root / "agent-2.log").open("w", encoding="utf-8") as log:
             process = await asyncio.to_thread(
                 subprocess.Popen, command, stdout=log, stderr=log

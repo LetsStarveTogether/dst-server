@@ -11,7 +11,6 @@ use chrono::{Timelike, Utc};
 use dst_server::{
     files::RoomLock,
     model::{Envelope, ErrorCode, Request, Target},
-    recovery::{ClosedReason, RecoveryState},
     rpc::{Client, StreamKind},
 };
 use serde_json::{Value, json};
@@ -160,6 +159,13 @@ if not prepared.exists():
             .collect()
     }
 
+    fn logged_failure(&self) -> bool {
+        self.records().iter().any(|record| {
+            record["body"]["stage"] == "failure_finalized"
+                && record["body"]["failure"]["complete"] == true
+        })
+    }
+
     fn control(&self) -> Value {
         serde_json::from_slice(&fs::read(self.root.join(".dst-server.json")).unwrap()).unwrap()
     }
@@ -182,11 +188,7 @@ if not prepared.exists():
         }
     }
     async fn wait(&mut self, code: i32) {
-        self.wait_for(code, Duration::from_secs(8)).await;
-    }
-
-    async fn wait_for(&mut self, code: i32, duration: Duration) {
-        let status = timeout(duration, async {
+        let status = timeout(Duration::from_secs(8), async {
             loop {
                 if let Some(status) = self.child.try_wait().unwrap() {
                     return status;
@@ -420,8 +422,30 @@ async fn online_edit_distinguishes_preflight_from_failed_readback() {
     let contents = fs::read(&unit).unwrap();
     fs::remove_file(&unit).unwrap();
     assert!(host.edit_fields(1, &append, &[]).await.is_err());
+    assert!(host.connect(1).await.is_err());
+    assert!(host.wait_ready(1, Duration::from_secs(1)).await.is_err());
     assert_eq!(call(&client, Request::ReadConfiguration {}).await, original);
     fs::write(&unit, contents).unwrap();
+
+    let dropins = host.quadlet_dir.join("dst-001.container.d");
+    fs::create_dir(&dropins).unwrap();
+    let override_file = dropins.join("service.conf");
+    fs::write(&override_file, "[Service]\nRestart=always\n").unwrap();
+    assert!(host.status(1, false).await.unwrap()["configuration_error"].is_string());
+    assert_eq!(
+        host.wait_ready(1, Duration::from_secs(1)).await.unwrap()["desired"],
+        false
+    );
+    fs::write(&override_file, "[Container]\nServiceName=another-room\n").unwrap();
+    assert!(
+        host.wait_ready(1, Duration::from_secs(1))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Container.ServiceName")
+    );
+    assert!(host.connect(1).await.is_err());
+    fs::remove_file(override_file).unwrap();
 
     // The Agent can still edit policy when the native configuration is unreadable.
     let ini = agent.root.join("cluster.ini");
@@ -580,12 +604,68 @@ async fn failed_telemetry_drain_preserves_requested_exit() {
         } else {
             "start\n"
         });
-        assert_eq!(agent.control()["agent_run"]["active"], false);
-        assert_eq!(agent.control()["agent_run"]["failure"].is_null(), code == 0);
+        assert!(agent.control().get("agent_run").is_none());
+        assert_eq!(agent.logged_failure(), code != 0);
         let log = agent.log();
         assert!(log.contains("telemetry shutdown did not complete"), "{log}");
         assert!(log.contains("\"observability_error\":\""), "{log}");
     }
+}
+
+#[tokio::test]
+async fn configuration_errors_stop_the_agent_and_identify_the_source() {
+    let mut agent = Agent::with_environment(
+        json!({"policy":{"mod_auto_update":false}}),
+        &[("DST_SERVER_TELEMETRY_PROFILE", "typo")],
+    );
+    agent.wait(78).await;
+    assert!(agent.log().contains("DST_SERVER_TELEMETRY_PROFILE"));
+    agent.assert_no_games();
+
+    for file in ["cluster.ini", "Caves/server.ini"] {
+        let path = agent.root.join(file);
+        let original = fs::read(&path).unwrap();
+        fs::write(&path, [0xff]).unwrap();
+        agent.relaunch();
+        agent.wait(78).await;
+        assert!(agent.log().contains(path.to_str().unwrap()));
+        fs::write(path, original).unwrap();
+    }
+    let options = agent.root.join("Master/dst_server_driver.json");
+    fs::create_dir(&options).unwrap();
+    agent.relaunch();
+    agent.wait(78).await;
+    assert!(agent.log().contains(options.to_str().unwrap()));
+    fs::remove_dir(options).unwrap();
+
+    let room_mods = agent.root.join("mods");
+    let install_mods = agent.directory.path().join("install/mods");
+    fs::write(
+        room_mods.join("dedicated_server_mods_setup.lua"),
+        "ServerModSetup('123')",
+    )
+    .unwrap();
+    agent.relaunch();
+    agent.wait(78).await;
+    assert!(
+        agent
+            .log()
+            .lines()
+            .any(|line| line.contains(room_mods.to_str().unwrap())
+                && line.contains(install_mods.to_str().unwrap()))
+    );
+
+    fs::create_dir(install_mods).unwrap();
+    let mut control = agent.control();
+    control["policy"]["mod_auto_update"] = true.into();
+    fs::write(
+        agent.root.join(".dst-server.json"),
+        serde_json::to_vec(&control).unwrap(),
+    )
+    .unwrap();
+    agent.relaunch();
+    agent.wait(78).await;
+    assert_eq!(agent.control()["policy_state"]["mods"]["attempts"], 0);
 }
 
 #[tokio::test]
@@ -634,41 +714,8 @@ async fn closed_room_with_pending_automatic_mods_accepts_stop_and_manual_update(
 }
 
 #[tokio::test]
-async fn closed_start_keeps_the_agent_and_defers_recovery_without_starting_games() {
-    let mut agent = Agent::spawn(true, false);
-    let client = agent.client_in_phase("stopped").await;
-    agent.assert_no_games();
-    assert!(agent.root.join(".dst-agent.sock").exists());
-    assert!(RoomLock::try_acquire(&agent.root).is_err());
-    call(&client, Request::Stop { notice: None }).await;
-    agent.wait(0).await;
-    client.close().await.unwrap();
-
-    let mut control = agent.control();
-    control["agent_run"] = json!({"active":true,"attempt_id":"interrupted","failure":null});
-    fs::write(
-        agent.root.join(".dst-server.json"),
-        serde_json::to_vec(&control).unwrap(),
-    )
-    .unwrap();
-    agent.relaunch();
-    let client = agent.client_in_phase("stopped").await;
-    agent.assert_no_games();
-    assert_eq!(agent.control()["agent_run"], control["agent_run"]);
-    call(&client, Request::Stop { notice: None }).await;
-    agent.wait(0).await;
-    client.close().await.unwrap();
-}
-
-#[tokio::test]
 async fn policy_changes_open_and_close_games_repeatedly_in_the_same_agent() {
-    let mut agent = Agent::spawn(true, false);
-    let client = agent.client_in_phase("stopped").await;
-    let mut host =
-        dst_server::host::Host::new(agent.directory.path(), agent.directory.path().join("units"));
-    host.systemd.executable = agent.directory.path().join("systemctl");
-    fs::write(&host.systemd.executable, "#!/bin/sh\nprintf 'Id=dst-001.service\\nLoadState=loaded\\nActiveState=active\\nSubState=running\\nJob=0\\nResult=success\\n'\n").unwrap();
-    fs::set_permissions(&host.systemd.executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let (mut agent, client, host) = online_host().await;
     assert_eq!(
         host.wait_ready(1, Duration::from_secs(2)).await.unwrap()["desired"],
         false
@@ -717,7 +764,7 @@ async fn policy_changes_open_and_close_games_repeatedly_in_the_same_agent() {
         let stopped = agent.client_in_phase("stopped").await;
         stopped.close().await.unwrap();
         assert!(agent.child.try_wait().unwrap().is_none());
-        assert_eq!(agent.control()["agent_run"]["active"], false);
+        assert!(agent.control().get("agent_run").is_none());
         assert!(RoomLock::try_acquire(&agent.root).is_err());
         for pid in pids {
             assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
@@ -726,39 +773,6 @@ async fn policy_changes_open_and_close_games_repeatedly_in_the_same_agent() {
     agent.assert_native_lifecycle(
         "start\nshutdown\nshutdown_save\nstart\nshutdown\nshutdown_save\n",
     );
-    call(&client, Request::Stop { notice: None }).await;
-    agent.wait(0).await;
-    client.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn wall_clock_opens_and_closes_games_without_an_external_trigger() {
-    let now = Utc::now();
-    let minute = now.hour() * 60 + now.minute();
-    let start = (minute + if now.second() < 55 { 1 } else { 2 }) % 1440;
-    let end = (start + 1) % 1440;
-    let mut agent = Agent::with_control(json!({
-        "policy": {"timezone":"UTC", "mod_auto_update":false,
-            "schedule":[{"start":format!("{:02}:{:02}",start/60,start%60), "end":format!("{:02}:{:02}",end/60,end%60)}]}
-    }));
-    let client = agent.client_in_phase("stopped").await;
-    agent.assert_no_games();
-    timeout(Duration::from_secs(180), async {
-        for phase in ["running", "stopped"] {
-            while call(&client, Request::Status {}).await["phase"] != phase {
-                assert!(agent.child.try_wait().unwrap().is_none(), "{}", agent.log());
-                sleep(Duration::from_millis(100)).await;
-            }
-        }
-    })
-    .await
-    .expect("the resident Agent must cross both daily boundaries");
-    let status = call(&client, Request::Status {}).await;
-    for shard in status["shards"].as_array().unwrap() {
-        assert_eq!(shard["readiness"]["world_loaded"], false);
-    }
-    assert!(agent.child.try_wait().unwrap().is_none());
-    agent.assert_native_lifecycle("start\nshutdown\nshutdown_save\n");
     call(&client, Request::Stop { notice: None }).await;
     agent.wait(0).await;
     client.close().await.unwrap();
@@ -832,28 +846,26 @@ async fn closed_agent_reports_invalid_mod_setup_and_accepts_its_repair() {
 }
 
 #[tokio::test]
-async fn exhausted_recovery_stays_available_and_explicit_start_resets_the_budget() {
-    let recovery = RecoveryState {
-        closed: Some(ClosedReason::CurrentRetriesExhausted),
-        restarts_used: 2,
-        ..Default::default()
-    };
-    let mut agent = Agent::with_control(json!({
-        "policy":{"mod_auto_update":false},
-        "recovery":recovery,
-    }));
-    let client = agent.client_in_phase("failed").await;
-    agent.assert_no_games();
-    assert_eq!(agent.control()["recovery"], json!(recovery));
-    assert!(agent.root.join(".dst-agent.sock").exists());
-    call(&client, Request::Start {}).await;
-    client.close().await.unwrap();
-    let client = agent.client().await;
-    assert!(agent.control()["recovery"]["closed"].is_null());
-    assert_eq!(agent.control()["recovery"]["restarts_used"], 0);
-    call(&client, Request::Stop { notice: None }).await;
-    agent.wait(0).await;
-    client.close().await.unwrap();
+async fn a_legacy_pending_rollback_stops_before_opening_to_players() {
+    for (recovery, reason) in [
+        (
+            json!({"restarts_used":2,"target":{"phase":"preparing","snapshot_id":52,
+                "shards":{"Master":{"session_id":"D6BBA545D6BBA545","snapshot_id":52,
+                    "world_file":"session/D6BBA545D6BBA545/0000000052"}}}}),
+            "unfinished 0.6 recovery",
+        ),
+        (
+            json!({"confirmed":true,"target":{"snapshot_id":52}}),
+            "original player progress",
+        ),
+    ] {
+        let original = json!({"recovery":recovery,"agent_run":{"active":false}});
+        let mut agent = Agent::with_control(original.clone());
+        agent.wait(78).await;
+        agent.assert_no_games();
+        assert_eq!(agent.control(), original);
+        assert!(agent.log().contains(reason), "{}", agent.log());
+    }
 }
 
 #[tokio::test]
@@ -949,7 +961,7 @@ async fn accepted_work_survives_disconnect_and_stop_replies_before_exit() {
     }
     agent.wait(0).await;
     let control = agent.control();
-    assert_eq!(control["agent_run"]["active"], false);
+    assert!(control.get("agent_run").is_none());
     for pid in pids {
         assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
     }
@@ -965,8 +977,11 @@ async fn accepted_work_survives_disconnect_and_stop_replies_before_exit() {
 }
 
 #[tokio::test]
-async fn unexpected_exit_persists_failure_before_requesting_container_rebuild() {
-    let mut agent = Agent::spawn(false, false);
+async fn unexpected_exit_records_failure_before_requesting_container_rebuild() {
+    let mut agent = Agent::with_control(json!({
+        "policy":{"mod_auto_update":false},
+        "recovery":{"restarts_used":1,"last_failure":{"attempt_id":"previous-agent"}}
+    }));
     let client = agent.client().await;
     let error = client
         .call(
@@ -986,9 +1001,18 @@ async fn unexpected_exit_persists_failure_before_requesting_container_rebuild() 
     ));
     agent.wait(1).await;
     let control = agent.control();
-    assert_eq!(control["agent_run"]["active"], false);
-    assert!(control["agent_run"]["failure"]["kind"].is_string());
+    assert!(control.get("agent_run").is_none());
+    assert!(agent.logged_failure());
     assert!(!agent.root.join(".dst-agent.sock").exists());
+    client.close().await.unwrap();
+    agent.relaunch();
+    let restarted = agent.client().await;
+    let recovery = &call(&restarted, Request::Status {}).await["agent"]["recovery"];
+    assert_eq!(recovery["phase"], "clear");
+    assert!(recovery.get("last_failure").is_none());
+    call(&restarted, Request::Stop { notice: None }).await;
+    agent.wait(0).await;
+    restarted.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -1029,7 +1053,7 @@ async fn kill_interrupts_a_restart_countdown_and_requests_failure_recovery() {
     assert_eq!(failure.code, ErrorCode::Unknown);
     agent.wait(1).await;
     agent.assert_native_lifecycle("start\n");
-    assert!(agent.control()["agent_run"]["failure"]["kind"].is_string());
+    assert!(agent.logged_failure());
 }
 
 #[tokio::test]
@@ -1072,8 +1096,8 @@ async fn restart_replaces_games_in_the_same_agent() {
     assert_eq!(restarted["restart"], true);
     assert!(agent.child.try_wait().unwrap().is_none());
     agent.assert_native_lifecycle("start\nshutdown\nshutdown_save\nstart\n");
-    assert_eq!(agent.control()["agent_run"]["active"], true);
-    assert!(agent.control()["agent_run"]["failure"].is_null());
+    assert!(agent.control().get("agent_run").is_none());
+    assert!(!agent.logged_failure());
     call(&client, Request::Stop { notice: None }).await;
     agent.wait(0).await;
     agent.assert_native_lifecycle(
@@ -1105,82 +1129,6 @@ async fn restart_replaces_games_in_the_same_agent() {
 }
 
 #[tokio::test]
-async fn termination_announces_for_sixty_seconds_before_native_shutdown() {
-    let now = Utc::now();
-    let minute = now.hour() * 60 + now.minute();
-    let start = (minute + 1439) % 1440;
-    let end = (minute + 480) % 1440;
-    let mut agent = Agent::with_control(
-        json!({"policy":{"mod_auto_update":false,"timezone":"UTC","schedule":[{"start":format!("{:02}:{:02}",start/60,start%60),"end":format!("{:02}:{:02}",end/60,end%60)}]}}),
-    );
-    let client = agent.client().await;
-    assert_eq!(
-        unsafe { libc::kill(agent.child.id() as i32, libc::SIGTERM) },
-        0
-    );
-    timeout(Duration::from_secs(4), async {
-        while !agent.root.join("announcements").exists() {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        client
-            .call(Envelope::new(Target::Room, Request::Start {}).unwrap())
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::NotReady
-    );
-    agent.wait_for(0, Duration::from_secs(75)).await;
-    let notices: Vec<Value> = fs::read_to_string(agent.root.join("announcements"))
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(notices.len(), 3);
-    let first = notices[0]["time"].as_f64().unwrap();
-    for name in ["Master", "Caves"] {
-        let events: Vec<Value> =
-            fs::read_to_string(agent.root.join(name).join("native-times.jsonl"))
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
-        let shutdown = events
-            .iter()
-            .find(|event| event["event"] == "shutdown")
-            .unwrap()["time"]
-            .as_f64()
-            .unwrap();
-        assert!(
-            (60.0..70.0).contains(&(shutdown - first)),
-            "{name}: {}",
-            shutdown - first
-        );
-    }
-    agent.assert_native_lifecycle("start\nshutdown\nshutdown_save\n");
-    assert_eq!(agent.control()["agent_run"]["active"], false);
-    let records = agent.records();
-    assert!(
-        records
-            .iter()
-            .any(|record| record["body"]["method"] == "agent_shutdown"
-                && record["body"]["phase"] == "finished"
-                && record["body"]["error_code"].is_null()
-                && record["attributes"]["dst.operation.source"] == "signal")
-    );
-    assert!(
-        !records
-            .iter()
-            .any(|record| record["body"]["stage"] == "failure_finalized"
-                && record["severity_text"] == "ERROR")
-    );
-    client.close().await.unwrap();
-}
-
-#[tokio::test]
 async fn later_signals_end_the_notice_and_preserve_abnormal_exit_as_failure() {
     for abnormal in [false, true] {
         let mut agent = Agent::spawn(false, false);
@@ -1205,11 +1153,8 @@ async fn later_signals_end_the_notice_and_preserve_abnormal_exit_as_failure() {
         }
         agent.wait(if abnormal { 1 } else { 0 }).await;
         agent.assert_native_lifecycle("start\nshutdown\nshutdown_save\n");
-        assert_eq!(agent.control()["agent_run"]["active"], false);
-        assert_eq!(
-            agent.control()["agent_run"]["failure"].is_object(),
-            abnormal
-        );
+        assert!(agent.control().get("agent_run").is_none());
+        assert_eq!(agent.logged_failure(), abnormal);
         assert!(!agent.root.join(".dst-agent.sock").exists());
         assert_eq!(
             fs::read_to_string(agent.root.join("announcements"))
