@@ -105,7 +105,7 @@ impl ClusterSettings {
         let mut keys = BTreeSet::new();
         let mut masters = 0;
         for (directory, shard) in shards {
-            configuration::validate_shard_name(directory)?;
+            configuration::validate_configured_shard_name(directory)?;
             ensure!(
                 names.insert(directory.to_lowercase()),
                 "duplicate shard directory names"
@@ -161,7 +161,7 @@ impl Check for RoomPreset {
             mods.check()?;
         }
         for (name, shard) in self.shards.iter().flatten() {
-            configuration::validate_shard_name(name)?;
+            configuration::validate_configured_shard_name(name)?;
             shard.check_mods_and_level()?;
             if let Some(world) = shard.world.as_ref().and_then(Option::as_ref) {
                 validate_world_values(&world.overrides().values())?;

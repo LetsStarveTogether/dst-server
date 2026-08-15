@@ -165,15 +165,14 @@ def rooms(cluster: Configuration, root: Path) -> None:
     room = Room(number=250, cluster=cluster)
     assert store.save(room)
     assert store.numbers() == [250]
-    assert store.load(250).cluster.dump(secrets=True)["token"] == DUMMY_TOKEN
-    assert load_configuration(store.path(250)).files() == cluster.files()
     with (store.path(250) / ".dst-room.lock").open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert store.load(250).cluster.dump(secrets=True)["token"] == DUMMY_TOKEN
+        assert [room.number for room in store.list()] == [250]
+        assert load_configuration(store.path(250)).files() == cluster.files()
         for operation in (
-            partial(store.load, 250),
             partial(store.save, room),
             partial(store.save_policy, room),
-            partial(load_configuration, store.path(250)),
             partial(cluster.save, store.path(250)),
         ):
             try:

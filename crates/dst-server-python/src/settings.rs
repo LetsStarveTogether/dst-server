@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use dst_server::{
     annotations,
-    files::{self, PermissionFiles, RoomLock},
+    files::{self, PermissionFiles, RoomLock, RoomReader},
     lua, rooms, scripts, settings as native,
 };
 use pyo3::{
@@ -224,7 +224,7 @@ impl Configuration {
         level_kinds: Option<BTreeMap<String, String>>,
     ) -> PyResult<Self> {
         py.detach(|| {
-            let room = RoomLock::try_acquire(directory)?;
+            let room = RoomReader::open(directory)?;
             native::ClusterConfig::load_with_kinds(
                 &room,
                 &world_kinds.unwrap_or_default(),
