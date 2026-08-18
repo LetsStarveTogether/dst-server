@@ -16,59 +16,95 @@ pub(super) struct HostStatus {
 
 impl Host {
     pub async fn status(&self, number: u16, game: bool) -> Result<Value> {
-        let mut status = self.observe(number, game).await?;
-        if status.service.running()
-            && let Err(error) = self
-                .managed_unit(number)
-                .and_then(|unit| unit.check_native_ports())
-            && error.is::<crate::deployment::PublishedPortMismatch>()
-        {
-            status.configuration_error = Some(error.to_string());
+        if !self.is_managed(number)? {
+            return Err(self.missing_unit(number).into());
         }
-        Ok(status.report())
+        let status = self.observe(number, game).await?;
+        Ok(self.report_status(status))
+    }
+
+    pub(super) fn report_status(&self, mut status: HostStatus) -> Value {
+        match self.managed_unit(status.number) {
+            Err(error) => status.configuration_error = Some(error.to_string()),
+            Ok(unit) => {
+                if let Err(error) = unit.check_native_ports() {
+                    status.configuration_error =
+                        Some(format!("{}: {error:#}", unit.cluster.display()));
+                }
+            }
+        }
+        status.report()
     }
 
     pub(super) async fn observe(&self, number: u16, game: bool) -> Result<HostStatus> {
+        let unit = Self::unit(number);
+        let service = self.systemd.status(&unit).await?;
+        let status = self.observe_service(number, game, service).await?;
+        if !status.service.running() && status.configuration_error.is_some() {
+            let current = self.systemd.status(&unit).await?;
+            if current.running() {
+                return self.observe_service(number, game, current).await;
+            }
+        }
+        Ok(status)
+    }
+
+    pub(super) async fn observe_service(
+        &self,
+        number: u16,
+        game: bool,
+        service: UnitStatus,
+    ) -> Result<HostStatus> {
         let directory = self.rooms.path(number)?;
         let unit = Self::unit(number);
         let mut status = HostStatus {
             number,
-            service: self.systemd.status(&unit).await?,
+            service,
             saved: None,
             game: None,
             configuration_error: None,
             error: None,
         };
         if !status.service.running() {
+            let diagnostic = |error: anyhow::Error, fallback: String| {
+                error
+                    .downcast_ref::<crate::settings::NativeFileIssue>()
+                    .map_or(fallback, |issue| {
+                        format!(
+                            "{}: {}",
+                            directory.join(&issue.path).display(),
+                            issue.message
+                        )
+                    })
+            };
             let saved = (|| -> Result<ControlStatus> {
-                let lock = RoomLock::try_acquire(&directory)?;
-                let state = lock.read_state()?;
-                if let Err(error) = self.rooms.load_from_state(number, &lock, &state) {
-                    status.configuration_error = Some(
-                        error
-                            .downcast_ref::<crate::deployment::PublishedPortMismatch>()
-                            .map_or_else(
-                                || "room configuration could not be loaded".into(),
-                                ToString::to_string,
-                            ),
-                    );
+                let reader = RoomReader::open(&directory)?;
+                let state = reader.read_state()?;
+                let configuration = crate::rooms::saved_template(&state)
+                    .and_then(|_| ClusterConfig::check_native_files(&reader));
+                if let Err(error) = configuration {
+                    status.configuration_error = Some(diagnostic(
+                        error,
+                        format!(
+                            "room configuration could not be loaded from {}",
+                            directory.display()
+                        ),
+                    ));
                 }
                 ControlStatus::from_document(state)
             })();
             match saved {
                 Ok(control) => status.saved = Some(control),
-                Err(_) => {
-                    status.configuration_error =
-                        Some("room control state could not be loaded".into())
+                Err(error) if status.configuration_error.is_none() => {
+                    status.configuration_error = Some(diagnostic(
+                        error,
+                        format!(
+                            "room control state could not be loaded from {}",
+                            directory.join(crate::files::STATE_FILE).display()
+                        ),
+                    ));
                 }
-            }
-            if status.configuration_error.is_some() {
-                let current = self.systemd.status(&unit).await?;
-                if current.running() {
-                    status.service = current;
-                    status.configuration_error = None;
-                    status.saved = None;
-                }
+                Err(_) => {}
             }
         }
         if game && status.service.running() {
@@ -96,7 +132,19 @@ impl Host {
             }
         }
         if !directory.is_dir() {
-            status.configuration_error = Some("room directory is missing".into());
+            status.configuration_error = Some(format!(
+                "room directory is missing: {}",
+                directory.display()
+            ));
+        }
+        if status.service.active == "failed" {
+            let service = &status.service;
+            let exit = match (service.exec_main_code, service.exec_main_status) {
+                (Some(1), Some(code)) => format!(", exit status {code}"),
+                (Some(2 | 3), Some(signal)) => format!(", signal {signal}"),
+                _ => String::new(),
+            };
+            status.error = Some(format!("{unit}: {}{exit}", service.result));
         }
         Ok(status)
     }
@@ -118,20 +166,16 @@ impl HostStatus {
             "sub": self.service.sub, "job_id": self.service.job_id, "units": {Host::unit(self.number): &self.service},
             "game": self.game, "policy": control.map(|c| &c.policy), "schedule": control.map(|c| &c.schedule),
             "maintenance": control.map(|c| &c.maintenance), "recovery": control.map(|c| &c.recovery),
-            "error": self.error.as_ref().or(self.configuration_error.as_ref()), "configuration_error": self.configuration_error,
+            "error": self.configuration_error.as_ref().or(self.error.as_ref()), "configuration_error": self.configuration_error,
         })
     }
 
-    pub(super) fn recovery_closed(&self) -> bool {
-        self.control()
-            .is_some_and(|control| control.recovery.closed.is_some())
-    }
-
     fn check_failures(&self) -> Result<()> {
-        if let Some(error) = &self.configuration_error {
-            bail!("{error}");
-        }
-        ensure!(self.service.active != "failed", "room service failed");
+        ensure!(
+            self.service.active != "failed",
+            "{}",
+            self.error.as_deref().unwrap_or("room service failed")
+        );
         ensure!(
             self.control()
                 .is_none_or(|c| c.maintenance.phase != ModPhase::Failed),
@@ -141,6 +185,9 @@ impl HostStatus {
     }
 
     pub(super) fn ready(&self) -> Result<bool> {
+        if let Some(error) = &self.configuration_error {
+            bail!("{error}");
+        }
         self.check_failures()?;
         if let Some(reason) = self.control().and_then(|c| c.recovery.closed) {
             bail!("room recovery is exhausted or unsafe: {}", json!(reason));
@@ -158,6 +205,12 @@ impl HostStatus {
 
     pub(super) fn completed_mod_update(&self, restart: bool) -> Result<Option<Value>> {
         self.check_failures()?;
+        if let Some(error) = &self.configuration_error {
+            let cause = model::Error::new(ErrorCode::Invalid, error);
+            return Err(JobStage::Submitted
+                .unconfirmed(self.number, "update_mods", &cause)
+                .into());
+        }
         let Some(control) = self.control() else {
             return Ok(None);
         };

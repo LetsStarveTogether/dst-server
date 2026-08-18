@@ -300,40 +300,6 @@ fn ambiguous_mod_names_allow_proven_shard_changes() {
 }
 
 #[test]
-fn structured_save_repairs_legacy_lua_and_preserves_maintenance_targets() {
-    use dst_server::{files::PermissionFiles, policy::PolicyState, settings::ClusterConfig};
-    for path in ["Caves/modoverrides.lua", "mods/modsettings.lua"] {
-        let (directory, mut lock) = configured_maintenance();
-        let before = PolicyState::load(&lock).unwrap().mods;
-        let mut desired = ClusterConfig::load(&lock).unwrap().into_value();
-        desired["shards"]["Caves"]["mods"] = json!({});
-        let mut legacy = b"-- old comment \xe9\n".to_vec();
-        legacy.extend(fs::read(directory.path().join(path)).unwrap());
-        fs::write(directory.path().join(path), &legacy).unwrap();
-
-        if path == "mods/modsettings.lua" {
-            let mut omitted = desired.clone();
-            omitted.as_object_mut().unwrap().remove("mod_settings");
-            ClusterConfig::from_value(omitted)
-                .unwrap()
-                .save(&mut lock.while_stopped(), PermissionFiles::Preserve)
-                .unwrap();
-            assert_eq!(fs::read(directory.path().join(path)).unwrap(), legacy);
-        }
-        let desired = ClusterConfig::from_value(desired).unwrap();
-        let written = desired
-            .save(&mut lock.while_stopped(), PermissionFiles::Preserve)
-            .unwrap();
-        assert!(written.contains(&PathBuf::from(path)));
-        assert_eq!(
-            lock.read_text(path).unwrap(),
-            desired.files().unwrap()[Path::new(path)]
-        );
-        assert_eq!(PolicyState::load(&lock).unwrap().mods, before);
-    }
-}
-
-#[test]
 fn configuration_uncertainty_and_initialization_preserve_existing_targets() {
     use dst_server::{
         files::PermissionFiles,

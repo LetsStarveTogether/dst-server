@@ -590,10 +590,18 @@ async fn room_batches_bound_pending_work_and_keep_order_with_partial_failures() 
 }
 
 #[tokio::test]
-async fn discovery_preserves_unavailable_lobbies() -> anyhow::Result<()> {
+async fn discovery_skips_invalid_rows_and_preserves_failed_lobbies() -> anyhow::Result<()> {
     let server = Server::start(|request| async move {
         if request.path == "/us-east-1-Steam" {
-            Response::json(json!({"GET":[lobby_row("row-1")]}))
+            let mut invalid_version = lobby_row("bad-version");
+            invalid_version["v"] = json!(-1);
+            let mut invalid_address = lobby_row("bad-address");
+            invalid_address["__addr"] = json!("invalid");
+            let mut invalid_secondary = lobby_row("bad-secondary");
+            invalid_secondary["secondaries"]["2"]["port"] = json!(65_536);
+            Response::json(json!({
+                "GET": [invalid_version, invalid_address, lobby_row("row-1"), invalid_secondary]
+            }))
         } else if request.path.ends_with("/room") {
             Response::json(json!({"GET":[room_row("row-1")]}))
         } else {

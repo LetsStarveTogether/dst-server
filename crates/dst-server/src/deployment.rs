@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, UdpSocket};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
@@ -16,8 +16,17 @@ pub const DEFAULT_IMAGE: &str = "quay.io/wh2099/dst-server:latest";
 pub(crate) const BETA_IMAGE: &str = "quay.io/wh2099/dst-server:beta";
 pub const PUBLISHED_PORTS_ENV: &str = "DST_SERVER_PUBLISHED_PORTS";
 pub(crate) const SYSTEMD_UNIT_ENV: &str = "PODMAN_SYSTEMD_UNIT";
-const OWNER: &str = "# Managed by dst-server: room container v1";
+pub(crate) const OWNER: &str = "# Managed by dst-server: room container v1";
 const LIMIT: u64 = 1024 * 1024;
+const STOP_SIGNAL: &str = "SIGTERM";
+const STOP_TIMEOUT: &str = "540";
+const SERVICE_STOP_TIMEOUT: &str = "600";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServiceCheck {
+    Binding,
+    Stop,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -221,7 +230,7 @@ impl ContainerUnit {
     pub fn render(&self) -> Result<String> {
         self.validate()?;
         let mut source = format!(
-            "{OWNER}\n[Unit]\nDescription=Don't Starve Together {}\n\n[Container]\nImage={}\nPull=never\nRunInit=true\nTimezone=local\nLogDriver=passthrough\nExec=/usr/local/bin/dst-server agent\nStopSignal=SIGTERM\nStopTimeout=540\n",
+            "{OWNER}\n[Unit]\nDescription=Don't Starve Together {}\nStartLimitIntervalSec=30min\nStartLimitBurst=4\n\n[Container]\nImage={}\nPull=never\nRunInit=true\nTimezone=local\nLogDriver=passthrough\nExec=/usr/local/bin/dst-server agent\nStopSignal={STOP_SIGNAL}\nStopTimeout={STOP_TIMEOUT}\n",
             escape(&self.name),
             quote(&self.options.image)
         );
@@ -262,51 +271,39 @@ impl ContainerUnit {
                 quote(&format!("{name}={value}"))
             ));
         }
-        source.push_str("\n[Service]\nRestart=on-failure\nRestartSec=5\nTimeoutStartSec=900\nTimeoutStopSec=600\n");
+        source.push_str(&format!("\n[Service]\nRestart=on-failure\nRestartPreventExitStatus={}\nRestartSec=30\nTimeoutStartSec=900\nTimeoutStopSec={SERVICE_STOP_TIMEOUT}\n", crate::agent::CONFIG_EXIT_STATUS));
         if self.options.start_on_boot {
             source.push_str("\n[Install]\nWantedBy=default.target\n");
         }
         Ok(source)
     }
     pub(crate) fn load_for_room(path: impl AsRef<Path>, directory: &Path) -> Result<Self> {
+        let path = path.as_ref();
         let unit = Self::load(path)?;
-        unit.check_room_directory(directory)?;
+        check_room_directory(&unit.cluster, directory, path)?;
         Ok(unit)
     }
 
-    fn check_room_directory(&self, directory: &Path) -> Result<()> {
-        ensure!(
-            self.cluster == std::path::absolute(directory)?,
-            "Quadlet must mount the selected room directory"
-        );
-        Ok(())
+    pub(crate) fn check_service(path: &Path, directory: &Path, check: ServiceCheck) -> Result<()> {
+        let source = read_regular(path)?;
+        let (name, fields) = managed_fields(path, &source)?;
+        let (cluster, _) =
+            room_mounts(&fields).map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
+        check_room_directory(&cluster, directory, path)?;
+        Self::validate_dropins(&name, path, Some(&fields), &fields, Some(check))
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let source = read_regular(path)?;
-        let (unit, fields) = Self::load_source(path, &source)?;
-        unit.validate_dropins(
-            path.parent().context("unit needs parent")?,
-            Some(&fields),
-            &fields,
-        )?;
+        let (unit, fields) = Self::load_source(path, &source)
+            .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
+        Self::validate_dropins(&unit.name, path, Some(&fields), &fields, None)?;
         Ok(unit)
     }
 
     fn load_source(path: &Path, source: &str) -> Result<(Self, Fields)> {
-        ensure!(
-            source.lines().next() == Some(OWNER),
-            "unrelated Quadlet file: {}",
-            path.display()
-        );
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_suffix(".container"))
-            .context("expected a .container unit")?
-            .to_owned();
-        let fields = parse_sections(source)?;
+        let (name, fields) = managed_fields(path, source)?;
         let get = |section: &str, key: &str| -> Result<String> {
             let values = fields
                 .get(&(section.into(), key.into()))
@@ -322,37 +319,16 @@ impl ContainerUnit {
         if fields.contains_key(&("Container".into(), "UserNS".into())) {
             options.userns = Some(unquote(&get("Container", "UserNS")?)?);
         }
-        let volumes = fields
-            .get(&("Container".into(), "Volume".into()))
-            .context("missing cluster volume")?;
-        ensure!(
-            volumes.len() == 2,
-            "expected cluster and shared Mods volumes"
-        );
-        let volume = volume_unescape(&volumes[0])?;
-        let (cluster, suffix) = volume
-            .split_once(":/cluster")
-            .context("invalid cluster volume")?;
-        options.volume_idmap = if suffix.is_empty() {
-            None
-        } else {
-            Some(
-                suffix
-                    .strip_prefix(":idmap=")
-                    .context("unsupported volume options")?
-                    .to_owned(),
-            )
-        };
-        ensure!(
-            volume_unescape(&volumes[1])? == format!("{cluster}/mods:/install/mods{suffix}"),
-            "invalid shared Mods volume"
-        );
+        let (cluster, volume_idmap) = room_mounts(&fields)?;
+        options.volume_idmap = volume_idmap;
         for value in fields
             .get(&("Container".into(), "PublishPort".into()))
             .into_iter()
             .flatten()
         {
-            options.ports.push(PortMapping::parse(value)?);
+            options
+                .ports
+                .push(PortMapping::parse(value).context("invalid Container.PublishPort")?);
         }
         options.environment = unit_environment(&fields)?;
         let published = options
@@ -361,14 +337,38 @@ impl ContainerUnit {
             .context("missing published game ports")?;
         let unit = Self {
             name,
-            cluster: cluster.into(),
+            cluster,
             options,
-            published_game_ports: serde_json::from_str(&published)?,
+            published_game_ports: serde_json::from_str(&published)
+                .context("invalid Container.Environment DST_SERVER_PUBLISHED_PORTS")?,
         };
-        ensure!(
-            parse_sections(&unit.render()?)? == fields,
-            "unsupported or inconsistent managed Quadlet fields"
-        );
+        let mut expected = parse_sections(
+            &unit
+                .render()
+                .context("invalid managed container or port configuration")?,
+        )?;
+        let prevent = ("Service".into(), "RestartPreventExitStatus".into());
+        // Units generated before configuration errors had their own exit status omit this setting.
+        if !fields.contains_key(&prevent) {
+            expected.remove(&prevent);
+        }
+        for name in ["StartLimitIntervalSec", "StartLimitBurst"] {
+            let key = ("Unit".into(), name.into());
+            if !fields.contains_key(&key) {
+                expected.remove(&key);
+            }
+        }
+        let delay = ("Service".into(), "RestartSec".into());
+        if fields.get(&delay).is_some_and(|v| v == &["5"]) {
+            expected.insert(delay, vec!["5".into()]);
+        }
+        if let Some((section, key)) = expected
+            .keys()
+            .chain(fields.keys())
+            .find(|key| fields.get(*key) != expected.get(*key))
+        {
+            bail!("unsupported or inconsistent managed Quadlet field: {section}.{key}");
+        }
         Ok((unit, fields))
     }
     pub fn validate_update(&self, directory: impl AsRef<Path>) -> Result<()> {
@@ -379,58 +379,126 @@ impl ContainerUnit {
         let old = if path.try_exists()? {
             let source = read_regular(&path)?;
             let (unit, fields) = Self::load_source(&path, &source)?;
-            unit.check_room_directory(&self.cluster)?;
+            check_room_directory(&unit.cluster, &self.cluster, &path)?;
             Some(fields)
         } else {
             None
         };
-        self.validate_dropins(directory, old.as_ref(), &updated)
+        Self::validate_dropins(&self.name, &path, old.as_ref(), &updated, None)
     }
     fn validate_dropins(
-        &self,
-        directory: &Path,
+        name: &str,
+        main: &Path,
         old: Option<&Fields>,
         updated: &Fields,
+        check: Option<ServiceCheck>,
     ) -> Result<()> {
         let volume = ("Container".into(), "Volume".into());
         let required = &updated[&volume];
-        let mut volumes = required.clone();
+        let mut volume_reset = main.to_owned();
+        let mut volumes: Vec<_> = required
+            .iter()
+            .cloned()
+            .map(|v| (v, main.to_owned()))
+            .collect();
         let mut fixed = BTreeMap::new();
-        for path in dropins(directory, &self.name, "container")? {
-            let fields = parse_sections(&read_regular(&path)?)?;
+        let mut require = |section: &str, field: &str, expected: &str, default: &str| {
+            let key = (section.to_owned(), field.to_owned());
+            let actual = updated.get(&key).and_then(|values| values.last());
+            fixed.insert(
+                key,
+                (
+                    actual.map_or(default, String::as_str).to_owned(),
+                    main.to_owned(),
+                    expected.to_owned(),
+                ),
+            );
+        };
+        require("Container", "ServiceName", name, name);
+        if check != Some(ServiceCheck::Binding) {
+            require("Container", "StopSignal", STOP_SIGNAL, "");
+            require("Container", "StopTimeout", STOP_TIMEOUT, "");
+            require("Service", "TimeoutStopSec", SERVICE_STOP_TIMEOUT, "");
+        }
+        if check.is_none() {
+            require("Service", "Restart", "on-failure", "");
+        }
+        let mut exits = BTreeMap::new();
+        for path in dropins(
+            main.parent().context("unit needs parent")?,
+            name,
+            "container",
+        )? {
+            let fields = parse_sections(&read_regular(&path)?)
+                .with_context(|| format!("invalid Quadlet syntax in {}", path.display()))?;
             for (key, mut values) in fields {
                 if key == volume {
                     for value in values {
                         if value.is_empty() {
                             volumes.clear();
+                            volume_reset = path.clone();
                         } else {
-                            volumes.push(value);
+                            volumes.push((value, path.clone()));
                         }
                     }
                     continue;
                 }
-                if matches!(
-                    (key.0.as_str(), key.1.as_str()),
-                    ("Container", "ServiceName" | "StopSignal" | "StopTimeout")
-                        | (
-                            "Service",
-                            "TimeoutStopSec" | "SuccessExitStatus" | "RestartForceExitStatus"
-                        )
-                ) {
-                    fixed.insert(
-                        key,
-                        (values.pop().expect("parsed assignment"), path.clone()),
-                    );
+                if let Some((actual, source, _)) = fixed.get_mut(&key) {
+                    *actual = values.pop().expect("parsed assignment");
+                    source.clone_from(&path);
+                    continue;
+                }
+                if check.is_some() {
+                    continue;
+                }
+                if key.0 == "Service"
+                    && matches!(
+                        key.1.as_str(),
+                        "RestartPreventExitStatus" | "RestartForceExitStatus" | "SuccessExitStatus"
+                    )
+                {
+                    let (seen, reset) = exits.entry(key.1.clone()).or_insert_with(|| {
+                        let codes = updated
+                            .get(&key)
+                            .into_iter()
+                            .flatten()
+                            .flat_map(|v| v.split_whitespace())
+                            .map(|code| (code.to_owned(), main.to_owned()))
+                            .collect::<BTreeMap<_, _>>();
+                        (codes, main.to_owned())
+                    });
+                    for value in values {
+                        if value.is_empty() {
+                            seen.clear();
+                            *reset = path.clone();
+                        } else {
+                            for code in value.split_whitespace() {
+                                seen.entry(code.to_owned()).or_insert_with(|| path.clone());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (key.0 == "Unit"
+                    && matches!(key.1.as_str(), "StartLimitIntervalSec" | "StartLimitBurst"))
+                    || (key.0 == "Service" && key.1 == "RestartSec")
+                {
                     continue;
                 }
                 if key.0 == "Container" && key.1 == "PublishPort" {
-                    bail!("drop-in overrides managed ports: {}", path.display());
+                    bail!(
+                        "drop-in overrides managed ports (Container.PublishPort): {}",
+                        path.display()
+                    );
                 }
                 if key.0 == "Container" && key.1 == "Environment" {
                     let changed = changed_environment(old, updated)?;
                     for value in values {
                         validate_dropin_environment(&value, &changed).with_context(|| {
-                            format!("drop-in overrides managed environment: {}", path.display())
+                            format!(
+                                "drop-in overrides Container.Environment: {}",
+                                path.display()
+                            )
                         })?;
                     }
                 } else if old.and_then(|fields| fields.get(&key)) != updated.get(&key) {
@@ -438,27 +506,37 @@ impl ContainerUnit {
                 }
             }
         }
-        for (key, (actual, path)) in fixed {
-            let (actual, required) = if key.1 == "ServiceName" {
-                // Quadlet uses the last value, including an explicit empty name.
-                let name = actual.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
-                (name.unwrap_or(&actual), self.name.as_str())
+        for (key, (mut codes, reset)) in exits {
+            let missing = key == "RestartPreventExitStatus"
+                && codes
+                    .remove(&crate::agent::CONFIG_EXIT_STATUS.to_string())
+                    .is_none();
+            if let Some(path) = codes.values().next() {
+                bail!("drop-in overrides Service.{key}: {}", path.display());
+            }
+            if missing {
+                bail!("drop-in overrides Service.{key}: {}", reset.display());
+            }
+        }
+        for (key, (actual, path, required)) in fixed {
+            let value = if key.1 == "ServiceName" {
+                actual
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .unwrap_or(&actual)
             } else {
-                let required = updated
-                    .get(&key)
-                    .and_then(|values| values.last())
-                    .map_or("", String::as_str);
-                (actual.as_str(), required)
+                &actual
             };
             ensure!(
-                actual == required,
-                "drop-in overrides {}.{}: {}",
+                value == required,
+                "{} overrides {}.{}: {}",
+                if path == main { "Quadlet" } else { "drop-in" },
                 key.0,
                 key.1,
                 path.display()
             );
         }
-        validate_room_volumes(required, &volumes)
+        validate_room_volumes(required, &volumes, &volume_reset)
     }
     pub fn save(&self, directory: impl AsRef<Path>) -> Result<PathBuf> {
         self.prepare_save(directory.as_ref())?.publish()
@@ -488,19 +566,78 @@ impl ContainerUnit {
     }
 }
 
-fn validate_room_volumes(required: &[String], volumes: &[String]) -> Result<()> {
+fn managed_fields(path: &Path, source: &str) -> Result<(String, Fields)> {
+    ensure!(
+        source.lines().next() == Some(OWNER),
+        "unrelated Quadlet file: {}",
+        path.display()
+    );
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".container"))
+        .context("expected a .container unit")?;
+    let fields = parse_sections(source)
+        .with_context(|| format!("invalid Quadlet syntax in {}", path.display()))?;
+    Ok((name.to_owned(), fields))
+}
+
+fn room_mounts(fields: &Fields) -> Result<(PathBuf, Option<String>)> {
+    let volumes = fields
+        .get(&("Container".into(), "Volume".into()))
+        .context("missing cluster volume")?;
+    let [worlds, mods] = volumes.as_slice() else {
+        bail!("expected cluster and shared Mods volumes");
+    };
+    let volume = volume_unescape(worlds)?;
+    let (cluster, suffix) = volume
+        .split_once(":/cluster")
+        .context("invalid cluster volume")?;
+    ensure!(
+        volume_unescape(mods)? == format!("{cluster}/mods:/install/mods{suffix}"),
+        "invalid shared Mods volume"
+    );
+    let idmap = if suffix.is_empty() {
+        None
+    } else {
+        Some(
+            suffix
+                .strip_prefix(":idmap=")
+                .context("unsupported volume options")?
+                .to_owned(),
+        )
+    };
+    Ok((cluster.into(), idmap))
+}
+
+fn check_room_directory(cluster: &Path, directory: &Path, path: &Path) -> Result<()> {
+    ensure!(
+        cluster == std::path::absolute(directory)?,
+        "{}: Container.Volume must mount the selected room directory",
+        path.display()
+    );
+    Ok(())
+}
+
+fn validate_room_volumes(
+    required: &[String],
+    volumes: &[(String, PathBuf)],
+    reset: &Path,
+) -> Result<()> {
     let mut mounted = [false; 2];
-    for volume in volumes {
+    for (volume, path) in volumes {
         // A one-field Volume creates an anonymous volume at that destination.
         let literal = volume_unescape(volume.split(':').nth(1).unwrap_or(volume))
-            .context("cannot resolve Quadlet volume destination")?;
+            .with_context(|| format!("invalid Container.Volume in {}", path.display()))?;
         let destination = Path::new(&literal);
-        validate_directory_path(destination).context("invalid Quadlet volume destination")?;
+        validate_directory_path(destination)
+            .with_context(|| format!("invalid Container.Volume in {}", path.display()))?;
         for (index, target) in ["/cluster", "/install/mods"].iter().enumerate() {
             if destination == Path::new(target) {
                 ensure!(
                     !mounted[index] && *volume == required[index],
-                    "drop-in overrides the managed {target} volume"
+                    "drop-in overrides the managed {target} volume (Container.Volume): {}",
+                    path.display()
                 );
                 mounted[index] = true;
             }
@@ -508,7 +645,8 @@ fn validate_room_volumes(required: &[String], volumes: &[String]) -> Result<()> 
     }
     ensure!(
         mounted == [true; 2],
-        "drop-in removes a managed room volume"
+        "drop-in removes a managed room volume (Container.Volume): {}",
+        reset.display()
     );
     Ok(())
 }
@@ -1105,19 +1243,58 @@ pub(crate) fn validate_real_directory(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-pub(crate) fn read_regular(path: &Path) -> Result<String> {
+fn open_regular(path: &Path) -> Result<File> {
     validate_real_directory(path.parent().context("file needs parent")?)?;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)?;
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
     ensure!(
-        file.metadata()?.is_file() && file.metadata()?.len() <= LIMIT,
-        "file is not regular or exceeds limit"
+        file.metadata()?.is_file(),
+        "{} must be a regular file",
+        path.display()
+    );
+    Ok(file)
+}
+
+pub(crate) fn has_owner_marker(path: &Path) -> Result<bool> {
+    let file = match open_regular(path) {
+        Ok(file) => file,
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    // The remainder can be invalid UTF-8 or too large to parse. It is still a managed room.
+    let mut first = Vec::new();
+    BufReader::new(file.take(OWNER.len() as u64 + 2)).read_until(b'\n', &mut first)?;
+    Ok(std::str::from_utf8(&first)
+        .ok()
+        .and_then(|line| line.lines().next())
+        == Some(OWNER))
+}
+
+pub(crate) fn read_regular(path: &Path) -> Result<String> {
+    let file = open_regular(path)?;
+    ensure!(
+        file.metadata()?.len() <= LIMIT,
+        "{} exceeds size limit",
+        path.display()
     );
     let mut source = String::new();
-    file.take(LIMIT + 1).read_to_string(&mut source)?;
-    ensure!(source.len() as u64 <= LIMIT, "file exceeds limit");
+    file.take(LIMIT + 1)
+        .read_to_string(&mut source)
+        .with_context(|| format!("read {}", path.display()))?;
+    ensure!(
+        source.len() as u64 <= LIMIT,
+        "{} exceeds size limit",
+        path.display()
+    );
     Ok(source)
 }
 #[cfg(test)]
@@ -1429,6 +1606,7 @@ mod tests {
                 ("Container", "StopTimeout", "360"),
                 ("Service", "TimeoutStopSec", "420"),
                 ("Service", "TimeoutSec", "60"),
+                ("Service", "Restart", "always"),
                 ("Service", "SuccessExitStatus", "8"),
                 ("Service", "RestartForceExitStatus", "8"),
             ] {
@@ -1462,12 +1640,12 @@ mod tests {
         .unwrap();
         fs::write(
             units.path().join("dst-.container.d/20-exit.conf"),
-            "[Container]\nServiceName=renamed\n[Service]\nSuccessExitStatus=8\n",
+            "[Container]\nServiceName=renamed\n[Service]\nSuccessExitStatus=8\nRestart=always\n",
         )
         .unwrap();
         fs::write(
             units.path().join("dst-001.container.d/30-reset.conf"),
-            "[Container]\nServiceName=\"dst-001\"\nContainerName=custom\nEnvironment=OTEL_RESOURCE_ATTRIBUTES=dst.cluster.name=local \"LABEL=a PODMAN_SYSTEMD_UNIT=b\" PODMAN_SYSTEMD_UNIT\n[Service]\nSuccessExitStatus=\nTimeoutSec=45\nTimeoutStopSec=600\n",
+            "[Container]\nServiceName=\"dst-001\"\nContainerName=custom\nEnvironment=OTEL_RESOURCE_ATTRIBUTES=dst.cluster.name=local \"LABEL=a PODMAN_SYSTEMD_UNIT=b\" PODMAN_SYSTEMD_UNIT\n[Service]\nSuccessExitStatus=\nRestart=on-failure\nTimeoutSec=45\nTimeoutStopSec=600\n",
         )
         .unwrap();
         unit.save(units.path()).unwrap();
@@ -1475,7 +1653,19 @@ mod tests {
             ContainerUnit::load_for_room(&path, root.path()).unwrap(),
             unit
         );
-        assert_eq!(fs::read_to_string(path).unwrap(), current);
+        assert_eq!(fs::read_to_string(&path).unwrap(), current);
+        fs::write(
+            &path,
+            current.replace("TimeoutStopSec=600", "TimeoutStopSec=30"),
+        )
+        .unwrap();
+        ContainerUnit::check_service(&path, root.path(), ServiceCheck::Stop).unwrap();
+        let last = units.path().join("dst-001.container.d/40-timeout.conf");
+        fs::write(&last, "[Service]\nTimeoutSec=30\n").unwrap();
+        let error =
+            ContainerUnit::check_service(&path, root.path(), ServiceCheck::Stop).unwrap_err();
+        assert!(error.to_string().contains("Service.TimeoutStopSec"));
+        assert!(error.to_string().contains(last.to_str().unwrap()));
     }
 
     #[test]
@@ -1503,6 +1693,11 @@ mod tests {
         assert_eq!(ContainerUnit::load(&path).unwrap(), unit);
         let rendered = unit.render().unwrap();
         assert!(rendered.contains("Restart=on-failure\n"));
+        let prevent = "RestartPreventExitStatus=78\n";
+        assert!(rendered.contains(prevent));
+        std::fs::write(&path, rendered.replace(prevent, "")).unwrap();
+        assert_eq!(ContainerUnit::load(&path).unwrap(), unit);
+        unit.save(units.path()).unwrap();
         assert!(!rendered.contains("SuccessExitStatus="));
         assert!(!rendered.contains("RestartForceExitStatus="));
         let generator = Path::new("/usr/lib/systemd/system-generators/podman-system-generator");
