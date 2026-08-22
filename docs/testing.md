@@ -24,8 +24,9 @@ cargo build --locked -p dst-server --bin dst-server --example rpc_fixture
 uv run --locked --only-group dev pytest tests/lua
 ```
 
-nextest runs four tests concurrently and gives the real daily schedule and shutdown announcement tests priority.
-The daily schedule test crosses two minute boundaries and can take up to 210 seconds.
+nextest runs four tests concurrently.
+Policy tests use explicit times for daily schedule changes.
+The Agent tests switch policy through RPC and send real signals to verify shutdown and child cleanup.
 The Lua harness starts a fresh interpreter for each scenario so registered game hooks and globals cannot leak between tests.
 Use `pytest tests/lua -k 'bootstrap and luajit'` in the development environment to check the startup path on one interpreter.
 

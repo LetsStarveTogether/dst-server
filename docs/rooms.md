@@ -40,6 +40,11 @@ Use `DST_SERVER_MOD_PROXY` to route version checks and native downloads through 
 ## Edit an Existing Room
 
 Use `Host.edit_fields()` or `host edit` to change named fields on a managed room.
+Host verifies that the service mounts the selected room before it changes configuration or permissions.
+Use `RoomStore` to edit a standalone native directory.
+Bulk Host commands select every Quadlet with the ownership marker.
+Each selected room gets a result, including rooms whose service configuration needs repair.
+If Host cannot read a candidate's ownership marker, it reports the path before submitting the batch.
 Policy edits can run while players are connected.
 Stop the games before changing cluster settings.
 Stop the whole service to change deployment, published ports, shard names or the template.
@@ -48,8 +53,11 @@ Stop the whole service to change deployment, published ports, shard names or the
 dst-server host edit --room 299 --set '/cluster/settings/max_players=9'
 ```
 
-For direct file access, stop the Agent and game processes first.
-`RoomStore` reads and writes native settings and policy under the room lock.
+`host status` reads an offline room without creating or acquiring its lock.
+`RoomStore.load()`, `load_configuration()` and offline permission queries use the same read access.
+A query that spans several files can see a concurrent edit between reads.
+Stop the Agent and game processes before editing files directly.
+`RoomStore.save()` and `RoomStore.save_policy()` take the exclusive room lock.
 
 ```python
 from dst_server.settings import RoomStore
@@ -60,9 +68,17 @@ store.save(room.edit("/cluster/settings/cluster_description", "Friday games"))
 ```
 
 Each shard directory with a `server.ini` participates in the room, with exactly one master.
+The game uses the room as its persistent storage root.
+It moves retired sessions into `trash/` and stores agreement data in `Agreements/`.
+The game can delete retired sessions from `trash/` at startup when their timestamps are about seven days old.
+Room exports omit `trash/`.
+Filesystem snapshots of the whole room retain its contents for the lifetime of each snapshot.
+It may also write the Mod ban list to `banned_mods.txt` in the room directory.
+Using any of these names for a shard stops room startup with a configuration error.
 Use Host to update the managed Quadlet when changing port mappings or deployment settings.
 Changing a shard's internal game or query port offline through Host preserves its host port unless you supply a new mapping.
 Keep the room lock file and `.dst-server.json` across service replacements to preserve lock ownership and recovery state.
+If an older root query created the lock, stop the service and set the existing file's owner to the service user.
 
 ## Find a Player and Manage Access
 
@@ -133,6 +149,9 @@ dst-server archive import room-299.7z --into /srv/dst/299 --level data
 | `all` | All of `runtime`, plus `cluster.ini` and each `server.ini`, including ports. Check the Quadlet's published ports before restarting. |
 
 Applying requires matching shard counts and a complete indexed world snapshot in each source shard.
+When a dedicated server archive sets `shard_enabled = true`, each shard's `server.ini` must declare `is_master`.
+Local import and export require every shard in a fixed rollback plan to have its nonempty target snapshot.
+A retired shard with a recorded load failure must retain that world at the recorded snapshot or a newer one.
 At `data` and `runtime`, the destination keeps its shard settings and must match explicit source shard IDs.
 When a source omits a secondary shard ID, the importer uses its directory name or its unique role.
 Before applying that archive to a room with custom IDs, confirm the original assignment or restore to a new directory.

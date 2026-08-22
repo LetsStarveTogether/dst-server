@@ -32,6 +32,7 @@ pub mod recovery;
 pub mod room;
 pub mod rooms;
 pub mod rpc;
+mod saves;
 pub mod scripts;
 pub mod settings;
 mod status;
