@@ -17,10 +17,10 @@ dst-server = "dst_server.__main__:main"
 
 [dependency-groups]
 dev = [
-    "prek>=0.5",
-    "ruff>=0.17",
-    "rumdl>=0.3",
-    "ty>=0.0.95",
+    "prek>=0.6",
+    "ruff>=0.17.7",
+    "rumdl>=0.4",
+    "ty>=1",
     "maturin[patchelf]>=1.16",
     "pytest>=9.2",
 ]
@@ -46,25 +46,25 @@ include = [
 
 [tool.ruff]
 preview = true
-required-version = '>=0.17'
+required-version = '>=0.17.7'
 
 [tool.ruff.lint]
 select = ['ALL']
 ignore = [
-    'missing-trailing-comma',        # Conflicts with `ruff format`.
-    'commented-out-code',            # False positives are common.
-    'TC',                            # Runtime use of typing constructs is common now.
-    'CPY',                           # Covered by the standalone LICENSE file.
-    'too-many-arguments',            # Explicit is better than implicit.
-    'too-many-positional-arguments', # Complex is better than complicated.
-    'no-self-use',                   # Violates the usual practice.
-    'any-type',                      # Framework boundaries carry protocol and DI values.
-    'builtin-argument-shadowing',    # Event(type=...) is part of the public API.
-    'blind-except',                  # Dispatch records handler exceptions before re-raising.
-    'D',                             # Too verbose.
-    'subclass-builtin',              # Message and State intentionally mirror built-in containers.
-    'FBT',                           # Too strict.
-    'too-many-return-statements',    # Small resolver functions are branchy by nature.
+    'missing-trailing-comma',             # Conflicts with `ruff format`.
+    'commented-out-code',                 # False positives are common.
+    'TC',                                 # Runtime use of typing constructs is common now.
+    'CPY',                                # Covered by the standalone LICENSE file.
+    'too-many-parameters',                # Explicit is better than implicit.
+    'too-many-positional-parameters',     # Complex is better than complicated.
+    'unused-self',                        # Violates the usual practice.
+    'any-type',                           # Framework boundaries carry protocol and DI values.
+    'builtin-parameter-shadowing',        # Event(type=...) is part of the public API.
+    'catch-exception-or-base-exception',  # Dispatch records handler exceptions before re-raising.
+    'D',                                  # Too verbose.
+    'subclass-builtin',                   # Message and State intentionally mirror built-in containers.
+    'FBT',                                # Too strict.
+    'too-many-return-statements',         # Small resolver functions are branchy by nature.
 ]
 
 [tool.ruff.lint.pydoclint]
@@ -97,6 +97,8 @@ addopts = ["--strict-config", "--strict-markers", "-ra"]
 
 [tool.rumdl]
 enable = ['ALL']
-disable = ['MD093'] # Source reference headings contain code identifiers.
 line-length = 120
 exclude = ['.git', '.github', 'LICENSE']
+# Source references use code identifiers in headings and table headers.
+MD093.code = false
+MD097.code = false
