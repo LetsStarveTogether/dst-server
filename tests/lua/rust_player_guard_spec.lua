@@ -1,6 +1,5 @@
-local root, native = assert(arg[1]), assert(arg[2])
-package.path = root .. "/resources/lua/?.lua;" .. native .. "/?.lua;" .. package.path
-json = require("json")
+local root, scripts = assert(arg[1]), assert(arg[2])
+dofile(root .. "/tests/lua/setup.lua")(root, scripts)
 local state = require("dst_server.state")
 state.installed = true
 state.generation = 7

@@ -1,7 +1,11 @@
+local connections = require("dst_server.connections")
+local state = require("dst_server.state")
 local values = require("dst_server.values")
 local wire = require("dst_server.wire")
 local commands = {}
 local MAX_GIVE_ITEMS = 64
+local MAX_ANNOUNCE_COUNT = 9007199254740991
+local VITAL_PERCENTS = { "health", "hunger", "sanity", "moisture" }
 
 -- Native writes can take effect before a Mod callback raises an error.
 local function apply_change(change, ...)
@@ -12,8 +16,7 @@ end
 
 function commands.announce(args)
     local message = values.required_string(args, "message")
-    local count = args.count == nil and 1 or values.required_integer(args, "count", 1)
-    if count > 9007199254740991 then error("count must be <= 9007199254740991") end
+    local count = args.count == nil and 1 or values.required_integer(args, "count", 1, MAX_ANNOUNCE_COUNT)
     local interval = values.optional_number(args, "interval") or 30
     if interval <= 0 then error("interval must be greater than zero") end
     if count == 1 then
@@ -27,7 +30,7 @@ end
 
 function commands.save(args)
     if TheWorld == nil or not TheWorld.ismastershard
-        or require("dst_server.state").sim_paused or TheNet:IsServerPaused() then
+        or state.sim_paused or TheNet:IsServerPaused() then
         wire.reject()
     end
     if args.session_id ~= nil and (TheWorld.meta.session_identifier ~= args.session_id
@@ -57,7 +60,7 @@ function commands.regenerate(args)
         end
     end
     if args.require_empty ~= nil and values.required_boolean(args, "require_empty") then
-        local clients, players = require("dst_server.connections").occupancy()
+        local clients, players = connections.occupancy()
         if clients > 0 or players > 0 then wire.reject() end
     end
     apply_change(c_regenerateworld)
@@ -66,7 +69,7 @@ end
 
 function commands.regenerate_shard(args)
     local erase = not values.required_boolean(args, "preserve_settings")
-    if not pcall(c_regenerateshard, erase) then wire.indeterminate() end
+    apply_change(c_regenerateshard, erase)
     return true
 end
 
@@ -83,30 +86,21 @@ function commands.rollback_to_snapshot(args)
         wire.reject()
     end
 
-    local target
-    local fetch = 100
-    while true do
-        local snapshots, has_more = TheNet:ListSnapshots(session_id, TheNet:IsOnlineMode(), fetch)
+    local target = values.scan_snapshots(session_id, 100, function(snapshots)
         for _, snapshot in ipairs(snapshots) do
             if snapshot.snapshot_id == snapshot_id then
-                target = values.required_string(snapshot, "world_file")
-                break
+                return true, values.required_string(snapshot, "world_file")
             end
         end
-        if target ~= nil then break end
-        if not has_more then
-            wire.reject()
-        end
-        if fetch >= 6400 then error("snapshot catalog exceeds 6400 entries") end
-        fetch = math.min(6400, fetch * 2)
-    end
+    end)
+    if target == nil then wire.reject() end
 
     local current_snapshot = TheNet:GetCurrentSnapshot()
     if current_snapshot <= snapshot_id then
         wire.reject()
     end
 
-    local ok = pcall(function()
+    apply_change(function()
         -- The live API resolves a negative argument relative to the current snapshot.
         TheNet:TruncateSnapshots(session_id, snapshot_id - current_snapshot)
         if not values.same_world_file(TheNet:GetWorldSessionFile(session_id), target) then
@@ -114,18 +108,11 @@ function commands.rollback_to_snapshot(args)
         end
         WorldRollbackFromSim(0)
     end)
-    if not ok then wire.indeterminate() end
     return true
 end
 
 function commands.is_connected(args)
-    local userid = values.required_string(args, "userid")
-    for _, client in ipairs(GetPlayerClientTable()) do
-        if client.userid == userid then
-            return true
-        end
-    end
-    return false
+    return values.find_client(values.required_string(args, "userid")) ~= nil
 end
 
 function commands.kick(args)
@@ -134,10 +121,14 @@ function commands.kick(args)
     return true
 end
 
+local function matches_user(entry, userid)
+    return type(entry) == "table" and (entry.userid == userid or entry.netid == userid)
+end
+
 local function without_user(blacklist, userid)
     local result, changed = {}, false
     for _, entry in ipairs(blacklist) do
-        if type(entry) == "table" and (entry.userid == userid or entry.netid == userid) then
+        if matches_user(entry, userid) then
             changed = true
         else
             result[#result + 1] = entry
@@ -172,13 +163,10 @@ end
 function commands.blocklist()
     local result = {}
     for _, entry in ipairs(TheNet:GetBlacklist() or {}) do
-        if type(entry) == "table" then
-            local userid = type(entry.userid) == "string" and entry.userid or nil
-            local netid = type(entry.netid) == "string" and entry.netid or nil
-            local identifier = userid ~= "" and userid or netid
-            if identifier ~= nil and identifier ~= "" then
-                result[#result + 1] = identifier
-            end
+        local identifier = type(entry) == "table"
+            and (values.userid(entry.userid) or values.userid(entry.netid))
+        if identifier then
+            result[#result + 1] = identifier
         end
     end
     table.sort(result)
@@ -188,8 +176,7 @@ end
 function commands.is_blocked(args)
     local userid = values.required_string(args, "userid")
     for _, entry in ipairs(TheNet:GetBlacklist() or {}) do
-        if type(entry) == "table"
-            and (entry.userid == userid or entry.netid == userid) then
+        if matches_user(entry, userid) then
             return true
         end
     end
@@ -241,7 +228,7 @@ function commands.set_vitals(args)
         return false
     end
     local percentages = {}
-    for _, name in ipairs({ "health", "hunger", "sanity", "moisture" }) do
+    for _, name in ipairs(VITAL_PERCENTS) do
         local value = values.optional_number(args, name)
         if value ~= nil and (value < 0 or value > 1) then
             error(name .. " must be between 0 and 1")
@@ -250,7 +237,7 @@ function commands.set_vitals(args)
     end
     local temperature = values.optional_number(args, "temperature")
     local changed = false
-    for _, name in ipairs({ "health", "hunger", "sanity", "moisture" }) do
+    for _, name in ipairs(VITAL_PERCENTS) do
         local value = percentages[name]
         if value ~= nil and player.components[name] ~= nil then
             player.components[name]:SetPercent(value)
@@ -329,12 +316,9 @@ function commands.teleport(args)
     if player == nil then
         return false
     end
-    local x = values.optional_number(args, "x")
-    local y = values.optional_number(args, "y")
-    local z = values.optional_number(args, "z")
-    if x == nil or y == nil or z == nil then
-        error("x, y, and z are required")
-    end
+    local x = values.required_number(args, "x")
+    local y = values.required_number(args, "y")
+    local z = values.required_number(args, "z")
     if player.Physics ~= nil then
         player.Physics:Teleport(x, y, z)
     else
@@ -346,10 +330,7 @@ end
 function commands.give(args)
     local userid = values.required_string(args, "userid")
     local prefab = string.lower(values.required_string(args, "item"))
-    local count = values.required_integer(args, "count", 1)
-    if count > MAX_GIVE_ITEMS then
-        error("count must not exceed " .. tostring(MAX_GIVE_ITEMS))
-    end
+    local count = values.required_integer(args, "count", 1, MAX_GIVE_ITEMS)
     local player = LookupPlayerInstByUserID(userid)
     if player == nil or player.components.inventory == nil then
         return 0

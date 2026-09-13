@@ -1,7 +1,5 @@
 return {
     sim_paused = false,
-    prefix = "DST_OTEL|",
-    max_line_bytes = 64 * 1024,
     installed = false,
     control_ready = false,
     requested_profile = "off",

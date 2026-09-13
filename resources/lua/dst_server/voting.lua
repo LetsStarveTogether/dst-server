@@ -82,12 +82,6 @@ function voting.methods.list_vote_commands()
     return result
 end
 
-local function connected(userid)
-    for _, client in ipairs(GetPlayerClientTable()) do
-        if client.userid == userid then return client end
-    end
-end
-
 local function vote_command(commands, name, target)
     local command = commands.GetCommandFromName(name)
     if command == nil or not command.vote or command.aliasfor ~= nil then
@@ -135,8 +129,8 @@ function voting.methods.start_vote(args)
     local commands = require("usercommands")
     local command, err = vote_command(commands, name, target)
     if not command then return err end
-    local client = connected(starter)
-    if client == nil or target ~= nil and connected(target) == nil then
+    local client = values.find_client(starter)
+    if client == nil or target ~= nil and values.find_client(target) == nil then
         return failure("not_found", "vote starter or target is disconnected")
     end
     local player = LookupPlayerInstByUserID(starter)

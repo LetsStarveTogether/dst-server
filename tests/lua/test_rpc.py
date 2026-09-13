@@ -30,8 +30,8 @@ def send(
         output = lua(
             root / "tests/lua/rpc_spec.lua",
             root,
-            scenario,
             scripts,
+            scenario,
             source=b"DST_RPC|"
             + (encode(REQUEST | (changes or {})) if payload is None else payload)
             + b"\n",
@@ -64,7 +64,7 @@ def test_accepted_call_has_one_final_reply(
 def test_native_commands_keep_their_return_values(
     lua: Callable[..., bytes], root: Path, scripts: Path
 ) -> None:
-    assert lua(root / "tests/lua/rpc_spec.lua", root, "native", scripts) == b""
+    assert lua(root / "tests/lua/rpc_spec.lua", root, scripts, "native") == b""
 
 
 @pytest.mark.parametrize(

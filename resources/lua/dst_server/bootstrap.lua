@@ -1,8 +1,8 @@
 local json = require("json")
 local telemetry = require("dst_server.telemetry")
+local values = require("dst_server.values")
 local wire = require("dst_server.wire")
 local bootstrap = {}
-local prefix = "DST_DRIVER|"
 local options
 local component
 local started = false
@@ -11,11 +11,8 @@ local recovery_requested = false
 
 local function publish(record)
     record.nonce = options ~= nil and options.nonce or json.null
-    local ok, encoded = pcall(wire.encode, record, 64 * 1024 - #prefix - 1)
-    if not ok then return false end
-    local sent, failure = wire.write_line(prefix .. encoded)
-    telemetry.output(sent, failure)
-    return sent
+    local ok, line = pcall(wire.encode_line, "DST_DRIVER|", wire.encode, record)
+    return ok and telemetry.write(line)
 end
 
 function bootstrap.report(category)
@@ -25,7 +22,7 @@ end
 local function send_control(record)
     record.nonce = options ~= nil and options.nonce or json.null
     record.generation = options ~= nil and options.generation or json.null
-    TheSim:LuaPrintRemote("DST_CONTROL|" .. wire.encode(record, 64 * 1024 - 13) .. "\n")
+    TheSim:LuaPrintRemote(wire.encode_line("DST_CONTROL|", wire.encode, record) .. "\n")
 end
 
 function bootstrap.shutdown_activity(presence)
@@ -44,18 +41,18 @@ local function configure(encoded)
     local value = document.driver
     assert(wire.is_object(value))
     recovery_requested = wire.is_object(value.control) and value.control.recovery ~= nil
-    assert(type(value.nonce) == "string" and #value.nonce == 26
-        and value.nonce:match("^[0-7][0-9A-HJKMNP-TV-Z]+$"))
+    assert(values.is_ulid(value.nonce))
     assert(value.profile == "off" or value.profile == "timeline" or value.profile == "play")
     for key in pairs(value) do
         assert(key == "nonce" or key == "profile" or key == "control")
     end
     local generation = TheSim:GetNumLaunches()
-    assert(type(generation) == "number" and generation >= 0 and generation <= 9007199254740991
-        and generation == math.floor(generation))
+    assert(values.is_safe_integer(generation))
     if value.control ~= nil then
         assert(wire.is_object(value.control))
-        for key in pairs(value.control) do assert(key == "recovery") end
+        for key in pairs(value.control) do
+            assert(key == "recovery" or (key == "capture_generation" and value.control[key] == true))
+        end
         if value.control.recovery ~= nil then
             assert(wire.is_object(value.control.recovery))
             require("dst_server.recovery").validate(value.control.recovery)
@@ -74,6 +71,53 @@ local function announce()
     announced = true
     if not publish({ generation = options.generation }) then
         bootstrap.report("publication_failed")
+    end
+end
+
+local function hook_world_spawn()
+    local original = SpawnPrefabFromSim
+    if type(original) ~= "function" then
+        bootstrap.report("installation_failed")
+        return false
+    end
+    local watch_spawn
+    local function after_spawn(...)
+        local guid = ...
+        local inst = watch_spawn and Ents[guid]
+        if inst ~= nil and inst == TheWorld and inst.ismastersim then
+            if SpawnPrefabFromSim == watch_spawn then SpawnPrefabFromSim = original end
+            watch_spawn = nil
+            announce()
+            if not pcall(inst.AddComponent, inst, "dst_server_runtime") then
+                bootstrap.report("installation_failed")
+            end
+        end
+        return ...
+    end
+    watch_spawn = function(...)
+        -- A mod installed after us may still call this wrapper after the world has spawned.
+        if watch_spawn == nil then return original(...) end
+        return after_spawn(original(...))
+    end
+    SpawnPrefabFromSim = watch_spawn
+    return true
+end
+
+local function hook_world_generation()
+    local generate = ShardIndex and ShardIndex.OnGenerateNewWorld
+    if type(generate) ~= "function" then return end
+    ShardIndex.OnGenerateNewWorld = function(self, data, metadata, session, callback)
+        if type(callback) ~= "function" then return generate(self, data, metadata, session, callback) end
+        return generate(self, data, metadata, session, function(...)
+            pcall(function()
+                control({
+                    event = "generated_world",
+                    session_id = session,
+                    world_file = TheNet:GetWorldSessionFile(session) or json.null,
+                })
+            end)
+            return callback(...)
+        end)
     end
 end
 
@@ -106,31 +150,8 @@ function bootstrap.start()
         resolve_recovery = nil
         telemetry.report("recovery_gate.install", "installation_failed")
     end
-    local original = SpawnPrefabFromSim
-    if type(original) ~= "function" then
-        bootstrap.report("installation_failed")
-        return
-    end
-    local watch_spawn
-    local function after_spawn(...)
-        local guid = ...
-        local inst = watch_spawn and Ents[guid]
-        if inst ~= nil and inst == TheWorld and inst.ismastersim then
-            if SpawnPrefabFromSim == watch_spawn then SpawnPrefabFromSim = original end
-            watch_spawn = nil
-            announce()
-            if not pcall(inst.AddComponent, inst, "dst_server_runtime") then
-                bootstrap.report("installation_failed")
-            end
-        end
-        return ...
-    end
-    watch_spawn = function(...)
-        -- A mod installed after us may still call this wrapper after the world has spawned.
-        if watch_spawn == nil then return original(...) end
-        return after_spawn(original(...))
-    end
-    SpawnPrefabFromSim = watch_spawn
+    if not hook_world_spawn() then return end
+
     local received = false
     local function abandon_configuration()
         if resolve_recovery then
@@ -153,6 +174,9 @@ function bootstrap.start()
             return
         end
         options = value
+        if options.control and options.control.capture_generation then
+            hook_world_generation()
+        end
         local recovery = options.control and options.control.recovery
         local observed = telemetry.install("load_observer", function()
             assert(require("dst_server.load_observer").install(control))

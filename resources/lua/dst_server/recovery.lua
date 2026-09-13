@@ -1,5 +1,5 @@
 local json = require("json")
-local same_world_file = require("dst_server.values").same_world_file
+local values = require("dst_server.values")
 local recovery = {}
 local known_errors = {}
 
@@ -13,11 +13,6 @@ local function text(value, limit)
         and not value:find("[%z\r\n]")
 end
 
-local function integer(value)
-    return type(value) == "number" and value >= 0 and value <= 9007199254740991
-        and value == math.floor(value)
-end
-
 function recovery.validate(request)
     assert(type(request) == "table" and (request.mode == "catalog" or request.mode == "apply"))
     assert(request.session_id == nil or text(request.session_id, 128))
@@ -27,11 +22,12 @@ function recovery.validate(request)
                 or key == "original_id" or key == "original_file")))
     end
     if request.original_id ~= nil or request.original_file ~= nil then
-        assert(integer(request.original_id) and request.original_id > 0 and text(request.original_file, 4096))
+        assert(values.is_safe_integer(request.original_id) and request.original_id > 0
+            and text(request.original_file, 4096))
     end
     if request.mode == "apply" then
-        assert(text(request.session_id, 128) and integer(request.snapshot_id) and request.snapshot_id > 0
-            and text(request.world_file, 4096))
+        assert(text(request.session_id, 128) and values.is_safe_integer(request.snapshot_id)
+            and request.snapshot_id > 0 and text(request.world_file, 4096))
     end
     return request
 end
@@ -47,49 +43,55 @@ function recovery.run(index, request, emit, truncate)
         if not text(session_id, 128) then fail("missing_session") end
         if request.session_id ~= nil and request.session_id ~= session_id then fail("session_changed") end
         local latest = TheNet:GetWorldSessionFile(session_id)
-        local fetch, snapshots, has_more, target, current = 100
-        repeat
-            snapshots, has_more = TheNet:ListSnapshots(session_id, TheNet:IsOnlineMode(), fetch)
+        local target, current
+        local catalog = values.scan_snapshots(session_id, 100, function(snapshots, has_more)
             if type(snapshots) ~= "table" then fail("invalid_catalog") end
-            local values = {}
+            local entries = {}
             for _, snapshot in ipairs(snapshots) do
-                if not integer(snapshot.snapshot_id)
+                if not values.is_safe_integer(snapshot.snapshot_id)
                     or (snapshot.world_file ~= nil and not text(snapshot.world_file, 4096)) then
                     fail("invalid_catalog")
                 end
-                values[#values + 1] = { snapshot_id = snapshot.snapshot_id, world_file = snapshot.world_file or json.null }
-                if same_world_file(snapshot.world_file, latest) then current = snapshot end
+                entries[#entries + 1] = {
+                    snapshot_id = snapshot.snapshot_id,
+                    world_file = snapshot.world_file or json.null,
+                }
+                if values.same_world_file(snapshot.world_file, latest) then current = snapshot end
                 if snapshot.snapshot_id == request.snapshot_id then target = snapshot end
             end
             if request.mode == "catalog" then
-                return {
-                    event = "recovery_catalog", session_id = session_id,
-                    latest_world_file = latest or json.null, snapshots = values, has_more = has_more == true,
+                return true, {
+                    event = "recovery_catalog",
+                    session_id = session_id,
+                    latest_world_file = latest or json.null,
+                    snapshots = entries,
+                    has_more = has_more == true,
                 }
             end
-            -- ponytail: native catalogs reread a prefix; reject targets beyond 6400 entries.
-            if target ~= nil or not has_more or fetch >= 6400 then break end
-            fetch = fetch * 2
-        until false
+            return target ~= nil
+        end, "break")
+        if catalog ~= nil then return catalog end
         if target == nil then fail("target_not_found") end
-        if not same_world_file(target.world_file, request.world_file) then fail("target_path_mismatch") end
+        if not values.same_world_file(target.world_file, request.world_file) then fail("target_path_mismatch") end
         if current == nil then fail("current_not_found") end
         if current.snapshot_id < request.snapshot_id then fail("target_is_newer") end
         if request.original_id ~= nil and
-            (current.snapshot_id ~= request.original_id or not same_world_file(latest, request.original_file)) then
+            (current.snapshot_id ~= request.original_id or not values.same_world_file(latest, request.original_file)) then
             fail("current_save_changed")
         end
-        if current.snapshot_id == request.snapshot_id and not same_world_file(latest, request.world_file) then
+        if current.snapshot_id == request.snapshot_id and not values.same_world_file(latest, request.world_file) then
             fail("target_path_mismatch")
         end
         -- A pinned request can truncate newer player saves with the world already at target.
-        local changed = not same_world_file(latest, request.world_file) or request.original_id ~= nil
+        local changed = not values.same_world_file(latest, request.world_file) or request.original_id ~= nil
         if changed then
             if truncate ~= nil then truncate(session_id, request.snapshot_id)
             else TheNet:TruncateSnapshots(session_id, request.snapshot_id) end
         end
         if index:GetSession() ~= session_id then fail("session_changed") end
-        if not same_world_file(TheNet:GetWorldSessionFile(session_id), request.world_file) then fail("target_not_selected") end
+        if not values.same_world_file(TheNet:GetWorldSessionFile(session_id), request.world_file) then
+            fail("target_not_selected")
+        end
         return {
             event = "recovery_applied", session_id = session_id, snapshot_id = request.snapshot_id,
             world_file = request.world_file, changed = changed,
@@ -123,32 +125,32 @@ function recovery.gate(emit)
         end
     end
     local resolved, request, pending, finished = false, nil, {}, false
+    local function defer(fn)
+        if resolved then return fn() end
+        pending[#pending + 1] = fn
+    end
     local start_server = StartDedicatedServer
     if type(start_server) == "function" then
         -- Authentication/offline startup can schedule a new Lua instance independently
         -- of OnFilesLoaded. Suppress that path before it can race recovery's Shutdown.
         StartDedicatedServer = function(...)
             local arguments, count = { ... }, select("#", ...)
-            local function resume()
+            return defer(function()
                 if request == nil then return start_server(unpack(arguments, 1, count)) end
-            end
-            if resolved then return resume() end
-            pending[#pending + 1] = resume
+            end)
         end
     end
     ShardIndex.Load = function(self, callback, ...)
         return original(self, function(...)
             local arguments, count = { ... }, select("#", ...)
-            local function resume()
+            return defer(function()
                 if request ~= nil then
                     if finished then return end
                     finished = true
                     return recovery.run(self, request, emit)
                 end
                 if callback ~= nil then return callback(unpack(arguments, 1, count)) end
-            end
-            if resolved then return resume() end
-            pending[#pending + 1] = resume
+            end)
         end, ...)
     end
     return function(value)

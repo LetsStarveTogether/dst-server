@@ -1,9 +1,9 @@
-local root, scenario = assert(arg[1]), assert(arg[2])
-local scripts = assert(arg[3], "native DST scripts root is required")
-package.path = root .. "/resources/lua/?.lua;" .. scripts .. "/?.lua;" .. package.path
+local root, scripts, scenario = assert(arg[1]), assert(arg[2]), assert(arg[3])
+dofile(root .. "/tests/lua/setup.lua")(root, scripts)
+local capture = dofile(root .. "/tests/lua/capture_remote.lua")
 local wire = require("dst_server.wire")
 local state = require("dst_server.state")
-local nonce, identifier = "01ARZ3NDEKTSV4RRFFQ69G5FAV", "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+local nonce = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 local options = { nonce = nonce, generation = 7 }
 local outputs, calls, writes, logs = {}, 0, 0, {}
 local ordinary_print = function(value) logs[#logs + 1] = value end
@@ -66,9 +66,6 @@ if scenario == "native" then
     local line, missing, guid, x = ExecuteConsoleCommand("native command", 42, 3)
     assert(line == "native command" and missing == nil and guid == 42 and x == 3)
     assert(delegated == 1 and calls == 0 and #outputs == 0)
-elseif scenario == "decode" then
-    io.write(wire.encode(wire.decode(io.read("*a"))), "\n")
-    return
 else
     local input = io.read("*a")
     local command_print = function(value) TheSim:LuaPrintRemote(value .. "\n") end
@@ -80,7 +77,7 @@ else
     if scenario == "write_error" then assert(calls == 0) end
     local accepted = false
     for _, output in ipairs(outputs) do
-        local record = wire.decode(output:sub(9), #output)
+        local record = capture.decode(output, "DST_RPC|", #output)
         if record.accepted then accepted = true end
     end
     assert(calls == (accepted and 1 or 0), "rejected requests must not invoke a command")

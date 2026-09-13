@@ -26,11 +26,12 @@ assert((Networking_Say == native) == (profile == "off"))
 assert((Networking_RollAnnouncement == native) == (profile ~= "play"))
 assert(Networking_Announcement == native)
 
-local wire = require("dst_server.wire")
+local capture = dofile(root .. "/tests/lua/capture_remote.lua")
 local pack = require("dst_server.telemetry").pack
-dofile(root .. "/tests/lua/capture_remote.lua")(function(line)
-    emitted[#emitted + 1] = wire.decode(line:sub(10))
-    io.write(line:sub(10), "\n")
+capture(function(line)
+    local payload = capture.strip(line, "DST_OTEL|")
+    emitted[#emitted + 1] = require("dst_server.wire").decode(payload)
+    io.write(payload, "\n")
 end)
 local function invoke(callback, ...)
     local before, count = calls, #emitted
