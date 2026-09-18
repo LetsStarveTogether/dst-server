@@ -6,8 +6,10 @@ Factories validate sparse JSON and preserve explicit ``None`` values.
 """
 
 from functools import partial
+from typing import TypedDict
 
 from ._native import (
+    Catalog,
     Configuration,
     Room,
     RoomStore,
@@ -56,6 +58,7 @@ parse_configuration = Configuration.parse
 load_configuration = Configuration.load
 
 __all__ = [
+    "Catalog",
     "CaveOverrides",
     "ClusterConfig",
     "ClusterSettings",
@@ -72,9 +75,11 @@ __all__ = [
     "Policy",
     "QuagmireOverrides",
     "Room",
+    "RoomInfo",
     "RoomPreset",
     "RoomStore",
     "ShardConfig",
+    "ShardInfo",
     "ShardSettings",
     "WorkshopDownloads",
     "WorldOverrides",
@@ -100,3 +105,34 @@ __all__ = [
     "template_names",
     "verify_bundle",
 ]
+
+
+class _DailyWindow(TypedDict, closed=True):
+    start: str
+    end: str
+
+
+class ShardInfo(TypedDict, closed=True):
+    name: str | None
+    is_master: bool
+    world_kind: str | None
+    settings_preset: str | None
+    worldgen_preset: str | None
+    game_port: int | None
+    connect_code: str | None
+
+
+class RoomInfo(TypedDict, closed=True):
+    number: int
+    name: str | None
+    template: str | None
+    game_mode: str
+    max_players: int
+    pvp: bool
+    pause_when_empty: bool
+    password_required: bool
+    timezone: str
+    schedule: list[_DailyWindow]
+    idle_regeneration: bool
+    workshop_ids: list[int]
+    shards: dict[str, ShardInfo]
