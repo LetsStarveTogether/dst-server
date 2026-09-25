@@ -6,7 +6,10 @@ use std::io::{Cursor, Seek};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use anyhow::{Context, Result, ensure};
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
@@ -15,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use sevenz_rust2::encoder_options::Lzma2Options;
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
 use tokio::io::AsyncReadExt;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Semaphore, SemaphorePermit, watch};
 
 use crate::files::RoomReader;
 use crate::rooms::RoomStore;
@@ -26,13 +29,15 @@ mod native;
 mod reader;
 pub(crate) mod zip;
 
+pub(crate) use importing::read_map_archive;
 pub use importing::{ImportLevel, ImportSource, ImportedCluster, import_cluster};
 pub use native::encode_klei_id;
 use native::validate_path;
+pub(crate) use native::{sanitize_ini, sdk_entry, world_presets};
 
 pub const DEFAULT_COMPRESSION_LEVEL: u32 = 9;
 const PART_BYTES: usize = 8 * 1024 * 1024;
-static COMPRESSION: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
+static COMPRESSION: Semaphore = Semaphore::const_new(1);
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -77,26 +82,42 @@ impl ClusterArchive {
         })
     }
 
+    /// Publish the complete archive without replacing any existing destination.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
+        // file_name strips trailing / and /. even though both require a directory.
+        let bytes = path.as_os_str().as_encoded_bytes();
+        let name = path
+            .file_name()
+            .filter(|_| !bytes.ends_with(b"/") && !bytes.ends_with(b"/."))
+            .context("archive output must name a file")?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let parent = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(parent)
+            .context("open archive output directory")?;
+        let directory = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd()));
         let mut source = self.try_clone()?.file;
-        let mut destination = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path.as_ref())
-            .context("create archive output (must not already exist)")?;
-        if let Err(error) =
-            std::io::copy(&mut source, &mut destination).and_then(|_| destination.sync_all())
-        {
-            let cleanup = fs::remove_file(path.as_ref());
-            if let Err(cleanup) = cleanup {
-                return Err(error).context(format!("archive output cleanup failed: {cleanup}"));
-            }
-            return Err(error).context("save archive output");
-        }
-        Ok(())
+        let mut temporary = tempfile::NamedTempFile::new_in(&directory)
+            .context("create temporary archive output")?;
+        std::io::copy(&mut source, temporary.as_file_mut()).context("write archive output")?;
+        temporary
+            .as_file()
+            .sync_all()
+            .context("sync archive output")?;
+        temporary
+            .persist_noclobber(directory.join(name))
+            .map_err(|error| error.error)
+            .context("publish archive output (must not already exist)")?;
+        parent.sync_all().context(
+            "archive published but durability is unconfirmed because parent directory sync failed",
+        )
     }
+
     pub fn file_mut(&mut self) -> &mut File {
         &mut self.file
     }
@@ -122,20 +143,26 @@ impl ClusterArchive {
         let url =
             url_prefix.map(|prefix| format!("{prefix}{}", key.rsplit('/').next().unwrap_or(&key)));
         let result = UploadResult { key, url };
-        let (cancel, cancelled) = oneshot::channel();
-        let (send, receive) = oneshot::channel();
+        let (send, done) = watch::channel(None);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let task = UploadTask {
+            cancel: cancel.clone(),
+            done,
+        };
         tokio::spawn(async move {
-            let outcome = upload(self, store, location, cancelled)
+            let cancelled = || cancel.load(Ordering::Relaxed) || send.is_closed();
+            let outcome = upload(self, store, location, result, cancelled)
                 .await
-                .map(|()| result);
-            if let Err(Err(error)) = send.send(outcome) {
-                eprintln!("archive upload cleanup: {error:#}");
+                .map_err(|error| UploadFailure::from(error.into_boxed_dyn_error()));
+            if let Err(watch::error::SendError(Some(Err(error)))) = send.send(Some(outcome)) {
+                crate::output::diagnostic(format!(
+                    "archive upload cleanup: {:#}\n",
+                    anyhow::Error::new(error)
+                ))
+                .await;
             }
         });
-        Ok(UploadTask {
-            cancel: Some(cancel),
-            receive,
-        })
+        Ok(task)
     }
 }
 
@@ -146,15 +173,37 @@ pub async fn export_room(
     options: ExportOptions,
     level: u32,
 ) -> Result<ClusterArchive> {
-    ensure!(
-        (1..=9).contains(&level),
-        "LZMA2 compression level must be between 1 and 9"
-    );
     let directory = rooms.path(number)?;
-    compression_worker(move || {
-        prepare(&RoomReader::open(directory)?, number, &options)?.compress_sync(level)
-    })
-    .await
+    Compressor::reserve(level)
+        .await?
+        .capture(move || prepare(&RoomReader::open(directory)?, number, &options))
+        .await
+}
+
+pub(crate) struct Compressor {
+    permit: SemaphorePermit<'static>,
+    level: u32,
+}
+
+impl Compressor {
+    pub(crate) async fn reserve(level: u32) -> Result<Self> {
+        ensure!(
+            (1..=9).contains(&level),
+            "LZMA2 compression level must be between 1 and 9"
+        );
+        Ok(Self {
+            permit: compression_permit().await?,
+            level,
+        })
+    }
+
+    /// Consume the reader and its room lock before compression.
+    pub(crate) async fn capture(
+        self,
+        read: impl FnOnce() -> Result<PreparedArchive> + Send + 'static,
+    ) -> Result<ClusterArchive> {
+        run_worker(self.permit, move || read()?.compress_sync(self.level)).await
+    }
 }
 
 /// An anonymous RAM file keeps Rust and Python seekable streams on the same data.
@@ -168,47 +217,51 @@ pub fn memory_file() -> Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-/// Dropping this task requests cancellation; its worker still owns multipart cleanup.
+type UploadFailure = Arc<dyn std::error::Error + Send + Sync>;
+type UploadOutcome = Result<Option<UploadResult>, UploadFailure>;
+
+/// The worker owns multipart cleanup until completion. Dropping the last handle requests cancellation.
+#[derive(Clone)]
 pub struct UploadTask {
-    cancel: Option<oneshot::Sender<()>>,
-    receive: oneshot::Receiver<Result<UploadResult>>,
+    cancel: Arc<AtomicBool>,
+    done: watch::Receiver<Option<UploadOutcome>>,
 }
 
 impl UploadTask {
-    pub async fn wait(mut self) -> Result<UploadResult> {
-        self.wait_mut().await
+    /// Request cancellation without interrupting an in-flight multipart request.
+    pub fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
     }
 
-    pub async fn wait_mut(&mut self) -> Result<UploadResult> {
-        (&mut self.receive)
+    /// A clean cancellation yields None. A successful in-flight commit still returns its receipt.
+    /// Upload and abort errors are always reported.
+    pub async fn finish(mut self) -> Result<Option<UploadResult>> {
+        let outcome = self
+            .done
+            .wait_for(Option::is_some)
             .await
-            .context("archive upload worker stopped")?
+            .context("archive upload worker stopped")?;
+        outcome
+            .as_ref()
+            .unwrap()
+            .clone()
+            .map_err(anyhow::Error::new)
+    }
+
+    pub async fn wait(self) -> Result<UploadResult> {
+        self.finish().await?.context("archive upload cancelled")
     }
 
     pub async fn wait_until_cancelled(
-        mut self,
+        self,
         cancelled: impl std::future::Future<Output = ()>,
     ) -> Result<UploadResult> {
         tokio::select! {
-            result = self.wait_mut() => result,
-            _ = cancelled => self.cancel().await,
-        }
-    }
-
-    pub async fn cancel(mut self) -> Result<UploadResult> {
-        if let Some(cancel) = self.cancel.take() {
-            let _ = cancel.send(());
-        }
-        (&mut self.receive)
-            .await
-            .context("archive upload worker stopped during cleanup")?
-    }
-}
-
-impl Drop for UploadTask {
-    fn drop(&mut self) {
-        if let Some(cancel) = self.cancel.take() {
-            let _ = cancel.send(());
+            result = self.clone().wait() => result,
+            _ = cancelled => {
+                self.request_cancel();
+                self.wait().await
+            }
         }
     }
 }
@@ -220,13 +273,19 @@ pub struct UploadResult {
 }
 
 /// Deliberately does not implement Debug: these options may contain credentials.
-#[derive(Default)]
+#[derive(Default, clap::Args)]
 pub struct S3Options {
+    #[arg(long)]
     pub bucket: Option<String>,
+    #[arg(long)]
     pub endpoint: Option<String>,
+    #[arg(long)]
     pub region: Option<String>,
+    #[arg(long)]
     pub access_key_id: Option<String>,
+    #[arg(long)]
     pub secret_access_key: Option<String>,
+    #[arg(long)]
     pub session_token: Option<String>,
 }
 
@@ -269,8 +328,9 @@ async fn upload(
     archive: ClusterArchive,
     store: Arc<dyn ObjectStore>,
     location: object_store::path::Path,
-    mut cancelled: oneshot::Receiver<()>,
-) -> Result<()> {
+    result: UploadResult,
+    cancelled: impl Fn() -> bool,
+) -> Result<Option<UploadResult>> {
     let mut file = tokio::fs::File::from_std(archive.file);
     use tokio::io::AsyncSeekExt;
     file.rewind().await.context("rewind archive for upload")?;
@@ -288,57 +348,41 @@ async fn upload(
         )
         .await
         .context("create archive multipart upload")?;
-    let outcome = async {
-        loop {
-            ensure!(
-                matches!(
-                    cancelled.try_recv(),
-                    Err(oneshot::error::TryRecvError::Empty)
-                ),
-                "archive upload cancelled"
-            );
-            let mut bytes = vec![0; PART_BYTES];
-            let mut length = 0;
-            while length < bytes.len() {
-                let read = file
-                    .read(&mut bytes[length..])
-                    .await
-                    .context("read archive upload part")?;
-                if read == 0 {
-                    break;
-                }
-                length += read;
-            }
-            if length == 0 {
+    let outcome: Result<_> = async {
+        while !cancelled() {
+            let mut bytes = Vec::with_capacity(PART_BYTES);
+            (&mut file)
+                .take(PART_BYTES as u64)
+                .read_to_end(&mut bytes)
+                .await
+                .context("read archive upload part")?;
+            if cancelled() {
                 break;
             }
-            bytes.truncate(length);
+            if bytes.is_empty() {
+                multipart
+                    .complete()
+                    .await
+                    .context("complete archive upload")?;
+                return Ok(Some(result));
+            }
             multipart
                 .put_part(bytes.into())
                 .await
                 .context("upload archive part")?;
         }
-        ensure!(
-            matches!(
-                cancelled.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty)
-            ),
-            "archive upload cancelled"
-        );
-        multipart
-            .complete()
-            .await
-            .context("complete archive upload")?;
-        Ok(())
+        Ok(None)
     }
     .await;
-    if let Err(error) = outcome {
-        if let Err(cleanup) = multipart.abort().await {
-            return Err(error).context(format!("multipart abort failed: {cleanup}"));
-        }
-        return Err(error);
+    if !matches!(outcome, Ok(Some(_)))
+        && let Err(cleanup) = multipart.abort().await
+    {
+        let cause = outcome
+            .err()
+            .unwrap_or_else(|| anyhow::anyhow!("archive upload cancelled"));
+        return Err(cause).context(format!("multipart abort failed: {cleanup}"));
     }
-    Ok(())
+    outcome
 }
 
 /// Capture persistent files once in RAM without stopping the game or forcing a save.
@@ -367,12 +411,13 @@ pub fn prepare(room: &RoomReader, number: u16, options: &ExportOptions) -> Resul
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')),
         "archive room ID must contain 1-80 ASCII letters, digits, underscores or hyphens"
     );
+    validate_path(Path::new(&room_id))?;
     let conversion = if options.client_compatible {
-        native::Conversion::ToClient
+        native::Conversion::ToClient(&room_id)
     } else {
         native::Conversion::None
     };
-    let files = native::NativeFiles::read_directory(room, conversion)?;
+    let (files, _) = native::NativeFiles::read_directory(room, conversion)?;
     let configuration = files.configuration()?;
     let files = files.normalize(
         configuration,
@@ -389,14 +434,13 @@ pub fn prepare(room: &RoomReader, number: u16, options: &ExportOptions) -> Resul
 
 impl PreparedArchive {
     pub async fn compress(self, level: u32) -> Result<ClusterArchive> {
-        compression_worker(move || self.compress_sync(level)).await
+        Compressor::reserve(level)
+            .await?
+            .capture(move || Ok(self))
+            .await
     }
 
     fn compress_sync(self, level: u32) -> Result<ClusterArchive> {
-        ensure!(
-            (1..=9).contains(&level),
-            "LZMA2 compression level must be between 1 and 9"
-        );
         let mut writer = ArchiveWriter::new(memory_file()?)?;
         writer.set_content_methods(vec![Lzma2Options::from_level(level).into()]);
         for (path, bytes) in self.entries {
@@ -419,14 +463,23 @@ impl PreparedArchive {
     }
 }
 
+async fn compression_permit() -> Result<SemaphorePermit<'static>> {
+    COMPRESSION
+        .acquire()
+        .await
+        .context("archive compressor unavailable")
+}
+
 async fn compression_worker<T: Send + 'static>(
     operation: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let permit = COMPRESSION
-        .clone()
-        .acquire_owned()
-        .await
-        .context("archive compressor unavailable")?;
+    run_worker(compression_permit().await?, operation).await
+}
+
+async fn run_worker<T: Send + 'static>(
+    permit: SemaphorePermit<'static>,
+    operation: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         operation()

@@ -8,16 +8,17 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 use crate::files::{self, IniDocument, RoomReader, render_ini};
-use crate::settings::{ClusterConfig, event_game_mode};
+use crate::maps::SnapshotRef;
+use crate::settings::{ClusterConfig, event_game_mode, preset_kind, types::WorldgenOverride};
 use crate::{configuration, lua};
 
 pub(super) const MAX_ENTRIES: usize = 100_000;
 pub(super) const MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Conversion {
+pub(super) enum Conversion<'a> {
     None,
-    ToClient,
+    ToClient(&'a str),
     Import,
 }
 
@@ -86,8 +87,69 @@ pub(super) fn selected(path: &Path, shards: &BTreeSet<String>) -> bool {
         .is_some_and(|name| matches!(name, "cluster.ini" | "mods") || shards.contains(name))
 }
 
+// custompresets.lua resolves the two categories independently, even with the same ID.
+fn preset_path(shard: &str, id: &str, ext: &str) -> Result<Option<PathBuf>> {
+    let id = id.to_ascii_uppercase();
+    if !id.starts_with("CUSTOM_") {
+        return Ok(None);
+    }
+    ensure!(!id.contains('/'), "invalid world preset ID {id}");
+    let path = Path::new(shard)
+        .join("save/world_presets")
+        .join(format!("{id}.{ext}"));
+    validate_path(&path)?;
+    Ok(Some(path))
+}
+
+pub(crate) fn world_presets(shard: &str, world: &WorldgenOverride) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    if world.enabled() {
+        for (id, ext) in [
+            (world.settings_preset(), "wsp"),
+            (world.worldgen_preset(), "wgp"),
+        ] {
+            if let Some(id) = id
+                && let Some(path) = preset_path(shard, &id, ext)?
+            {
+                paths.push(path);
+            }
+        }
+    }
+    Ok(paths)
+}
+
+pub(super) fn read_preset(room: &RoomReader, path: &Path) -> Result<Option<Vec<u8>>> {
+    let parent = path.parent().unwrap();
+    if room.entry_type(parent)?.is_some() {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let folded = name.to_lowercase();
+        for (other, _) in room.list_directory(parent)? {
+            ensure!(
+                name == other || folded != other.to_lowercase(),
+                "world preset paths collide at {}",
+                path.display()
+            );
+        }
+    }
+    room.read_optional_bytes(path)
+        .with_context(|| format!("read {}", path.display()))
+}
+
+fn custom_kind(text: &str) -> Result<Option<&'static str>> {
+    let preset = lua::parse_return_table(text)?;
+    ensure!(
+        preset["baseid"].as_str().is_some_and(
+            |base| !base.is_empty() && !base.to_ascii_uppercase().starts_with("CUSTOM_")
+        ) && preset["name"].is_string()
+            && preset["desc"].is_string()
+            && preset["overrides"].is_object(),
+        "invalid custom world preset"
+    );
+    Ok(preset_kind(preset["baseid"].as_str().unwrap()))
+}
+
 pub(super) fn select_shards<'a>(
-    conversion: Conversion,
+    conversion: Conversion<'_>,
     directories: impl Iterator<Item = &'a str> + Clone,
     mut entry_type: impl FnMut(&Path) -> Result<Option<libc::mode_t>>,
 ) -> Result<BTreeSet<String>> {
@@ -189,12 +251,17 @@ impl Paths {
 #[derive(Default)]
 pub(super) struct NativeFiles {
     pub(super) entries: BTreeMap<PathBuf, Vec<u8>>,
+    pub(super) indexes: BTreeMap<String, Value>,
+    pub(super) worlds: BTreeMap<String, SnapshotRef>,
     paths: Paths,
     bytes: u64,
 }
 
 impl NativeFiles {
-    pub(super) fn read_directory(room: &RoomReader, conversion: Conversion) -> Result<Self> {
+    pub(super) fn read_directory(
+        room: &RoomReader,
+        conversion: Conversion<'_>,
+    ) -> Result<(Self, BTreeSet<String>)> {
         let entries = room.list_directory("")?;
         let directories = entries
             .iter()
@@ -207,7 +274,48 @@ impl NativeFiles {
                 files.visit(room, Path::new(&name), entry)?;
             }
         }
-        Ok(files)
+        Ok((files, shards))
+    }
+
+    pub(super) fn read_presets(
+        &mut self,
+        room: &RoomReader,
+        paths: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<()> {
+        for path in paths {
+            let bytes = read_preset(room, &path)?
+                .with_context(|| format!("missing world preset {}", path.display()))?;
+            self.insert(path, bytes)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn preset_kinds(
+        &self,
+        shard: &str,
+        world: &WorldgenOverride,
+    ) -> Result<[Option<&'static str>; 2]> {
+        let resolve = |id: Option<String>, ext: &str| -> Result<_> {
+            let Some(id) = id else { return Ok(None) };
+            if world.enabled()
+                && let Some(path) = preset_path(shard, &id, ext)?
+            {
+                return custom_kind(self.text(&path)?)
+                    .with_context(|| format!("read {}", path.display()));
+            }
+            Ok(preset_kind(&id))
+        };
+        let kinds = [
+            resolve(world.worldgen_preset(), "wgp")?,
+            resolve(world.settings_preset(), "wsp")?,
+        ];
+        if let [Some(a), Some(b)] = kinds {
+            ensure!(
+                a == b,
+                "different world types cannot be combined on shard {shard}"
+            );
+        }
+        Ok(kinds)
     }
 
     pub(super) fn observe(&mut self, path: &Path, directory: bool) -> Result<Option<Kind>> {
@@ -261,37 +369,48 @@ impl NativeFiles {
         Ok(())
     }
 
-    pub(super) fn read(&mut self, path: &Path, size: u64, source: &mut dyn Read) -> Result<()> {
-        let limit = if kind(path) == Some(Kind::Configuration) {
-            files::MAX_FILE_BYTES as u64
-        } else {
-            MAX_BYTES - self.bytes
-        };
-        ensure!(
-            size <= limit && self.bytes + size <= MAX_BYTES,
-            "native save exceeds the byte limit"
-        );
+    fn check_capacity(&self, size: u64) -> Result<()> {
         ensure!(
             self.entries.len() < MAX_ENTRIES,
             "native save has too many files"
         );
-        let mut bytes = Vec::new();
-        source.take(limit + 1).read_to_end(&mut bytes)?;
         ensure!(
-            bytes.len() as u64 <= limit,
+            size <= MAX_BYTES - self.bytes,
             "native save exceeds the byte limit"
         );
-        self.insert(path.to_owned(), bytes)
+        Ok(())
     }
 
-    pub(super) fn insert(&mut self, path: PathBuf, bytes: Vec<u8>) -> Result<()> {
+    pub(super) fn read(&mut self, path: &Path, size: u64, source: &mut dyn Read) -> Result<()> {
+        self.check_capacity(size)?;
+        let mut limit = MAX_BYTES - self.bytes;
+        if kind(path) == Some(Kind::Configuration) {
+            limit = limit.min(files::MAX_FILE_BYTES as u64);
+            ensure!(size <= limit, "configuration file exceeds the byte limit");
+        }
+        let bytes = files::read_bounded(source, limit, "native save exceeds the byte limit")?;
+        self.insert(path.to_owned(), bytes)?;
+        let mut parts = path.iter();
+        let shard = parts.next().unwrap();
+        if parts.as_path() == Path::new("save/shardindex") {
+            let index = lua::parse_return_table(self.text(path)?)
+                .with_context(|| format!("read {}", path.display()))?;
+            ensure!(
+                index["server"].is_object(),
+                "{} must contain a server table",
+                path.display()
+            );
+            self.indexes
+                .insert(shard.to_str().unwrap().to_owned(), index);
+        }
+        Ok(())
+    }
+
+    fn insert(&mut self, path: PathBuf, bytes: Vec<u8>) -> Result<()> {
+        self.check_capacity(bytes.len() as u64)?;
         validate_path(&path)?;
         self.paths.insert(&path, false)?;
         self.bytes += bytes.len() as u64;
-        ensure!(
-            self.bytes <= MAX_BYTES,
-            "native save exceeds the byte limit"
-        );
         self.entries.insert(path, bytes);
         Ok(())
     }
@@ -312,28 +431,19 @@ impl NativeFiles {
         ClusterConfig::from_files(&self.entries)
     }
 
-    fn normalized_index(
+    fn snapshot(
         &self,
         shard: &str,
-        encode: bool,
-        conversion: Conversion,
         history: &crate::saves::WorldHistory,
-    ) -> Result<Option<Vec<u8>>> {
-        let save = Path::new(shard).join("save");
-        let path = save.join("shardindex");
-        let index = self
-            .entries
-            .get(&path)
-            .map(|bytes| lua::parse_return_table(std::str::from_utf8(bytes)?))
-            .transpose()
-            .with_context(|| format!("read {}", path.display()))?;
-        let session = index
-            .as_ref()
+    ) -> Result<Option<SnapshotRef>> {
+        let session = self
+            .indexes
+            .get(shard)
             .map(crate::saves::indexed_session)
             .transpose()
-            .with_context(|| format!("read {}", path.display()))?
+            .with_context(|| format!("read {shard}/save/shardindex"))?
             .flatten();
-        history.check_shard(
+        let head = history.check_shard(
             shard,
             session,
             |directory| {
@@ -352,17 +462,18 @@ impl NativeFiles {
             |directory| Ok(self.paths.children(directory).next().is_some()),
             |path| Ok(self.paths.entry_type(path).is_some()),
         )?;
-        index
-            .map(|index| sanitize_shard_index(index, encode, conversion))
-            .transpose()
-            .with_context(|| format!("convert {}", path.display()))
+        Ok(session.zip(head).map(|(session, snapshot)| SnapshotRef {
+            shard: shard.to_owned(),
+            session: session.to_owned(),
+            snapshot,
+        }))
     }
 
     pub(super) fn normalize(
-        self,
+        mut self,
         source: ClusterConfig,
         replacement: Option<&ClusterConfig>,
-        conversion: Conversion,
+        conversion: Conversion<'_>,
         local: Option<&RoomReader>,
     ) -> Result<Self> {
         let configuration = replacement.unwrap_or(&source);
@@ -385,7 +496,7 @@ impl NativeFiles {
             "archive configuration must match source shard topology"
         );
         ensure!(
-            conversion != Conversion::ToClient || shards.len() == 2,
+            !matches!(conversion, Conversion::ToClient(_)) || shards.len() == 2,
             "client export requires exactly two shards: one master and one secondary"
         );
         if replacement.is_some() {
@@ -398,6 +509,25 @@ impl NativeFiles {
                         .any(|name| has_session_files(&self.entries, name)),
                 "cannot export {from} saves with replacement game mode {to}"
             );
+        }
+        if conversion != Conversion::Import
+            && let Some(room) = local
+        {
+            let game_mode = configuration.data().settings().game_mode();
+            for (name, shard) in configured {
+                if let Some(Some(world)) = &shard.world
+                    && world.enabled()
+                {
+                    self.read_presets(room, world_presets(name, world)?)?;
+                    let kinds = self.preset_kinds(name, world)?;
+                    if let Some(event) = event_game_mode(&game_mode) {
+                        ensure!(
+                            kinds.into_iter().flatten().all(|k| k == event),
+                            "world preset conflicts with {event} on shard {name}"
+                        );
+                    }
+                }
+            }
         }
         let mut targets = BTreeMap::new();
         let mut output = Self::default();
@@ -414,20 +544,42 @@ impl NativeFiles {
                     || encoded == configured[name].settings.encode_user_path(),
                 "archive configuration must preserve source player path encoding"
             );
+            let snapshot = self.snapshot(name, &history)?;
             let target = match conversion {
                 Conversion::None => (name.as_str(), encoded),
-                Conversion::ToClient => (
-                    if shard.settings.is_master() {
-                        "Master"
-                    } else {
-                        "Caves"
-                    },
-                    true,
-                ),
-                Conversion::Import => (name.as_str(), false),
+                Conversion::ToClient(_) => {
+                    let master = shard.settings.is_master();
+                    ensure!(
+                        !master || snapshot.is_some(),
+                        "client export requires a saved master session"
+                    );
+                    if let Some(snapshot) = &snapshot {
+                        validate_world(&self.entries, snapshot)?;
+                    }
+                    (if master { "Master" } else { "Caves" }, true)
+                }
+                Conversion::Import => {
+                    if let Some(snapshot) = snapshot {
+                        output.worlds.insert(name.clone(), snapshot);
+                    }
+                    (name.as_str(), false)
+                }
             };
-            if let Some(index) = self.normalized_index(name, target.1, conversion, &history)? {
-                output.insert(Path::new(target.0).join("save/shardindex"), index)?;
+            if let Some(mut index) = self.indexes.remove(name) {
+                if conversion != Conversion::None {
+                    // ShardIndex:GetGenOptions reads world.options even on old slots without options.
+                    let world = &mut index["world"];
+                    if world.is_null() {
+                        *world = Value::Object(Default::default());
+                    }
+                    ensure!(world.is_object(), "invalid world table on {name}");
+                }
+                if let Conversion::ToClient(slot) = conversion {
+                    prepare_slot(&mut index, configuration, name, slot)?;
+                }
+                let bytes = sanitize_shard_index(index, target.1)
+                    .with_context(|| format!("convert {name}/save/shardindex"))?;
+                output.insert(Path::new(target.0).join("save/shardindex"), bytes)?;
             }
             targets.insert(name.as_str(), target);
         }
@@ -461,7 +613,7 @@ impl NativeFiles {
             output.insert(remap(&path), contents.into_bytes())?;
         }
         let mut players = BTreeMap::new();
-        for (path, bytes) in self.entries {
+        for (mut path, bytes) in self.entries {
             let mut parts = path.iter();
             let name = parts.next().unwrap().to_str().unwrap();
             let Ok(save_path) = parts.as_path().strip_prefix("save") else {
@@ -470,16 +622,11 @@ impl NativeFiles {
             if save_path == Path::new("saveindex") || save_path == Path::new("shardindex") {
                 continue;
             }
-            let shard = shards
+            let &(_, target_encoded) = targets
                 .get(name)
                 .context("save files have no matching shard configuration")?;
-            let encoded = shard.settings.encode_user_path();
-            let (_, target_encoded) = targets[name];
-            let mut target = remap(&path);
-            if (encoded != target_encoded || conversion == Conversion::Import)
-                && save_path.starts_with("session")
-                && save_path.iter().count() >= 4
-            {
+            if save_path.starts_with("session") && save_path.iter().count() >= 4 {
+                // A shard can contain both spellings even when its encoding setting hasn't changed.
                 let renamed = player_path(&path, target_encoded)?;
                 let player: PathBuf = renamed.iter().take(5).collect();
                 let original: PathBuf = path.iter().take(5).collect();
@@ -489,12 +636,77 @@ impl NativeFiles {
                         "player save directories collide after conversion"
                     );
                 }
-                target = remap(&renamed);
+                if conversion != Conversion::None {
+                    path = renamed;
+                }
             }
-            output.insert(target, bytes)?;
+            output.insert(remap(&path), bytes)?;
         }
         Ok(output)
     }
+}
+
+pub(super) fn validate_world(
+    files: &BTreeMap<PathBuf, Vec<u8>>,
+    snapshot: &SnapshotRef,
+) -> Result<()> {
+    let path = snapshot.world_file()?;
+    let bytes = files
+        .get(&path)
+        .with_context(|| format!("missing {}", path.display()))?;
+    dst_worldgen::validate_save(bytes, &snapshot.session)
+        .with_context(|| format!("validate {}", path.display()))?;
+    Ok(())
+}
+
+// ShardIndex:LoadEnabledServerMods prefers even an empty legacy table and skips false.
+pub(super) fn mod_options_key(entry: &serde_json::Map<String, Value>) -> Option<&'static str> {
+    ["config_data", "configuration_options"]
+        .into_iter()
+        .find(|key| entry.get(*key).is_some_and(|options| options != false))
+}
+
+fn prepare_slot(index: &mut Value, config: &ClusterConfig, name: &str, slot: &str) -> Result<()> {
+    let shard = &config.data().shards[name];
+    if !shard.settings.is_master() {
+        return Ok(());
+    }
+    if index["enabled_mods"].is_null() {
+        index["enabled_mods"] = match shard.mods.as_ref().and_then(|mods| mods.entries.as_ref()) {
+            Some(entries) => serde_json::to_value(entries)?,
+            None => Value::Object(Default::default()),
+        };
+    }
+    let mods = index["enabled_mods"]
+        .as_object_mut()
+        .context("invalid enabled_mods table")?;
+    // ShardIndex:LoadEnabledServerMods treats every key as a Mod, unlike modoverrides.lua.
+    ensure!(
+        mods.remove("client_mods_disabled")
+            .is_none_or(|flag| flag.is_boolean()),
+        "invalid client_mods_disabled flag"
+    );
+    for (name, entry) in mods {
+        let entry = entry
+            .as_object()
+            .context("invalid client Mod configuration")?;
+        if let Some(key) = mod_options_key(entry) {
+            ensure!(entry[key].is_object(), "invalid {key} table for Mod {name}");
+        }
+    }
+    // savefilterbar.lua calls string.upper on both fields in the master index.
+    let server = &mut index["server"];
+    let settings = config.data().settings();
+    if !server["name"].is_string() {
+        server["name"] = settings
+            .cluster_name()
+            .unwrap_or_else(|| slot.to_owned())
+            .into();
+    }
+    if !server["description"].is_string() {
+        server["description"] = settings.cluster_description().into();
+    }
+    Ok(())
 }
 
 pub(super) fn has_session_files(entries: &BTreeMap<PathBuf, Vec<u8>>, shard: &str) -> bool {
@@ -505,7 +717,7 @@ pub(super) fn has_session_files(entries: &BTreeMap<PathBuf, Vec<u8>>, shard: &st
         .is_some_and(|(path, _)| path.starts_with(&sessions))
 }
 
-fn sanitize_ini(ini: &mut IniDocument) {
+pub(crate) fn sanitize_ini(ini: &mut IniDocument) {
     for fields in ini.values_mut() {
         fields.retain(|key, _| {
             ![
@@ -524,23 +736,15 @@ fn sanitize_ini(ini: &mut IniDocument) {
     ini.retain(|_, fields| !fields.is_empty());
 }
 
-pub(super) fn sanitize_shard_index(
-    mut index: Value,
-    encode: bool,
-    conversion: Conversion,
-) -> Result<Vec<u8>> {
-    if conversion == Conversion::ToClient
-        && let Some(mods) = index
-            .get_mut("enabled_mods")
-            .and_then(serde_json::Value::as_object_mut)
-    {
-        // The client loads every entry as a Mod configuration table.
-        mods.remove("client_mods_disabled");
-    }
+pub(super) fn sanitize_shard_index(mut index: Value, encode: bool) -> Result<Vec<u8>> {
     let server = index
         .get_mut("server")
         .and_then(serde_json::Value::as_object_mut)
         .context("shard index must contain a server table")?;
+    ensure!(
+        server.get("use_legacy_session_path") != Some(&Value::Bool(true)),
+        "legacy client sessions must be migrated by the game before transfer"
+    );
     for key in [
         "password",
         "cluster_password",
@@ -559,7 +763,12 @@ pub(super) fn sanitize_shard_index(
         server.insert("privacy_type".into(), 0.into());
     }
     server.insert("encode_user_path".into(), encode.into());
-    Ok(format!("KLEI     1 return {}\n", lua::render_literal(&index)?).into_bytes())
+    let bytes = format!("KLEI     1 return {}\n", lua::render_literal(&index)?).into_bytes();
+    ensure!(
+        bytes.len() <= files::MAX_FILE_BYTES,
+        "shard index exceeds the byte limit"
+    );
+    Ok(bytes)
 }
 
 pub(super) fn player_path(path: &Path, encoded: bool) -> Result<PathBuf> {
@@ -571,14 +780,17 @@ pub(super) fn player_path(path: &Path, encoded: bool) -> Result<PathBuf> {
         if let Some(userid) = crate::saves::raw_player_id(&parts[4]) {
             let name = encode_klei_id(userid)?;
             parts[4] = if encoded { name } else { format!("{userid}_") };
-        } else if !encoded && parts[4].starts_with("A7") {
-            parts[4] = format!("{}_", decode_klei_id(&parts[4])?);
+        } else if parts[4].starts_with("A7") {
+            let userid = decode_klei_id(&parts[4])?;
+            if !encoded {
+                parts[4] = format!("{userid}_");
+            }
         }
     }
     Ok(parts.iter().collect())
 }
 
-fn sdk_entry(name: &str) -> bool {
+pub(crate) fn sdk_entry(name: &str) -> bool {
     matches!(name, ".last_login" | "dst_server_driver.json")
         || [
             ".dst-",
@@ -664,4 +876,54 @@ pub(super) fn decode_klei_id(encoded: &str) -> Result<String> {
     );
     userid.insert(2, '_');
     Ok(userid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalized_files_share_the_entry_limit_with_read_files() -> Result<()> {
+        let mut files = NativeFiles::default();
+        for id in 1..MAX_ENTRIES {
+            let path = PathBuf::from(format!("Master/save/session/{id}"));
+            files.entries.insert(path, Vec::new());
+        }
+        files.insert("cluster.ini".into(), Vec::new())?;
+        assert_eq!(files.entries.len(), MAX_ENTRIES);
+        let path = Path::new("Master/server.ini");
+        let mut source = b"x".as_slice();
+        assert!(files.read(path, 1, &mut source).is_err());
+        assert_eq!(source, b"x");
+        assert!(files.insert(path.into(), Vec::new()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn native_byte_limit_applies_before_reading_and_inserting() -> Result<()> {
+        let mut files = NativeFiles {
+            bytes: MAX_BYTES - 1,
+            ..NativeFiles::default()
+        };
+        let path = Path::new("cluster.ini");
+        let mut source = b"xx".as_slice();
+        assert!(files.read(path, 2, &mut source).is_err());
+        assert_eq!(source, b"xx");
+        assert!(files.insert(path.into(), source.to_vec()).is_err());
+        files.insert(path.into(), vec![b'x'])?;
+        assert_eq!(files.bytes, MAX_BYTES);
+        Ok(())
+    }
+
+    #[test]
+    fn shard_index_limit_includes_the_klei_header() -> Result<()> {
+        let render = |length| {
+            let index = serde_json::json!({"server": {}, "data": "a".repeat(length)});
+            sanitize_shard_index(index, false)
+        };
+        let length = files::MAX_FILE_BYTES - render(0)?.len();
+        assert_eq!(render(length)?.len(), files::MAX_FILE_BYTES);
+        assert!(render(length + 1).is_err());
+        Ok(())
+    }
 }

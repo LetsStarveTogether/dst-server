@@ -1,14 +1,15 @@
 //! CLI access to native room imports, exports and multipart uploads.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use clap::{Args, Subcommand};
+use futures::FutureExt;
 use serde_json::json;
 
 use crate::{
     archive::{self, ClusterArchive, ExportOptions, ImportLevel, ImportSource, S3Options},
-    rooms::RoomStore,
+    rooms::{self, RoomStore},
     settings::ClusterConfig,
 };
 
@@ -59,10 +60,10 @@ enum Command {
         /// A new directory for the imported room.
         #[arg(long, conflicts_with = "into")]
         output: Option<PathBuf>,
-        /// Apply to an existing room after stopping its Agent and games.
+        /// Replace saves and reset runtime state in an existing room. Stop its Agent and games first.
         #[arg(long)]
         into: Option<PathBuf>,
-        /// Cumulative import layers: data, runtime (default), or all.
+        /// Choose how much configuration to restore along with the saves (default runtime).
         #[arg(long, value_enum, requires = "into")]
         level: Option<ImportLevel>,
     },
@@ -77,18 +78,8 @@ enum Command {
     Upload {
         #[command(flatten)]
         source: Source,
-        #[arg(long)]
-        bucket: Option<String>,
-        #[arg(long)]
-        endpoint: Option<String>,
-        #[arg(long)]
-        region: Option<String>,
-        #[arg(long)]
-        access_key_id: Option<String>,
-        #[arg(long)]
-        secret_access_key: Option<String>,
-        #[arg(long)]
-        session_token: Option<String>,
+        #[command(flatten)]
+        s3: S3Options,
         #[arg(long, default_value = "")]
         object_prefix: String,
         #[arg(long)]
@@ -96,7 +87,7 @@ enum Command {
     },
 }
 
-pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
+pub async fn run(arguments: Arguments, compact: bool) -> Result<()> {
     let rooms = RoomStore::new(arguments.root);
     match arguments.command {
         Command::Import {
@@ -106,13 +97,13 @@ pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
             level,
         } => {
             for path in output.iter().chain(into.iter()) {
-                path.to_str()
-                    .context("import destination path must be valid UTF-8")?;
+                super::json_path(path)?;
             }
             let imported = archive::import_cluster(ImportSource::Path(source)).await?;
             let result = if let Some(path) = into {
                 let level = level.unwrap_or_default();
                 let configuration = imported.apply(&path, level)?;
+                let configuration = rooms::without_permissions(json!(configuration));
                 json!({"path": path, "level": level, "configuration": configuration})
             } else {
                 if let Some(path) = &output {
@@ -123,50 +114,39 @@ pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
             super::emit(&result, compact)?;
         }
         Command::Export { source, output } => {
+            let output = super::json_path(&output)?;
             let archive = source.export(&rooms).await?;
-            let filename = archive.filename.clone();
-            archive.save(&output)?;
+            archive.save(output)?;
             super::emit(
-                &json!({"number": source.number, "filename": filename, "path": output}),
+                &json!({"number": source.number, "filename": archive.filename, "path": output}),
                 compact,
             )?;
         }
         Command::Upload {
             source,
-            bucket,
-            endpoint,
-            region,
-            access_key_id,
-            secret_access_key,
-            session_token,
+            s3,
             object_prefix,
             url_prefix,
         } => {
-            let store = S3Options {
-                bucket,
-                endpoint,
-                region,
-                access_key_id,
-                secret_access_key,
-                session_token,
-            }
-            .build()?;
+            let store = s3.build()?;
             let archive = source.export(&rooms).await?;
-            let mut interrupt =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-            let mut terminate =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let mut stop = super::ShutdownSignal::install()?;
             let task = archive.start_upload(store, &object_prefix, url_prefix.as_deref())?;
-            let result = task
-                .wait_until_cancelled(async move {
-                    tokio::select! {
-                        _ = interrupt.recv() => {},
-                        _ = terminate.recv() => {},
-                    }
-                })
-                .await?;
-            super::emit(&result, compact)?;
+            let cancelled = stop.cancelled().shared();
+            let result = task.wait_until_cancelled(cancelled.clone()).await?;
+            let key = result.key.clone();
+            // A signal during multipart completion also bounds the single receipt write.
+            tokio::select! {
+                sent = super::send_json(result, compact) => sent,
+                _ = async {
+                    cancelled.await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                } => Err(anyhow!("timed out after shutdown signal")),
+            }
+            .with_context(|| {
+                format!("archive upload committed as {key:?} but receipt write failed")
+            })?;
         }
     }
-    Ok(true)
+    Ok(())
 }

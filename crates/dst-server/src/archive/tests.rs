@@ -17,6 +17,20 @@ async fn import_to(source: ImportSource, destination: PathBuf) -> Result<Cluster
     Ok(imported.configuration().clone())
 }
 
+async fn compress_room(
+    root: &Path,
+    number: u16,
+    options: &ExportOptions,
+    level: u32,
+) -> ClusterArchive {
+    let reader = RoomReader::open(root).unwrap();
+    prepare(&reader, number, options)
+        .unwrap()
+        .compress(level)
+        .await
+        .unwrap()
+}
+
 #[test]
 fn successive_exports_have_unique_names() {
     let source = cluster();
@@ -69,6 +83,23 @@ fn zip_archive(entries: &[(String, Vec<u8>)]) -> File {
     writer.finish().unwrap()
 }
 
+fn finish_solid_archive(
+    mut writer: ArchiveWriter<File>,
+    entries: &[(String, Vec<u8>)],
+) -> Result<File> {
+    writer.push_archive_entries(
+        entries
+            .iter()
+            .map(|(name, _)| ArchiveEntry::new_file(name))
+            .collect(),
+        entries
+            .iter()
+            .map(|(_, bytes)| sevenz_rust2::SourceReader::new(Cursor::new(bytes)))
+            .collect(),
+    )?;
+    Ok(writer.finish()?)
+}
+
 fn tree(root: &Path) -> Vec<(String, Vec<u8>)> {
     fn visit(root: &Path, directory: &Path, entries: &mut Vec<(String, Vec<u8>)>) {
         for entry in fs::read_dir(directory).unwrap() {
@@ -102,11 +133,121 @@ fn assert_apply_rejected(
     assert_eq!(tree(target), before);
 }
 
+const PRESET: &[u8] = br#"KLEI     1 return {baseid="SURVIVAL_TOGETHER",name="Frost",desc="",version=1,overrides={day="onlyday"}}"#;
+
+fn custom_settings(root: &Path) {
+    fs::write(
+        root.join("forest/worldgenoverride.lua"),
+        "return {override_enabled=true,settings_preset='CUSTOM_冬 日',worldgen_preset='SURVIVAL_TOGETHER'}",
+    )
+    .unwrap();
+    let presets = root.join("forest/save/world_presets");
+    fs::write(presets.join("CUSTOM_冬 日.wsp"), PRESET).unwrap();
+    fs::write(presets.join("CUSTOM_冬 日.wgp"), b"private").unwrap();
+}
+
+#[tokio::test]
+async fn custom_presets_follow_the_export_configuration_and_fail_closed() -> Result<()> {
+    let source = cluster();
+    let room = RoomReader::open(source.path())?;
+    let original = ClusterConfig::load(&room)?;
+    let shard = source.path().join("forest");
+    let world = shard.join("worldgenoverride.lua");
+    let directory = shard.join("save/world_presets");
+    let path = directory.join("CUSTOM_FROST.wgp");
+    fs::write(
+        &world,
+        "return {override_enabled=true,preset='CUSTOM_FROST'}",
+    )?;
+    fs::write(directory.join("CUSTOM_FROST.wsp"), PRESET)?;
+    let mut export = options();
+    export.configuration = Some(original);
+    let archive = prepare(&room, 1, &export)?;
+    assert!(
+        !archive
+            .entries
+            .keys()
+            .any(|p| p.starts_with("forest/save/world_presets"))
+    );
+    let custom = ClusterConfig::load(&room)?;
+    for bytes in [
+        None,
+        Some(&b"return {overrides={}}"[..]),
+        Some(&b"return os.exit()"[..]),
+    ] {
+        if let Some(bytes) = bytes {
+            fs::write(&path, bytes)?;
+        }
+        assert!(prepare(&room, 1, &options()).is_err());
+        assert!(
+            import_cluster(ImportSource::Archive(zip_archive(&tree(source.path()))))
+                .await
+                .is_err()
+        );
+    }
+    fs::write(&path, PRESET)?;
+    fs::write(
+        &world,
+        "return {override_enabled=false,preset='CUSTOM_FROST'}",
+    )?;
+    let archive = prepare(&room, 1, &options())?;
+    assert!(
+        !archive
+            .entries
+            .keys()
+            .any(|p| p.starts_with("forest/save/world_presets"))
+    );
+    export.configuration = Some(custom);
+    let archive = prepare(&room, 1, &export)?;
+    for ext in ["wgp", "wsp"] {
+        let member = PathBuf::from(format!("forest/save/world_presets/CUSTOM_FROST.{ext}"));
+        assert_eq!(archive.entries[&member], PRESET);
+    }
+    fs::write(
+        &world,
+        "return {override_enabled=true,preset='CUSTOM_X/../Y'}",
+    )?;
+    assert!(prepare(&room, 1, &options()).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn applying_custom_presets_preserves_local_files_on_conflicts() -> Result<()> {
+    let source = cluster();
+    custom_settings(source.path());
+    let imported = import_directory(source.path()).await;
+    let target = cluster();
+    drop(RoomLock::try_acquire(target.path())?);
+    let directory = target.path().join("forest/save/world_presets");
+    let other = directory.join("custom_冬 日.wsp");
+    fs::write(&other, "local")?;
+    assert_apply_rejected(&imported, target.path(), ImportLevel::All, "collide");
+    let path = directory.join("CUSTOM_冬 日.wsp");
+    fs::rename(other, &path)?;
+    assert_apply_rejected(
+        &imported,
+        target.path(),
+        ImportLevel::Runtime,
+        "already exists",
+    );
+    imported.apply(target.path(), ImportLevel::Data)?;
+    assert_eq!(fs::read(&path)?, b"local");
+    fs::write(&path, PRESET)?;
+    imported.apply(target.path(), ImportLevel::Runtime)?;
+    assert_eq!(fs::read(&path)?, PRESET);
+    fs::remove_file(path)?;
+    std::os::unix::fs::symlink(source.path(), directory.join("link"))?;
+    assert_apply_rejected(&imported, target.path(), ImportLevel::All, "symlink");
+    Ok(())
+}
+
 #[tokio::test]
 async fn apply_import_replaces_cumulative_layers_and_preserves_other_files() {
     use std::os::unix::fs::MetadataExt;
     let source = cluster();
     add_secondary(source.path());
+    fs::remove_file(source.path().join("underground/worldgenoverride.lua")).unwrap();
+    custom_settings(source.path());
     let imported = import_directory(source.path()).await;
     for level in [ImportLevel::Data, ImportLevel::Runtime, ImportLevel::All] {
         let target = cluster();
@@ -162,6 +303,16 @@ async fn apply_import_replaces_cumulative_layers_and_preserves_other_files() {
         let cache_inode = fs::metadata(&cache).unwrap().ino();
 
         let configuration = imported.apply(target.path(), level).unwrap();
+        let presets = target.path().join("Surface/save/world_presets");
+        assert_eq!(
+            fs::read(presets.join("preset")).unwrap(),
+            b"private-preset-cache"
+        );
+        assert_eq!(
+            presets.join("CUSTOM_冬 日.wsp").exists(),
+            level >= ImportLevel::Runtime
+        );
+        assert!(!presets.join("CUSTOM_冬 日.wgp").exists());
         assert_eq!(
             configuration.resolved(),
             ClusterConfig::load(&RoomReader::open(target.path()).unwrap())
@@ -207,7 +358,7 @@ async fn apply_import_replaces_cumulative_layers_and_preserves_other_files() {
                     .join("Surface/save/session/0123456789ABCDEF/0000000001")
             )
             .unwrap(),
-            b"world\0\xff"
+            FOREST
         );
         assert!(
             !target
@@ -242,6 +393,13 @@ async fn apply_import_replaces_cumulative_layers_and_preserves_other_files() {
                 imported.files()[Path::new("forest/modoverrides.lua")]
             );
             assert!(!target.path().join("Surface/leveldataoverride.lua").exists());
+            assert!(!target.path().join("Below/worldgenoverride.lua").exists());
+            let shards = &configuration.as_value()["shards"];
+            assert_eq!(
+                shards["Surface"].get("level"),
+                Some(&serde_json::Value::Null)
+            );
+            assert_eq!(shards["Below"].get("world"), Some(&serde_json::Value::Null));
         }
         assert_eq!(
             configuration.resolved()["settings"]["cluster_name"],
@@ -275,6 +433,44 @@ async fn apply_import_replaces_cumulative_layers_and_preserves_other_files() {
             crate::recovery::RecoveryState::Used { .. }
         ));
     }
+}
+
+#[tokio::test]
+async fn import_removes_state_that_belongs_only_to_the_previous_world() -> Result<()> {
+    let source = cluster();
+    let imported = import_directory(source.path()).await;
+    let target = cluster();
+    let state = target.path().join(crate::files::STATE_FILE);
+    fs::write(
+        &state,
+        r#"{"recovery":{"phase":"used","shards":["Surface"]}}"#,
+    )?;
+    imported.apply(target.path(), ImportLevel::Data)?;
+    assert!(!state.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn apply_import_rejects_oversized_reencoded_state_before_replacing_saves() -> Result<()> {
+    let source = cluster();
+    let imported = import_directory(source.path()).await;
+    let target = cluster();
+    drop(RoomLock::try_acquire(target.path())?);
+    // Re-encoding 1e1 as 1e+1 adds more bytes than removing agent_run saves.
+    let mut state = format!(
+        r#"{{"agent_run":true,"numbers":[{}],"padding":""#,
+        ["1e1"; 32].join(",")
+    );
+    state.push_str(&"x".repeat(crate::files::MAX_FILE_BYTES - state.len() - 2));
+    state.push_str("\"}");
+    fs::write(target.path().join(crate::files::STATE_FILE), state)?;
+    assert_apply_rejected(
+        &imported,
+        target.path(),
+        ImportLevel::Runtime,
+        "room state JSON exceeds the byte limit",
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -319,12 +515,7 @@ async fn templates_round_trip_to_new_rooms_and_cannot_replace_existing_worlds() 
         if let Some(fields) = index {
             fs::write(save.join("shardindex"), format!("return {{{fields}}}")).unwrap();
         }
-        let reader = RoomReader::open(source.path()).unwrap();
-        let archive = prepare(&reader, 1, &options())
-            .unwrap()
-            .compress(1)
-            .await
-            .unwrap();
+        let archive = compress_room(source.path(), 1, &options(), 1).await;
         let template = import_cluster(ImportSource::Archive(archive.file))
             .await
             .unwrap();
@@ -603,11 +794,7 @@ async fn configured_shards_keep_names_used_by_archive_metadata() {
         let source = cluster();
         add_secondary(source.path());
         fs::rename(source.path().join("underground"), source.path().join(name)).unwrap();
-        let archive = prepare(&RoomReader::open(source.path()).unwrap(), 1, &options())
-            .unwrap()
-            .compress(1)
-            .await
-            .unwrap();
+        let archive = compress_room(source.path(), 1, &options(), 1).await;
         for input in [
             ImportSource::Path(source.path().into()),
             ImportSource::Archive(zip_archive(&tree(source.path()))),
@@ -616,7 +803,7 @@ async fn configured_shards_keep_names_used_by_archive_metadata() {
             let imported = import_cluster(input).await.unwrap();
             assert_eq!(imported.configuration().data().shards.len(), 2);
             let world = Path::new(name).join("save/session/FEDCBA9876543210/0000000002");
-            assert_eq!(imported.files()[&world], b"cave-world\0\xff");
+            assert_eq!(imported.files()[&world], CAVE);
         }
     }
 }
@@ -655,6 +842,13 @@ async fn imports_check_the_latest_native_world_snapshot() {
     }
 }
 
+fn named_world(name: &str) -> Vec<u8> {
+    let world = std::str::from_utf8(FOREST).unwrap();
+    world
+        .replace("ents={}", &format!("ents={{}},name='{name}'"))
+        .into_bytes()
+}
+
 fn mapping_room(shards: &[(&str, Option<u64>)]) -> TempDir {
     let root = tempfile::tempdir().unwrap();
     let shards: BTreeMap<_, _> = shards
@@ -677,7 +871,11 @@ fn mapping_room(shards: &[(&str, Option<u64>)]) -> TempDir {
     for name in shards.keys() {
         let save = root.path().join(name).join("save");
         fs::create_dir_all(save.join("session/0123456789ABCDEF")).unwrap();
-        fs::write(save.join("session/0123456789ABCDEF/0000000001"), name).unwrap();
+        fs::write(
+            save.join("session/0123456789ABCDEF/0000000001"),
+            named_world(name),
+        )
+        .unwrap();
         fs::write(save.join("shardindex"), b"KLEI     1 return {session_id=\"0123456789ABCDEF\",world={options={id=\"CUSTOM\",name=\"world\",desc=\"\",location=\"forest\",overrides={task_set=\"default\"}}},server={},enabled_mods={}}").unwrap();
     }
     drop(RoomLock::try_acquire(root.path()).unwrap());
@@ -711,7 +909,7 @@ async fn unknown_shard_ids_round_trip_and_known_ids_take_priority_over_names() {
                 .join("East/save/session/0123456789ABCDEF/0000000001")
         )
         .unwrap(),
-        b"West"
+        named_world("West")
     );
     assert_eq!(
         fs::read(
@@ -720,7 +918,7 @@ async fn unknown_shard_ids_round_trip_and_known_ids_take_priority_over_names() {
                 .join("West/save/session/0123456789ABCDEF/0000000001")
         )
         .unwrap(),
-        b"East"
+        named_world("East")
     );
 }
 
@@ -862,12 +1060,7 @@ async fn event_rooms_restore_running_worlds_and_keep_independent_progress_after_
         fs::remove_dir_all(save.join("session")).unwrap();
         fs::write(save.join("shardindex"), b"return {server={}}").unwrap();
         fs::write(save.join(progress), b"persistent event progress").unwrap();
-        let reader = RoomReader::open(source.path()).unwrap();
-        let archive = prepare(&reader, 1, &options())
-            .unwrap()
-            .compress(1)
-            .await
-            .unwrap();
+        let archive = compress_room(source.path(), 1, &options(), 1).await;
         let directory = tempfile::tempdir().unwrap();
         let restored = directory.path().join("new");
         import_to(ImportSource::Archive(archive.file), restored.clone())
@@ -907,7 +1100,7 @@ async fn apply_import_cleans_read_only_discarded_directories_after_success_and_r
             if rejected {
                 b"existing world".as_slice()
             } else {
-                b"world\0\xff"
+                FOREST
             }
         );
         assert_eq!(
@@ -928,7 +1121,7 @@ async fn apply_import_discards_only_a_stale_agent_socket() {
     let holder = tempfile::tempdir().unwrap();
     let target = holder.path().join("room");
     imported.save(&target).unwrap();
-    let socket = target.join(crate::host::AGENT_SOCKET);
+    let socket = target.join(crate::files::AGENT_SOCKET);
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let error = imported.apply(&target, ImportLevel::Data).unwrap_err();
     assert!(error.to_string().contains("socket is still active"));
@@ -964,6 +1157,9 @@ async fn import_is_in_memory_and_each_parse_gets_a_fresh_shared_key() {
     let first = import_directory(source.path()).await;
     let second = import_directory(source.path()).await;
     assert_eq!(tree(source.path()), before);
+    for name in ["cluster_token", "adminlist", "whitelist", "blocklist"] {
+        assert!(first.files()[&PathBuf::from(format!("{name}.txt"))].is_empty());
+    }
     let config = first.configuration().resolved();
     assert_ne!(
         config["settings"]["cluster_key"],
@@ -1031,6 +1227,102 @@ async fn native_import_checks_explicit_shard_topology_before_inferring_roles() {
 }
 
 #[tokio::test]
+async fn import_validates_inherited_settings_without_overriding_explicit_ini_values() -> Result<()>
+{
+    let import = |ini: &str, server: &str| {
+        import_cluster(ImportSource::Archive(zip_archive(&[
+            ("cluster.ini".into(), ini.as_bytes().to_vec()),
+            ("Master/server.ini".into(), Vec::new()),
+            (
+                "Master/save/shardindex".into(),
+                format!("return {{server={{{server}}}}}").into_bytes(),
+            ),
+        ])))
+    };
+    let slots = "[NETWORK]\nwhitelist_slots=20\n";
+    assert!(crate::settings::ClusterSettings::parse(slots).is_err());
+    let imported = import(slots, "max_players=32,online_mode=false,privacy_type=2").await?;
+    let settings = imported.configuration().data().settings();
+    assert_eq!(settings.whitelist_slots(), 20);
+    assert_eq!(settings.max_players(), 32);
+    assert!(settings.offline_cluster());
+    assert!(settings.lan_only_cluster());
+
+    let explicit = "[GAMEPLAY]\npvp=false\nmax_players=8\n[NETWORK]\noffline_cluster=false\nlan_only_cluster=true\n";
+    for network in [
+        "online_mode=false,privacy_type=0",
+        "online_mode='private-value',privacy_type='private-value'",
+    ] {
+        let server = format!("max_players=65,pvp='private-value',{network}");
+        let imported = import(explicit, &server).await?;
+        let settings = imported.configuration().data().settings();
+        assert_eq!(settings.max_players(), 8);
+        assert!(!settings.pvp());
+        assert!(!settings.offline_cluster());
+        assert!(settings.lan_only_cluster());
+    }
+
+    for (ini, server, invalid) in [
+        (slots, "max_players=16", "whitelist_slots"),
+        (
+            "[GAMEPLAY]\nmax_players=16\n[NETWORK]\nwhitelist_slots=20\n",
+            "max_players=32",
+            "whitelist_slots",
+        ),
+        (
+            "[GAMEPLAY]\nmax_players=65\n",
+            "max_players=32",
+            "max_players",
+        ),
+        ("[GAMEPLAY]\npvp=false\n", "max_players=65", "max_players"),
+        ("[GAMEPLAY]\nmax_players=8\n", "pvp='private-value'", "pvp"),
+        (
+            "[NETWORK]\nlan_only_cluster=true\n",
+            "online_mode='private-value'",
+            "online_mode",
+        ),
+        (
+            "[NETWORK]\noffline_cluster=false\n",
+            "privacy_type='private-value'",
+            "privacy_type",
+        ),
+    ] {
+        let error = import(ini, server).await.err().unwrap();
+        let message = format!("{error:#}");
+        assert!(message.contains(invalid), "{message}");
+        assert!(!message.contains("private-value"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_import_counts_inherited_mods_toward_the_cluster_limit() -> Result<()> {
+    let mut entries = Vec::new();
+    let index = serde_json::json!({
+        "server": {},
+        "enabled_mods": {"local": {"config_data": {"flags": vec![true; lua::MAX_TOKENS / 8]}}}
+    });
+    for name in ["Master", "A", "B", "C", "D", "E", "F", "G"] {
+        let source = if name == "Master" {
+            crate::files::render_lua_table(&index)?
+        } else {
+            "return {server={}}".into()
+        };
+        entries.push((format!("{name}/save/shardindex"), source.into_bytes()));
+        entries.push((
+            format!("{name}/worldgenoverride.lua"),
+            b"return {override_enabled=true,preset='SURVIVAL_TOGETHER'}".to_vec(),
+        ));
+    }
+    let error = import_cluster(ImportSource::Archive(zip_archive(&entries)))
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("complexity limit"), "{error:#}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn native_import_preserves_empty_and_missing_shard_mod_lists() {
     let source = cluster();
     add_secondary(source.path());
@@ -1087,7 +1379,7 @@ async fn importing_a_server_backup_uses_only_active_shards() {
             .join("forest/save/session/0123456789ABCDEF/0000000001");
         fs::write(&world, b"old snapshot").unwrap();
         imported.apply(target.path(), ImportLevel::Runtime).unwrap();
-        assert_eq!(fs::read(world).unwrap(), b"world\0\xff");
+        assert_eq!(fs::read(world).unwrap(), FOREST);
     }
     assert!(retired.is_file());
 }
@@ -1200,18 +1492,16 @@ async fn exported_wrappers_preserve_the_full_save_path_depth() {
     fs::create_dir_all(source.path().join(&path).parent().unwrap()).unwrap();
     fs::write(source.path().join(&path), b"deep snapshot").unwrap();
     for name in ["Room", "mods", "console"] {
-        let archive = prepare(
-            &RoomReader::open(source.path()).unwrap(),
+        let archive = compress_room(
+            source.path(),
             7,
             &ExportOptions {
                 room_id: Some(name.into()),
                 ..Default::default()
             },
+            DEFAULT_COMPRESSION_LEVEL,
         )
-        .unwrap()
-        .compress(DEFAULT_COMPRESSION_LEVEL)
-        .await
-        .unwrap();
+        .await;
         let imported = import_cluster(ImportSource::Archive(archive.into_file()))
             .await
             .unwrap();
@@ -1240,6 +1530,33 @@ async fn import_rejects_paths_that_cannot_be_saved() {
         let result = import_cluster(ImportSource::Archive(zip_archive(&entries))).await;
         assert!(result.is_err());
     }
+}
+
+#[tokio::test]
+async fn import_rejects_oversized_sevenz_header_before_allocating_it() -> Result<()> {
+    let mut file = memory_file()?;
+    let header_size = 128 * 1024 * 1024 + 1u64;
+    let mut start_header = [0; 20];
+    start_header[8..16].copy_from_slice(&header_size.to_le_bytes());
+    let mut crc = flate2::Crc::new();
+    crc.update(&start_header);
+    file.write_all(b"7z\xbc\xaf\x27\x1c\x00\x04")?;
+    file.write_all(&crc.sum().to_le_bytes())?;
+    file.write_all(&start_header)?;
+    file.set_len(32 + header_size)?;
+
+    let error = import_cluster(ImportSource::Archive(file))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            error.downcast_ref::<sevenz_rust2::Error>(),
+            Some(sevenz_rust2::Error::MaxMemLimited { .. })
+        ),
+        "{error:#}"
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -1369,11 +1686,9 @@ async fn import_uses_explicit_settings_and_rejects_ambiguous_master_roles() {
         .err()
         .unwrap();
     assert!(ambiguous.to_string().contains("master shard"));
-    fs::write(
-        source.path().join("forest/server.ini"),
-        "[SHARD]\nmaster_port = 11000\n",
-    )
-    .unwrap();
+    let secondary = "[SHARD]\nmaster_port = 11000\nid = 2\n";
+    assert!(crate::settings::ShardSettings::parse(secondary).is_err());
+    fs::write(source.path().join("forest/server.ini"), secondary).unwrap();
     fs::write(
         source.path().join("underground/server.ini"),
         "[SHARD]\nis_master = true\nmaster_port = 11000\n[NETWORK]\nserver_port = 12000\n",
@@ -1383,6 +1698,7 @@ async fn import_uses_explicit_settings_and_rejects_ambiguous_master_roles() {
     let config = imported.configuration().resolved();
     assert_eq!(config["settings"]["cluster_name"], "Shared");
     assert_eq!(config["shards"]["forest"]["settings"]["is_master"], false);
+    assert_eq!(config["shards"]["forest"]["settings"]["id"], 2);
     assert_eq!(config["shards"]["forest"]["settings"]["server_port"], 10999);
     assert_eq!(
         config["shards"]["underground"]["settings"]["is_master"],
@@ -1392,6 +1708,162 @@ async fn import_uses_explicit_settings_and_rejects_ambiguous_master_roles() {
         config["shards"]["underground"]["settings"]["server_port"],
         12000
     );
+    fs::write(
+        source.path().join("forest/server.ini"),
+        "[SHARD]\nmaster_port = 11000\nid = 1\n",
+    )
+    .unwrap();
+    let error = import_cluster(ImportSource::Path(source.path().into()))
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("secondary shards"), "{error:#}");
+}
+
+#[tokio::test]
+async fn map_from_archive_reads_only_the_selected_shards_world() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("room.zip");
+    let mut archive = ZipWriter::new(File::create(&path)?);
+    let options = SimpleFileOptions::default();
+    let world =
+        r#"return {map={width=1,height=1,tiles="VlJTTgABAAAAAQA=",world_tile_map={GRASS=1}}}"#;
+    for (name, bytes) in [
+        (
+            "Slot/Master/modoverrides.lua",
+            "local mods = {}; return mods",
+        ),
+        ("Slot/Caves/save/shardindex", "independently unreadable"),
+        (
+            "Slot/Master/save/shardindex",
+            r#"return {server={},session_id="active"}"#,
+        ),
+        (
+            "Slot/Master/save/session/stale/0000000009",
+            "different session",
+        ),
+        ("Slot/Master/save/session/active/0000000002", world),
+    ] {
+        archive.start_file(name, options)?;
+        archive.write_all(bytes.as_bytes())?;
+    }
+    archive.start_file("Slot/Caves/save/session/other/0000000009", options)?;
+    std::io::copy(&mut std::io::repeat(0).take(4 * 1024 * 1024), &mut archive)?;
+    archive.finish()?;
+
+    let map = crate::maps::read_path(path, Some("Master".into()), None, Default::default()).await?;
+    assert_eq!(map.origin.session.as_deref(), Some("active"));
+    assert_eq!(map.origin.snapshot_id, Some(2));
+    assert_eq!(map.tiles, [1]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn zip_snapshot_crc_errors_follow_snapshot_number_when_scanning() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("room.zip");
+    let options = SimpleFileOptions::default().compression_method(::zip::CompressionMethod::Stored);
+    let session = "Master/save/session/0123456789ABCDEF";
+    for corrupt in [1, 3] {
+        let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+        archive.start_file("Master/save/shardindex", options)?;
+        archive.write_all(br#"return {server={},session_id="0123456789ABCDEF"}"#)?;
+        archive.start_file(format!("{session}/{corrupt:010}"), options)?;
+        let offset = archive.get_ref().unwrap().position() as usize;
+        archive.write_all(FOREST)?;
+        for (id, bytes) in [(5, b"return".as_slice()), (2, FOREST), (4, b"return {")] {
+            archive.start_file(format!("{session}/{id:010}"), options)?;
+            archive.write_all(bytes)?;
+        }
+        let mut bytes = archive.finish()?.into_inner();
+        bytes[offset] ^= 1;
+        fs::write(&path, bytes)?;
+        let result = crate::maps::read_path(
+            path.clone(),
+            Some("Master".into()),
+            None,
+            Default::default(),
+        )
+        .await;
+        if corrupt == 1 {
+            assert_eq!(result?.origin.snapshot_id, Some(2));
+        } else {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("CRC"), "{error:#}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn solid_archive_falls_back_by_snapshot_number_only_past_incomplete_worlds() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("room.7z");
+    let session = "Slot/Master/save/session/0123456789ABCDEF";
+    let mut entries = vec![
+        (
+            "Slot/Master/save/shardindex".into(),
+            br#"return {server={},session_id="0123456789ABCDEF"}"#.to_vec(),
+        ),
+        (format!("{session}/0000000009"), b"return".to_vec()),
+        (
+            format!("{session}/0000000007"),
+            b"local savedata={".to_vec(),
+        ),
+        (format!("{session}/0000000008"), b"return {".to_vec()),
+    ];
+    let write =
+        |entries: &[_]| finish_solid_archive(ArchiveWriter::new(File::create(&path)?)?, entries);
+    let read = |snapshot| {
+        crate::maps::read_path(
+            path.clone(),
+            Some("Master".into()),
+            snapshot,
+            Default::default(),
+        )
+    };
+    write(&entries)?;
+    let error = read(None).await.unwrap_err();
+    assert!(
+        error.to_string().contains("no complete world snapshot"),
+        "{error:#}"
+    );
+
+    entries.extend([
+        (format!("{session}/0000000002"), FOREST.to_vec()),
+        (format!("{session}/0000000004"), b"broken".to_vec()),
+        (
+            format!("{session}/KU_ABCDEFG__/0000000006"),
+            b"player".to_vec(),
+        ),
+        (
+            "Slot/Master/save/session/stale/0000000006".into(),
+            b"stale".to_vec(),
+        ),
+        (format!("{session}/0000000005"), FOREST.to_vec()),
+    ]);
+    write(&entries)?;
+    assert_eq!(read(None).await?.origin.snapshot_id, Some(5));
+    assert_eq!(read(Some(2)).await?.origin.snapshot_id, Some(2));
+    let error = read(Some(7)).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("missing or incomplete world snapshot"),
+        "{error:#}"
+    );
+
+    for (name, expected) in [
+        ("0000000006", "snapshot 0000000006"),
+        ("0000000006/child", "must be a regular archive file"),
+    ] {
+        entries.push((format!("{session}/{name}"), b"broken".to_vec()));
+        write(&entries)?;
+        let error = read(None).await.unwrap_err();
+        assert!(error.to_string().contains(expected), "{error:#}");
+        entries.pop();
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -1406,24 +1878,13 @@ async fn imports_sevenz_lzma_lzma2_and_zstandard() {
     ] {
         let mut writer = ArchiveWriter::new(memory_file().unwrap()).unwrap();
         writer.set_content_methods(vec![method]);
-        writer
-            .push_archive_entries(
-                entries
-                    .iter()
-                    .map(|(name, _)| ArchiveEntry::new_file(name))
-                    .collect(),
-                entries
-                    .iter()
-                    .map(|(_, bytes)| sevenz_rust2::SourceReader::new(Cursor::new(bytes)))
-                    .collect(),
-            )
-            .unwrap();
-        let imported = import_cluster(ImportSource::Archive(writer.finish().unwrap()))
+        let archive = finish_solid_archive(writer, &entries).unwrap();
+        let imported = import_cluster(ImportSource::Archive(archive))
             .await
             .unwrap();
         assert_eq!(
             imported.files()[Path::new("forest/save/session/0123456789ABCDEF/0000000001")],
-            b"world\0\xff"
+            FOREST
         );
         assert_eq!(
             imported.files()
@@ -1446,6 +1907,7 @@ async fn imports_native_directories_zip_and_exported_sevenz_with_the_same_rules(
     ] {
         let source = cluster();
         add_secondary(source.path());
+        custom_settings(source.path());
         let before = tree(source.path());
         let target = tempfile::tempdir().unwrap();
         let output = target.path().join("restored");
@@ -1473,20 +1935,8 @@ async fn imports_native_directories_zip_and_exported_sevenz_with_the_same_rules(
                 ImportSource::Archive(zip_archive(&entries))
             }
             "solid_7z" => {
-                let mut writer = ArchiveWriter::new(memory_file().unwrap()).unwrap();
-                writer
-                    .push_archive_entries(
-                        before
-                            .iter()
-                            .map(|(name, _)| ArchiveEntry::new_file(name))
-                            .collect(),
-                        before
-                            .iter()
-                            .map(|(_, bytes)| sevenz_rust2::SourceReader::new(Cursor::new(bytes)))
-                            .collect(),
-                    )
-                    .unwrap();
-                ImportSource::Archive(writer.finish().unwrap())
+                let writer = ArchiveWriter::new(memory_file().unwrap()).unwrap();
+                ImportSource::Archive(finish_solid_archive(writer, &before).unwrap())
             }
             _ => {
                 let options = if from_client {
@@ -1498,11 +1948,8 @@ async fn imports_native_directories_zip_and_exported_sevenz_with_the_same_rules(
                     options()
                 };
                 ImportSource::Archive(
-                    prepare(&RoomReader::open(source.path()).unwrap(), 7, &options)
-                        .unwrap()
-                        .compress(DEFAULT_COMPRESSION_LEVEL)
+                    compress_room(source.path(), 7, &options, DEFAULT_COMPRESSION_LEVEL)
                         .await
-                        .unwrap()
                         .into_file(),
                 )
             }
@@ -1522,9 +1969,13 @@ async fn imports_native_directories_zip_and_exported_sevenz_with_the_same_rules(
         );
         let master = if from_client { "Master" } else { "forest" };
         let prefix = output.join(master);
+        let presets = prefix.join("save/world_presets");
+        assert_eq!(fs::read(presets.join("CUSTOM_冬 日.wsp")).unwrap(), PRESET);
+        assert!(!presets.join("CUSTOM_冬 日.wgp").exists());
+        assert!(!presets.join("preset").exists());
         assert_eq!(
             fs::read(prefix.join("save/session/0123456789ABCDEF/0000000001")).unwrap(),
-            b"world\0\xff"
+            FOREST
         );
         assert_eq!(
             fs::read(prefix.join("save/session/0123456789ABCDEF/KU_ABCDEFG__/savelocation"))
@@ -1626,7 +2077,7 @@ async fn import_detects_client_configuration_and_restores_player_paths() {
                 format!("KLEI     1 return {}", lua::render_literal(&index).unwrap()),
             )
             .unwrap();
-            fs::write(session.join("0000000001"), b"world\0\xff").unwrap();
+            fs::write(session.join("0000000001"), FOREST).unwrap();
             for (raw, path) in players {
                 let player = session.join(if encoded { path } else { raw });
                 fs::create_dir(&player).unwrap();
@@ -1689,18 +2140,16 @@ async fn import_detects_client_configuration_and_restores_player_paths() {
         }
         if caves {
             let exported = contents(
-                prepare(
-                    &RoomReader::open(&output).unwrap(),
+                compress_room(
+                    &output,
                     7,
                     &ExportOptions {
                         client_compatible: true,
                         ..Default::default()
                     },
+                    DEFAULT_COMPRESSION_LEVEL,
                 )
-                .unwrap()
-                .compress(DEFAULT_COMPRESSION_LEVEL)
-                .await
-                .unwrap(),
+                .await,
             );
             for shard in ["Master", "Caves"] {
                 for (raw, encoded) in players {
@@ -1726,18 +2175,16 @@ async fn client_import_rejects_invalid_and_colliding_player_paths_before_writing
     let input = cluster();
     add_secondary(input.path());
     let entries = contents(
-        prepare(
-            &RoomReader::open(input.path()).unwrap(),
+        compress_room(
+            input.path(),
             7,
             &ExportOptions {
                 client_compatible: true,
                 ..Default::default()
             },
+            DEFAULT_COMPRESSION_LEVEL,
         )
-        .unwrap()
-        .compress(DEFAULT_COMPRESSION_LEVEL)
-        .await
-        .unwrap(),
+        .await,
     );
     for (player, expected) in [
         ("KU_ABCDEFG__", "collide"),
@@ -1758,6 +2205,59 @@ async fn client_import_rejects_invalid_and_colliding_player_paths_before_writing
         assert!(!output.exists());
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
     }
+}
+
+#[test]
+fn exports_check_actual_player_paths_on_an_encoded_shard() {
+    let source = cluster();
+    add_secondary(source.path());
+    let reader = RoomReader::open(source.path()).unwrap();
+    let client = ExportOptions {
+        client_compatible: true,
+        ..Default::default()
+    };
+    let session = Path::new("underground/save/session/FEDCBA9876543210");
+    let raw = session.join("KU_ABCDEFG__");
+    let encoded = source.path().join(session).join("A7H8MC6JHT1V");
+    fs::rename(&encoded, source.path().join(&raw)).unwrap();
+
+    let backup = prepare(&reader, 1, &options()).unwrap();
+    assert_eq!(
+        backup.entries[&raw.join("0000000002")],
+        b"cave-player\0\xff"
+    );
+    let exported = prepare(&reader, 1, &client).unwrap();
+    let caves = Path::new("Caves/save/session/FEDCBA9876543210");
+    assert_eq!(
+        exported.entries[&caves.join("A7H8MC6JHT1V/0000000002")],
+        b"cave-player\0\xff"
+    );
+    let original = caves.join("KU_ABCDEFG__/0000000002");
+    assert!(!exported.entries.contains_key(&original));
+
+    fs::create_dir(&encoded).unwrap();
+    fs::write(encoded.join("0000000003"), b"other snapshot").unwrap();
+    for options in [options(), client] {
+        let error = prepare(&reader, 1, &options).err().unwrap();
+        assert!(error.to_string().contains("directories collide"), "{error}");
+    }
+}
+
+#[test]
+fn client_export_rejects_invalid_encoded_player_paths() {
+    let source = cluster();
+    add_secondary(source.path());
+    let reader = RoomReader::open(source.path()).unwrap();
+    let client = ExportOptions {
+        client_compatible: true,
+        ..Default::default()
+    };
+    let session = source
+        .path()
+        .join("underground/save/session/FEDCBA9876543210");
+    fs::rename(session.join("A7H8MC6JHT1V"), session.join("A70000000000")).unwrap();
+    let error = prepare(&reader, 1, &client).err().unwrap();
+    assert!(error.to_string().contains("Klei ID"), "{error}");
 }
 
 #[test]
@@ -1831,11 +2331,8 @@ async fn import_rejects_ambiguous_unsafe_and_corrupt_inputs_without_publishing()
     }
     let root = tempfile::tempdir().unwrap();
     let output = root.path().join("result");
-    let mut archive = prepare(&RoomReader::open(fixture.path()).unwrap(), 7, &options())
-        .unwrap()
-        .compress(DEFAULT_COMPRESSION_LEVEL)
+    let mut archive = compress_room(fixture.path(), 7, &options(), DEFAULT_COMPRESSION_LEVEL)
         .await
-        .unwrap()
         .into_file();
     archive
         .set_len(archive.metadata().unwrap().len() - 10)
@@ -1948,7 +2445,7 @@ async fn export_reads_an_owned_room_without_service_calls_or_disk_artifacts() {
     let entries = contents(archive);
     assert_eq!(
         entries["001/forest/save/session/0123456789ABCDEF/0000000001"],
-        b"world\0\xff"
+        FOREST
     );
     assert!(
         entries
@@ -1958,7 +2455,14 @@ async fn export_reads_an_owned_room_without_service_calls_or_disk_artifacts() {
     assert!(directory.join("underground/save/shardindex").is_file());
 }
 
-use tokio::io::AsyncWriteExt;
+use tokio::{io::AsyncWriteExt, sync::oneshot};
+
+const FOREST: &[u8] = crate::test_support::SAVED_FOREST.as_bytes();
+const CAVE: &[u8] = br#"return {
+    meta={session_identifier="FEDCBA9876543210"},ents={},
+    map={prefab="cave",width=1,height=1,tiles="VlJTTgABAAAAAgA=",persistdata={},
+        topology={ids={},nodes={},edges={},colours={},level_type="SURVIVAL"}}
+}"#;
 
 fn cluster() -> TempDir {
     let root = tempfile::tempdir().unwrap();
@@ -1972,7 +2476,7 @@ fn cluster() -> TempDir {
             ("forest/worldgenoverride.lua", b"return {override_enabled=true,preset=\"SURVIVAL_TOGETHER\"}"),
             ("forest/modoverrides.lua", b"return {client_mods_disabled=true,[\"workshop-123\"]={enabled=true,configuration_options={difficulty=\"hard\"}}}"),
             ("forest/save/shardindex", b"KLEI     1 return {session_id=\"0123456789ABCDEF\",world={password=\"world-progress\"},server={password=\"private-index-password\",cluster_key=\"private-key\",clan={id=\"123\"},privacy_type=3,encode_user_path=false},enabled_mods={client_mods_disabled=true,[\"workshop-123\"]={enabled=true,configuration_options={difficulty=\"hard\"}}}}"),
-            ("forest/save/session/0123456789ABCDEF/0000000001", b"world\0\xff"),
+            ("forest/save/session/0123456789ABCDEF/0000000001", FOREST),
             ("forest/save/session/0123456789ABCDEF/0000000001.meta", b"world-meta\0\xff"),
             ("forest/save/session/0123456789ABCDEF/KU_ABCDEFG__/0000000001", b"player\0\xff"),
             ("forest/save/session/0123456789ABCDEF/KU_ABCDEFG__/0000000001.meta", b"player-meta\0\xff"),
@@ -2020,7 +2524,7 @@ fn add_secondary(root: &Path) {
             ("underground/server.ini", b"[SHARD]\nis_master = false\nname = Below\nid = 2\ncluster_key = private-key\n[NETWORK]\nserver_port = 11000\n[STEAM]\nmaster_server_port = 27017\n[ACCOUNT]\nencode_user_path = true\n".as_slice()),
             ("underground/worldgenoverride.lua", b"return {override_enabled=true,preset=\"DST_CAVE\"}"),
             ("underground/save/shardindex", b"KLEI     1 return {session_id=\"FEDCBA9876543210\",version=5,world={options={location=\"cave\"}},server={encode_user_path=true},enabled_mods={}}"),
-            ("underground/save/session/FEDCBA9876543210/0000000002", b"cave-world\0\xff"),
+            ("underground/save/session/FEDCBA9876543210/0000000002", CAVE),
             ("underground/save/session/FEDCBA9876543210/A7H8MC6JHT1V/0000000002", b"cave-player\0\xff"),
             ("underground/save/session/FEDCBA9876543210/A7H8MC6JHT1V/savelocation", b"\x81\0\0\0\x02\0\0\0\x02"),
         ] {
@@ -2147,7 +2651,7 @@ async fn round_trip_preserves_native_progress_and_removes_targeted_credentials()
         };
         let prefix = format!("{directory}/{shard}");
         let base = format!("{prefix}/save/session/0123456789ABCDEF");
-        assert_eq!(&files[&format!("{base}/0000000001")], b"world\0\xff");
+        assert_eq!(&files[&format!("{base}/0000000001")], FOREST);
         let player = if client || source_encoded {
             encode_klei_id("KU_ABCDEFG_").unwrap()
         } else {
@@ -2177,10 +2681,12 @@ async fn round_trip_preserves_native_progress_and_removes_targeted_credentials()
             std::str::from_utf8(&files[&format!("{prefix}/save/shardindex")]).unwrap(),
         )
         .unwrap();
-        assert_eq!(
-            index["server"],
-            serde_json::json!({"privacy_type":0,"encode_user_path":client || source_encoded})
-        );
+        let expected_server = if client {
+            serde_json::json!({"name":"Shared","description":"","privacy_type":0,"encode_user_path":true})
+        } else {
+            serde_json::json!({"privacy_type":0,"encode_user_path":source_encoded})
+        };
+        assert_eq!(index["server"], expected_server);
         assert_eq!(index["world"]["password"], "world-progress");
         assert_eq!(index["enabled_mods"]["workshop-123"]["enabled"], true);
         assert_eq!(
@@ -2209,7 +2715,7 @@ async fn round_trip_preserves_native_progress_and_removes_targeted_credentials()
                     .any(|path| path.contains("/forest/") || path.contains("/underground/"))
             );
             let cave = "Cluster_1/Caves/save/session/FEDCBA9876543210";
-            assert_eq!(&files[&format!("{cave}/0000000002")], b"cave-world\0\xff");
+            assert_eq!(&files[&format!("{cave}/0000000002")], CAVE);
             assert_eq!(
                 &files[&format!("{cave}/A7H8MC6JHT1V/0000000002")],
                 b"cave-player\0\xff"
@@ -2222,6 +2728,94 @@ async fn round_trip_preserves_native_progress_and_removes_targeted_credentials()
         }
     }
     assert_eq!(encode_klei_id("KU_ABCDEFG_").unwrap(), "A7H8MC6JHT1V");
+}
+
+#[tokio::test]
+async fn replacing_worlds_requires_a_readable_head_in_the_indexed_session() -> Result<()> {
+    let source = cluster();
+    add_secondary(source.path());
+    let target = cluster();
+    add_secondary(target.path());
+    drop(RoomLock::try_acquire(target.path())?);
+    let room = RoomReader::open(source.path())?;
+    let slot = ExportOptions {
+        client_compatible: true,
+        ..Default::default()
+    };
+    let latest = source
+        .path()
+        .join("forest/save/session/0123456789ABCDEF/0000000002");
+    for bad in [
+        &FOREST[..FOREST.len() / 2],
+        CAVE,
+        b"opaque",
+        b"local savedata = {}",
+    ] {
+        fs::write(&latest, bad)?;
+        assert!(prepare(&room, 7, &slot).is_err());
+        for input in [
+            ImportSource::Path(source.path().into()),
+            ImportSource::Archive(zip_archive(&tree(source.path()))),
+        ] {
+            let imported = import_cluster(input).await?;
+            assert_apply_rejected(&imported, target.path(), ImportLevel::Data, "0000000002");
+        }
+    }
+    fs::write(latest, FOREST)?;
+    prepare(&room, 7, &slot)?;
+    import_directory(source.path())
+        .await
+        .apply(target.path(), ImportLevel::Data)?;
+    fs::remove_dir_all(source.path().join("forest/save"))?;
+    assert!(prepare(&room, 7, &slot).is_err());
+    prepare(&room, 7, &options())?;
+    Ok(())
+}
+
+#[test]
+fn client_export_fills_missing_master_slot_strings() -> Result<()> {
+    let root = cluster();
+    add_secondary(root.path());
+    let room = RoomReader::open(root.path())?;
+    let index = root.path().join("forest/save/shardindex");
+    let mut config = ClusterConfig::load(&room)?.into_value();
+    config["settings"]["cluster_name"] = serde_json::Value::Null;
+    config["settings"]["cluster_description"] = "Lobby".into();
+    let options = ExportOptions {
+        client_compatible: true,
+        configuration: Some(ClusterConfig::from_value(config)?),
+        ..Default::default()
+    };
+    for (fields, name, description) in [
+        ("encode_user_path=false", "Cluster_7", "Lobby"),
+        ("name='Saved'", "Saved", "Lobby"),
+        ("description='Original'", "Cluster_7", "Original"),
+        ("name='',description=''", "", ""),
+        ("name=false,description={}", "Cluster_7", "Lobby"),
+    ] {
+        fs::write(
+            &index,
+            format!(
+                "KLEI     1 return {{version=5,session_id='0123456789ABCDEF',server={{{fields}}}}}"
+            ),
+        )?;
+        let archive = prepare(&room, 7, &options)?;
+        let read = |path: &str| {
+            lua::parse_return_table(std::str::from_utf8(&archive.entries[Path::new(path)])?)
+        };
+        let master = read("Master/save/shardindex")?;
+        assert!(master["world"].is_object());
+        assert_eq!(master["enabled_mods"]["workshop-123"]["enabled"], true);
+        assert_eq!(
+            master["server"],
+            serde_json::json!({"name":name,"description":description,"encode_user_path":true})
+        );
+        assert_eq!(
+            read("Caves/save/shardindex")?["server"],
+            serde_json::json!({"encode_user_path":true})
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -2317,6 +2911,7 @@ fn rejects_symlinks_special_files_collisions_unsafe_paths_and_incomplete_indexes
         "windows",
         "case",
         "legacy",
+        "legacy_session",
         "index",
     ] {
         let root = cluster();
@@ -2344,6 +2939,11 @@ fn rejects_symlinks_special_files_collisions_unsafe_paths_and_incomplete_indexes
                 fs::remove_file(root.path().join("forest/save/shardindex")).unwrap();
                 fs::write(root.path().join("forest/save/saveindex"), b"legacy").unwrap();
             }
+            "legacy_session" => fs::write(
+                root.path().join("forest/save/shardindex"),
+                b"return {session_id='0123456789ABCDEF',server={use_legacy_session_path=true}}",
+            )
+            .unwrap(),
             "index" => fs::write(
                 root.path().join("forest/save/shardindex"),
                 b"return {server=execute()}",
@@ -2413,6 +3013,32 @@ fn client_exports_require_two_shards_and_reject_ambiguous_destinations() {
 }
 
 #[tokio::test]
+async fn stopped_export_waits_for_compression_before_locking_the_room() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut host = crate::host::Host::new(root.path(), root.path());
+    host.systemd.executable = root.path().join("unused-systemctl");
+    let directory = host.rooms.path(1)?;
+    fs::create_dir(&directory)?;
+    fs::write(host.quadlet_dir.join("dst-001.container"), "")?;
+
+    let permit = COMPRESSION.acquire().await?;
+    for level in [0, 10] {
+        let invalid = std::pin::pin!(host.export(1, true, false, level));
+        assert!(matches!(
+            futures::poll!(invalid),
+            std::task::Poll::Ready(Err(_))
+        ));
+    }
+    let mut export = std::pin::pin!(host.export(1, true, false, DEFAULT_COMPRESSION_LEVEL));
+    assert!(futures::poll!(&mut export).is_pending());
+    let _owner = RoomLock::try_acquire(directory)?;
+    drop(permit);
+    let error = export.await.err().unwrap().downcast::<std::io::Error>()?;
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancelled_compression_retains_global_permit_until_worker_finishes() {
     let (started, start) = oneshot::channel();
     let (release, released) = std::sync::mpsc::channel();
@@ -2437,169 +3063,416 @@ enum Scenario {
     Success,
     PartFailure,
     Cancel,
+    Drop,
     AbortFailure,
 }
 
-#[tokio::test]
-async fn multipart_upload_sets_attributes_and_aborts_after_errors_or_cancellation() {
-    for scenario in [
-        Scenario::Success,
-        Scenario::PartFailure,
-        Scenario::Cancel,
-        Scenario::AbortFailure,
-    ] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let (part_started, part_seen) = oneshot::channel();
-        let (release, released) = oneshot::channel();
-        let server = tokio::spawn(async move {
-            let mut requests = Vec::new();
-            let mut part_started = Some(part_started);
-            let mut released = Some(released);
-            for _ in 0..3 {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut buffer = Vec::new();
-                let split = loop {
-                    let mut chunk = [0; 4096];
-                    let read = stream.read(&mut chunk).await.unwrap();
-                    assert!(read > 0);
-                    buffer.extend_from_slice(&chunk[..read]);
-                    if let Some(offset) = buffer.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
-                        break offset + 4;
-                    }
-                };
-                let headers = String::from_utf8(buffer[..split].to_vec()).unwrap();
-                let length = headers
-                    .lines()
-                    .find_map(|line| {
-                        line.to_lowercase()
-                            .strip_prefix("content-length: ")
-                            .map(|length| length.parse::<usize>().unwrap())
-                    })
-                    .unwrap_or(0);
-                while buffer.len() < split + length {
-                    let mut chunk = [0; 4096];
-                    let read = stream.read(&mut chunk).await.unwrap();
-                    assert!(read > 0);
-                    buffer.extend_from_slice(&chunk[..read]);
-                }
-                let first = headers.lines().next().unwrap();
-                let (status, body) = if first.starts_with("POST ") && first.contains("uploads") {
-                    assert!(
-                        headers
-                            .to_lowercase()
-                            .contains("content-type: application/x-7z-compressed")
-                    );
-                    (
-                        200,
-                        "<InitiateMultipartUploadResult><Bucket>test</Bucket><Key>room.7z</Key><UploadId>upload-1</UploadId></InitiateMultipartUploadResult>",
-                    )
-                } else if first.starts_with("PUT ") {
-                    assert_eq!(&buffer[split..split + length], b"archive payload");
-                    part_started.take().unwrap().send(()).unwrap();
-                    if matches!(scenario, Scenario::Cancel) {
-                        released.take().unwrap().await.unwrap();
-                    }
-                    if matches!(scenario, Scenario::PartFailure | Scenario::AbortFailure) {
-                        (
-                            403,
-                            "<Error><Code>AccessDenied</Code><Message>test denial</Message></Error>",
-                        )
-                    } else {
-                        (200, "")
-                    }
-                } else if first.starts_with("DELETE ") {
-                    if matches!(scenario, Scenario::AbortFailure) {
-                        (
-                            403,
-                            "<Error><Code>AccessDenied</Code><Message>cannot abort</Message></Error>",
-                        )
-                    } else {
-                        (204, "")
-                    }
-                } else {
-                    assert!(matches!(scenario, Scenario::Success));
-                    (
-                        200,
-                        "<CompleteMultipartUploadResult><Bucket>test</Bucket><Key>room.7z</Key><ETag>etag</ETag></CompleteMultipartUploadResult>",
-                    )
-                };
-                requests.push(headers);
-                let response = format!(
-                    "HTTP/1.1 {status} result\r\nContent-Length: {}\r\nETag: \"etag\"\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
+async fn run_multipart_scenario(scenario: Scenario) -> (Vec<String>, Option<Result<UploadResult>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (part_started, part_seen) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    let two_parts = matches!(scenario, Scenario::Success);
+    let request_count = if two_parts { 4 } else { 3 };
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        let mut part_started = Some(part_started);
+        let mut released = Some(released);
+        for _ in 0..request_count {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = crate::test_support::read_http_request(&mut stream)
+                .await
+                .unwrap();
+            let first = request.headers.lines().next().unwrap();
+            let (status, body) = if first.starts_with("POST ") && first.contains("uploads") {
+                assert!(
+                    request
+                        .headers
+                        .to_lowercase()
+                        .contains("content-type: application/x-7z-compressed")
                 );
-                stream.write_all(response.as_bytes()).await.unwrap();
-                stream.shutdown().await.unwrap();
-            }
-            requests
-        });
-        let store = AmazonS3Builder::new()
-            .with_bucket_name("test")
-            .with_endpoint(endpoint)
-            .with_region("auto")
-            .with_access_key_id("test-key")
-            .with_secret_access_key("test-secret")
-            .with_token("test-token")
-            .with_allow_http(true)
-            .with_retry(object_store::RetryConfig {
-                max_retries: 0,
-                ..Default::default()
-            })
-            .build()
+                (
+                    200,
+                    "<InitiateMultipartUploadResult><Bucket>test</Bucket><Key>room.7z</Key><UploadId>upload-1</UploadId></InitiateMultipartUploadResult>",
+                )
+            } else if first.starts_with("PUT ") && two_parts && requests.len() == 1 {
+                assert_eq!(request.body.len(), PART_BYTES);
+                assert!(request.body.iter().all(|&byte| byte == 0));
+                (200, "")
+            } else if first.starts_with("PUT ") {
+                assert_eq!(request.body, b"archive payload");
+                part_started.take().unwrap().send(()).unwrap();
+                if matches!(scenario, Scenario::Cancel | Scenario::Drop) {
+                    released.take().unwrap().await.unwrap();
+                }
+                if matches!(scenario, Scenario::PartFailure | Scenario::AbortFailure) {
+                    (
+                        403,
+                        "<Error><Code>AccessDenied</Code><Message>test denial</Message></Error>",
+                    )
+                } else {
+                    (200, "")
+                }
+            } else if first.starts_with("DELETE ") {
+                if matches!(scenario, Scenario::AbortFailure) {
+                    (
+                        403,
+                        "<Error><Code>AccessDenied</Code><Message>cannot abort</Message></Error>",
+                    )
+                } else {
+                    (204, "")
+                }
+            } else {
+                assert!(matches!(scenario, Scenario::Success));
+                (
+                    200,
+                    "<CompleteMultipartUploadResult><Bucket>test</Bucket><Key>room.7z</Key><ETag>etag</ETag></CompleteMultipartUploadResult>",
+                )
+            };
+            requests.push(request.headers);
+            let reply =
+                crate::test_support::http_response(status, "ETag: \"etag\"\r\n", body.as_bytes());
+            stream.write_all(&reply).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+        requests
+    });
+    let store = AmazonS3Builder::new()
+        .with_bucket_name("test")
+        .with_endpoint(endpoint)
+        .with_region("auto")
+        .with_access_key_id("test-key")
+        .with_secret_access_key("test-secret")
+        .with_token("test-token")
+        .with_allow_http(true)
+        .with_retry(object_store::RetryConfig {
+            max_retries: 0,
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    let mut file = memory_file().unwrap();
+    if two_parts {
+        file.seek(std::io::SeekFrom::Start(PART_BYTES as u64))
             .unwrap();
-        let mut file = memory_file().unwrap();
-        file.write_all(b"archive payload").unwrap();
-        let archive = ClusterArchive {
-            filename: "room.7z".into(),
-            file,
-        };
-        let task = archive
-            .start_upload(Arc::new(store), "prefix/pre-", Some("https://public/"))
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), part_seen)
-            .await
-            .unwrap()
-            .unwrap();
-        let outcome = if matches!(scenario, Scenario::Cancel) {
+    }
+    file.write_all(b"archive payload").unwrap();
+    let archive = ClusterArchive {
+        filename: "room.7z".into(),
+        file,
+    };
+    let task = archive
+        .start_upload(Arc::new(store), "prefix/pre-", Some("https://public/"))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), part_seen)
+        .await
+        .unwrap()
+        .unwrap();
+    let outcome = match scenario {
+        Scenario::Drop => {
             drop(task);
             release.send(()).unwrap();
             None
-        } else {
-            Some(task.wait().await)
-        };
-        let requests = tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(requests.len(), 3);
-        assert!(requests[0].contains("/test/prefix/pre-room.7z?uploads"));
-        assert!(
-            requests[0]
-                .to_lowercase()
-                .contains("x-amz-security-token: test-token")
-        );
-        match scenario {
-            Scenario::Success => {
-                let result = outcome.unwrap().unwrap();
-                assert_eq!(result.key, "prefix/pre-room.7z");
-                assert_eq!(result.url.as_deref(), Some("https://public/pre-room.7z"));
-                assert!(requests[2].starts_with("POST "));
+        }
+        Scenario::Cancel => {
+            {
+                let mut waiting = std::pin::pin!(task.clone().wait());
+                assert!(futures::poll!(&mut waiting).is_pending());
             }
-            Scenario::PartFailure => {
-                assert!(
-                    format!("{:#}", outcome.unwrap().unwrap_err()).contains("upload archive part")
-                );
-                assert!(requests[2].starts_with("DELETE "));
-            }
-            Scenario::Cancel => assert!(requests[2].starts_with("DELETE ")),
-            Scenario::AbortFailure => {
-                assert!(
-                    format!("{:#}", outcome.unwrap().unwrap_err())
-                        .contains("multipart abort failed")
-                );
-                assert!(requests[2].starts_with("DELETE "));
-            }
+            let mut cancel =
+                std::pin::pin!(task.clone().wait_until_cancelled(std::future::ready(())));
+            assert!(futures::poll!(&mut cancel).is_pending());
+            release.send(()).unwrap();
+            let outcome = cancel.await;
+            task.request_cancel();
+            assert!(task.finish().await.unwrap().is_none());
+            Some(outcome)
+        }
+        Scenario::Success => {
+            let (first, second) = tokio::join!(task.clone().wait(), task.clone().wait());
+            task.request_cancel();
+            let completed = task.finish().await.unwrap().unwrap();
+            assert_eq!(second.unwrap().key, completed.key);
+            Some(first)
+        }
+        _ => Some(task.wait().await),
+    };
+    let requests = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(requests.len(), request_count);
+    assert!(requests[0].contains("/test/prefix/pre-room.7z?uploads"));
+    assert!(
+        requests[0]
+            .to_lowercase()
+            .contains("x-amz-security-token: test-token")
+    );
+    (requests, outcome)
+}
+
+#[tokio::test]
+async fn multipart_upload_sets_attributes_and_returns_public_url() {
+    let (requests, outcome) = run_multipart_scenario(Scenario::Success).await;
+    let result = outcome.unwrap().unwrap();
+    assert_eq!(result.key, "prefix/pre-room.7z");
+    assert_eq!(result.url.as_deref(), Some("https://public/pre-room.7z"));
+    assert!(requests[3].starts_with("POST "));
+}
+
+#[tokio::test]
+async fn multipart_upload_aborts_after_part_failure() {
+    let (requests, outcome) = run_multipart_scenario(Scenario::PartFailure).await;
+    assert!(format!("{:#}", outcome.unwrap().unwrap_err()).contains("upload archive part"));
+    assert!(requests[2].starts_with("DELETE "));
+}
+
+#[tokio::test]
+async fn multipart_upload_aborts_when_cancelled() {
+    let (requests, outcome) = run_multipart_scenario(Scenario::Cancel).await;
+    assert_eq!(
+        outcome.unwrap().unwrap_err().to_string(),
+        "archive upload cancelled"
+    );
+    assert!(requests[2].starts_with("DELETE "));
+}
+
+#[tokio::test]
+async fn multipart_upload_aborts_when_dropped() {
+    let (requests, outcome) = run_multipart_scenario(Scenario::Drop).await;
+    assert!(outcome.is_none());
+    assert!(requests[2].starts_with("DELETE "));
+}
+
+#[tokio::test]
+async fn multipart_upload_reports_abort_failure() {
+    let (requests, outcome) = run_multipart_scenario(Scenario::AbortFailure).await;
+    assert!(format!("{:#}", outcome.unwrap().unwrap_err()).contains("multipart abort failed"));
+    assert!(requests[2].starts_with("DELETE "));
+}
+
+#[tokio::test]
+async fn import_uses_saved_options_until_both_world_presets_replace_them() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let shard = root.path().join("Master");
+    let index = Path::new("Master/save/shardindex");
+    fs::create_dir_all(shard.join("save"))?;
+    fs::write(
+        root.path().join(index),
+        "return {version=4,server={game_mode='wilderness'},world={options={id='SAVED',name='world',desc='',location='forest',overrides={task_set='default',day='onlynight'}}}}",
+    )?;
+    for (world, replaced) in [
+        ("override_enabled=false,preset='SURVIVAL_TOGETHER'", false),
+        ("preset='SURVIVAL_TOGETHER'", false),
+        ("override_enabled=true,overrides={day='onlyday'}", false),
+        ("override_enabled=true,worldgen_preset='ENDLESS'", false),
+        ("override_enabled=true,settings_preset='ENDLESS'", false),
+        ("override_enabled=true,preset='MOD_UNKNOWN'", false),
+        ("override_enabled=true,preset='SURVIVAL_TOGETHER'", true),
+    ] {
+        fs::write(
+            shard.join("worldgenoverride.lua"),
+            format!("return {{{world}}}"),
+        )?;
+        let imported = import_directory(root.path()).await;
+        let config = imported.configuration().as_value();
+        assert_eq!(config["settings"]["game_mode"], "survival", "{world}");
+        let master = &config["shards"]["Master"];
+        assert!(master["world"].is_object());
+        assert_eq!(master["level"].is_null(), replaced, "{world}");
+        if !replaced {
+            assert_eq!(master["level"]["overrides"]["values"]["day"], "onlynight");
         }
     }
+    fs::write(
+        shard.join("leveldataoverride.lua"),
+        "return {id='EXPLICIT',name='world',desc='',location='forest',overrides={task_set='default'}}",
+    )?;
+    let imported = import_directory(root.path()).await;
+    let config = imported.configuration().as_value();
+    assert_eq!(config["shards"]["Master"]["level"]["id"], "EXPLICIT");
+    assert_eq!(config["settings"]["game_mode"], "survival");
+    let saved = lua::parse_return_table(std::str::from_utf8(&imported.files()[index])?)?;
+    assert_eq!(saved["server"]["game_mode"], "wilderness");
+    assert_eq!(saved["world"]["options"]["id"], "SAVED");
+    Ok(())
+}
+
+#[tokio::test]
+async fn import_keeps_the_matching_event_level_with_both_presets_enabled() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let shard = root.path().join("Master");
+    fs::create_dir_all(shard.join("save"))?;
+    fs::write(
+        shard.join("save/shardindex"),
+        "return {version=4,server={game_mode='quagmire'},world={options={id='QUAGMIRE',name='Feast',desc='',location='quagmire',overrides={task_set='quagmire_taskset'}}}}",
+    )?;
+    fs::write(
+        shard.join("worldgenoverride.lua"),
+        "return {override_enabled=true,preset='QUAGMIRE'}",
+    )?;
+    let imported = import_directory(root.path()).await;
+    let config = imported.configuration().as_value();
+    assert_eq!(config["settings"]["game_mode"], "quagmire");
+    assert_eq!(config["shards"]["Master"]["level"]["name"], "Feast");
+    Ok(())
+}
+
+#[tokio::test]
+async fn import_uses_custom_preset_bases_instead_of_stale_indexed_levels() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let shards = [
+        ("Top", "cave", "SURVIVAL_TOGETHER"),
+        ("Bottom", "forest", "DST_CAVE"),
+    ];
+    for (name, location, baseid) in shards {
+        let shard = root.path().join(name);
+        let presets = shard.join("save/world_presets");
+        fs::create_dir_all(&presets)?;
+        fs::write(
+            shard.join("save/shardindex"),
+            crate::files::render_lua_table(&serde_json::json!({
+                "server": {"name": name},
+                "world": {"options": {"id": "SAVED", "name": "", "desc": "", "location": location, "overrides": {}}},
+            }))?,
+        )?;
+        fs::write(
+            shard.join("worldgenoverride.lua"),
+            "return {override_enabled=true,preset='CUSTOM_A'}",
+        )?;
+        for ext in ["wsp", "wgp"] {
+            fs::write(
+                presets.join(format!("CUSTOM_A.{ext}")),
+                format!("return {{baseid='{baseid}',name='A',desc='',overrides={{}}}}"),
+            )?;
+        }
+    }
+    for input in [
+        ImportSource::Path(root.path().into()),
+        ImportSource::Archive(zip_archive(&tree(root.path()))),
+    ] {
+        let imported = import_cluster(input).await?;
+        let config = imported.configuration().as_value();
+        assert_eq!(config["settings"]["cluster_name"], "Top");
+        assert_eq!(config["shards"]["Top"]["settings"]["is_master"], true);
+        for (name, location, _) in shards {
+            assert!(config["shards"][name]["level"].is_null());
+            let index = Path::new(name).join("save/shardindex");
+            let saved = lua::parse_return_table(std::str::from_utf8(&imported.files()[&index])?)?;
+            assert_eq!(saved["world"]["options"]["location"], location);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn import_ignores_disabled_presets_when_inferring_the_master() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    for (shard, location, task_set, preset) in [
+        ("Above", "forest", "default", "DST_CAVE"),
+        ("Below", "cave", "cave_default", "SURVIVAL_TOGETHER"),
+    ] {
+        let base = root.path().join(shard);
+        fs::create_dir_all(base.join("save"))?;
+        fs::write(
+            base.join("save/shardindex"),
+            crate::files::render_lua_table(&serde_json::json!({
+                "server": {"name": shard},
+                "world": {"options": {"id": "SAVED", "name": "", "desc": "", "location": location,
+                    "overrides": {"task_set": task_set}}},
+            }))?,
+        )?;
+        fs::write(
+            base.join("worldgenoverride.lua"),
+            format!("return {{override_enabled=false,preset='{preset}'}}"),
+        )?;
+    }
+    let imported = import_directory(root.path()).await;
+    assert_eq!(
+        imported.configuration().as_value()["settings"]["cluster_name"],
+        "Above"
+    );
+    fs::write(
+        root.path().join("Below/worldgenoverride.lua"),
+        "return {override_enabled=true,preset='SURVIVAL_TOGETHER'}",
+    )?;
+    let imported = import_directory(root.path()).await;
+    assert_eq!(
+        imported.configuration().as_value()["settings"]["cluster_name"],
+        "Below"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn transfers_fill_missing_world_tables_without_changing_backups() -> Result<()> {
+    let root = cluster();
+    add_secondary(root.path());
+    let room = RoomReader::open(root.path())?;
+    let path = Path::new("underground/save/shardindex");
+    let client = ExportOptions {
+        client_compatible: true,
+        ..Default::default()
+    };
+    let read = |bytes: &[u8]| lua::parse_return_table(std::str::from_utf8(bytes)?);
+    fs::write(
+        root.path().join(path),
+        "return {session_id='FEDCBA9876543210',server={}}",
+    )?;
+    let backup = prepare(&room, 1, &options())?;
+    assert!(read(&backup.entries[path])?.get("world").is_none());
+    let exported = prepare(&room, 1, &client)?;
+    let imported = import_directory(root.path()).await;
+    for bytes in [
+        &exported.entries[Path::new("Caves/save/shardindex")],
+        &imported.files()[path],
+    ] {
+        assert_eq!(read(bytes)?["world"], serde_json::json!({}));
+    }
+    fs::write(
+        root.path().join(path),
+        "return {session_id='FEDCBA9876543210',server={},world=false}",
+    )?;
+    assert!(prepare(&room, 1, &client).is_err());
+    assert!(
+        import_cluster(ImportSource::Path(root.path().into()))
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn client_slot_keeps_empty_mod_lists_and_rejects_invalid_mod_tables() -> Result<()> {
+    let root = cluster();
+    add_secondary(root.path());
+    let room = RoomReader::open(root.path())?;
+    let export = |mods: &str| -> Result<_> {
+        fs::write(
+            root.path().join("forest/save/shardindex"),
+            format!("return {{session_id='0123456789ABCDEF',server={{}},enabled_mods={mods}}}"),
+        )?;
+        let client = ExportOptions {
+            client_compatible: true,
+            ..Default::default()
+        };
+        let files = prepare(&room, 1, &client)?.entries;
+        lua::parse_return_table(std::str::from_utf8(
+            &files[Path::new("Master/save/shardindex")],
+        )?)
+    };
+    for mods in ["{}", "{client_mods_disabled=false}"] {
+        assert_eq!(export(mods)?["enabled_mods"], serde_json::json!({}));
+    }
+    let legacy = "{legacy={config_data={},configuration_options='ignored'}}";
+    assert_eq!(export(legacy)?["enabled_mods"], lua::parse_literal(legacy)?);
+    for mods in [
+        "false",
+        "{client_mods_disabled={}}",
+        "{legacy=true}",
+        "{legacy={config_data='bad',configuration_options={}}}",
+    ] {
+        assert!(export(mods).is_err(), "{mods}");
+    }
+    Ok(())
 }
