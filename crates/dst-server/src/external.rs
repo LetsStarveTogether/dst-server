@@ -1,5 +1,11 @@
 //! Bounded reads from Klei's build, release, lobby and room services.
 
+mod progress;
+mod search;
+
+pub use progress::*;
+pub use search::*;
+
 use std::{collections::BTreeMap, net::Ipv4Addr, str::FromStr, sync::LazyLock, time::Duration};
 
 use chrono::NaiveDate;
@@ -17,35 +23,31 @@ use crate::{
     model::{Error, ErrorCode, Outcome, Result},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Region {
-    #[serde(rename = "us-east-1")]
-    UsEast,
-    #[serde(rename = "eu-central-1")]
-    EuCentral,
-    #[serde(rename = "ap-southeast-1")]
-    ApSoutheast,
-    #[serde(rename = "ap-east-1")]
-    ApEast,
-}
-
-impl Region {
-    pub const ALL: [Self; 4] = [
-        Self::UsEast,
-        Self::EuCentral,
-        Self::ApSoutheast,
-        Self::ApEast,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::UsEast => "us-east-1",
-            Self::EuCentral => "eu-central-1",
-            Self::ApSoutheast => "ap-southeast-1",
-            Self::ApEast => "ap-east-1",
+macro_rules! lobby_values {
+    ($name:ident, $method:ident, { $($variant:ident => $wire:literal),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        pub enum $name {
+            $(#[serde(rename = $wire)] $variant),+
         }
-    }
+
+        impl $name {
+            pub const ALL: [Self; [$($wire),+].len()] = [$(Self::$variant),+];
+
+            pub const fn $method(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $wire),+
+                }
+            }
+        }
+    };
 }
+
+lobby_values!(Region, as_str, {
+    UsEast => "us-east-1",
+    EuCentral => "eu-central-1",
+    ApSoutheast => "ap-southeast-1",
+    ApEast => "ap-east-1",
+});
 
 impl FromStr for Region {
     type Err = Error;
@@ -58,36 +60,13 @@ impl FromStr for Region {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Platform {
-    Steam,
-    #[serde(rename = "PSN")]
-    Psn,
-    Rail,
-    #[serde(rename = "XBone")]
-    Xbone,
-    Switch,
-}
-
-impl Platform {
-    pub const ALL: [Self; 5] = [
-        Self::Steam,
-        Self::Psn,
-        Self::Rail,
-        Self::Xbone,
-        Self::Switch,
-    ];
-
-    pub fn lobby_name(self) -> &'static str {
-        match self {
-            Self::Steam => "Steam",
-            Self::Psn => "PSN",
-            Self::Rail => "Rail",
-            Self::Xbone => "XBone",
-            Self::Switch => "Switch",
-        }
-    }
-}
+lobby_values!(Platform, lobby_name, {
+    Steam => "Steam",
+    Psn => "PSN",
+    Rail => "Rail",
+    Xbone => "XBone",
+    Switch => "Switch",
+});
 
 impl FromStr for Platform {
     type Err = Error;
@@ -258,15 +237,23 @@ pub fn parse_versions(html: &str) -> Result<Vec<Version>> {
     static LINK: LazyLock<Selector> = LazyLock::new(|| Selector::parse("a.cRelease").unwrap());
     static HEADING: LazyLock<Selector> =
         LazyLock::new(|| Selector::parse("h3.ipsType_sectionHead").unwrap());
-    static BADGE: LazyLock<Selector> =
-        LazyLock::new(|| Selector::parse("h3.ipsType_sectionHead span.ipsBadge").unwrap());
+    static BADGE: LazyLock<Selector> = LazyLock::new(|| Selector::parse("span.ipsBadge").unwrap());
     static META: LazyLock<Selector> =
         LazyLock::new(|| Selector::parse(".ipsDataItem_meta").unwrap());
     static HOTFIX: LazyLock<Selector> =
         LazyLock::new(|| Selector::parse(".cUpdate_hotfix").unwrap());
-    static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[0-9]+\b").unwrap());
-    static DATE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"([0-9]{1,2})/([0-9]{1,2})/([0-9]{2})").unwrap());
+    static NUMBER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)$").unwrap());
+    static DATE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:Released\s+)?([0-9]{1,2})/([0-9]{1,2})/(?:20)?([0-9]{2})$").unwrap()
+    });
+    let parse_number = |text: &str| {
+        let text = text.trim();
+        if !NUMBER.is_match(text) {
+            return None;
+        }
+        text.replace(',', "").parse().ok()
+    };
     let malformed = || {
         Error::new(
             ErrorCode::Protocol,
@@ -277,13 +264,19 @@ pub fn parse_versions(html: &str) -> Result<Vec<Version>> {
     let mut versions = Vec::new();
     for row in document.select(&ROW) {
         let link = row.select(&LINK).next().ok_or_else(malformed)?;
-        let heading = row
-            .select(&HEADING)
+        let heading = row.select(&HEADING).next().ok_or_else(malformed)?;
+        let badge = heading
+            .select(&BADGE)
             .next()
             .ok_or_else(malformed)?
             .text()
-            .collect::<Vec<_>>()
-            .join(" ");
+            .collect::<String>();
+        let heading = heading.text().collect::<Vec<_>>().join(" ");
+        let number = heading
+            .trim()
+            .strip_suffix(badge.trim())
+            .and_then(parse_number)
+            .ok_or_else(malformed)?;
         let meta = row
             .select(&META)
             .next()
@@ -291,29 +284,15 @@ pub fn parse_versions(html: &str) -> Result<Vec<Version>> {
             .text()
             .collect::<Vec<_>>()
             .join(" ");
-        let badge = row
-            .select(&BADGE)
-            .next()
-            .ok_or_else(malformed)?
-            .text()
-            .collect::<String>();
-        let date = DATE.captures(&meta).ok_or_else(malformed)?;
+        let date = DATE.captures(meta.trim()).ok_or_else(malformed)?;
         let date = NaiveDate::from_ymd_opt(
             2000 + date[3].parse::<i32>().map_err(|_| malformed())?,
             date[1].parse().map_err(|_| malformed())?,
             date[2].parse().map_err(|_| malformed())?,
         )
         .ok_or_else(malformed)?;
-        let optional_int = |value: Option<&str>| {
-            value.and_then(|value| value.replace(',', "").trim().parse().ok())
-        };
         versions.push(Version {
-            number: NUMBER
-                .find(&heading)
-                .ok_or_else(malformed)?
-                .as_str()
-                .parse()
-                .map_err(|_| malformed())?,
+            number,
             kind: match badge.trim() {
                 "Release" => VersionType::Release,
                 "Test" => VersionType::Test,
@@ -321,8 +300,8 @@ pub fn parse_versions(html: &str) -> Result<Vec<Version>> {
             },
             date,
             url: link.value().attr("href").ok_or_else(malformed)?.into(),
-            row_id: optional_int(row.value().attr("data-rowid")),
-            release_id: optional_int(link.value().attr("data-releaseid")),
+            row_id: row.value().attr("data-rowid").and_then(parse_number),
+            release_id: link.value().attr("data-releaseid").and_then(parse_number),
             is_current_release: link.value().attr("data-currentrelease").is_some(),
             is_hotfix: row.select(&HOTFIX).next().is_some(),
         });
@@ -389,6 +368,7 @@ pub struct LobbyQuery {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RoomQuery {
     pub row_id: String,
     pub region: Region,
@@ -405,6 +385,15 @@ pub struct RoomDiscovery {
     /// Retained so an unavailable lobby cannot silently hide undiscovered rooms.
     pub lobbies: Vec<QueryResult<LobbyQuery, Vec<Lobby>>>,
     pub rooms: Vec<QueryResult<RoomQuery, Option<Room>>>,
+}
+
+struct LobbyRows {
+    rows: Vec<Lobby>,
+    invalid: usize,
+}
+
+fn valid_text(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 4096 && !value.contains('\0')
 }
 
 pub struct KleiClient {
@@ -552,6 +541,10 @@ impl KleiClient {
 
     /// Omits individual lobby entries that fail validation for the requested region.
     pub async fn lobby(&self, region: Region, platform: Platform) -> Result<Vec<Lobby>> {
+        Ok(self.lobby_rows(region, platform).await?.rows)
+    }
+
+    async fn lobby_rows(&self, region: Region, platform: Platform) -> Result<LobbyRows> {
         let endpoint = self
             .config
             .endpoints
@@ -559,14 +552,18 @@ impl KleiClient {
             .replace("{region}", region.as_str())
             .replace("{platform}", platform.lobby_name());
         let bytes = self.read(self.client.get(endpoint_url(&endpoint)?)).await?;
-        Ok(decode_rows(&bytes, region)?
-            .filter_map(Result::ok)
-            .collect())
+        let rows = decode_rows(&bytes, region)?;
+        let total = rows.len();
+        let rows: Vec<_> = rows.filter_map(Result::ok).collect();
+        Ok(LobbyRows {
+            invalid: total - rows.len(),
+            rows,
+        })
     }
 
     pub async fn room(&self, row_id: &str, region: Region) -> Result<Option<Room>> {
         let token = self.require_token()?;
-        if row_id.is_empty() || row_id.len() > 4096 || row_id.contains('\0') {
+        if !valid_text(row_id) {
             return Err(Error::invalid(
                 "row_id",
                 "Klei row identifier is empty or exceeds the permitted bounds",
@@ -597,29 +594,39 @@ impl KleiClient {
     }
 
     /// Each region/platform result remains visible, including a failed request.
-    pub fn get_lobbies(
+    pub async fn get_lobbies(
         &self,
         regions: &[Region],
         platforms: &[Platform],
-    ) -> impl Future<Output = Vec<QueryResult<LobbyQuery, Vec<Lobby>>>> + Send + '_ {
-        let regions = regions.to_vec();
-        let platforms = platforms.to_vec();
-        async move {
-            let queries = regions.into_iter().flat_map(move |region| {
-                platforms
-                    .clone()
-                    .into_iter()
-                    .map(move |platform| LobbyQuery { region, platform })
-            });
-            crate::batch::collect(
-                queries.map(|query| async move {
-                    let result = self.lobby(query.region, query.platform).await.into();
-                    QueryResult { query, result }
-                }),
-                self.config.lobby_concurrency,
-            )
+    ) -> Vec<QueryResult<LobbyQuery, Vec<Lobby>>> {
+        self.lobby_batches(regions, platforms)
             .await
-        }
+            .into_iter()
+            .map(|(query, result)| QueryResult {
+                query,
+                result: result.map(|rows| rows.rows).into(),
+            })
+            .collect()
+    }
+
+    async fn lobby_batches(
+        &self,
+        regions: &[Region],
+        platforms: &[Platform],
+    ) -> Vec<(LobbyQuery, Result<LobbyRows>)> {
+        let queries = regions.iter().copied().flat_map(|region| {
+            platforms
+                .iter()
+                .copied()
+                .map(move |platform| LobbyQuery { region, platform })
+        });
+        crate::batch::collect(
+            queries.map(|query| async move {
+                (query, self.lobby_rows(query.region, query.platform).await)
+            }),
+            self.config.lobby_concurrency,
+        )
+        .await
     }
 
     /// Iterators are consumed only as request slots become available. A slow
@@ -667,7 +674,7 @@ impl KleiClient {
     }
 
     async fn read(&self, request: RequestBuilder) -> Result<Vec<u8>> {
-        let mut response = request.send().await.map_err(http_error)?;
+        let response = request.send().await.map_err(http_error)?;
         if !response.status().is_success() {
             return Err(Error::new(
                 ErrorCode::Transport,
@@ -675,27 +682,10 @@ impl KleiClient {
             )
             .with_details(json!({"status": response.status().as_u16()})));
         }
-        let limit = self.config.max_response_bytes;
-        if response
-            .content_length()
-            .is_some_and(|length| length > limit as u64)
-        {
-            return Err(Error::new(
-                ErrorCode::Overflow,
-                "Klei response exceeds the byte limit",
-            ));
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(http_error)? {
-            if chunk.len() > limit.saturating_sub(body.len()) {
-                return Err(Error::new(
-                    ErrorCode::Overflow,
-                    "Klei response exceeds the byte limit",
-                ));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(body)
+        crate::read_http_body(response, self.config.max_response_bytes, http_error, || {
+            Error::new(ErrorCode::Overflow, "Klei response exceeds the byte limit")
+        })
+        .await
     }
 }
 
@@ -740,7 +730,7 @@ fn decode<T: DeserializeOwned>(bytes: &[u8], kind: &str) -> Result<T> {
 fn decode_rows<T: DeserializeOwned>(
     bytes: &[u8],
     region: Region,
-) -> Result<impl Iterator<Item = Result<T>>> {
+) -> Result<impl ExactSizeIterator<Item = Result<T>>> {
     #[derive(Deserialize)]
     struct Rows {
         #[serde(rename = "GET")]

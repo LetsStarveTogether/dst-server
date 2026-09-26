@@ -1,10 +1,13 @@
 use std::{
     collections::BTreeSet,
     fs,
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
     time::Duration,
 };
+
+#[path = "fixtures/script.rs"]
+mod script;
 
 use dst_server::{
     files::RoomLock,
@@ -21,7 +24,7 @@ fn fixture(directory: &Path, body: &str) -> (PathBuf, PathBuf) {
     let ugc = directory.join("room/mods/ugc");
     fs::create_dir_all(executable.parent().unwrap()).unwrap();
     fs::create_dir_all(&ugc).unwrap();
-    fs::write(
+    script::write_executable(
         &executable,
         format!(
             r#"#!/usr/bin/python3
@@ -36,9 +39,7 @@ counter.write_text(str(int(counter.read_text()) + 1 if counter.exists() else 1))
 {body}
 "#
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     (executable, ugc)
 }
 
@@ -89,6 +90,48 @@ fn configured_maintenance() -> (tempfile::TempDir, RoomLock) {
     })
     .unwrap();
     (directory, lock)
+}
+
+#[test]
+fn invalid_maintenance_blocks_mod_edits_and_shard_removal_before_writing() {
+    use dst_server::files::{PermissionFiles, STATE_FILE};
+    let (_directory, mut lock) = configured_maintenance();
+    lock.update_state(|document| {
+        document.get_mut("policy_state").unwrap()["mods"]["origin"] = Value::Null;
+        Ok(())
+    })
+    .unwrap();
+    let state = lock.read_text(STATE_FILE).unwrap();
+    let overrides = lock.read_text("Caves/modoverrides.lua").unwrap();
+    let server = lock.read_text("Caves/server.ini").unwrap();
+    for (files, removed) in [
+        (
+            [("Caves/modoverrides.lua".into(), "return {}\n".into())].into(),
+            vec![],
+        ),
+        (Default::default(), vec!["Caves/server.ini".into()]),
+    ] {
+        let error = lock
+            .while_stopped()
+            .write_files(files, removed, PermissionFiles::Preserve)
+            .unwrap_err();
+        assert_eq!(lock.read_text("Caves/modoverrides.lua").unwrap(), overrides);
+        assert_eq!(lock.read_text("Caves/server.ini").unwrap(), server);
+        assert!(
+            error.to_string().contains("policy_state.mods.origin"),
+            "{error:#}"
+        );
+    }
+    let path = "Caves/worldgenoverride.lua";
+    lock.while_stopped()
+        .write_files(
+            [(path.into(), "return {}\n".into())].into(),
+            vec![],
+            PermissionFiles::Preserve,
+        )
+        .unwrap();
+    assert_eq!(lock.read_text(path).unwrap(), "return {}\n");
+    assert_eq!(lock.read_text(STATE_FILE).unwrap(), state);
 }
 
 #[test]
@@ -309,6 +352,7 @@ fn configuration_uncertainty_and_initialization_preserve_existing_targets() {
         "opaque",
         "missing",
         "initialization",
+        "idle",
         "updating",
         "unrelated",
     ] {
@@ -327,12 +371,16 @@ fn configuration_uncertainty_and_initialization_preserve_existing_targets() {
             "initialization" => {
                 fs::remove_file(directory.path().join("mods/modsettings.lua")).unwrap()
             }
+            "idle" => PolicyState::default().save(&mut lock).unwrap(),
             "updating" => {
                 let mut state = PolicyState::load(&lock).unwrap();
                 state.mods.phase = ModPhase::Updating;
                 state.save(&mut lock).unwrap();
             }
             _ => {}
+        }
+        if matches!(scenario, "idle" | "updating" | "unrelated") {
+            fs::create_dir_all(directory.path().join("Broken/server.ini")).unwrap();
         }
         let before = PolicyState::load(&lock).unwrap().mods;
         if scenario == "initialization" {
@@ -421,6 +469,8 @@ fn state_write_failure_reports_applied_configuration_without_claiming_retry_repa
         assert!(format!("{error:#}").contains("maintenance"), "{error:#}");
         if config_failure {
             assert!(format!("{error:#}").contains("Master/modoverrides.lua"));
+        } else {
+            assert!(error.to_string().contains("configuration applied"));
         }
         assert!(
             error.root_cause().to_string().contains("regular"),
@@ -447,6 +497,25 @@ fn state_write_failure_reports_applied_configuration_without_claiming_retry_repa
             after.targets[&42].shards.contains("Master"),
             !config_failure
         );
+    }
+}
+
+#[test]
+fn scan_stops_recognizing_a_setup_function_when_the_script_redefines_it() {
+    for definition in [
+        "local other, ServerModSetup",
+        "local function ServerModSetup() end",
+        "function ServerModSetup() end",
+        "other, ServerModSetup = nil, callback",
+    ] {
+        let script = format!(
+            "do local ServerModSetup end; ServerModSetup('42'); {definition}; \
+             ServerModSetup('01'); return ((ServerModSetup('43'))), ((ServerModCollectionSetup)('44'))"
+        );
+        let setup = scan_setup(&script).unwrap();
+        assert_eq!(setup.items, [42].into());
+        assert_eq!(setup.collections, [44].into());
+        assert!(setup.has_code);
     }
 }
 
@@ -522,6 +591,12 @@ fn preparation_preserves_native_files_and_rejects_unsafe_paths_before_writing() 
     );
     assert!(room.join("mods/ugc").is_dir());
     fs::remove_dir(room.join("mods/ugc")).unwrap();
+    symlink(directory.path(), room.join("mods/ugc")).unwrap();
+    assert_eq!(
+        prepare_shared(&mut lock).unwrap_err().details()["field"],
+        "mods.ugc"
+    );
+    fs::remove_file(room.join("mods/ugc")).unwrap();
     fs::write(
         room.join("mods/dedicated_server_mods_setup.lua"),
         "this is not Lua }",
@@ -539,16 +614,48 @@ fn preparation_preserves_native_files_and_rejects_unsafe_paths_before_writing() 
 }
 
 #[tokio::test]
+async fn room_replacement_cannot_redirect_a_prepared_download() {
+    let directory = tempfile::tempdir().unwrap();
+    let (executable, ugc) = fixture(directory.path(), &output(&[UPDATE_COMPLETE], 0));
+    let room = directory.path().join("room");
+    fs::write(
+        room.join("mods/dedicated_server_mods_setup.lua"),
+        "ServerModSetup('42')",
+    )
+    .unwrap();
+    symlink(room.join("mods"), directory.path().join("install/mods")).unwrap();
+    let mut lock = RoomLock::try_acquire(&room).unwrap();
+    let prepared = PreparedMods::prepare(&mut lock, &executable, None).unwrap();
+    fs::rename(&room, directory.path().join("moved")).unwrap();
+    fs::create_dir_all(&ugc).unwrap();
+    let error = prepared.update(&|_| {}).await.unwrap_err();
+    assert!(error.message.contains("room directory changed"), "{error}");
+    assert!(!ugc.join("attempts").exists());
+}
+
+#[test]
+fn room_replacement_keeps_shared_mod_files_in_the_locked_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let room = directory.path().join("room");
+    let moved = directory.path().join("moved");
+    fs::create_dir(&room).unwrap();
+    let mut lock = RoomLock::try_acquire(&room).unwrap();
+    fs::rename(&room, &moved).unwrap();
+    fs::create_dir(&room).unwrap();
+    prepare_shared(&mut lock).unwrap();
+    assert!(moved.join("mods/ugc").is_dir());
+    assert!(moved.join("mods/modsettings.lua").is_file());
+    assert!(!room.join("mods").exists());
+}
+
+#[tokio::test]
 async fn prepared_dynamic_setup_uses_shared_mods_and_empty_setup_skips_download() {
     let directory = tempfile::tempdir().unwrap();
     let (executable, ugc) = fixture(directory.path(), &output(&[UPDATE_COMPLETE], 0));
     let room = directory.path().join("room");
     let mut lock = RoomLock::try_acquire(&room).unwrap();
     let prepared = PreparedMods::prepare(&mut lock, &executable, None).unwrap();
-    assert_eq!(
-        prepared.update(&|_| {}).await.unwrap()["download_completed"],
-        false
-    );
+    assert!(!prepared.update(&|_| {}).await.unwrap().download_completed);
     assert!(!ugc.join("attempts").exists());
     fs::write(
         room.join("mods/dedicated_server_mods_setup.lua"),
@@ -558,15 +665,15 @@ async fn prepared_dynamic_setup_uses_shared_mods_and_empty_setup_skips_download(
     assert!(PreparedMods::prepare(&mut lock, &executable, None).is_err());
     symlink(room.join("mods"), directory.path().join("install/mods")).unwrap();
     let prepared = PreparedMods::prepare(&mut lock, &executable, None).unwrap();
-    assert_eq!(
-        prepared.update(&|_| {}).await.unwrap()["download_completed"],
-        true
-    );
+    assert!(prepared.update(&|_| {}).await.unwrap().download_completed);
     assert_eq!(fs::read_to_string(ugc.join("attempts")).unwrap(), "1");
 }
 
 #[tokio::test]
 async fn updater_validates_completion_failure_precedence_and_retains_partial_downloads() {
+    let failure = "[Workshop] FAILED: DownloadPublishedFile [42]: timeout";
+    let stamped = format!("[00:00:31]: {failure}");
+    let prefixed = format!("[other]: {UPDATE_COMPLETE}");
     for (lines, status, error) in [
         (vec![UPDATE_COMPLETE], 0, None),
         (
@@ -581,6 +688,9 @@ async fn updater_validates_completion_failure_precedence_and_retains_partial_dow
             0,
             Some("without reporting completion"),
         ),
+        (vec![&prefixed], 0, Some("without reporting completion")),
+        (vec![failure, UPDATE_COMPLETE], 0, Some(failure)),
+        (vec![&stamped, UPDATE_COMPLETE], 0, Some(failure)),
         (
             vec![
                 UPDATE_COMPLETE,

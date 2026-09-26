@@ -12,19 +12,21 @@ use std::{
 };
 
 use anyhow::Context;
-use full_moon::ast::{Expression, FunctionCall, LastStmt, Stmt};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::{
-    files::{self, PermissionFiles, RoomLock},
+    configuration::launch_error,
+    files::{PermissionFiles, RoomLock, RoomReader},
     lua,
     model::{Error, ErrorCode, Result},
-    process::{EventKind, GameProcess, ProcessOutput, ProcessSpec, StreamKind},
+    process::{
+        EventKind, ExitReport, GameProcess, ProcessOutput, ProcessSpec, StreamKind, native_message,
+    },
     telemetry::LogEvent,
 };
 
-pub(crate) mod monitor;
+pub mod monitor;
 
 const MAX_VERSION_BYTES: usize = 1024;
 
@@ -58,6 +60,7 @@ pub const UPDATE_COMPLETE: &str =
     "FinishDownloadingServerMods Complete! Process trying to quit nicely..";
 pub(crate) const SETUP: &str = "mods/dedicated_server_mods_setup.lua";
 const SETTINGS: &str = "mods/modsettings.lua";
+const UGC: &str = "mods/ugc";
 const SETUP_FAILURE: &str = "#ERROR: Failure to load dedicated_server_mods_setup.lua:";
 const DOWNLOAD_TIMEOUT: &str = "DownloadServerMods timed out with no response from Workshop...";
 const DOWNLOAD_FAILURES: [&str; 4] = [
@@ -74,6 +77,13 @@ pub struct Setup {
     pub has_code: bool,
 }
 
+#[derive(Debug, Serialize)]
+pub struct Download {
+    pub download_completed: bool,
+    pub items: BTreeSet<u64>,
+    pub collections: BTreeSet<u64>,
+}
+
 /// Extract only direct, top-level declarations. Dynamic Lua remains executable
 /// by DST itself and is never interpreted by the controller.
 pub fn scan_setup(source: &str) -> Result<Setup> {
@@ -83,43 +93,28 @@ pub fn scan_setup(source: &str) -> Result<Setup> {
         has_code: ast.nodes().stmts().next().is_some() || ast.nodes().last_stmt().is_some(),
         ..Setup::default()
     };
-    for statement in ast.nodes().stmts() {
-        if let Stmt::FunctionCall(call) = statement {
-            collect_call(call, &mut setup)?;
-        }
-    }
-    if let Some(LastStmt::Return(statement)) = ast.nodes().last_stmt() {
-        for expression in statement.returns() {
-            if let Expression::FunctionCall(call) = expression {
-                collect_call(call, &mut setup)?;
-            }
+    for (name, value) in lua::top_level_string_calls(&ast, true)
+        .map_err(|error| Error::invalid("mods.setup", error.to_string()))?
+    {
+        let items = match name {
+            "ServerModSetup" if !value.is_empty() => &mut setup.items,
+            "ServerModCollectionSetup" => &mut setup.collections,
+            _ => continue,
+        };
+        if value.is_ascii() {
+            let id = crate::settings::workshop_id(&value)
+                .map_err(|error| Error::invalid("mods.setup", error.to_string()))?;
+            items.insert(id);
         }
     }
     Ok(setup)
-}
-
-fn collect_call(call: &FunctionCall, setup: &mut Setup) -> Result<()> {
-    let Some((name, value)) = lua::string_call(call) else {
-        return Ok(());
-    };
-    let items = match name {
-        "ServerModSetup" if !value.is_empty() => &mut setup.items,
-        "ServerModCollectionSetup" => &mut setup.collections,
-        _ => return Ok(()),
-    };
-    if value.is_ascii() {
-        let id = crate::settings::workshop_id(&value)
-            .map_err(|error| Error::invalid("mods.setup", error.to_string()))?;
-        items.insert(id);
-    }
-    Ok(())
 }
 
 /// The caller must hold the room stopped for preparation and the entire update.
 /// This owned value permits releasing a synchronous RoomLock mutex before await.
 pub struct PreparedMods {
     executable: PathBuf,
-    ugc: PathBuf,
+    room: RoomReader,
     proxy: Option<String>,
     pub setup: Setup,
 }
@@ -128,7 +123,7 @@ impl PreparedMods {
     pub fn prepare(room: &mut RoomLock, executable: &Path, proxy: Option<String>) -> Result<Self> {
         validate_proxy(proxy.as_deref())?;
         let executable = fs::canonicalize(executable).map_err(|error| {
-            crate::configuration::launch_error(
+            launch_error(
                 anyhow::Error::new(error)
                     .context(format!("resolve game executable {}", executable.display())),
             )
@@ -140,30 +135,30 @@ impl PreparedMods {
             ));
         }
         let setup = prepare_shared(room)?;
-        let ugc = room.directory().join("mods/ugc");
+        room.check_current_directory().map_err(launch_error)?;
         if setup.has_code {
             activate(&executable, room.directory())?;
         }
         Ok(Self {
             executable,
-            ugc,
+            room: room.try_clone().map_err(launch_error)?,
             proxy,
             setup,
         })
     }
 
-    pub async fn update(&self, emit: &(impl Fn(LogEvent) + Sync)) -> Result<Value> {
+    pub async fn update(&self, emit: &(impl Fn(LogEvent) + Sync)) -> Result<Download> {
         let (_keep_open, cancelled) = tokio::sync::watch::channel(0);
         self.update_cancellable(emit, cancelled).await
     }
 
-    /// An interruption returns only after the updater's process group has exited
-    /// and all native output has drained, so the room may safely reopen afterward.
+    /// An interruption waits for cleanup. If reaping or draining output fails,
+    /// the room must recreate its container before launching another process.
     pub async fn update_cancellable(
         &self,
         emit: &(impl Fn(LogEvent) + Sync),
         cancelled: tokio::sync::watch::Receiver<u64>,
-    ) -> Result<Value> {
+    ) -> Result<Download> {
         if cancelled.has_changed().unwrap_or(true) {
             return Err(Error::shutdown(ErrorCode::Unknown));
         }
@@ -172,10 +167,16 @@ impl PreparedMods {
     }
 
     pub(crate) fn spawn_update(&self) -> Result<Option<UpdateProcess>> {
-        self.setup
-            .has_code
-            .then(|| UpdateProcess::spawn(&self.executable, &self.ugc, self.proxy.as_deref()))
-            .transpose()
+        if !self.setup.has_code {
+            return Ok(None);
+        }
+        self.room.check_current_directory().map_err(launch_error)?;
+        UpdateProcess::spawn(
+            &self.executable,
+            &self.room.directory().join(UGC),
+            self.proxy.as_deref(),
+        )
+        .map(Some)
     }
 
     pub(crate) async fn finish_update(
@@ -183,7 +184,7 @@ impl PreparedMods {
         process: Option<UpdateProcess>,
         emit: &(impl Fn(LogEvent) + Sync),
         cancelled: tokio::sync::watch::Receiver<u64>,
-    ) -> Result<Value> {
+    ) -> Result<Download> {
         if let Some(process) = process {
             process
                 .wait(
@@ -194,28 +195,29 @@ impl PreparedMods {
                 )
                 .await?;
         }
-        Ok(
-            json!({"download_completed": self.setup.has_code, "items": self.setup.items, "collections": self.setup.collections}),
-        )
+        Ok(Download {
+            download_completed: self.setup.has_code,
+            items: self.setup.items.clone(),
+            collections: self.setup.collections.clone(),
+        })
     }
 }
 
 /// Validate every existing managed file before creating any shared Mod files.
 /// Existing setup and settings scripts are preserved byte for byte.
 pub fn prepare_shared(room: &mut RoomLock) -> Result<Setup> {
-    let setup_source = room
-        .read_optional_text(SETUP)
-        .map_err(crate::configuration::launch_error)?;
-    let settings = room
-        .read_optional_text(SETTINGS)
-        .map_err(crate::configuration::launch_error)?;
-    let ugc = room.directory().join("mods/ugc");
-    if let Ok(metadata) = fs::symlink_metadata(&ugc)
-        && !metadata.file_type().is_dir()
+    let setup_source = room.read_optional_text(SETUP).map_err(launch_error)?;
+    let settings = room.read_optional_text(SETTINGS).map_err(launch_error)?;
+    let ugc = Path::new(UGC);
+    if let Some(kind) = room.entry_type(ugc).map_err(launch_error)?
+        && kind != libc::S_IFDIR
     {
         return Err(Error::configuration(
             "mods.ugc",
-            format!("{} must be a directory without symlinks", ugc.display()),
+            format!(
+                "{} must be a directory without symlinks",
+                room.directory().join(ugc).display()
+            ),
         ));
     }
     let setup = scan_setup(setup_source.as_deref().unwrap_or_default()).map_err(|mut error| {
@@ -226,9 +228,11 @@ pub fn prepare_shared(room: &mut RoomLock) -> Result<Setup> {
         );
         error.requiring_repair()
     })?;
-    files::create_directory(&ugc)
-        .with_context(|| format!("create {}", ugc.display()))
-        .map_err(crate::configuration::launch_error)?;
+    let mut stopped = room.while_stopped();
+    stopped
+        .create_directory(ugc)
+        .with_context(|| format!("create {}", stopped.directory().join(ugc).display()))
+        .map_err(launch_error)?;
     let mut changes = BTreeMap::new();
     if setup_source.is_none() {
         changes.insert(SETUP.into(), String::new());
@@ -236,9 +240,9 @@ pub fn prepare_shared(room: &mut RoomLock) -> Result<Setup> {
     if settings.is_none() {
         changes.insert(SETTINGS.into(), String::new());
     }
-    room.while_stopped()
+    stopped
         .write_files(changes, Vec::new(), PermissionFiles::Preserve)
-        .map_err(crate::configuration::launch_error)?;
+        .map_err(launch_error)?;
     Ok(setup)
 }
 
@@ -248,7 +252,7 @@ pub fn activate(executable: &Path, room: &Path) -> Result<()> {
     let resolve = |path: &Path| {
         fs::canonicalize(path)
             .with_context(|| format!("resolve {}", path.display()))
-            .map_err(crate::configuration::launch_error)
+            .map_err(launch_error)
     };
     let executable = resolve(executable)?;
     let room = resolve(room)?;
@@ -277,7 +281,7 @@ pub fn activate(executable: &Path, room: &Path) -> Result<()> {
     let metadata = |path: &Path| {
         fs::metadata(path)
             .with_context(|| format!("{mount}: inspect {}", path.display()))
-            .map_err(crate::configuration::launch_error)
+            .map_err(launch_error)
     };
     let source = metadata(&room_mods)?;
     let target = metadata(&install_mods)?;
@@ -346,27 +350,8 @@ pub async fn update_native(
     emit: &(impl Fn(LogEvent) + Sync),
 ) -> Result<()> {
     let (_keep_open, cancelled) = tokio::sync::watch::channel(0);
-    update_once(
-        executable,
-        ugc,
-        proxy,
-        emit,
-        UPDATE_PROCESS_TIMEOUT,
-        cancelled,
-    )
-    .await
-}
-
-async fn update_once(
-    executable: &Path,
-    ugc: &Path,
-    proxy: Option<&str>,
-    emit: &(impl Fn(LogEvent) + Sync),
-    timeout: Duration,
-    cancelled: tokio::sync::watch::Receiver<u64>,
-) -> Result<()> {
     UpdateProcess::spawn(executable, ugc, proxy)?
-        .wait(proxy, emit, timeout, cancelled)
+        .wait(proxy, emit, UPDATE_PROCESS_TIMEOUT, cancelled)
         .await
 }
 
@@ -438,21 +423,44 @@ impl UpdateProcess {
         mut cancelled: tokio::sync::watch::Receiver<u64>,
     ) -> Result<()> {
         let process = &self.process;
-        let outcome = tokio::select! {
-            outcome = tokio::time::timeout(timeout, observe(process, &mut self.output, proxy, emit)) => outcome,
-            _ = cancelled.changed() => {
-                process.kill().await.map_err(io_error)?;
-                return Err(Error::new(ErrorCode::Unknown, "DST Mod update was interrupted after downloader cleanup"));
-            }
+        let update = observe(process, &mut self.output, proxy, emit);
+        let reason = tokio::select! {
+            outcome = tokio::time::timeout(timeout, update) => match outcome {
+                Ok(result) => return result,
+                Err(_) => Error::new(ErrorCode::Timeout, "DST Mod updater timed out"),
+            },
+            _ = cancelled.changed() => Error::new(ErrorCode::Unknown, "DST Mod update was interrupted"),
         };
-        match outcome {
-            Ok(result) => result,
-            Err(_) => {
-                process.kill().await.map_err(io_error)?;
-                Err(Error::new(ErrorCode::Timeout, "DST Mod updater timed out"))
-            }
-        }
+        Err(interruption(reason, reaped(process.kill().await)))
     }
+}
+
+fn reaped(report: std::io::Result<ExitReport>) -> Result<ExitReport> {
+    let report = report.map_err(|error| {
+        Error::internal(format!("failed to reap DST Mod updater: {error}")).with_cleanup_failure()
+    })?;
+    if !report.output_drained {
+        return Err(Error::new(
+            ErrorCode::Overflow,
+            format!(
+                "DST Mod updater output did not drain after {}",
+                report.status
+            ),
+        )
+        .with_cleanup_failure());
+    }
+    Ok(report)
+}
+
+pub(crate) fn interruption<T>(reason: Error, result: Result<T>) -> Error {
+    if let Err(mut cleanup) = result
+        && cleanup.cleanup_failed()
+    {
+        cleanup.code = reason.code;
+        cleanup.message = format!("{reason}; {cleanup}");
+        return cleanup;
+    }
+    reason
 }
 
 async fn observe(
@@ -481,10 +489,8 @@ async fn observe(
                 }),
             );
             emit(record);
-            let message = line
-                .split_once("]: ")
-                .map_or(line.as_str(), |(_, message)| message)
-                .trim_end();
+            let message = String::from_utf8_lossy(native_message(line.as_bytes()));
+            let message = message.trim_end();
             completed |= message == UPDATE_COMPLETE;
             if message.starts_with(SETUP_FAILURE)
                 || failure.is_none()
@@ -497,15 +503,14 @@ async fn observe(
             }
         }
     }
-    let report = process.wait().await.map_err(io_error)?;
+    let report = reaped(process.wait().await)?;
     if !report.status.success() {
         return Err(Error::new(
             ErrorCode::Internal,
             format!("DST Mod updater exited with {}", report.status),
         ));
     }
-    if !report.output_drained
-        || report.protocol_error.is_some()
+    if report.protocol_error.is_some()
         || report
             .stats
             .dropped
@@ -543,4 +548,31 @@ fn io_error(error: std::io::Error) -> Error {
         },
         format!("Mod file or process error: {error}"),
     )
+}
+
+#[cfg(test)]
+#[test]
+fn an_interrupted_update_preserves_only_cleanup_failures() {
+    let timeout = Error::new(ErrorCode::Timeout, "generation timed out");
+    let cancelled = Error::new(ErrorCode::Unknown, "update cancelled");
+    let failed = reaped(Err(std::io::Error::other("supervisor stopped")));
+    let update = interruption(cancelled.clone(), failed);
+    let error = interruption::<Download>(timeout.clone(), Err(update));
+    assert_eq!(error.code, ErrorCode::Timeout);
+    assert!(error.message.contains("generation timed out"));
+    assert!(error.message.contains("supervisor stopped"));
+    assert!(error.cleanup_failed());
+    let wire = serde_json::to_value(&error).unwrap();
+    assert!(wire.get("cleanup_failed").is_none());
+    assert!(
+        !serde_json::from_value::<Error>(wire)
+            .unwrap()
+            .cleanup_failed()
+    );
+    for error in [cancelled, Error::internal("download failed")] {
+        assert_eq!(
+            interruption::<Download>(timeout.clone(), Err(error)),
+            timeout
+        );
+    }
 }

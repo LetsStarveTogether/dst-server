@@ -23,6 +23,9 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
+#[path = "external/search.rs"]
+mod search;
+
 const VERSION_HTML: &str = r#"
 <h1>Don't Starve Together</h1>
 <li class="cCmsRecord_row" data-rowID="2754">
@@ -178,6 +181,22 @@ impl Server {
 }
 
 #[test]
+fn lobby_discovery_uses_exact_wire_names() -> anyhow::Result<()> {
+    assert_eq!(
+        json!(Region::ALL),
+        json!(["us-east-1", "eu-central-1", "ap-southeast-1", "ap-east-1"])
+    );
+    assert!("US-EAST-1".parse::<Region>().is_err());
+    assert_eq!(
+        json!(Platform::ALL),
+        json!(["Steam", "PSN", "Rail", "XBone", "Switch"])
+    );
+    assert_eq!("xbone".parse::<Platform>()?.lobby_name(), "XBone");
+    assert!(serde_json::from_value::<Platform>(json!("xbone")).is_err());
+    Ok(())
+}
+
+#[test]
 fn versions_and_lua_players_preserve_source_fields() -> anyhow::Result<()> {
     let html = VERSION_HTML
         .replace("736959", "736960")
@@ -205,6 +224,11 @@ fn versions_and_lua_players_preserve_source_fields() -> anyhow::Result<()> {
     for html in [
         "<html><title>Maintenance</title></html>".into(),
         "<li class='cCmsRecord_row'>broken</li>".into(),
+        VERSION_HTML.replace("736959 ", "73,6959 "),
+        VERSION_HTML.replace("736959 ", "736959.1 "),
+        VERSION_HTML.replace("736959 ", "736959 736960 "),
+        VERSION_HTML.replace("06/11/26", "06/11/20260"),
+        VERSION_HTML.replace("06/11/26", "106/11/26"),
         VERSION_HTML.replace("06/11/26", "02/29/26"),
         VERSION_HTML.replace("Release</span>", "unknown</span>"),
     ] {
@@ -273,7 +297,10 @@ async fn endpoints_preserve_strict_data_and_successful_empty_results() -> anyhow
                 "metadata": {"source":"fixture"}
             })),
             "/versions" => Response {
-                body: VERSION_HTML.as_bytes().to_vec(),
+                body: VERSION_HTML
+                    .replace("736959 ", "736,959 ")
+                    .replace("06/11/26", "06/11/2026")
+                    .into_bytes(),
                 ..Response::json(Value::Null)
             },
             "/regions" => Response::json(
@@ -311,7 +338,15 @@ async fn endpoints_preserve_strict_data_and_successful_empty_results() -> anyhow
             ErrorCode::Protocol
         );
     }
-    assert_eq!(client.get_versions().await?[0].number, 736959);
+    let summary = client.get_version_summary("release").await;
+    let Outcome::Success { value } = summary.announcements else {
+        panic!("expected version announcements");
+    };
+    assert_eq!(value.max_release, Some(736959));
+    assert_eq!(
+        value.marked_current[0].date,
+        NaiveDate::from_ymd_opt(2026, 6, 11).unwrap()
+    );
     assert_eq!(client.get_regions().await?, ["us-east-1", "eu-central-1"]);
     let lobby = client
         .lobby(Region::UsEast, Platform::Steam)
@@ -419,13 +454,13 @@ async fn failed_and_redirected_queries_never_become_empty_successes() -> anyhow:
     let client = KleiClient::new(server.config())?;
     let error = client.room("row", Region::UsEast).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::Transport);
-    assert_eq!(error.details["status"], 307);
+    assert_eq!(error.details()["status"], 307);
     assert!(!error.message.contains("test-credential"));
     let error = client
         .lobby(Region::UsEast, Platform::Steam)
         .await
         .unwrap_err();
-    assert_eq!(error.details["status"], 503);
+    assert_eq!(error.details()["status"], 503);
     assert_eq!(count.load(Ordering::SeqCst), 2);
     assert!(
         "us-east-1.klei.com.attacker.invalid/path"
@@ -470,7 +505,11 @@ async fn body_limits_cover_chunking_gzip_and_time_after_headers() -> anyhow::Res
         .await?;
         let mut config = server.config();
         config.max_response_bytes = 64;
-        config.request_timeout = Duration::from_millis(50);
+        config.request_timeout = if mode == "timeout" {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_secs(2)
+        };
         let client = KleiClient::new(config)?;
         let error = client
             .lobby(Region::UsEast, Platform::Steam)

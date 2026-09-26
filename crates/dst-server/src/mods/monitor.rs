@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     model::{Envelope, Request, Target},
-    room::Room,
+    room::{Room, RoomReply},
     steam,
 };
 
@@ -22,7 +22,7 @@ pub(crate) const INTERVAL: Duration = Duration::from_secs(300);
 type LoadedMods = BTreeMap<u64, BTreeMap<String, String>>;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(crate) struct Check {
+pub struct Check {
     pub checked_at: Option<DateTime<Utc>>,
     pub targets: UpdateTargets,
     pub versions: BTreeMap<u64, Versions>,
@@ -31,7 +31,7 @@ pub(crate) struct Check {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(crate) struct Versions {
+pub struct Versions {
     pub loaded: BTreeMap<String, String>,
     pub declared: Option<String>,
 }
@@ -132,13 +132,16 @@ pub(crate) async fn check(
 async fn read_loaded(room: &Arc<Room>) -> Result<LoadedMods> {
     let mut loaded = LoadedMods::new();
     for shard in room.status().shards {
-        let value = room
-            .invoke_until_complete(Envelope {
+        let RoomReply::Native(value) = room
+            .invoke(Envelope {
                 target: Target::Shard(shard.name.clone()),
                 request: Request::Mods {},
                 timeout: Some(5.0),
             })
-            .await?;
+            .await?
+        else {
+            anyhow::bail!("unexpected shard Mod reply");
+        };
         for item in serde_json::from_value::<Vec<EnabledMod>>(value)? {
             if let Some(id) = item.id.strip_prefix("workshop-") {
                 let id = crate::settings::workshop_id(id)?;
