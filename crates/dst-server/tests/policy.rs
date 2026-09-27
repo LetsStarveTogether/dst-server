@@ -3,10 +3,11 @@ use std::{collections::BTreeMap, time::Duration};
 use chrono::{DateTime, TimeDelta, Utc};
 use dst_server::{
     files::RoomLock,
-    model::Countdown,
+    model::{Countdown, CountdownParameter},
     mods::{UpdateTarget, UpdateTargets},
     policy::{
-        Action, Inputs, ModPhase, Policy, PolicyState, Presence, StopReason, countdown, retention,
+        Action, Inputs, ModPhase, Policy, PolicyState, Presence, StopReason, countdown,
+        render_countdown, retention,
     },
 };
 use serde_json::json;
@@ -179,7 +180,29 @@ fn schedule_dst_has_one_opening_and_skipped_times_advance() {
 }
 
 #[test]
-fn schedule_opening_budget_survives_restart_and_clock_rewind() {
+fn scheduled_announcements_are_deduplicated_until_restart_without_writing_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut room = RoomLock::try_acquire(directory.path()).unwrap();
+    let policy = make_policy("UTC", &[("10:00", "12:00")]);
+    let now = at("2026-10-02T11:57:05Z");
+    let mut state = PolicyState::default();
+    for _ in 0..2 {
+        let first = policy.plan(&mut state, now, &running()).unwrap();
+        assert!(first.new_opening.is_some());
+        assert!(matches!(first.action, Some(Action::Announce { .. })));
+        let next = policy
+            .plan(&mut state, now + TimeDelta::seconds(30), &running())
+            .unwrap();
+        assert_eq!(next.new_opening, None);
+        assert_eq!(next.action, None);
+        state.save(&mut room).unwrap();
+        assert!(room.read_state().unwrap().is_empty());
+        state = PolicyState::load(&room).unwrap();
+    }
+}
+
+#[test]
+fn openings_are_deduplicated_within_an_agent_across_clock_changes() {
     let policy = make_policy("UTC", &[("10:00", "12:00")]);
     let mut state = PolicyState::default();
     let mut input = running();
@@ -188,8 +211,6 @@ fn schedule_opening_budget_survives_restart_and_clock_rewind() {
         policy.plan(&mut state, first, &input).unwrap().new_opening,
         Some(at("2026-10-02T10:00:00Z"))
     );
-    state = serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
-    state.resume_after_restart(first).unwrap();
     assert_eq!(
         policy.plan(&mut state, first, &input).unwrap().new_opening,
         None
@@ -208,7 +229,6 @@ fn schedule_opening_budget_survives_restart_and_clock_rewind() {
         policy.plan(&mut state, first, &input).unwrap().new_opening,
         None
     );
-    state = serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
     input.previous_tick = Some((first, step));
     assert_eq!(
         policy
@@ -229,7 +249,7 @@ fn schedule_opening_budget_survives_restart_and_clock_rewind() {
             .new_opening,
         None
     );
-    // A subsequent ordinary opening may receive a fresh recovery budget.
+    // A subsequent ordinary opening should still be observed.
     input.previous_tick = Some((
         first + TimeDelta::days(1) + TimeDelta::seconds(30),
         Duration::from_secs(86400 - 30),
@@ -824,11 +844,21 @@ fn saving_policy_preserves_recovery_and_other_control_keys() {
 #[tokio::test]
 async fn zero_notice_and_cancellation_send_no_extra_messages() {
     let notice = Countdown {
-        template: "{{room}} {when} {remaining} {minutes} {why}".into(),
+        template: "{{{房间_2}}} {when} {remaining} {minutes} {why}".into(),
         delay: 0.0,
         interval: 30.0,
-        parameters: BTreeMap::from([("why".into(), json!("更新"))]),
+        parameters: BTreeMap::from([
+            ("房间_2".into(), CountdownParameter::Number(42.into())),
+            ("why".into(), CountdownParameter::Text("更新".into())),
+        ]),
     };
+    assert_eq!(
+        render_countdown(&notice, 60.1).unwrap(),
+        "{42} 将在约 2 分钟后 61 2 更新"
+    );
+    for invalid in [-0.1, f64::NAN, f64::INFINITY] {
+        assert!(render_countdown(&notice, invalid).is_err());
+    }
     let mut sent = Vec::new();
     assert!(
         countdown(&notice, |message| {
@@ -838,7 +868,7 @@ async fn zero_notice_and_cancellation_send_no_extra_messages() {
         .await
         .unwrap()
     );
-    assert_eq!(sent, ["{room} 即将 0 0 更新"]);
+    assert_eq!(sent, ["{42} 即将 0 0 更新"]);
     let notice = Countdown {
         delay: 60.0,
         ..notice
