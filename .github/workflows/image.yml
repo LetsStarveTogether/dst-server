@@ -47,6 +47,37 @@ env:
   IMAGE_REGISTRY: quay.io/wh2099
 
 jobs:
+  sync-dst-scripts:
+    name: Sync DST scripts
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      revision: ${{ steps.update-dst-scripts-reference.outputs.revision }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+          submodules: true
+
+      - name: Update DST scripts reference
+        id: update-dst-scripts-reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          git submodule update --remote --checkout dst-scripts/scripts
+          git add dst-scripts/scripts
+          if ! git diff --cached --quiet; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m 'chore(deps): update dst-scripts'
+            git push origin HEAD:main
+          fi
+          printf 'revision=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
   detect:
     name: Resolve image versions
     runs-on: ubuntu-latest
