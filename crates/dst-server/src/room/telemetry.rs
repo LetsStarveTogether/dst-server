@@ -2,14 +2,21 @@
 
 use super::*;
 use crate::{
-    driver::{DriverEventKind, TelemetryProfile},
-    events::coverage::{CaptureHealth, CoverageBody, RoomLoss, ShardLoss},
+    driver::{DriverEventKind, TelemetryProfile, TelemetryRejection},
+    events::{
+        RejectionReason,
+        coverage::{CoverageBody, RoomLoss, ShardLoss},
+    },
+    process::OutputStats,
+    rpc::StreamStats,
     telemetry::{
-        LogExporter,
+        ExportStats, LocalOutputStats, LogExporter,
         local::{FinishOutput, LocalLog, LocalOutput},
         room_export,
     },
 };
+use futures::FutureExt;
+use std::sync::OnceLock;
 
 #[derive(Default)]
 struct Coverage {
@@ -27,16 +34,51 @@ struct CoverageReading {
     room_loss: RoomLoss,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct TelemetryClose {
+    pub relays_drained: bool,
+    pub relay_errors: Vec<String>,
+    pub output_drained: bool,
+    pub export_error: Option<String>,
+    pub observability_error: Option<String>,
+    pub stats: TelemetryStats,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TelemetryStats {
+    pub streams: StreamLoss,
+    pub rpc: BTreeMap<String, StreamStats>,
+    pub local_output: LocalOutputStats,
+    pub processes: BTreeMap<String, OutputStats>,
+    pub receivers: BTreeMap<String, ReceiverStats>,
+    pub exporter: Option<ExportStats>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReceiverStats {
+    pub rejections: BTreeMap<RejectionReason, u64>,
+    pub last_rejection: Option<TelemetryRejection>,
+}
+
 /// Loss before output delivery, across all shard processes in this room.
-#[derive(Default, Serialize)]
-struct StreamLoss {
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StreamLoss {
+    pub source_gaps: u64,
+    pub relay_dropped: u64,
+    pub observation_failed: u64,
+}
+
+#[derive(Default)]
+struct LossCounters {
     source_gaps: AtomicU64,
     relay_dropped: AtomicU64,
     observation_failed: AtomicU64,
 }
 
 pub(super) struct RoomTelemetry {
-    losses: StreamLoss,
+    pub(super) muted: bool,
+    losses: LossCounters,
+    first_relay_error: OnceLock<String>,
     pub(super) local: LocalLog,
     pub(super) exporter: Option<Arc<LogExporter>>,
     pub(super) observer: Option<Arc<crate::observability::Observability>>,
@@ -64,7 +106,9 @@ impl RoomTelemetry {
             crate::observability::Observability::for_room(&config, local.clone(), exporter.clone())
                 .map(Arc::new);
         Self {
-            losses: StreamLoss::default(),
+            muted: false,
+            losses: LossCounters::default(),
+            first_relay_error: OnceLock::new(),
             local,
             exporter,
             observer,
@@ -72,6 +116,9 @@ impl RoomTelemetry {
     }
 
     pub(super) fn publish(&self, log: &LogEvent, stream: StreamKind) {
+        if self.muted {
+            return;
+        }
         self.local.publish(log, stream);
         if let Some(exporter) = &self.exporter {
             let _ = exporter.submit(log);
@@ -124,7 +171,7 @@ impl ShardTelemetry {
             return;
         }
         coverage.checked = Some((generation, now));
-        let Some(health) = CaptureHealth::from_game(health) else {
+        let Some(health) = &health.capture else {
             return;
         };
         let reply = crate::process::StreamKind::Reply as usize;
@@ -177,7 +224,7 @@ impl ShardTelemetry {
             "dst.telemetry.coverage",
             json!(CoverageBody {
                 requested_profile: self.profile,
-                health,
+                health: health.clone(),
                 shard_loss: point.shard_loss,
                 room_loss: point.room_loss,
             }),
@@ -194,31 +241,57 @@ impl ShardTelemetry {
     }
 }
 
+impl RoomTelemetry {
+    fn stats(&self, drivers: BTreeMap<String, Driver>) -> TelemetryStats {
+        let mut receivers = BTreeMap::new();
+        let mut processes = BTreeMap::new();
+        for (name, driver) in drivers {
+            let state = driver.watch();
+            let state = state.borrow();
+            receivers.insert(
+                name.clone(),
+                ReceiverStats {
+                    rejections: state.telemetry_rejections.clone(),
+                    last_rejection: state.last_telemetry_rejection.clone(),
+                },
+            );
+            processes.insert(name, driver.output_stats());
+        }
+        let losses = &self.losses;
+        TelemetryStats {
+            streams: StreamLoss {
+                source_gaps: losses.source_gaps.load(Ordering::Relaxed),
+                relay_dropped: losses.relay_dropped.load(Ordering::Relaxed),
+                observation_failed: losses.observation_failed.load(Ordering::Relaxed),
+            },
+            rpc: self
+                .local
+                .events
+                .stats()
+                .into_iter()
+                .map(|(kind, stats)| (kind.to_owned(), stats))
+                .collect(),
+            local_output: self.local.output.stats(),
+            processes,
+            receivers,
+            exporter: self.exporter.as_ref().map(|exporter| exporter.stats()),
+        }
+    }
+}
+
 impl Room {
     #[cfg(test)]
     pub(crate) fn local_log(&self) -> &LocalLog {
         &self.telemetry.local
     }
 
-    pub fn telemetry_stats(&self) -> Value {
-        let mut receivers = BTreeMap::new();
-        let mut processes = BTreeMap::new();
-        for (name, driver) in self.drivers() {
-            let state = driver.watch();
-            let state = state.borrow();
-            receivers.insert(name.clone(), json!({
-                "rejections":state.telemetry_rejections, "last_rejection":state.last_telemetry_rejection,
-            }));
-            processes.insert(name, driver.output_stats());
-        }
-        json!({
-            "streams":self.telemetry.losses, "rpc":self.telemetry.local.events.stats(),
-            "local_output":self.telemetry.local.output.stats(), "processes":processes, "receivers":receivers,
-            "exporter":self.telemetry.exporter.as_ref().map(|exporter| exporter.stats()),
-        })
+    pub fn telemetry_stats(&self) -> TelemetryStats {
+        self.telemetry.stats(self.drivers())
     }
+
     /// Drain the final records after game processes and room mutations have stopped.
-    pub async fn close_telemetry(&self) -> Result<Value> {
+    /// All callers share the statistics captured when the drain completes.
+    pub async fn close_telemetry(&self) -> Result<TelemetryClose> {
         let _ = self.wait_fault_cleanup().await;
         let mut completion = {
             let mut close = self.telemetry_close.lock().unwrap();
@@ -238,26 +311,17 @@ impl Room {
                 *close = Some(start_telemetry_close(
                     std::mem::take(&mut *self.relays.lock().unwrap()),
                     self.telemetry.clone(),
+                    drivers.clone(),
                 ));
             }
             close.as_ref().unwrap().clone()
         };
-        let result = completion
+        completion
             .wait_for(Option::is_some)
             .await
             .map_err(|_| Error::new(ErrorCode::Internal, "telemetry shutdown worker stopped"))?
             .clone()
-            .unwrap();
-        match result {
-            Ok(mut report) => {
-                report["stats"] = self.telemetry_stats();
-                Ok(report)
-            }
-            Err(mut error) => {
-                error.details["stats"] = self.telemetry_stats();
-                Err(error)
-            }
-        }
+            .unwrap()
     }
 
     pub(super) fn monitor(
@@ -350,24 +414,32 @@ impl Room {
             }
         });
         let mut relays = self.relays.lock().unwrap();
-        relays.retain(|relay| !relay.is_finished());
+        relays.retain_mut(|relay| {
+            let Some(result) = relay.now_or_never() else {
+                return true;
+            };
+            if let Err(error) = result {
+                self.telemetry
+                    .first_relay_error
+                    .get_or_init(|| error.to_string());
+            }
+            false
+        });
         relays.extend([relay, monitor]);
     }
 }
 
 impl Drop for Room {
     fn drop(&mut self) {
-        let drivers = self
-            .drivers
-            .get_mut()
-            .unwrap()
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        for driver in &drivers {
+        let drivers = std::mem::take(self.drivers.get_mut().unwrap());
+        for driver in drivers.values() {
             driver.request_kill();
         }
-        let lock = self.lock.get_mut().unwrap().take();
+        let lock = self
+            .lock
+            .get_mut()
+            .unwrap()
+            .take_if(|_| !drivers.is_empty());
         let telemetry = self.telemetry.clone();
         let relays = std::mem::take(self.relays.get_mut().unwrap());
         let closing = self.telemetry_close.get_mut().unwrap().take();
@@ -381,10 +453,10 @@ impl Drop for Room {
             let finish = FinishOutput(telemetry.local.output.clone());
             runtime.spawn(async move {
                 let _finish = finish;
-                join_all(drivers.iter().map(Driver::wait)).await;
+                join_all(drivers.values().map(Driver::wait)).await;
                 drop(lock);
                 let mut completion =
-                    closing.unwrap_or_else(|| start_telemetry_close(relays, telemetry));
+                    closing.unwrap_or_else(|| start_telemetry_close(relays, telemetry, drivers));
                 let _ = completion.wait_for(Option::is_some).await;
             });
         } else {
@@ -396,7 +468,8 @@ impl Drop for Room {
 fn start_telemetry_close(
     relays: Vec<tokio::task::JoinHandle<()>>,
     telemetry: Arc<RoomTelemetry>,
-) -> watch::Receiver<Option<Result<Value>>> {
+    drivers: BTreeMap<String, Driver>,
+) -> watch::Receiver<Option<Result<TelemetryClose>>> {
     let (sender, receiver) = watch::channel(None);
     let finish = FinishOutput(telemetry.local.output.clone());
     tokio::spawn(async move {
@@ -404,6 +477,7 @@ fn start_telemetry_close(
         let aborts: Vec<_> = relays.iter().map(|relay| relay.abort_handle()).collect();
         let mut completion = Box::pin(join_all(relays));
         let mut relay_errors = Vec::new();
+        relay_errors.extend(telemetry.first_relay_error.get().cloned());
         let results = match timeout(Duration::from_secs(5), &mut completion).await {
             Ok(results) => results,
             Err(_) => {
@@ -430,16 +504,22 @@ fn start_telemetry_close(
         } else {
             None
         };
-        let output_drained = telemetry.local.output.close().await;
-        let failed = !relay_errors.is_empty()
-            || !output_drained
-            || export_error.is_some()
-            || observability_error.is_some();
-        let report = json!({"relays_drained":relay_errors.is_empty(),"relay_errors":relay_errors,"output_drained":output_drained,"export_error":export_error,"observability_error":observability_error});
+        let report = TelemetryClose {
+            relays_drained: relay_errors.is_empty(),
+            relay_errors,
+            output_drained: telemetry.local.output.close().await,
+            export_error,
+            observability_error,
+            stats: telemetry.stats(drivers),
+        };
+        let failed = !report.relays_drained
+            || !report.output_drained
+            || report.export_error.is_some()
+            || report.observability_error.is_some();
         sender.send_replace(Some(if failed {
             Err(
                 Error::new(ErrorCode::Internal, "telemetry shutdown did not complete")
-                    .with_details(report),
+                    .with_details(json!(report)),
             )
         } else {
             Ok(report)
@@ -451,6 +531,7 @@ fn start_telemetry_close(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::oneshot;
 
     fn stopped_room() -> (tempfile::TempDir, Arc<Room>) {
         let directory = tempfile::tempdir().unwrap();
@@ -491,42 +572,48 @@ mod tests {
         let log = LogEvent::new("dst.server.ready", json!({}), "INFO");
         room.telemetry.publish(&log, StreamKind::Lifecycle);
 
-        let close = room.close_telemetry().await.unwrap();
-        let stats = &close["stats"];
-        let output = &stats["local_output"];
-        assert_eq!(output["accepted"], 1);
-        assert_eq!(output["written"], 0);
-        assert_eq!(output["write_failed"], 1);
-        assert_eq!(output["dropped"], 1);
-        assert_eq!(stats["streams"]["observation_failed"], 0);
+        let stats = room.close_telemetry().await.unwrap().stats;
+        let output = stats.local_output;
+        assert_eq!(output.accepted, 1);
+        assert_eq!(output.written, 0);
+        assert_eq!(output.write_failed, 1);
+        assert_eq!(output.dropped, 1);
+        assert_eq!(stats.streams.observation_failed, 0);
         let records = events.drain();
         assert_eq!(records.len(), 1);
         assert_eq!(
             records[0]["attributes"]["log.record.uid"],
             log.attributes["log.record.uid"]
         );
+        let repeated = room.close_telemetry().await.unwrap();
+        assert_eq!(json!(repeated.stats), json!(stats));
     }
 
-    #[tokio::test]
-    async fn coverage_delivers_once_per_observation_and_keeps_shard_and_room_loss_separate() {
-        let (directory, room) = stopped_room();
-        let driver = Driver::attach(
+    fn test_driver(directory: &Path) -> Driver {
+        Driver::attach(
             crate::process::ProcessSpec {
                 program: "/bin/true".into(),
                 args: vec![],
-                cwd: directory.path().into(),
+                cwd: directory.into(),
             },
             ulid::Ulid::generate().to_string(),
             "Master".into(),
             None,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn coverage_delivers_once_per_observation_and_keeps_shard_and_room_loss_separate() {
+        let (directory, room) = stopped_room();
+        let driver = test_driver(directory.path());
         let exit = driver.wait().await.unwrap();
         let mut state = driver.snapshot();
         state.running = true;
         state.exit = None;
         state.generation = Some(1);
-        state.health = Some(json!({
+        state.health = crate::driver::Health::parse(&json!({
+            "generation":1, "control_ready":true,
             "profile":"off", "telemetry_status":"disabled", "revision":0, "errors":0,
             "play_queue_dropped":0, "capabilities":{}, "faults":{}, "last_error":null,
         }));
@@ -548,6 +635,7 @@ mod tests {
 
         room.telemetry.local.output.finish();
         state.generation = Some(2);
+        state.health.as_mut().unwrap().generation = 2;
         shard.record_coverage(&state);
         shard.record_coverage(&state);
         assert_eq!(records.drain().len(), 1);
@@ -569,7 +657,14 @@ mod tests {
         state
             .telemetry_rejections
             .insert(crate::events::RejectionReason::Sequence, 4);
-        state.health.as_mut().unwrap()["play_queue_dropped"] = json!(3);
+        state
+            .health
+            .as_mut()
+            .unwrap()
+            .capture
+            .as_mut()
+            .unwrap()
+            .play_queue_dropped = 3;
         state.running = false;
         let mut exit = crate::process::ExitSummary::from(&exit);
         exit.stats.dropped[crate::process::StreamKind::Reply as usize] = 1;
@@ -591,10 +686,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn kill_distinguishes_request_saturation_from_shutdown() {
+        let (_directory, room) = stopped_room();
+        let slots = room.requests.try_acquire_many(64).unwrap();
+        assert_eq!(room.kill().await.unwrap_err().code, ErrorCode::Busy);
+        drop(slots);
+
+        room.close_telemetry().await.unwrap();
+        let error = room.kill().await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotReady);
+        assert!(error.is_shutdown());
+    }
+
+    #[tokio::test]
     async fn telemetry_close_retains_relays_across_cancellation_and_drop_releases_local_output() {
         let mut instances = BTreeSet::new();
         for drop_room in [false, true] {
-            let (_directory, room) = stopped_room();
+            let (directory, room) = stopped_room();
             let weak = Arc::downgrade(&room);
             let local = room.local_log().clone();
             let instance = local.resource["service.instance.id"]
@@ -616,6 +724,7 @@ mod tests {
             if drop_room {
                 drop(room);
                 assert!(weak.upgrade().is_none());
+                let _lock = RoomLock::try_acquire(directory.path()).unwrap();
                 release.send(()).unwrap();
                 timeout(Duration::from_secs(2), async {
                     while !local.output.stats().closed {
@@ -642,13 +751,36 @@ mod tests {
                 assert!(!local.output.stats().closed);
                 release.send(()).unwrap();
                 let report = room.close_telemetry().await.unwrap();
-                assert_eq!(report["relays_drained"], true);
-                assert_eq!(report["output_drained"], true);
-                assert_eq!(report["stats"]["local_output"]["written"], 1);
+                assert!(report.relays_drained);
+                assert!(report.output_drained);
+                assert_eq!(report.stats.local_output.written, 1);
             }
             assert_eq!(records.drain().len(), 1);
             assert!(local.output.close().await);
         }
+    }
+
+    #[tokio::test]
+    async fn telemetry_shutdown_reports_relay_panic_after_registering_another_monitor() {
+        let (directory, room) = stopped_room();
+        let driver = test_driver(directory.path());
+        driver.wait().await.unwrap();
+        let relay = tokio::spawn(async { panic!("first relay failed") });
+        crate::test_support::wait_for(|| relay.is_finished()).await;
+        room.relays.lock().unwrap().push(relay);
+        room.monitor("Master".into(), &driver, DriverEvents::channel().1);
+
+        let (first, second) = tokio::join!(room.close_telemetry(), room.close_telemetry());
+        let details = first.unwrap_err().details();
+        assert_eq!(details["relays_drained"], false);
+        assert!(
+            details["relay_errors"][0]
+                .as_str()
+                .unwrap()
+                .contains("first relay failed")
+        );
+        assert_eq!(second.unwrap_err().details(), details);
+        assert_eq!(room.close_telemetry().await.unwrap_err().details(), details);
     }
 
     #[tokio::test]
@@ -669,19 +801,20 @@ mod tests {
             let report = if failed_relay {
                 let error = result.unwrap_err();
                 assert_eq!(error.code, ErrorCode::Internal);
-                assert_eq!(error.details["relays_drained"], false);
-                assert_eq!(error.details["relay_errors"].as_array().unwrap().len(), 1);
-                error.details
+                error.details()
             } else {
-                let report = result.unwrap();
-                assert_eq!(report["relays_drained"], true);
-                report
+                json!(result.unwrap())
             };
+            assert_eq!(report["relays_drained"], !failed_relay);
+            assert_eq!(
+                report["relay_errors"].as_array().unwrap().len(),
+                usize::from(failed_relay)
+            );
             assert_eq!(report["output_drained"], true);
             assert_eq!(report["stats"]["local_output"]["closed"], true);
             assert_eq!(report["stats"]["streams"]["relay_dropped"], 3);
-            assert!(report["export_error"].is_null());
-            assert!(report["observability_error"].is_null());
+            assert_eq!(report.get("export_error"), Some(&Value::Null));
+            assert_eq!(report.get("observability_error"), Some(&Value::Null));
         }
     }
 }

@@ -1,16 +1,21 @@
 //! Real subprocess fixtures verify room ownership without launching or editing a live game.
 use dst_server::{
-    driver::DriverOptions,
+    driver::{DriverControl, DriverOptions, RecoveryRequest},
     files::RoomLock,
-    model::{Countdown, Envelope, ErrorCode, Outcome, Phase, Request, StopResult, Target},
-    room::Room,
+    model::{
+        Countdown, CountdownParameter, Envelope, ErrorCode, Outcome, Phase, Request, StopResult,
+        Target,
+    },
+    room::{Room, RoomReply},
     rpc::EventHub,
+    settings::ClusterConfig,
 };
 use serde_json::{Value, json};
-use std::{fs, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
+use std::{fs, sync::Arc, time::Duration};
 use tokio::time::{sleep, timeout};
 
-const GAME: &str = include_str!("fixtures/game.py");
+#[path = "fixtures/cluster.rs"]
+mod cluster_fixture;
 
 fn room() -> (tempfile::TempDir, Arc<Room>) {
     room_with_shards(&[("Master", 1, 19100), ("Caves", 2, 19200)])
@@ -19,50 +24,9 @@ fn room() -> (tempfile::TempDir, Arc<Room>) {
 fn room_with_shards(shards: &[(&str, u16, u16)]) -> (tempfile::TempDir, Arc<Room>) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("cluster");
-    fs::create_dir(&root).unwrap();
-    fs::write(root.join("cluster_token.txt"), "").unwrap();
-    fs::write(
-        root.join("cluster.ini"),
-        "[SHARD]\nshard_enabled=true\nmaster_port=19000\nmaster_ip=127.0.0.1\ncluster_key=test-room-key\n",
-    )
-    .unwrap();
-    for &(name, id, port) in shards {
-        fs::create_dir(root.join(name)).unwrap();
-        let save = root.join(name).join(format!("save/session/S_{name}"));
-        fs::create_dir_all(&save).unwrap();
-        let index = json!({
-            "session_id": format!("S_{name}"),
-            "server": {},
-            "world": {"options": {
-                "id": "CUSTOM", "name": name, "desc": "",
-                "location": if id == 1 { "forest" } else { "cave" },
-                "overrides": {"task_set": if id == 1 { "default" } else { "cave_default" }},
-            }},
-        });
-        fs::write(
-            root.join(name).join("save/shardindex"),
-            format!(
-                "KLEI     1 return {}",
-                dst_server::lua::render_literal(&index).unwrap()
-            ),
-        )
-        .unwrap();
-        for id in 1..=4 {
-            fs::write(save.join(format!("{id:010}")), "native-save").unwrap();
-            fs::write(
-                save.join(format!("{id:010}.meta")),
-                format!(
-                    "KLEI 1 return {{ clock={{ cycles={} }} }}\0",
-                    if id >= 3 { 2 } else { 1 }
-                ),
-            )
-            .unwrap();
-        }
-        fs::write(root.join(name).join("server.ini"),format!("[NETWORK]\nserver_port={port}\n[SHARD]\nis_master={}\nid={id}\nname={name}\n[STEAM]\nmaster_server_port={}\n",id==1,port+1)).unwrap();
-    }
+    cluster_fixture::create_cluster(&root, "test-room-key", shards, true);
     let game = temp.path().join("game.py");
-    fs::write(&game, GAME).unwrap();
-    fs::set_permissions(&game, fs::Permissions::from_mode(0o700)).unwrap();
+    cluster_fixture::write_executable(&game, cluster_fixture::GAME);
     let room = Room::open(
         &root,
         &game,
@@ -79,6 +43,7 @@ async fn invoke(
 ) -> dst_server::model::Result<serde_json::Value> {
     room.invoke(Envelope::new(Target::Room, request).unwrap())
         .await
+        .and_then(RoomReply::into_value)
 }
 async fn until(room: &Arc<Room>, condition: impl Fn() -> bool) {
     timeout(Duration::from_secs(5), async {
@@ -144,6 +109,60 @@ async fn start_waits_for_native_sync_during_runtime_and_connection_checks() {
 }
 
 #[tokio::test]
+async fn start_records_the_shard_and_check_that_failed_identity_validation() {
+    let runtime = |id: &str, master: bool| {
+        json!({"ok":true, "data":{
+            "session_id":"S_Caves", "snapshot":5, "shard_id":id, "is_master_shard":master
+        }})
+    };
+    for (file, reply, command, code) in [
+        (
+            "connected-shards.json",
+            json!([]),
+            "connected_shards",
+            ErrorCode::Protocol,
+        ),
+        (
+            "runtime-response.json",
+            runtime("3", false),
+            "connected_shards",
+            ErrorCode::Conflict,
+        ),
+        (
+            "runtime-response.json",
+            runtime("2", true),
+            "runtime",
+            ErrorCode::Conflict,
+        ),
+    ] {
+        let (temp, room) = room();
+        fs::write(
+            temp.path().join("cluster/Caves").join(file),
+            reply.to_string(),
+        )
+        .unwrap();
+        let error = invoke(&room, Request::Start {}).await.unwrap_err();
+        assert_eq!(error.code, code, "{reply}");
+        assert_eq!(error.details()["command"], command);
+        assert_eq!(error.details()["shards"], json!(["Caves"]));
+        let failure = room.last_failure().unwrap();
+        assert_eq!(
+            failure.trigger.stage,
+            dst_server::recovery::FailureStage::Startup
+        );
+        assert_eq!(failure.trigger.command.as_deref(), Some(command));
+        assert_eq!(failure.trigger.code, Some(code));
+        assert!(failure.shards["Caves"].failed);
+        assert!(!failure.shards["Master"].failed);
+        assert!(failure.complete);
+        assert_eq!(
+            failure.classification,
+            dst_server::recovery::Failure::Unknown
+        );
+    }
+}
+
+#[tokio::test]
 async fn invalid_launch_options_fail_before_starting_games() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("cluster");
@@ -151,8 +170,8 @@ async fn invalid_launch_options_fail_before_starting_games() {
     fs::write(root.join("cluster.ini"), "").unwrap();
     fs::write(root.join("Master/server.ini"), "[SHARD]\nis_master=true\n").unwrap();
     for control in [
-        json!({"observe_loads":false}),
-        json!({"recovery":{"mode":"apply"}}),
+        DriverControl::CaptureGeneration,
+        DriverControl::Recovery(RecoveryRequest::Catalog { session_id: None }),
     ] {
         let options = DriverOptions {
             control,
@@ -168,7 +187,7 @@ async fn invalid_launch_options_fail_before_starting_games() {
         .err()
         .unwrap();
         assert_eq!(error.code, ErrorCode::Invalid);
-        assert_eq!(error.details["field"], "control");
+        assert_eq!(error.details()["field"], "control");
     }
     assert!(!temp.path().join("cluster/Master/native-lifecycle").exists());
     assert!(!temp.path().join("cluster/Caves/native-lifecycle").exists());
@@ -180,9 +199,9 @@ async fn preparation_failure_does_not_reuse_a_previous_driver() {
     invoke(&room, Request::Start {}).await.unwrap();
     let previous_attempt = room.status().operations.last.unwrap().id;
     invoke(&room, Request::Stop { notice: None }).await.unwrap();
-    let stopped = room.with_lock(|lock| lock.read_state()).unwrap();
+    let stopped = room.reader().read_state().unwrap();
     invoke(&room, Request::Stop { notice: None }).await.unwrap();
-    assert_eq!(room.with_lock(|lock| lock.read_state()).unwrap(), stopped);
+    assert_eq!(room.reader().read_state().unwrap(), stopped);
     fs::write(
         temp.path()
             .join("cluster/mods/dedicated_server_mods_setup.lua"),
@@ -191,41 +210,51 @@ async fn preparation_failure_does_not_reuse_a_previous_driver() {
     .unwrap();
     assert!(invoke(&room, Request::Start {}).await.is_err());
     assert!(room.driver_states().is_empty());
-    room.with_lock(|lock| {
-        let record = room.last_failure().unwrap();
-        assert_ne!(json!(record.attempt_id), previous_attempt);
-        assert!(!lock.read_state()?.contains_key("agent_run"));
-        assert_eq!(
-            record.trigger.stage,
-            dst_server::recovery::FailureStage::Prepare
-        );
-        assert!(
-            record
-                .shards
-                .values()
-                .all(|shard| shard.process_id.is_none() && shard.exit.is_none())
-        );
-        assert!(matches!(
-            record.classification,
-            dst_server::recovery::Failure::Unknown
-        ));
-        assert!(record.complete);
-        Ok(())
-    })
-    .unwrap();
+    let state = room.reader().read_state().unwrap();
+    assert!(!state.contains_key("agent_run"));
+    let record = room.last_failure().unwrap();
+    assert_ne!(json!(record.attempt_id), previous_attempt);
+    assert_eq!(
+        record.trigger.stage,
+        dst_server::recovery::FailureStage::Prepare
+    );
+    assert!(
+        record
+            .shards
+            .values()
+            .all(|shard| shard.process_id.is_none() && shard.exit.is_none())
+    );
+    assert!(matches!(
+        record.classification,
+        dst_server::recovery::Failure::Unknown
+    ));
+    assert!(record.complete);
 }
 
 #[tokio::test]
 async fn save_uses_master_snapshot_and_rejects_ahead_secondaries_before_writing() {
     let (temp, room) = room();
     fs::write(temp.path().join("cluster/Master/initial-snapshot"), "7").unwrap();
+    fs::write(temp.path().join("cluster/Caves/initial-snapshot"), "0").unwrap();
+    // A Mod can fail after c_save schedules a write. The host still needs its target.
+    fs::write(
+        temp.path().join("cluster/Master/save-response.json"),
+        r#"{"ok":false,"error":"indeterminate"}"#,
+    )
+    .unwrap();
     invoke(&room, Request::Start {}).await.unwrap();
-    let saved = invoke(&room, Request::Save {}).await.unwrap();
-    assert_eq!(saved, true);
+    let receipt = invoke(&room, Request::SaveMapSnapshot {}).await.unwrap();
+    assert_eq!(
+        receipt,
+        json!({
+            "snapshot_id": 7, "sessions_by_shard": {"Master":"S_Master","Caves":"S_Caves"}
+        })
+    );
     let request: Value =
         serde_json::from_slice(&fs::read(temp.path().join("cluster/save-request")).unwrap())
             .unwrap();
     assert_eq!(request["snapshot_id"], 7);
+    assert_eq!(request["id"], 1);
     room.shutdown().await.unwrap();
 
     let (temp, room) = self::room();
@@ -233,9 +262,100 @@ async fn save_uses_master_snapshot_and_rejects_ahead_secondaries_before_writing(
     invoke(&room, Request::Start {}).await.unwrap();
     let error = invoke(&room, Request::Save {}).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::Conflict);
-    assert_eq!(error.details["shard"], "Caves");
+    assert_eq!(error.details()["shard"], "Caves");
     assert!(!temp.path().join("cluster/save-request").exists());
     room.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn save_rejects_invalid_runtime_before_writing() {
+    let (temp, room) = room();
+    let root = temp.path().join("cluster");
+    invoke(&room, Request::Start {}).await.unwrap();
+    let initial = room.driver_states();
+    for data in [
+        json!(["S_Master", 5, "1", true]),
+        json!({"session_id":"../x","snapshot":5,"shard_id":"1","is_master_shard":true}),
+        json!({"session_id":"S_Master","snapshot":5,"shard_id":"","is_master_shard":true}),
+        json!({"session_id":"S_Master","snapshot":-1,"shard_id":"1","is_master_shard":true}),
+    ] {
+        fs::write(
+            root.join("Master/runtime-response.json"),
+            json!({"ok":true,"data":data}).to_string(),
+        )
+        .unwrap();
+        let error = invoke(&room, Request::Save {}).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Protocol, "{data}");
+        assert_eq!(error.details()["command"], "runtime");
+        assert_eq!(
+            room.driver_states()["Master"].runtime,
+            initial["Master"].runtime
+        );
+        assert!(!root.join("save-request").exists());
+    }
+    let mut runtime = initial["Master"].runtime.clone().unwrap();
+    for snapshot in [0, u64::from(u32::MAX) + 1] {
+        runtime.snapshot = snapshot;
+        fs::write(
+            root.join("Master/runtime-response.json"),
+            json!({"ok":true,"data":runtime}).to_string(),
+        )
+        .unwrap();
+        for request in [Request::SaveMapSnapshot {}, Request::Save {}] {
+            let error = invoke(&room, request).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Protocol, "{snapshot}");
+            assert!(!root.join("save-request").exists());
+        }
+        assert_eq!(
+            room.driver_states()["Master"].runtime.as_ref(),
+            Some(&runtime)
+        );
+    }
+    room.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn probe_requires_a_coordinated_save_on_disk() {
+    for (secondary, expected) in [(6, Some("ahead")), (4, Some("deadline")), (4, None)] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("cluster");
+        cluster_fixture::create_cluster(
+            &root,
+            "test-room-key",
+            &[("Master", 1, 19100), ("Caves", 2, 19200)],
+            true,
+        );
+        let game = temp.path().join("game.py");
+        cluster_fixture::write_executable(&game, cluster_fixture::GAME);
+        fs::write(root.join(".dst-rust-probe"), "").unwrap();
+        fs::write(root.join("Caves/initial-snapshot"), secondary.to_string()).unwrap();
+        if expected.is_none() {
+            for name in ["Master", "Caves"] {
+                fs::write(
+                    root.join(format!("{name}/save/session/S_{name}/0000000005")),
+                    "world",
+                )
+                .unwrap();
+            }
+        }
+        let result = dst_server::probe::run(&root, &game, 2, 1, std::future::pending()).await;
+        if let Some(reason) = expected {
+            let failure = result.unwrap_err();
+            assert!(format!("{failure:#}").contains(reason), "{failure:#}");
+        } else {
+            assert_eq!(result.unwrap()["rounds"][0]["saved_snapshot"], 5);
+        }
+        let path = root.join("save-request");
+        if secondary > 5 {
+            assert!(!path.exists());
+        } else {
+            let request: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(
+                request["arguments"],
+                json!({"session_id":"S_Master","snapshot_id":5})
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -265,21 +385,24 @@ async fn interrupted_stop_finishes_cleanup_and_retains_its_exit_reports() {
                 && state.exit.as_ref().is_some_and(|exit| exit.output_drained))
         );
         let cleanup: StopResult = if force {
-            assert_eq!(error.details["cleanup"]["status"], "failure");
-            assert_eq!(error.details["cleanup"]["error"]["code"], "partial_failure");
-            serde_json::from_value(error.details["cleanup"]["error"]["details"].clone()).unwrap()
+            assert_eq!(error.details()["cleanup"]["status"], "failure");
+            assert_eq!(
+                error.details()["cleanup"]["error"]["code"],
+                "partial_failure"
+            );
+            serde_json::from_value(error.details()["cleanup"]["error"]["details"].clone()).unwrap()
         } else {
-            assert_eq!(error.details["cleanup"]["status"], "success");
-            serde_json::from_value(error.details["cleanup"]["value"].clone()).unwrap()
+            assert_eq!(error.details()["cleanup"]["status"], "success");
+            serde_json::from_value(error.details()["cleanup"]["value"].clone()).unwrap()
         };
         for shard in cleanup.shards {
             if force {
                 let Outcome::Failure { error } = shard.result else {
                     panic!("interrupted Stop accepted forced termination");
                 };
-                assert_eq!(error.details["stopped"]["returncode"], -libc::SIGKILL);
-                assert_eq!(error.details["stopped"]["forced"], true);
-                assert_eq!(error.details["stopped"]["output_drained"], true);
+                assert_eq!(error.details()["stopped"]["returncode"], -libc::SIGKILL);
+                assert_eq!(error.details()["stopped"]["forced"], true);
+                assert_eq!(error.details()["stopped"]["output_drained"], true);
             } else {
                 assert!(
                     matches!(shard.result, Outcome::Success { value } if !value.forced && value.output_drained)
@@ -311,7 +434,7 @@ async fn stop_rejects_abnormal_exits_and_retains_every_shard_report() {
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::PartialFailure, "{mode}");
-        let stopped: StopResult = serde_json::from_value(error.details.clone()).unwrap();
+        let stopped: StopResult = serde_json::from_value(error.details()).unwrap();
         assert_eq!(stopped.shards.len(), 2);
         for shard in stopped.shards {
             if shard.shard == "Master" {
@@ -323,15 +446,15 @@ async fn stop_rejects_abnormal_exits_and_retains_every_shard_report() {
             let Outcome::Failure { error } = shard.result else {
                 panic!("Stop accepted {mode} exit");
             };
-            assert_eq!(error.details["stopped"]["output_drained"], true);
+            assert_eq!(error.details()["stopped"]["output_drained"], true);
             match mode {
                 "exit" | "signal" => {
                     assert_eq!(error.code, ErrorCode::Transport);
                     assert_eq!(
-                        error.details["stopped"]["returncode"],
+                        error.details()["stopped"]["returncode"],
                         if mode == "exit" { 7 } else { -libc::SIGABRT },
                     );
-                    assert_eq!(error.details["stopped"]["forced"], false);
+                    assert_eq!(error.details()["stopped"]["forced"], false);
                 }
                 "protocol" => assert_eq!(error.code, ErrorCode::Protocol),
                 _ => unreachable!(),
@@ -348,6 +471,45 @@ async fn stop_rejects_abnormal_exits_and_retains_every_shard_report() {
             assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
         }
     }
+}
+
+#[tokio::test]
+async fn pause_reports_native_booleans_and_keeps_partial_failures_per_shard() {
+    let (temp, room) = room();
+    invoke(&room, Request::Start {}).await.unwrap();
+    let pause =
+        |target| room.invoke(Envelope::new(target, Request::Pause { paused: true }).unwrap());
+    let master = Target::Shard("Master".into());
+    let response = temp.path().join("cluster/Master/pause-response.json");
+    fs::write(&response, r#"{"ok":true,"data":false}"#).unwrap();
+    assert!(matches!(
+        pause(master.clone()).await.unwrap(),
+        RoomReply::Bool(false)
+    ));
+    let RoomReply::Shards(shards) = pause(Target::Room).await.unwrap() else {
+        panic!("expected shard results");
+    };
+    assert_eq!(shards.len(), 2);
+    for shard in shards {
+        assert!(
+            matches!(shard.result, Outcome::Success { value: Value::Bool(ok) } if ok == (shard.shard != "Master"))
+        );
+    }
+    fs::write(response, r#"{"ok":true,"data":"false"}"#).unwrap();
+    assert_eq!(pause(master).await.unwrap_err().code, ErrorCode::Protocol);
+    let error = pause(Target::Room).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::PartialFailure);
+    let shards: Vec<dst_server::model::ShardResult> =
+        serde_json::from_value(error.details()["shards"].clone()).unwrap();
+    assert!(shards.iter().any(|shard| shard.shard == "Master" && matches!(&shard.result, Outcome::Failure { error } if error.code == ErrorCode::Protocol)));
+    assert!(shards.iter().any(|shard| shard.shard == "Caves"
+        && matches!(
+            shard.result,
+            Outcome::Success {
+                value: Value::Bool(true)
+            }
+        )));
+    room.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -430,7 +592,7 @@ async fn stop_countdown_renders_parameters_and_shutdown_cancels_later_notices() 
             template: "{{room}} {when} {remaining} {minutes} {why}".into(),
             delay,
             interval: 30.0,
-            parameters: std::collections::BTreeMap::from([("why".into(), json!("更新"))]),
+            parameters: [("why".into(), CountdownParameter::Text("更新".into()))].into(),
         };
         let copy = room.clone();
         let stopping = tokio::spawn(async move {
@@ -705,6 +867,118 @@ async fn native_optionals_and_permissions_use_the_master_authority() {
 }
 
 #[tokio::test]
+async fn native_item_counts_and_permission_edits_reject_boolean_replies() {
+    let (temp, room) = room();
+    invoke(&room, Request::Start {}).await.unwrap();
+    let respond = |request: &Request, data: Value| {
+        fs::write(
+            temp.path()
+                .join(format!("cluster/Master/{}-response.json", request.method())),
+            json!({"ok":true,"data":data}).to_string(),
+        )
+        .unwrap();
+        room.invoke(Envelope::new(Target::Room, request.clone()).unwrap())
+    };
+    let give = Request::Give {
+        userid: "KU_ABC".into(),
+        item: "twigs".into(),
+        count: 3,
+    };
+    let whitelist = Request::Whitelist {
+        userid: "KU_ABC".into(),
+    };
+    assert!(matches!(
+        respond(&give, json!(2)).await.unwrap(),
+        RoomReply::Count(2)
+    ));
+    assert!(matches!(
+        respond(&whitelist, Value::Null).await.unwrap(),
+        RoomReply::Done
+    ));
+    for request in [give, whitelist] {
+        assert_eq!(
+            respond(&request, json!(true)).await.unwrap_err().code,
+            ErrorCode::Protocol
+        );
+    }
+    room.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn despawn_requires_a_valid_player_observation_before_dispatch() {
+    let (temp, room) = room();
+    let root = temp.path().join("cluster");
+    invoke(&room, Request::Start {}).await.unwrap();
+    let lookup = root.join("Master/locate_player-response.json");
+    let respond = |data: &Value| {
+        fs::write(&lookup, json!({"ok":true, "data":data}).to_string()).unwrap();
+    };
+    let observation = json!({
+        "session_id":"S_Master", "present":true, "departing":false, "loaded":null, "guid":17,
+        "player":{"userid":"KU_ABC","custom":[true,null]}
+    });
+    respond(&observation);
+    let userid = "KU_ABC".to_owned();
+    let player = invoke(&room, Request::GetPlayer { userid }).await.unwrap();
+    assert_eq!(player["state"], "active");
+    assert_eq!(player["player"], observation["player"]);
+
+    for details in [Value::Null, json!({}), json!({"userid":"KU_OTHER"})] {
+        let mut malformed = observation.clone();
+        malformed["player"] = details;
+        respond(&malformed);
+        let userid = "KU_ABC".to_owned();
+        let error = invoke(&room, Request::GetPlayer { userid })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Protocol, "{malformed}");
+    }
+
+    let mut invalid = vec![json!(["S_Master", true, false, null, 17])];
+    for field in ["session_id", "present", "departing", "loaded", "guid"] {
+        let mut missing = observation.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        invalid.push(missing);
+    }
+    for (field, value) in [
+        ("session_id", json!("")),
+        ("present", json!(1)),
+        ("present", json!(false)),
+        ("departing", json!("false")),
+        ("loaded", json!("false")),
+        ("guid", json!("17")),
+        ("guid", json!(0)),
+        ("guid", json!(dst_server::model::MAX_SAFE_INTEGER + 1)),
+    ] {
+        let mut malformed = observation.clone();
+        malformed[field] = value;
+        invalid.push(malformed);
+    }
+    for (field, value) in [
+        ("loaded", json!(true)),
+        ("loaded", json!(false)),
+        ("departing", json!(true)),
+        ("present", json!(false)),
+    ] {
+        let mut malformed = observation.clone();
+        malformed["guid"] = Value::Null;
+        malformed[field] = value;
+        invalid.push(malformed);
+    }
+    for data in invalid {
+        respond(&data);
+        let userid = "KU_ABC".to_owned();
+        let error = invoke(&room, Request::Despawn { userid })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Protocol, "{data}");
+        assert_eq!(error.details()["command"], "locate_player");
+        assert!(!root.join("player-loading").exists());
+    }
+    room.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn despawn_distinguishes_failed_routing_from_failed_confirmation() {
     let (temp, room) = room();
     let root = temp.path().join("cluster");
@@ -723,28 +997,70 @@ async fn despawn_distinguishes_failed_routing_from_failed_confirmation() {
     fs::write(root.join("Master/reload-during-locate_player"), "").unwrap();
     let error = invoke(&room, despawn()).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::StaleReference);
-    assert_eq!(error.details["command"], "locate_player");
-    assert!(error.details["cause"]["request_id"].is_string());
-    assert!(error.details["accepted"].is_null());
+    assert_eq!(error.details()["command"], "locate_player");
+    assert!(error.details()["cause"]["request_id"].is_string());
+    assert!(error.details()["accepted"].is_null());
     assert!(!root.join("player-loading").exists());
     until(&room, || room.driver_states()["Master"].ready).await;
+    room.refresh_health().await.unwrap();
 
     let hold = root.join("Master/hold-despawn");
-    fs::write(&hold, "").unwrap();
-    let request = {
-        let room = room.clone();
-        tokio::spawn(async move { invoke(&room, despawn()).await })
+    let waiting = root.join("Master/despawn-waiting");
+    let master_lookup = root.join("Master/locate_player-response.json");
+    let confirmation = |guid: Value, loaded: Value| {
+        json!({"ok":true, "data":{
+            "session_id":"S_Master", "present":true, "departing":false,
+            "guid":guid, "loaded":loaded
+        }})
+        .to_string()
     };
-    until(&room, || root.join("Master/despawn-waiting").exists()).await;
-    fs::write(&lookup, failed_lookup).unwrap();
-    fs::remove_file(hold).unwrap();
-    let error = request.await.unwrap().unwrap_err();
+    for (path, response, cause) in [
+        (&lookup, failed_lookup.to_owned(), "lua"),
+        (
+            &master_lookup,
+            confirmation(json!("17"), json!(true)),
+            "protocol",
+        ),
+        (
+            &master_lookup,
+            confirmation(json!(null), json!("false")),
+            "protocol",
+        ),
+        (
+            &master_lookup,
+            confirmation(json!(null), json!(true)),
+            "protocol",
+        ),
+    ] {
+        fs::write(&hold, "").unwrap();
+        let request = {
+            let room = room.clone();
+            tokio::spawn(async move { invoke(&room, despawn()).await })
+        };
+        until(&room, || waiting.exists()).await;
+        fs::write(path, response).unwrap();
+        fs::remove_file(&hold).unwrap();
+        let error = request.await.unwrap().unwrap_err();
+        assert!(root.join("player-loading").exists());
+        assert_eq!(error.code, ErrorCode::Unknown);
+        assert_eq!(error.details()["cause"]["code"], cause);
+        assert_eq!(error.details()["shard"], "Master");
+        fs::remove_file(path).unwrap();
+        fs::remove_file(&waiting).unwrap();
+        fs::remove_file(root.join("player-loading")).unwrap();
+    }
+
+    let reply = root.join("Master/despawn-response.json");
+    fs::write(&reply, r#"{"ok":true,"data":"true"}"#).unwrap();
+    let error = invoke(&room, despawn()).await.unwrap_err();
     assert!(root.join("player-loading").exists());
     assert_eq!(error.code, ErrorCode::Unknown);
-    assert_eq!(error.details["cause"]["code"], "lua");
-    assert_eq!(error.details["shard"], "Master");
+    assert_eq!(error.details()["cause"]["code"], "protocol");
 
-    fs::remove_file(lookup).unwrap();
+    fs::remove_file(root.join("player-loading")).unwrap();
+    fs::write(&reply, r#"{"ok":true,"data":false}"#).unwrap();
+    assert_eq!(invoke(&room, despawn()).await.unwrap(), false);
+    fs::remove_file(reply).unwrap();
     fs::remove_file(root.join("player-loading")).unwrap();
     assert_eq!(invoke(&room, despawn()).await.unwrap(), true);
     room.shutdown().await.unwrap();
@@ -808,7 +1124,7 @@ async fn kick_handles_loading_and_migrating_connections_and_reports_partial_fail
             .await
             .unwrap_err();
             assert_eq!(error.code, ErrorCode::NotReady);
-            assert_eq!(error.details["state"], state);
+            assert_eq!(error.details()["state"], state);
         }
         let result = invoke(
             &room,
@@ -898,7 +1214,16 @@ async fn vote_control_routes_to_master_and_preserves_native_rejections() {
 #[tokio::test]
 async fn configuration_field_edits_validate_all_changes_before_writing() {
     let (temp, room) = room();
-    let before = invoke(&room, Request::ReadConfiguration {}).await.unwrap();
+    let reply = room
+        .invoke(Envelope::new(Target::Room, Request::ReadConfiguration {}).unwrap())
+        .await
+        .unwrap();
+    assert!(!format!("{reply:?}").contains("test-room-key"));
+    let before = reply.into_value().unwrap();
+    assert_eq!(
+        before["cluster"]["settings"]["cluster_key"],
+        "test-room-key"
+    );
     let invalid = invoke(
         &room,
         Request::EditConfiguration {
@@ -943,6 +1268,17 @@ async fn configuration_field_edits_validate_all_changes_before_writing() {
     )
     .await
     .unwrap();
+    let error = invoke(
+        &room,
+        Request::EditConfiguration {
+            changes: vec![("/policy".into(), json!([]))],
+            unset: vec![],
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Invalid);
+    assert_eq!(error.details()["field"], "policy");
     assert!(
         invoke(
             &room,
@@ -973,7 +1309,7 @@ async fn configuration_cannot_change_published_query_ports() {
     let error = invoke(
         &room,
         Request::Configure {
-            configuration: configuration["cluster"].clone(),
+            configuration: Box::new(ClusterConfig::from_ref(&configuration["cluster"]).unwrap()),
             replace_permissions: false,
         },
     )
@@ -1056,7 +1392,7 @@ async fn admin_changes_preserve_native_lists_and_reload_every_shard() {
     .await
     .unwrap_err();
     assert_eq!(failed.code, ErrorCode::PartialFailure);
-    assert_eq!(failed.details["adminlist"], json!(["KU_first"]));
+    assert_eq!(failed.details()["adminlist"], json!(["KU_first"]));
     assert_eq!(
         invoke(
             &room,
@@ -1104,6 +1440,8 @@ async fn room_owns_cancelled_mutation_and_reaps_all_shards() {
         .map(|state| state.pid)
         .collect();
     assert!(RoomLock::try_acquire(temp.path().join("cluster")).is_err());
+    let hold = temp.path().join("cluster/Master/hold-evaluate");
+    fs::write(&hold, "").unwrap();
     let mut slow = Envelope::new(
         Target::Shard("Master".into()),
         Request::Execute {
@@ -1111,7 +1449,7 @@ async fn room_owns_cancelled_mutation_and_reaps_all_shards() {
         },
     )
     .unwrap();
-    slow.timeout = Some(0.03);
+    slow.timeout = Some(0.05);
     assert_eq!(
         room.invoke(slow).await.unwrap_err().code,
         ErrorCode::Timeout
@@ -1124,6 +1462,7 @@ async fn room_owns_cancelled_mutation_and_reaps_all_shards() {
         invoke(&room, Request::Status {}).await.unwrap()["phase"],
         "running"
     );
+    fs::remove_file(&hold).unwrap();
     until(&room, || room.status().operations.current.is_none()).await;
     assert_eq!(
         fs::read_to_string(temp.path().join("cluster/executions")).unwrap(),
@@ -1203,10 +1542,13 @@ async fn save_returns_on_acceptance_and_unexpected_shard_exit_stops_the_room() {
         true
     );
     for name in ["Master", "Caves"] {
-        let runtime = room
+        let RoomReply::Native(runtime) = room
             .invoke(Envelope::new(Target::Shard(name.into()), Request::Runtime {}).unwrap())
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected a native runtime");
+        };
         assert_eq!(runtime["snapshot"], 5);
     }
     let crash = Envelope::new(
@@ -1247,6 +1589,10 @@ async fn stopped_guard_excludes_start_and_cancelled_kill_keeps_cleanup_owned() {
     );
     drop(guard);
     invoke(&room, Request::Start {}).await.unwrap();
+    assert_eq!(
+        room.while_stopped().await.err().unwrap().code,
+        ErrorCode::Busy
+    );
     let slow = Envelope::new(
         Target::Shard("Master".into()),
         Request::Execute {
@@ -1269,6 +1615,34 @@ async fn stopped_guard_excludes_start_and_cancelled_kill_keeps_cleanup_owned() {
     })
     .await;
     assert!(room.requires_container_restart());
+}
+
+#[tokio::test]
+async fn rollback_rejects_positional_catalogs_and_snapshot_entries_before_dispatch() {
+    let (temp, room) = room();
+    let root = temp.path().join("cluster");
+    invoke(&room, Request::Start {}).await.unwrap();
+    let file = "session/S_Master/0000000004";
+    let latest = json!({"snapshot_id":4,"world_file":file});
+    let prior = json!({"snapshot_id":3,"world_file":"session/S_Master/0000000003"});
+    for data in [
+        json!(["S_Master", [latest], false]),
+        json!({"session_id":"S_Master","snapshots":[[4,file]],"has_more":false}),
+        json!({"session_id":"S_Master","snapshots":[{"snapshot_id":4},prior],"has_more":false}),
+        json!({"session_id":"S_Master","snapshots":[latest,latest],"has_more":false}),
+        json!({"session_id":"S_Master","snapshots":[prior,latest],"has_more":false}),
+        json!({"session_id":"S_Master","snapshots":[],"has_more":true}),
+    ] {
+        fs::write(
+            root.join("Master/list_snapshots-response.json"),
+            json!({"ok":true,"data":data}).to_string(),
+        )
+        .unwrap();
+        let error = invoke(&room, Request::Reset {}).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Protocol, "{data}");
+        assert!(!root.join("reload-request").exists());
+    }
+    room.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1295,18 +1669,21 @@ async fn rollback_uses_clock_metadata_only_to_match_days() {
     )
     .await
     .unwrap();
-    assert_eq!(catalog["snapshots"][0]["snapshot_id"], 4);
     assert_eq!(
-        catalog["snapshots"][0]["world_file"],
-        "save/session/S_Master/0000000004"
+        catalog["snapshots"][0],
+        json!({"snapshot_id":4, "world_file":"save/session/S_Master/0000000004", "metadata":null})
     );
-    assert_eq!(catalog["snapshots"][0]["metadata"], Value::Null);
-    assert_eq!(catalog["snapshots"][1]["metadata"]["day"], 3);
+    assert_eq!(
+        catalog["snapshots"][1],
+        json!({
+            "snapshot_id":3, "world_file":"save/session/S_Master/0000000003",
+            "metadata":{"clock":{"cycles":2}, "day":3}
+        })
+    );
     assert_eq!(catalog["snapshots"][3]["metadata"], Value::Null);
     let reset = invoke(&room, Request::Reset {}).await.unwrap();
-    assert_eq!(reset["snapshot_id"], 4);
-    assert_eq!(reset["metadata"], Value::Null);
-    invoke(
+    assert_eq!(reset, catalog["snapshots"][0]);
+    let explicit = invoke(
         &room,
         Request::RollbackToSnapshot {
             session_id: "S_Master".into(),
@@ -1315,14 +1692,14 @@ async fn rollback_uses_clock_metadata_only_to_match_days() {
     )
     .await
     .unwrap();
+    assert!(explicit.is_null());
     let selected = invoke(&room, Request::Rollback { count: 1 }).await.unwrap();
-    assert_eq!(selected["snapshot_id"], 3);
-    assert_eq!(selected["metadata"]["day"], 3);
+    assert_eq!(selected, catalog["snapshots"][1]);
 
     let day = invoke(&room, Request::RollbackToDay { day: 3 })
         .await
         .unwrap();
-    assert_eq!(day["snapshot_id"], 3);
+    assert_eq!(day, catalog["snapshots"][1]);
     fs::copy(meta("Caves", 3), meta("Caves", 2)).unwrap();
     let day = invoke(&room, Request::RollbackToDay { day: 3 })
         .await
@@ -1336,6 +1713,16 @@ async fn reload_confirms_every_generation_session_and_selected_snapshot() {
     let (temp, room) = room();
     invoke(&room, Request::Start {}).await.unwrap();
     let before = room.driver_states();
+    let error = invoke(
+        &room,
+        Request::RollbackToSnapshot {
+            session_id: "S_Caves".into(),
+            snapshot_id: 4,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::StaleReference);
     let cave_world = temp
         .path()
         .join("cluster/Caves/save/session/S_Caves/0000000004");
@@ -1357,19 +1744,28 @@ async fn reload_confirms_every_generation_session_and_selected_snapshot() {
         [],
     )
     .unwrap();
+    let catalog = invoke(
+        &room,
+        Request::Snapshots {
+            limit: 1,
+            before: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(catalog["snapshots"][0]["snapshot_id"], 4);
+    assert_eq!(catalog["snapshots"][0]["metadata"], Value::Null);
     assert_eq!(
         invoke(&room, Request::Reset {}).await.unwrap_err().code,
         ErrorCode::NotFound
     );
     assert!(!temp.path().join("cluster/reload-request").exists());
-    let selected = invoke(&room, Request::RollbackToDay { day: 3 })
-        .await
-        .unwrap();
+    let selected = invoke(&room, Request::Rollback { count: 1 }).await.unwrap();
     assert_eq!(selected["snapshot_id"], 3);
     for (name, state) in room.driver_states() {
         assert_eq!(state.session_id, before[&name].session_id);
         assert_eq!(state.generation, Some(2));
-        assert_eq!(state.runtime.unwrap()["snapshot"], 4);
+        assert_eq!(state.runtime.unwrap().snapshot, 4);
     }
     invoke(
         &room,
@@ -1434,6 +1830,31 @@ async fn progress_commands_recheck_every_shard_after_their_last_query() {
 }
 
 #[tokio::test]
+async fn regeneration_requires_valid_presence_from_every_shard() {
+    let (temp, room) = room();
+    invoke(&room, Request::Start {}).await.unwrap();
+    let cluster = temp.path().join("cluster");
+    fs::write(
+        cluster.join("Caves/presence.json"),
+        r#"{"idle_seconds":2,"observed_seconds":1}"#,
+    )
+    .unwrap();
+    let error = invoke(
+        &room,
+        Request::Regenerate {
+            expected_session_id: Some("S_Master".into()),
+            require_empty: Some(true),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Protocol);
+    assert_eq!(error.details()["shards"], json!(["Caves"]));
+    assert!(!cluster.join("reload-request").exists());
+    room.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn regeneration_reports_unknown_when_the_reloaded_shards_cannot_be_confirmed() {
     let (temp, room) = room();
     invoke(&room, Request::Start {}).await.unwrap();
@@ -1449,13 +1870,13 @@ async fn regeneration_reports_unknown_when_the_reloaded_shards_cannot_be_confirm
     .await
     .unwrap_err();
     assert_eq!(error.code, ErrorCode::Unknown);
-    assert_eq!(error.details["cause"]["code"], "protocol");
+    assert_eq!(error.details()["cause"]["code"], "protocol");
     assert_eq!(
-        error.details["cause"]["details"]["shards"],
+        error.details()["cause"]["details"]["shards"],
         json!(["Caves"])
     );
     assert_eq!(
-        error.details["cause"]["details"]["command"],
+        error.details()["cause"]["details"]["command"],
         "connected_shards"
     );
     let applied: Value =
@@ -1464,6 +1885,24 @@ async fn regeneration_reports_unknown_when_the_reloaded_shards_cannot_be_confirm
     let last = room.status().operations.last.unwrap();
     assert_eq!(last.method, "regenerate");
     assert_eq!(last.error, Some(ErrorCode::Unknown));
+    assert_eq!(room.status().error, Some(error));
+    let failure = room.last_failure().unwrap();
+    assert_eq!(
+        failure.trigger.stage,
+        dst_server::recovery::FailureStage::Runtime
+    );
+    assert_eq!(failure.trigger.operation_id, Some(last.id));
+    assert_eq!(failure.trigger.command.as_deref(), Some("connected_shards"));
+    assert_eq!(failure.trigger.code, Some(ErrorCode::Protocol));
+    assert!(failure.shards["Caves"].failed);
+    assert!(!failure.shards["Master"].failed);
+    assert!(failure.complete);
+    assert!(
+        failure
+            .shards
+            .values()
+            .all(|shard| shard.exit.as_ref().unwrap().output_drained)
+    );
     room.shutdown().await.unwrap();
 }
 
@@ -1505,18 +1944,57 @@ async fn health_checks_each_native_self_id_and_waits_for_its_ready_peers() {
     let runtime = caves.join("reload-during-runtime");
     fs::write(&runtime, "").unwrap();
     let response = caves.join("connected-shards.json");
+    let current = json!({"id":"2","name":"Caves","is_current":true,"ready":true,"tags":["cave"]});
+    let connected = json!([current, {"id":"1","is_current":false,"ready":true}]);
+    fs::write(&response, connected.to_string()).unwrap();
+    room.refresh_health().await.unwrap();
+    let query = Envelope::new(Target::Shard("Caves".into()), Request::ConnectedShards {}).unwrap();
+    assert!(
+        matches!(room.invoke(query).await.unwrap(), RoomReply::Native(value) if value == connected)
+    );
+    let unready = || {
+        room.status()
+            .shards
+            .into_iter()
+            .filter(|shard| !shard.readiness.ready())
+            .map(|shard| shard.name)
+            .collect::<Vec<_>>()
+    };
     for (peers, code) in [
         (
             json!([{"id":"2","name":"Caves","ready":true}]),
             ErrorCode::Protocol,
         ),
         (
+            json!([current, ["1", "Master", false, true]]),
+            ErrorCode::Protocol,
+        ),
+        (
+            json!([current, {"id":"1","is_current":false,"ready":"yes"}]),
+            ErrorCode::Protocol,
+        ),
+        (
+            json!([current, {"id":"2","is_current":false,"ready":true}]),
+            ErrorCode::Protocol,
+        ),
+        (
             json!([{"id":"1","name":"Caves","is_current":true,"ready":true}]),
+            ErrorCode::Conflict,
+        ),
+        (
+            json!([
+                {"id":"3","name":"Caves","is_current":true,"ready":true},
+                {"id":"1","is_current":false,"ready":true},
+            ]),
             ErrorCode::Conflict,
         ),
     ] {
         fs::write(&response, serde_json::to_vec(&peers).unwrap()).unwrap();
-        assert_eq!(room.refresh_health().await.unwrap_err().code, code);
+        let error = room.refresh_health().await.unwrap_err();
+        assert_eq!(error.code, code, "{peers}");
+        assert_eq!(error.details()["command"], "connected_shards");
+        assert_eq!(error.details()["shards"], json!(["Caves"]));
+        assert_eq!(unready(), ["Caves"], "{peers}");
     }
     let peers = json!([
         {"id":"1","name":"Master","is_current":false,"ready":false},
@@ -1525,31 +2003,56 @@ async fn health_checks_each_native_self_id_and_waits_for_its_ready_peers() {
     fs::write(&response, serde_json::to_vec(&peers).unwrap()).unwrap();
     let error = room.refresh_health().await.unwrap_err();
     assert_eq!(error.code, ErrorCode::Timeout);
-    assert_eq!(error.details["command"], "connected_shards");
-    assert_eq!(error.details["shards"], json!(["Caves"]));
+    assert_eq!(error.details()["command"], "connected_shards");
+    assert_eq!(error.details()["shards"], json!(["Caves"]));
     assert!(!room.requires_container_restart());
+    assert!(
+        room.status()
+            .shards
+            .iter()
+            .any(|shard| { shard.name == "Caves" && shard.readiness.missing_shards == ["Master"] })
+    );
+
+    // Swap the missing connection without ever making the entire room ready.
+    let master = temp.path().join("cluster/Master/connected-shards.json");
+    let peers = json!([
+        {"id":"1","name":"Master","is_current":true,"ready":true},
+        {"id":"2","name":"Caves","is_current":false,"ready":false},
+    ]);
+    fs::write(&master, peers.to_string()).unwrap();
+    fs::remove_file(response).unwrap();
+    let mut updates = room.watch();
     let check = {
         let room = room.clone();
         tokio::spawn(async move { room.refresh_health().await })
     };
-    until(&room, || {
-        room.status()
-            .shards
-            .iter()
-            .any(|shard| shard.name == "Caves" && shard.readiness.missing_shards == ["Master"])
-    })
-    .await;
-    fs::remove_file(response).unwrap();
+    timeout(
+        Duration::from_secs(5),
+        updates.wait_for(|status| {
+            assert!(status.shards.iter().any(|shard| !shard.readiness.ready()));
+            status
+                .shards
+                .iter()
+                .any(|shard| shard.name == "Master" && shard.readiness.missing_shards == ["Caves"])
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(unready(), ["Master"]);
+    fs::remove_file(master).unwrap();
     check.await.unwrap().unwrap();
+    assert!(unready().is_empty());
     let held = caves.join("hold-connected_shards");
     fs::write(&held, "").unwrap();
     let error = room.refresh_health().await.unwrap_err();
     assert_eq!(error.code, ErrorCode::Timeout);
-    assert_eq!(error.details["shards"], json!(["Caves"]));
-    assert_eq!(error.details["command"], "connected_shards");
-    assert!(error.details["cause"]["request_id"].is_string());
-    assert_eq!(error.details["cause"]["written"], true);
-    assert_eq!(error.details["cause"]["accepted"], true);
+    assert_eq!(error.details()["shards"], json!(["Caves"]));
+    assert_eq!(error.details()["command"], "connected_shards");
+    assert!(error.details()["cause"]["request_id"].is_string());
+    assert_eq!(error.details()["cause"]["written"], true);
+    assert_eq!(error.details()["cause"]["accepted"], true);
+    assert_eq!(unready(), ["Caves"]);
     fs::remove_file(held).unwrap();
     assert!(
         runtime.exists(),
@@ -1559,7 +2062,35 @@ async fn health_checks_each_native_self_id_and_waits_for_its_ready_peers() {
 }
 
 #[tokio::test]
-async fn required_health_failure_is_an_error_and_keeps_status_available() {
+async fn invalid_capture_details_leave_control_ready_and_raw_health_intact() {
+    let (temp, room) = room();
+    invoke(&room, Request::Start {}).await.unwrap();
+    let query = Envelope::new(Target::Shard("Master".into()), Request::Health {}).unwrap();
+    let RoomReply::Native(mut health) = room.invoke(query.clone()).await.unwrap() else {
+        panic!("expected native health");
+    };
+    let initial = room.driver_states();
+    assert!(initial["Master"].health.as_ref().unwrap().capture.is_some());
+    health["last_error"] = json!([]);
+    health["extension"] = json!({"custom":1});
+    fs::write(
+        temp.path().join("cluster/Master/health-response.json"),
+        json!({"ok":true,"data":health}).to_string(),
+    )
+    .unwrap();
+    room.refresh_health().await.unwrap();
+    let states = room.driver_states();
+    let master = &states["Master"];
+    assert!(master.ready);
+    assert!(master.health.as_ref().unwrap().capture.is_none());
+    assert!(
+        matches!(room.invoke(query).await.unwrap(), RoomReply::Native(value) if value == health)
+    );
+    room.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn required_health_failure_keeps_status_available_and_allows_recovery() {
     let (temp, room) = room();
     invoke(&room, Request::Start {}).await.unwrap();
     room.refresh_health().await.unwrap();
@@ -1577,14 +2108,17 @@ async fn required_health_failure_is_an_error_and_keeps_status_available() {
             .any(|shard| shard.name == "Caves" && !shard.readiness.control_ready)
     })
     .await;
+    fs::remove_file(temp.path().join("cluster/unhealthy")).unwrap();
+    room.refresh_health().await.unwrap();
+    assert!(room.driver_states().values().all(|state| state.ready));
     room.shutdown().await.unwrap();
     let closed = room.close_telemetry().await.unwrap();
-    assert_eq!(closed["output_drained"], true);
-    assert_eq!(closed["relays_drained"], true);
+    assert!(closed.output_drained);
+    assert!(closed.relays_drained);
 }
 
 #[tokio::test]
-async fn dropping_from_a_foreign_thread_holds_the_room_lock_until_native_reap() {
+async fn repeated_start_on_another_runtime_keeps_the_room_locked_until_native_reap() {
     let (temp, room) = room();
     invoke(&room, Request::Start {}).await.unwrap();
     let pids: Vec<_> = room
@@ -1595,6 +2129,12 @@ async fn dropping_from_a_foreign_thread_holds_the_room_lock_until_native_reap() 
     let directory = temp.path().join("cluster");
     let dropped_directory = directory.clone();
     std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(invoke(&room, Request::Start {}))
+            .unwrap();
         drop(room);
         assert!(RoomLock::try_acquire(dropped_directory).is_err());
     })
@@ -1617,23 +2157,62 @@ async fn dropping_from_a_foreign_thread_holds_the_room_lock_until_native_reap() 
 
 #[tokio::test]
 async fn priority_shutdown_interrupts_pending_work_and_reaps_cleanly() {
+    for (target, request, check) in [
+        (Target::Room, Request::Start {}, "connected_shards"),
+        (
+            Target::Shard("Master".into()),
+            Request::Execute {
+                source: "return true".into(),
+            },
+            "evaluate",
+        ),
+        (
+            Target::Room,
+            Request::Regenerate {
+                expected_session_id: None,
+                require_empty: None,
+            },
+            "connected_shards",
+        ),
+    ] {
+        let (temp, room) = room();
+        if !matches!(request, Request::Start {}) {
+            invoke(&room, Request::Start {}).await.unwrap();
+        }
+        let master = temp.path().join("cluster/Master");
+        let hold = master.join(format!("hold-{check}"));
+        let waiting = master.join(format!("{check}-waiting"));
+        fs::write(&hold, "").unwrap();
+        let mut operation = Box::pin(room.invoke(Envelope::new(target, request).unwrap()));
+        assert!(futures::poll!(&mut operation).is_pending());
+        until(&room, || waiting.exists()).await;
+        let mut shutdown = Box::pin(room.shutdown_priority());
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        assert_eq!(
+            invoke(&room, Request::Save {}).await.unwrap_err().code,
+            ErrorCode::NotReady
+        );
+        let interrupted = timeout(Duration::from_secs(2), operation).await;
+        fs::remove_file(hold).unwrap();
+        let stopped = shutdown.await.unwrap();
+        let error = interrupted.expect("shutdown owns cleanup").unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unknown);
+        assert!(error.details()["cleanup"].is_null());
+        assert!(stopped.shards.iter().all(|shard|matches!(&shard.result,Outcome::Success{value} if !value.forced && value.output_drained)));
+        assert!(!room.requires_container_restart());
+        assert_eq!(room.status().phase, Phase::Stopped);
+    }
+}
+
+#[tokio::test]
+async fn dropping_the_priority_shutdown_waiter_still_reaps_and_reopens_admission() {
     let (_temp, room) = room();
     invoke(&room, Request::Start {}).await.unwrap();
-    let request = Envelope::new(
-        Target::Shard("Master".into()),
-        Request::Execute {
-            source: "slow".into(),
-        },
-    )
-    .unwrap();
-    let operation_room = room.clone();
-    let operation = tokio::spawn(async move { operation_room.invoke(request).await });
-    until(&room, || room.status().operations.current.is_some()).await;
-    let stopped = room.shutdown_priority().await.unwrap();
-    assert!(operation.await.unwrap().is_err());
-    assert!(stopped.shards.iter().all(|shard|matches!(&shard.result,Outcome::Success{value} if !value.forced && value.output_drained)));
-    assert!(!room.requires_container_restart());
-    assert_eq!(room.status().phase, Phase::Stopped);
+    let mut shutdown = Box::pin(room.shutdown_priority());
+    assert!(futures::poll!(&mut shutdown).is_pending());
+    drop(shutdown);
+    until(&room, || room.status().phase == Phase::Stopped).await;
+    room.while_stopped().await.unwrap();
 }
 
 #[tokio::test]

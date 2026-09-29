@@ -1,27 +1,37 @@
 use super::*;
 use crate::{files::PermissionFiles, policy::Policy, settings::ClusterConfig};
 
+/// The trusted local Agent must return the original secrets for online edits.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomConfiguration {
+    #[serde(serialize_with = "ClusterConfig::serialize_editable")]
+    pub cluster: ClusterConfig,
+    pub policy: Policy,
+    pub template: Option<String>,
+}
+
 impl Room {
-    pub(super) fn read_configuration(&self) -> Result<Value> {
+    pub(super) fn read_configuration(&self) -> Result<RoomConfiguration> {
         let cluster = ClusterConfig::load(self.reader()).map_err(file_error)?;
-        let mut state = self.reader().read_state().map_err(file_error)?;
-        Ok(json!({
-            "cluster": cluster.into_value(),
-            "policy": state.remove("policy").unwrap_or_else(|| json!({})),
-            "template": state.remove("template"),
-        }))
+        let state = self.reader().read_state().map_err(file_error)?;
+        Ok(RoomConfiguration {
+            cluster,
+            policy: Policy::from_document(&state).map_err(file_error)?,
+            template: crate::rooms::saved_template(&state).map_err(file_error)?,
+        })
     }
 
     pub(super) fn edit_configuration(
         &self,
         changes: &[(String, Value)],
         unset: &[String],
-    ) -> Result<Value> {
+    ) -> Result<RoomReply> {
         let edit_cluster = changes
             .iter()
             .map(|(path, _)| path)
             .chain(unset)
-            .any(|path| path == "/cluster" || path.starts_with("/cluster/"));
+            .any(|path| crate::rooms::pointer_within(path, "/cluster"));
         let (cluster, policy) = self.with_lock(|lock| {
             Ok((
                 edit_cluster
@@ -58,7 +68,10 @@ impl Room {
         if policy_changed {
             self.with_lock(|lock| next_policy.save(lock))?;
         }
-        Ok(json!({"changed":changed, "policy_changed":policy_changed}))
+        Ok(RoomReply::Configured {
+            changed,
+            policy_changed,
+        })
     }
 
     pub(super) fn configure(
@@ -74,36 +87,25 @@ impl Room {
         )?;
         if !self.ports.lock().unwrap().is_empty()
             && !crate::deployment::same_shard_ports(&self.cluster.lock().unwrap(), configuration)
-                .map_err(internal)?
+                .map_err(Error::internal)?
         {
-            return Err(internal(
+            return Err(Error::internal(
                 "changing shard names or published game or query ports requires an inactive room service",
             ));
         }
-        let changed = self.with_lock(|lock| {
+        let (changed, cluster) = self.with_lock(|lock| {
             let permissions = if replace_permissions {
                 PermissionFiles::ReplaceOffline
             } else {
                 PermissionFiles::Preserve
             };
-            configuration.save(&mut lock.while_stopped(), permissions)
+            let changed = configuration.save(&mut lock.while_stopped(), permissions)?;
+            let cluster = configuration::read_topology(lock, configuration::ClusterKey::Required)?;
+            Ok((changed, cluster))
         })?;
-        let cluster = configuration::discover(&self.directory).map_err(internal)?;
         self.status.send_modify(|status| {
             status.master = cluster.master().name.clone();
-            status.shards = cluster
-                .shards
-                .iter()
-                .map(|shard| ShardStatus {
-                    name: shard.name.clone(),
-                    is_master: shard.master,
-                    phase: Phase::Stopped,
-                    pid: None,
-                    identity: None,
-                    readiness: Readiness::default(),
-                    error: None,
-                })
-                .collect();
+            status.shards = shard_statuses(&cluster, Phase::Stopped);
         });
         *self.cluster.lock().unwrap() = cluster;
         self.drivers.lock().unwrap().clear();
