@@ -29,13 +29,19 @@ fn preserves_world_time_and_native_identity_without_precision_loss() {
     death["data"] = json!({
         "victim": {"prefab": "wilson", "guid": 9_007_199_254_740_991_u64, "userid": "KU_TEST"},
         "afflicter": null, "attributed_userid": null, "age_seconds": 4800.25,
-        "is_epic": false, "cause": "hunger", "corpsing": false,
-        "position": {"x": 1.0, "y": 0, "z": -2.5}
+        "is_epic": false, "cause": "hunger", "corpsing": false
     });
-    assert_eq!(
-        events::parse(death.to_string()).unwrap().into_value(),
-        death
-    );
+    for position in [
+        r#"{"x":0.10000000000000001,"y":-0,"z":-2.5}"#,
+        r#"{"x":1.0,"y":0,"z":18446744073709551616}"#,
+    ] {
+        death["data"]["position"] = serde_json::from_str(position).unwrap();
+        assert_eq!(events::validate(&death).unwrap().into_value(), death);
+        assert_eq!(
+            events::parse(death.to_string()).unwrap().into_value(),
+            death
+        );
+    }
     for invalid_age in [json!(-1.0), serde_json::from_str("1e400").unwrap()] {
         death["data"]["age_seconds"] = invalid_age;
         assert!(events::validate(&death).is_err());
@@ -67,6 +73,25 @@ fn accepts_unknown_load_state_and_rejects_missing_or_malformed_load_evidence() {
         .unwrap()
         .remove("loaded");
     assert!(events::validate(&snapshot).is_err());
+    assert!(events::parse(snapshot.to_string()).is_err());
+}
+
+#[test]
+fn positional_arrays_cannot_replace_payloads_or_nested_objects() {
+    for (name, data) in [
+        ("dst.client.authenticated", json!(["KU_TEST"])),
+        (
+            "dst.player.shard_left",
+            json!({"player": [1, "wilson", null]}),
+        ),
+    ] {
+        let mut event = record();
+        event["event"] = json!(name);
+        event["data"] = data;
+        let error = events::validate(&event).unwrap_err();
+        assert_eq!(error.details()["reason"], "schema");
+        assert_eq!(events::parse(event.to_string()).unwrap_err(), error);
+    }
 }
 
 #[test]
@@ -95,21 +120,15 @@ fn event_variants_reject_bad_shapes_and_unsafe_native_counters() {
     ] {
         let mut invalid = record();
         invalid[field] = value;
-        assert_eq!(
-            events::validate(&invalid).unwrap_err().code,
-            ErrorCode::Invalid,
-            "{invalid}"
-        );
-        assert_eq!(
-            events::parse(invalid.to_string()).unwrap_err().code,
-            ErrorCode::Invalid,
-            "{invalid}"
-        );
+        let error = events::validate(&invalid).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Invalid, "{invalid}");
+        assert_eq!(events::parse(invalid.to_string()).unwrap_err(), error);
     }
     for field in ["session_id", "cycle", "data"] {
         let mut invalid = record();
         invalid.as_object_mut().unwrap().remove(field);
         assert!(events::validate(&invalid).is_err());
+        assert!(events::parse(invalid.to_string()).is_err());
     }
 }
 
@@ -127,7 +146,7 @@ fn validates_byte_limit_before_accepting_an_event() {
     large["data"] = json!({"userid": null, "prefab": null, "message": "", "emote": false,
         "name": "x".repeat(events::MAX_EVENT_BYTES)});
     assert_eq!(
-        events::validate(&large).unwrap_err().details["reason"],
+        events::validate(&large).unwrap_err().details()["reason"],
         "length"
     );
 }
@@ -135,11 +154,31 @@ fn validates_byte_limit_before_accepting_an_event() {
 #[test]
 fn parse_errors_keep_fixed_reasons_and_json_positions() {
     let mut invalid = record();
+    invalid["seq"] = json!(0);
+    let error = events::parse(invalid.to_string()).unwrap_err();
+    assert_eq!(error.details(), json!({"reason": "schema", "field": "seq"}));
+
+    let mut invalid = record();
     invalid["data"] = json!({"SECRET_TOKEN": "private chat"});
+    let valid = record().to_string();
     for (source, reason, position) in [
         (vec![b' '; events::MAX_EVENT_BYTES + 1], "length", false),
         (br#"{"SECRET_TOKEN":"#.to_vec(), "json_eof", true),
         (b"{invalid SECRET_TOKEN}".to_vec(), "json_syntax", true),
+        (
+            valid
+                .replace(r#""seq":1"#, r#""seq":0,"seq":1"#)
+                .into_bytes(),
+            "json_data",
+            true,
+        ),
+        (
+            valid
+                .replace(r#""name":"#, r#""name":"SECRET_TOKEN","na\u006de":"#)
+                .into_bytes(),
+            "json_data",
+            true,
+        ),
         (
             format!("{}0{}", "[".repeat(66), "]".repeat(66)).into_bytes(),
             "complexity",
@@ -148,13 +187,14 @@ fn parse_errors_keep_fixed_reasons_and_json_positions() {
         (serde_json::to_vec(&invalid).unwrap(), "schema", false),
     ] {
         let error = events::parse(source).unwrap_err();
-        assert_eq!(error.details["reason"], reason);
-        assert_eq!(error.details["position"].is_object(), position);
+        assert_eq!(error.details()["reason"], reason);
+        assert_eq!(error.details()["position"].is_object(), position);
         assert!(!error.message.contains("SECRET_TOKEN"));
         if position {
-            assert!(error.details["position"]["line"].as_u64().unwrap() >= 1);
-            assert!(error.details["position"]["column"].as_u64().unwrap() >= 1);
+            assert!(error.details()["position"]["line"].as_u64().unwrap() >= 1);
+            assert!(error.details()["position"]["column"].as_u64().unwrap() >= 1);
         }
     }
-    assert!(events::parse(record().to_string()).is_ok());
+    let escaped = valid.replace(r#""name":"#, r#""na\u006de":"#);
+    assert_eq!(events::parse(escaped).unwrap().into_value(), record());
 }

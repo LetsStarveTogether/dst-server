@@ -21,6 +21,8 @@ use tonic_types::{ErrorDetails, StatusExt};
 mod large_events;
 #[path = "fixtures/log_collector.rs"]
 mod log_collector;
+#[path = "fixtures/otlp.rs"]
+mod otlp_fixture;
 #[path = "fixtures/stopped_room.rs"]
 mod stopped_room;
 use log_collector::Collector;
@@ -183,14 +185,11 @@ impl Collector {
 }
 
 fn event() -> LogEvent {
-    LogEvent {
-        trace: None,
-        event_name: "dst.client.authenticated".into(),
-        body: json!({"userid": "KU_test"}),
-        observed_timestamp_ns: 1_791_013_234_567_890_123,
-        severity_text: "INFO".into(),
-        attributes: Default::default(),
-    }
+    otlp_fixture::log_event(
+        "dst.client.authenticated",
+        json!({"userid": "KU_test"}),
+        1_791_013_234_567_890_123,
+    )
 }
 
 #[tokio::test]

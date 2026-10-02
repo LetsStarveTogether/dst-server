@@ -5,8 +5,11 @@
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _check_helpers import assert_raises
 from dst_server import DstError
 from dst_server.events import event_names, validate_event
 
@@ -69,14 +72,10 @@ def main() -> None:
         {"data": {"name": "season", "value": 5}},
         {"data": {"name": "cycles", "value": 1.0}},
     ):
-        try:
+        with assert_raises(DstError, message=str(changes)) as raised:
             validate_event(event | changes)
-        except DstError as error:
-            code, message = error.code, str(error)
-        else:
-            raise AssertionError(changes)
-        assert code == "invalid"
-        assert "SECRET_TOKEN" not in message
+        assert raised.value.code == "invalid"
+        assert "SECRET_TOKEN" not in str(raised.value)
     print(f"Validated {count} live Lua events and native rejection boundaries")
 
 

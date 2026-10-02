@@ -30,7 +30,27 @@ pub struct GameEvent {
 }
 
 macro_rules! game_events {
-    ($($variant:ident($data:ty) => $name:literal, $profile:ident, [$($hook:literal),+], [$($role:literal),*]),+ $(,)?) => {
+    (@entity ConditionData, $data:ident.$role:ident) => {
+        Some($data.$role())
+    };
+    (@entity $ty:ident, $data:ident.$role:ident) => {
+        Option::<&EntityRef>::from(&$data.$role)
+    };
+    (@matches $userid:ident, $ty:ident, $data:ident.$role:ident [] $(.$field:ident)?) => {
+        $data.$role.iter().any(|entry| entry$(.$field)?.0 == $userid)
+    };
+    (@matches $userid:ident, $ty:ident, $data:ident.$role:ident.$field:ident) => {
+        game_events!(@entity $ty, $data.$role)
+            .and_then(|entity| entity.$field.as_ref())
+            .is_some_and(|id| id.0 == $userid)
+    };
+    (@matches $userid:ident, $ty:ident, $data:ident.$role:ident) => {
+        Option::<&Identifier>::from(&$data.$role).is_some_and(|id| id.0 == $userid)
+    };
+    ($(
+        $variant:ident($data:ident) => $name:literal, $profile:ident, [$($hook:literal),+],
+        [$($role:ident $([$($array:tt)*])? $(.$field:ident)?),*]
+    ),+ $(,)?) => {
         #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Validate)]
         #[serde(tag = "event", content = "data", deny_unknown_fields)]
         pub enum EventBody {
@@ -50,7 +70,9 @@ macro_rules! game_events {
         /// Body paths with a participant ID; array elements render as `[]` in Netdata.
         pub fn participant_fields(name: &str) -> &'static [&'static str] {
             match name {
-                $($name => &[$($role),*],)+
+                $($name => &[$(
+                    concat!(stringify!($role) $(, stringify!([$($array)*]))? $(, ".", stringify!($field))?)
+                ),*],)+
                 _ => &[],
             }
         }
@@ -59,6 +81,15 @@ macro_rules! game_events {
             pub fn name(&self) -> &'static str {
                 match self { $(Self::$variant(_) => $name),+ }
             }
+
+            pub(crate) fn has_participant(&self, userid: &str) -> bool {
+                match self {
+                    $(Self::$variant(_data) => false $(||
+                        game_events!(@matches userid, $data, _data.$role $([$($array)*])? $(.$field)?)
+                    )*,)+
+                }
+            }
+
             pub(crate) fn into_data(self) -> serde_json::Value {
                 match self { $(Self::$variant(data) => serde_json::to_value(data)),+ }
                     .expect("serializable event body")
@@ -68,39 +99,39 @@ macro_rules! game_events {
 }
 
 game_events! {
-    ClientAuthenticated(ClientData) => "dst.client.authenticated", Timeline, ["connections"], ["userid"],
-    ClientDisconnected(ClientData) => "dst.client.disconnected", Timeline, ["connections"], ["userid"],
-    EntityDeath(EntityDeathData) => "dst.entity.death", Timeline, ["world"], ["victim.userid", "afflicter.userid", "attributed_userid"],
-    PlayerActionPerformed(ActionPerformedData) => "dst.player.action_performed", Play, ["actions"], ["player.userid", "target.userid"],
-    PlayerAte(AteData) => "dst.player.ate", Play, ["players"], ["player.userid", "feeder.userid"],
-    PlayerCombatContact(CombatContactData) => "dst.player.combat_contact", Play, ["players"], ["source.userid", "target.userid"],
-    PlayerConditionChanged(ConditionData) => "dst.player.condition_changed", Play, ["players"], ["player.userid"],
-    PlayerCrafted(CraftedData) => "dst.player.crafted", Play, ["players"], ["player.userid"],
-    PlayerCreatureMurdered(CreatureMurderedData) => "dst.player.creature_murdered", Play, ["players"], ["player.userid"],
-    PlayerDiceRolled(DiceRolledData) => "dst.player.dice_rolled", Play, ["dice"], ["userid"],
-    PlayerDishHarvested(DishHarvestedData) => "dst.player.dish_harvested", Play, ["cooking"], ["player.userid", "chef_userid"],
-    PlayerFinishedWork(FinishedWorkData) => "dst.player.finished_work", Play, ["players"], ["player.userid", "target.userid"],
-    PlayerFished(FishedData) => "dst.player.fished", Play, ["players"], ["player.userid"],
-    PlayerGhosted(GhostedData) => "dst.player.ghosted", Timeline, ["players"], ["player.userid"],
-    PlayerHarvested(HarvestedData) => "dst.player.harvested", Play, ["players"], ["player.userid", "source.userid"],
-    PlayerIncident(IncidentData) => "dst.player.incident", Play, ["players"], ["player.userid"],
-    PlayerItemDeployed(ItemDeployedData) => "dst.player.item_deployed", Play, ["deployment"], ["player.userid"],
-    PlayerLoaded(PlayerLoadedData) => "dst.player.loaded", Timeline, ["players"], ["player.userid"],
-    PlayerMigrationStarted(MigrationStartedData) => "dst.player.migration_started", Timeline, ["world"], ["player.userid"],
-    PlayerPicked(PickedData) => "dst.player.picked", Play, ["players", "picking"], ["player.userid"],
-    PlayerPlanted(PlantedData) => "dst.player.planted", Play, ["world"], ["player.userid"],
-    PlayerPublicChat(PublicChatData) => "dst.player.public_chat", Timeline, ["public_chat"], ["userid"],
-    PlayerRecipeUnlocked(RecipeUnlockedData) => "dst.player.recipe_unlocked", Play, ["players"], ["player.userid"],
-    PlayerRevivalBound(RevivalBoundData) => "dst.player.revival_bound", Timeline, ["players"], ["player.userid"],
-    PlayerRevived(RevivedData) => "dst.player.revived", Timeline, ["players", "player_lifecycle"], ["player.userid", "reviver.userid"],
-    PlayerShardLeft(PlayerData) => "dst.player.shard_left", Timeline, ["world"], ["player.userid"],
-    PlayerTraded(TradedData) => "dst.player.traded", Play, ["players"], ["player.userid", "giver.userid"],
+    ClientAuthenticated(ClientData) => "dst.client.authenticated", Timeline, ["connections"], [userid],
+    ClientDisconnected(ClientData) => "dst.client.disconnected", Timeline, ["connections"], [userid],
+    EntityDeath(EntityDeathData) => "dst.entity.death", Timeline, ["world"], [victim.userid, afflicter.userid, attributed_userid],
+    PlayerActionPerformed(ActionPerformedData) => "dst.player.action_performed", Play, ["actions"], [player.userid, target.userid],
+    PlayerAte(AteData) => "dst.player.ate", Play, ["players"], [player.userid, feeder.userid],
+    PlayerCombatContact(CombatContactData) => "dst.player.combat_contact", Play, ["players"], [source.userid, target.userid],
+    PlayerConditionChanged(ConditionData) => "dst.player.condition_changed", Play, ["players"], [player.userid],
+    PlayerCrafted(CraftedData) => "dst.player.crafted", Play, ["players"], [player.userid],
+    PlayerCreatureMurdered(CreatureMurderedData) => "dst.player.creature_murdered", Play, ["players"], [player.userid],
+    PlayerDiceRolled(DiceRolledData) => "dst.player.dice_rolled", Play, ["dice"], [userid],
+    PlayerDishHarvested(DishHarvestedData) => "dst.player.dish_harvested", Play, ["cooking"], [player.userid, chef_userid],
+    PlayerFinishedWork(FinishedWorkData) => "dst.player.finished_work", Play, ["players"], [player.userid, target.userid],
+    PlayerFished(FishedData) => "dst.player.fished", Play, ["players"], [player.userid],
+    PlayerGhosted(GhostedData) => "dst.player.ghosted", Timeline, ["players"], [player.userid],
+    PlayerHarvested(HarvestedData) => "dst.player.harvested", Play, ["players"], [player.userid, source.userid],
+    PlayerIncident(IncidentData) => "dst.player.incident", Play, ["players"], [player.userid],
+    PlayerItemDeployed(ItemDeployedData) => "dst.player.item_deployed", Play, ["deployment"], [player.userid],
+    PlayerLoaded(PlayerLoadedData) => "dst.player.loaded", Timeline, ["players"], [player.userid],
+    PlayerMigrationStarted(MigrationStartedData) => "dst.player.migration_started", Timeline, ["world"], [player.userid],
+    PlayerPicked(PickedData) => "dst.player.picked", Play, ["players", "picking"], [player.userid],
+    PlayerPlanted(PlantedData) => "dst.player.planted", Play, ["world"], [player.userid],
+    PlayerPublicChat(PublicChatData) => "dst.player.public_chat", Timeline, ["public_chat"], [userid],
+    PlayerRecipeUnlocked(RecipeUnlockedData) => "dst.player.recipe_unlocked", Play, ["players"], [player.userid],
+    PlayerRevivalBound(RevivalBoundData) => "dst.player.revival_bound", Timeline, ["players"], [player.userid],
+    PlayerRevived(RevivedData) => "dst.player.revived", Timeline, ["players", "player_lifecycle"], [player.userid, reviver.userid],
+    PlayerShardLeft(PlayerData) => "dst.player.shard_left", Timeline, ["world"], [player.userid],
+    PlayerTraded(TradedData) => "dst.player.traded", Play, ["players"], [player.userid, giver.userid],
     ServerPauseChanged(PauseData) => "dst.server.pause_changed", Timeline, ["world", "connections"], [],
-    ServerPresence(PresenceData) => "dst.server.presence", Timeline, ["presence"], ["clients[]", "players[].userid"],
-    VoteResult(VoteResultData) => "dst.vote.result", Timeline, ["votes"], ["starter_userid", "target_userid"],
-    VoteStarted(VoteStartedData) => "dst.vote.started", Timeline, ["votes"], ["starter_userid", "target_userid"],
+    ServerPresence(PresenceData) => "dst.server.presence", Timeline, ["presence"], [clients[], players[].userid],
+    VoteResult(VoteResultData) => "dst.vote.result", Timeline, ["votes"], [starter_userid, target_userid],
+    VoteStarted(VoteStartedData) => "dst.vote.started", Timeline, ["votes"], [starter_userid, target_userid],
     WorldDaywalkerDefeated(DaywalkerDefeatedData) => "dst.world.daywalker_defeated", Timeline, ["world"], [],
-    WorldRiftChanged(RiftChangedData) => "dst.world.rift_changed", Timeline, ["world"], ["rift.userid"],
+    WorldRiftChanged(RiftChangedData) => "dst.world.rift_changed", Timeline, ["world"], [rift.userid],
     WorldRiftUnlocked(RiftUnlockedData) => "dst.world.rift_unlocked", Timeline, ["world"], [],
     WorldStateChanged(StateData) => "dst.world.state_changed", Timeline, ["world"], [],
 }
@@ -119,12 +150,12 @@ pub(crate) fn validate_userid(userid: &str) -> anyhow::Result<()> {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Validate)]
 #[serde(transparent)]
 #[garde(transparent)]
-pub struct Counter(#[garde(range(max = 9_007_199_254_740_991))] pub u64);
+pub struct Counter(#[garde(range(max = crate::model::MAX_SAFE_INTEGER))] pub u64);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Validate)]
 #[serde(transparent)]
 #[garde(transparent)]
-pub struct PositiveCounter(#[garde(range(min = 1, max = 9_007_199_254_740_991))] pub u64);
+pub struct PositiveCounter(#[garde(range(min = 1, max = crate::model::MAX_SAFE_INTEGER))] pub u64);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Validate)]
 #[serde(deny_unknown_fields)]
@@ -270,50 +301,57 @@ pub struct PublicChatData {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Validate)]
-#[serde(tag = "condition", deny_unknown_fields)]
+#[serde(tag = "condition", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ConditionData {
-    #[serde(rename = "fire_damage")]
     FireDamage {
         #[garde(skip)]
         active: bool,
         #[garde(dive)]
         player: EntityRef,
     },
-    #[serde(rename = "freezing")]
     Freezing {
         #[garde(skip)]
         active: bool,
         #[garde(dive)]
         player: EntityRef,
     },
-    #[serde(rename = "lunar_burn")]
     LunarBurn {
         #[garde(skip)]
         active: bool,
         #[garde(dive)]
         player: EntityRef,
     },
-    #[serde(rename = "overheating")]
     Overheating {
         #[garde(skip)]
         active: bool,
         #[garde(dive)]
         player: EntityRef,
     },
-    #[serde(rename = "sanity")]
     Sanity {
         #[garde(dive)]
         player: EntityRef,
         #[garde(skip)]
         state: ConditionState,
     },
-    #[serde(rename = "starving")]
     Starving {
         #[garde(skip)]
         active: bool,
         #[garde(dive)]
         player: EntityRef,
     },
+}
+
+impl ConditionData {
+    pub(crate) fn player(&self) -> &EntityRef {
+        match self {
+            Self::FireDamage { player, .. }
+            | Self::Freezing { player, .. }
+            | Self::LunarBurn { player, .. }
+            | Self::Overheating { player, .. }
+            | Self::Sanity { player, .. }
+            | Self::Starving { player, .. } => player,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -560,9 +598,8 @@ pub struct TradedData {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Validate)]
-#[serde(tag = "domain", deny_unknown_fields)]
+#[serde(tag = "domain", rename_all = "lowercase", deny_unknown_fields)]
 pub enum PauseData {
-    #[serde(rename = "server")]
     Server {
         #[garde(skip)]
         autopause: bool,
@@ -574,7 +611,6 @@ pub enum PauseData {
         #[garde(skip)]
         source: Option<String>,
     },
-    #[serde(rename = "simulation")]
     Simulation {
         #[garde(skip)]
         paused: bool,
@@ -709,61 +745,142 @@ pub enum RiftUnlockedKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Validate)]
-#[serde(tag = "name", deny_unknown_fields)]
+#[serde(tag = "name", rename_all = "lowercase", deny_unknown_fields)]
 pub enum StateData {
-    #[serde(rename = "cavemoonphase")]
     Cavemoonphase {
         #[garde(dive)]
         value: Identifier,
     },
-    #[serde(rename = "cavephase")]
     Cavephase {
         #[garde(dive)]
         value: Identifier,
     },
-    #[serde(rename = "cycles")]
     Cycles {
         #[garde(dive)]
         value: Counter,
     },
-    #[serde(rename = "isacidraining")]
     Isacidraining {
         #[garde(skip)]
         value: bool,
     },
-    #[serde(rename = "islunarhailing")]
     Islunarhailing {
         #[garde(skip)]
         value: bool,
     },
-    #[serde(rename = "israining")]
     Israining {
         #[garde(skip)]
         value: bool,
     },
-    #[serde(rename = "issnowing")]
     Issnowing {
         #[garde(skip)]
         value: bool,
     },
-    #[serde(rename = "moonphase")]
     Moonphase {
         #[garde(dive)]
         value: Identifier,
     },
-    #[serde(rename = "nightmarephase")]
     Nightmarephase {
         #[garde(dive)]
         value: Identifier,
     },
-    #[serde(rename = "phase")]
     Phase {
         #[garde(dive)]
         value: Identifier,
     },
-    #[serde(rename = "season")]
     Season {
         #[garde(dive)]
         value: Identifier,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(value: &str) -> Identifier {
+        Identifier(value.into())
+    }
+
+    fn entity(userid: Option<&str>) -> EntityRef {
+        EntityRef {
+            guid: PositiveCounter(1),
+            prefab: id("wilson"),
+            userid: userid.map(id),
+        }
+    }
+
+    #[test]
+    fn participants_include_optional_roles_and_ignore_unrelated_fields() {
+        let meal = |feeder| {
+            EventBody::PlayerAte(AteData {
+                player: entity(None),
+                food: id("carrot"),
+                feeder,
+            })
+        };
+        let fed = meal(Some(entity(Some("KU_feeder"))));
+        assert_eq!(
+            participant_fields(fed.name()),
+            ["player.userid", "feeder.userid"]
+        );
+        assert!(fed.has_participant("KU_feeder"));
+        assert!(!fed.has_participant("carrot"));
+        assert!(!fed.has_participant("wilson"));
+        assert!(!meal(None).has_participant("KU_feeder"));
+
+        let vote = EventBody::VoteStarted(VoteStartedData {
+            command: id("kick"),
+            starter_userid: None,
+            target_userid: Some(id("KU_target")),
+        });
+        assert!(vote.has_participant("KU_target"));
+        assert!(!vote.has_participant("kick"));
+
+        let condition = EventBody::PlayerConditionChanged(ConditionData::Sanity {
+            player: entity(Some("KU_player")),
+            state: ConditionState::Sane,
+        });
+        assert!(condition.has_participant("KU_player"));
+
+        let world = EventBody::WorldDaywalkerDefeated(DaywalkerDefeatedData {
+            shard_id: id("KU_player"),
+        });
+        assert!(participant_fields(world.name()).is_empty());
+        assert!(!world.has_participant("KU_player"));
+    }
+
+    #[test]
+    fn presence_matches_ids_in_both_rosters() {
+        let player = |userid| PresencePlayer {
+            userid: id(userid),
+            prefab: id("wilson"),
+            loaded: None,
+            is_ghost: false,
+        };
+        let presence = EventBody::ServerPresence(PresenceData {
+            clients: vec![id("KU_both"), id("KU_client")],
+            players: vec![player("KU_both"), player("KU_player")],
+            world: PresenceWorld {
+                season: None,
+                phase: None,
+                moonphase: None,
+                nightmarephase: None,
+                israining: None,
+                issnowing: None,
+                isacidraining: None,
+                islunarhailing: None,
+                lunar_rifts_enabled: None,
+                shadow_rifts_enabled: None,
+            },
+            reason: PresenceReason::Periodic,
+        });
+        assert_eq!(
+            participant_fields(presence.name()),
+            ["clients[]", "players[].userid"]
+        );
+        assert!(presence.has_participant("KU_client"));
+        assert!(presence.has_participant("KU_player"));
+        assert!(!presence.has_participant("KU_"));
+        assert!(!presence.has_participant("wilson"));
+    }
 }

@@ -33,42 +33,68 @@ pub struct JsonPosition {
     pub column: usize,
 }
 
-fn rejected(message: &str, reason: RejectionReason) -> model::Error {
-    model::Error::invalid("event", message).with_details(json!({"reason": reason}))
+#[derive(Serialize)]
+pub(crate) struct Rejection {
+    pub reason: RejectionReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<JsonPosition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    field: Option<String>,
+    #[serde(skip)]
+    message: &'static str,
+}
+
+fn rejected(message: &'static str, reason: RejectionReason) -> Rejection {
+    Rejection {
+        reason,
+        position: None,
+        field: None,
+        message,
+    }
+}
+
+impl From<Rejection> for model::Error {
+    fn from(error: Rejection) -> Self {
+        Self::new(model::ErrorCode::Invalid, error.message).with_details(json!(error))
+    }
 }
 
 impl GameEvent {
     pub fn into_value(self) -> Value {
         serde_json::to_value(self).expect("serializable game event")
     }
+
+    pub(crate) fn check_size(&self) -> model::Result<()> {
+        encode(self).map(drop)
+    }
 }
 
-/// Validate a complete native event without changing its values.
-pub fn validate(value: &Value) -> model::Result<()> {
+/// Decode a complete native event without changing its values.
+pub fn validate(value: &Value) -> model::Result<GameEvent> {
     check_complexity(value)?;
-    let event = decode(value)?;
-    if serde_json::to_vec(value)
-        .map_err(|_| model::Error::invalid("event", "game event must contain finite JSON values"))?
-        .len()
-        > MAX_EVENT_BYTES
-    {
+    let source = encode(value)?;
+    decode(value, &source).map_err(Into::into)
+}
+
+fn encode(event: &impl Serialize) -> model::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(event).map_err(|_| {
+        model::Error::invalid("event", "game event must contain finite JSON values")
+    })?;
+    check_length(bytes.len())?;
+    Ok(bytes)
+}
+
+fn check_length(bytes: usize) -> Result<(), Rejection> {
+    if bytes > MAX_EVENT_BYTES {
         return Err(rejected(
             "game event exceeds byte limit",
             RejectionReason::Length,
         ));
     }
-    // Serde can read a named struct from a positional array. Consumers of the
-    // original JSON must be able to look up the same fields as a typed event.
-    if event.into_value() != *value {
-        return Err(rejected(
-            "invalid game event shape",
-            RejectionReason::Schema,
-        ));
-    }
     Ok(())
 }
 
-fn check_complexity(value: &Value) -> model::Result<()> {
+fn check_complexity(value: &Value) -> Result<(), Rejection> {
     let mut stack = vec![(value, 0)];
     let mut nodes = 0;
     while let Some((value, depth)) = stack.pop() {
@@ -88,34 +114,45 @@ fn check_complexity(value: &Value) -> model::Result<()> {
     Ok(())
 }
 
-fn decode<'de>(value: impl serde::Deserializer<'de>) -> model::Result<GameEvent> {
-    validation::decode(value).map_err(|error| {
-        model::Error::invalid("event", "invalid game event")
-            .with_details(json!({"reason": RejectionReason::Schema, "field": error.path}))
-    })
+fn decode(value: &Value, source: &[u8]) -> Result<GameEvent, Rejection> {
+    // Deserializing from &Value can change numbers in flattened event payloads.
+    let mut deserializer = serde_json::Deserializer::from_slice(source);
+    let event = validation::decode(&mut deserializer).map_err(|error| Rejection {
+        field: Some(error.path),
+        ..rejected("invalid game event", RejectionReason::Schema)
+    })?;
+    // Serde also accepts positional arrays for named structs, even in nested fields.
+    if serde_json::to_value(&event).expect("serializable game event") != *value {
+        return Err(rejected(
+            "invalid game event shape",
+            RejectionReason::Schema,
+        ));
+    }
+    Ok(event)
 }
 
 /// Parse a native record, retaining explicit nulls and exact JSON numbers.
 pub fn parse(source: impl AsRef<[u8]>) -> model::Result<GameEvent> {
-    let source = source.as_ref();
-    if source.len() > MAX_EVENT_BYTES {
-        return Err(rejected(
-            "game event exceeds byte limit",
-            RejectionReason::Length,
-        ));
-    }
-    let value = serde_json::from_slice(source).map_err(|error| {
+    parse_frame(source.as_ref()).map_err(Into::into)
+}
+
+pub(crate) fn parse_frame(source: &[u8]) -> Result<GameEvent, Rejection> {
+    check_length(source.len())?;
+    let value = model::parse_unique_json(source).map_err(|error| {
         let reason = match error.classify() {
             Category::Eof => RejectionReason::JsonEof,
             Category::Syntax => RejectionReason::JsonSyntax,
             Category::Data => RejectionReason::JsonData,
             Category::Io => RejectionReason::JsonIo,
         };
-        model::Error::invalid("event", "game event must be valid JSON").with_details(json!({
-            "reason": reason,
-            "position": JsonPosition { line: error.line(), column: error.column() },
-        }))
+        Rejection {
+            position: Some(JsonPosition {
+                line: error.line(),
+                column: error.column(),
+            }),
+            ..rejected("game event must be valid JSON", reason)
+        }
     })?;
     check_complexity(&value)?;
-    decode(value)
+    decode(&value, source)
 }

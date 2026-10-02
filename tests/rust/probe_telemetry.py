@@ -8,7 +8,6 @@ Every room is newly prepared, offline and credential-free.
 # ruff: file-ignore[suspicious-subprocess-import, subprocess-without-shell-equals-true, start-process-with-partial-path, print]
 
 import argparse
-import hashlib
 import json
 import re
 import signal
@@ -19,6 +18,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from native_agent import call, check_profile_log, exercise_profile, ready, records, stop
+from native_common import IDMAP, digest, podman_run_command, write_report
 from prepare_probe import prepare
 
 SIZES = (4095, 4096, 4097, 8192, 32768, 65535, 65536, 65537)
@@ -73,55 +73,34 @@ return {actual_clients=#TheWorld.R2_original_clients(), actual_players=#AllPlaye
 """
 
 
-def digest(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def write_report(root: Path, report: dict) -> None:
-    (root / "report.json").write_text(
-        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-
-
 def command(args: argparse.Namespace, root: Path, name: str) -> list[str]:
-    mapping = "idmap=uids=0-1000-1;gids=0-1000-1"
-    return [
-        "podman",
-        "run",
-        "--rm",
-        "--init",
-        "--pull=never",
-        "--http-proxy=false",
-        "--network",
-        "none",
-        "--cpus=1",
-        "--memory=2g",
-        "--memory-swap=2g",
-        "--pids-limit=128",
-        "--log-driver=none",
-        "--name",
-        name,
-        "--cidfile",
-        str(root / "container.cid"),
-        "-e",
-        "OTEL_SDK_DISABLED=true",
-        "-e",
-        f"DST_SERVER_TELEMETRY_PROFILE={args.profile}",
-        "-v",
-        f"{root}/cluster:/cluster:{mapping}",
-        "-v",
-        f"{root}/cluster/mods:/install/mods:{mapping}",
-        "-v",
-        f"{root}/steam-logs:/home/steam/Steam/logs:{mapping}",
-        "-v",
-        f"{args.scripts}:/install/data/databundles/scripts.zip:ro",
-        "-v",
-        f"{args.binary}:/probe/dst-server:ro",
-        "--entrypoint",
-        "/probe/dst-server",
-        args.image,
-    ]
+    return podman_run_command(
+        name=name,
+        cluster=root / "cluster",
+        cluster_target="/cluster",
+        scripts=args.scripts,
+        binary=args.binary,
+        binary_target="/probe/dst-server",
+        env={
+            "OTEL_SDK_DISABLED": "true",
+            "DST_SERVER_TELEMETRY_PROFILE": args.profile,
+        },
+        extra_flags=(
+            "--http-proxy=false",
+            "--network",
+            "none",
+            "--cpus=1",
+            "--memory=2g",
+            "--memory-swap=2g",
+            "--pids-limit=128",
+            "--log-driver=none",
+            "--cidfile",
+            str(root / "container.cid"),
+        ),
+        extra_volumes=(f"{root}/steam-logs:/home/steam/Steam/logs:{IDMAP}",),
+        entrypoint="/probe/dst-server",
+        image=args.image,
+    )
 
 
 def cleanup(root: Path) -> None:
