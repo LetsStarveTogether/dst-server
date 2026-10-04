@@ -1,37 +1,51 @@
 //! Local Cap'n Proto transport. Accepted operations belong to the room dispatcher.
 
-use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use capnp_rpc::{RpcSystem, rpc_twoparty_capnp, twoparty};
+use capnp_rpc::{RpcSystem, rpc_twoparty_capnp::Side, twoparty};
 use futures::AsyncReadExt;
-use serde_json::{Value, json};
+use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{
-    Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch,
+    Mutex as AsyncMutex, OnceCell, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch,
 };
 use tokio_util::compat::TokioAsyncReadCompatExt;
+use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 
-use crate::model::{Envelope, Error, ErrorCode, Scope};
+use crate::model::{Envelope, Error, ErrorCode, Request, Target};
+use crate::room::RoomReply;
 pub use crate::room_capnp::StreamKind;
-use crate::room_capnp::{self, room, subscription};
+use crate::room_capnp::subscription;
+use crate::room_rpc_capnp::{outcome, room};
+use crate::status::GameStatus;
 
-mod codec;
+pub(crate) mod codec;
+mod description;
+pub(crate) mod failure;
+pub use description::Description;
+pub(crate) mod game;
+pub(crate) mod policy;
+mod reply;
 use codec::read_outcome;
 
 const MAX_MESSAGE: usize = 1024 * 1024;
-const MAX_OUTCOME: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_OUTCOME: usize = 8 * 1024 * 1024;
 const MAX_EVENT: usize = MAX_MESSAGE - 32;
 const STREAM_ITEMS: usize = 128;
 const STREAM_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SUBSCRIPTIONS: usize = 128;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 const fn reader_options(limit: usize) -> capnp::message::ReaderOptions {
     capnp::message::ReaderOptions {
         traversal_limit_in_words: Some(4 * limit / 8),
@@ -40,9 +54,24 @@ const fn reader_options(limit: usize) -> capnp::message::ReaderOptions {
     }
 }
 
+pub(crate) fn system(
+    stream: impl AsyncRead + AsyncWrite + Unpin + 'static,
+    limit: usize,
+    endpoint: Option<capnp::capability::Client>,
+) -> RpcSystem<Side> {
+    let side = if endpoint.is_some() {
+        Side::Server
+    } else {
+        Side::Client
+    };
+    let (reader, writer) = stream.compat().split();
+    let network = twoparty::VatNetwork::new(reader, writer, side, reader_options(limit));
+    RpcSystem::new(Box::new(network), endpoint)
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
-fn transport(message: impl std::fmt::Display) -> Error {
+pub(crate) fn transport(message: impl std::fmt::Display) -> Error {
     Error::new(ErrorCode::Transport, message.to_string())
 }
 
@@ -57,7 +86,7 @@ fn rpc_error(failure: capnp::Error) -> Error {
 /// Receiving this message transfers request ownership to the Agent.
 pub struct Incoming {
     pub request: Envelope,
-    pub reply: oneshot::Sender<Result<Value>>,
+    pub reply: oneshot::Sender<Result<RoomReply>>,
 }
 
 impl StreamKind {
@@ -114,7 +143,7 @@ struct Stream {
     stats: StreamStats,
 }
 
-#[derive(Clone, Debug, Default, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct StreamStats {
     pub accepted: u64,
     pub invalid: u64,
@@ -281,12 +310,13 @@ pub(crate) fn validate_static_context(record: &Value) -> Result<()> {
 struct SubscriptionState {
     receiver: broadcast::Receiver<Event>,
     carry: Option<Arc<StoredEvent>>,
+    // Keep the connection available between reads until the last batch or close.
+    _drain: TaskTrackerToken,
 }
 
 struct SubscriptionServer {
     state: AsyncMutex<Option<SubscriptionState>>,
     closed: watch::Sender<bool>,
-    pending: Rc<PendingCalls>,
 }
 
 impl subscription::Server for SubscriptionServer {
@@ -297,7 +327,6 @@ impl subscription::Server for SubscriptionServer {
     ) -> capnp::Result<()> {
         use broadcast::error::{RecvError, TryRecvError};
 
-        let _pending = self.pending.enter();
         let count = usize::from(params.get()?.get_max_items());
         if !(1..=512).contains(&count) {
             return Err(capnp::Error::failed("max_items must be in 1..=512".into()));
@@ -370,6 +399,9 @@ impl subscription::Server for SubscriptionServer {
         }
         codec::check_size(batch.into_reader().total_size()?, MAX_MESSAGE)
             .map_err(|error| capnp::Error::failed(error.message))?;
+        if closed {
+            active.take();
+        }
         Ok(())
     }
 
@@ -385,53 +417,26 @@ impl subscription::Server for SubscriptionServer {
     }
 }
 
-#[derive(Default)]
-struct PendingCalls {
-    count: Cell<usize>,
-    closing: Cell<bool>,
-    idle: Notify,
-}
-
-impl PendingCalls {
-    fn enter(self: &Rc<Self>) -> PendingCall {
-        self.count.set(self.count.get() + 1);
-        PendingCall(self.clone())
-    }
-
-    async fn drain(&self) {
-        while self.count.get() != 0 {
-            self.idle.notified().await;
-        }
-    }
-}
-
-struct PendingCall(Rc<PendingCalls>);
-
-impl Drop for PendingCall {
-    fn drop(&mut self) {
-        self.0.count.set(self.0.count.get() - 1);
-        if self.0.count.get() == 0 {
-            self.0.idle.notify_one();
-        }
-    }
-}
-
 struct RoomServer {
     dispatch: mpsc::Sender<Incoming>,
     events: EventHub,
-    pending: Rc<PendingCalls>,
+    pending: TaskTracker,
 }
 
-fn set_outcome(
-    mut builder: room_capnp::outcome::Builder<'_>,
-    result: Result<Value>,
-) -> capnp::Result<()> {
+fn set_outcome(mut builder: outcome::Builder<'_>, result: Result<RoomReply>) -> capnp::Result<()> {
     let encoded = codec::encode_outcome(&result)
-        .or_else(|error| codec::encode_outcome(&Err(error)))
+        .or_else(|error| {
+            let fallback = match &result {
+                Ok(_) if error.code == ErrorCode::Overflow => failure::oversized_reply(),
+                Ok(_) => error,
+                Err(cause) => failure::compact_error(cause),
+            };
+            codec::encode_outcome(&Err(fallback))
+        })
         .map_err(|error| capnp::Error::failed(error.to_string()))?;
     match encoded.get_root_as_reader()?.which()? {
-        room_capnp::outcome::Value(value) => builder.set_value(value?)?,
-        room_capnp::outcome::Error(error) => builder.set_error(error?)?,
+        outcome::Reply(value) => builder.set_reply(value?)?,
+        outcome::Error(error) => builder.set_error(error?)?,
     }
     Ok(())
 }
@@ -442,13 +447,13 @@ impl room::Server for RoomServer {
         params: room::CallParams,
         mut results: room::CallResults,
     ) -> capnp::Result<()> {
-        if self.pending.closing.get() {
+        if self.pending.is_closed() {
             return set_outcome(
                 results.get().init_result(),
                 Err(Error::new(ErrorCode::NotReady, "room server is closing")),
             );
         }
-        let _pending = self.pending.enter();
+        let _pending = self.pending.token();
         let request = codec::read_envelope(params.get()?.get_request()?);
         let outcome = match request {
             Err(error) => Err(error),
@@ -475,13 +480,8 @@ impl room::Server for RoomServer {
         _: room::DescribeParams,
         mut results: room::DescribeResults,
     ) -> capnp::Result<()> {
-        set_outcome(
-            results.get().init_result(),
-            Ok(json!({
-                "room": crate::model::describe(Scope::Room),
-                "shard": crate::model::describe(Scope::Shard),
-            })),
-        )
+        description::write(results.get().init_result())
+            .map_err(|error| capnp::Error::failed(error.to_string()))
     }
 
     async fn subscribe(
@@ -489,7 +489,7 @@ impl room::Server for RoomServer {
         params: room::SubscribeParams,
         mut results: room::SubscribeResults,
     ) -> capnp::Result<()> {
-        if self.pending.closing.get() {
+        if self.pending.is_closed() {
             return Err(capnp::Error::disconnected("room server is closing".into()));
         }
         let receiver =
@@ -505,9 +505,9 @@ impl room::Server for RoomServer {
                 state: AsyncMutex::new(Some(SubscriptionState {
                     receiver,
                     carry: None,
+                    _drain: self.pending.token(),
                 })),
                 closed: watch::channel(false).0,
-                pending: self.pending.clone(),
             }));
         Ok(())
     }
@@ -567,7 +567,7 @@ pub async fn serve(
         inode: metadata.ino(),
         device: metadata.dev(),
     };
-    let pending = Rc::new(PendingCalls::default());
+    let pending = TaskTracker::new();
     let endpoint: room::Client = capnp_rpc::new_client(RoomServer {
         dispatch,
         events: events.clone(),
@@ -589,9 +589,7 @@ pub async fn serve(
                 let uid = credentials.uid();
                 // SAFETY: geteuid has no pointer arguments or side effects.
                 if (uid != 0 && uid != unsafe { libc::geteuid() }) || connections.len() >= 64 { continue; }
-                let (reader, writer) = stream.compat().split();
-                let network = twoparty::VatNetwork::new(reader, writer, rpc_twoparty_capnp::Side::Server, reader_options(MAX_MESSAGE));
-                let rpc = RpcSystem::new(Box::new(network), Some(endpoint.clone().client));
+                let rpc = system(stream, MAX_MESSAGE, Some(endpoint.client.clone()));
                 let disconnected = rpc.get_disconnector();
                 let mut closing = disconnect.subscribe();
                 connections.spawn_local(async move {
@@ -608,10 +606,10 @@ pub async fn serve(
         }
     };
     drop(listener);
-    pending.closing.set(true);
+    pending.close();
     events.close();
-    // Complete handlers before Cap'n Proto flushes their queued return messages.
-    let _ = tokio::time::timeout(DRAIN_TIMEOUT, pending.drain()).await;
+    // Finish replies and let subscribers read buffered events before disconnecting.
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, pending.wait()).await;
     disconnect.send_replace(true);
     let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
         while connections.join_next().await.is_some() {}
@@ -621,25 +619,51 @@ pub async fn serve(
     result
 }
 
-type CallReply = oneshot::Sender<Result<Result<Value>>>;
+type CallReply = oneshot::Sender<Result<Result<RoomReply>>>;
 
 enum ClientMessage {
     Call(codec::EnvelopeMessage, CallReply),
-    Describe(CallReply),
+    Describe(oneshot::Sender<Result<Description>>),
     Subscribe(StreamKind, Client, oneshot::Sender<Result<Subscription>>),
     Close(oneshot::Sender<()>),
 }
 
-struct Connect {
-    path: PathBuf,
-    reply: oneshot::Sender<Result<Client>>,
+enum Socket {
+    Path(PathBuf),
+    // The broker must own the descriptor even if the caller cancels.
+    Pinned(File),
 }
 
-fn broker() -> Result<&'static mpsc::Sender<Connect>> {
-    static BROKER: OnceLock<std::result::Result<mpsc::Sender<Connect>, String>> = OnceLock::new();
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Build and drive non-Send Cap'n Proto futures on the shared RPC thread.
+pub(crate) async fn on_local<F, Fut, T>(start: F) -> Result<T>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T>> + 'static,
+    T: Send + 'static,
+{
+    let (mut reply, response) = oneshot::channel();
+    broker()
+        .await?
+        .try_send(Box::new(move || {
+            tokio::task::spawn_local(async move {
+                tokio::select! {
+                    biased;
+                    _ = reply.closed() => (),
+                    result = start() => { let _ = reply.send(result); }
+                }
+            });
+        }))
+        .map_err(queue_error)?;
+    response.await.map_err(transport)?
+}
+
+async fn broker() -> Result<&'static mpsc::Sender<Job>> {
+    static BROKER: OnceCell<mpsc::Sender<Job>> = OnceCell::const_new();
     BROKER
-        .get_or_init(|| {
-            let (sender, mut requests) = mpsc::channel::<Connect>(64);
+        .get_or_try_init(|| async {
+            let (started, ready) = oneshot::channel();
             std::thread::Builder::new()
                 .name("dst-rpc".into())
                 .spawn(move || {
@@ -648,22 +672,41 @@ fn broker() -> Result<&'static mpsc::Sender<Connect>> {
                         .build()
                     {
                         Ok(runtime) => runtime,
-                        Err(_) => return,
+                        Err(error) => {
+                            let _ = started.send(Err(transport(error)));
+                            return;
+                        }
                     };
+                    let (sender, mut requests) = mpsc::channel::<Job>(64);
+                    if started.send(Ok(sender)).is_err() {
+                        return;
+                    }
                     runtime.block_on(tokio::task::LocalSet::new().run_until(async move {
-                        while let Some(request) = requests.recv().await {
-                            tokio::task::spawn_local(async move {
-                                let result = connect(request.path).await;
-                                let _ = request.reply.send(result);
-                            });
+                        while let Some(job) = requests.recv().await {
+                            job();
                         }
                     }));
                 })
-                .map_err(|error| error.to_string())?;
-            Ok(sender)
+                .map_err(transport)?;
+            ready.await.map_err(transport)?
         })
-        .as_ref()
-        .map_err(transport)
+        .await
+}
+
+fn queue_error<T>(error: mpsc::error::TrySendError<T>) -> Error {
+    match error {
+        mpsc::error::TrySendError::Full(_) => {
+            Error::new(ErrorCode::Busy, "RPC request queue is full")
+        }
+        mpsc::error::TrySendError::Closed(_) => transport("RPC connection is closed"),
+    }
+}
+
+async fn handshake<T>(response: oneshot::Receiver<Result<T>>) -> Result<T> {
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, response)
+        .await
+        .map_err(|_| Error::new(ErrorCode::Timeout, "RPC handshake timed out"))?
+        .map_err(transport)?
 }
 
 /// Sendable client; all native Cap'n Proto capabilities live on one shared LocalSet.
@@ -674,17 +717,19 @@ pub struct Client {
 
 impl Client {
     pub async fn connect(path: impl AsRef<Path>) -> Result<Self> {
-        let (reply, response) = oneshot::channel();
-        broker()?
-            .try_send(Connect {
-                path: path.as_ref().to_owned(),
-                reply,
-            })
-            .map_err(|_| Error::new(ErrorCode::Busy, "RPC connection queue is unavailable"))?;
-        response.await.map_err(transport)?
+        Self::connect_socket(Socket::Path(path.as_ref().to_owned())).await
     }
 
-    pub async fn call(&self, request: Envelope) -> Result<Value> {
+    pub(crate) async fn connect_room(room: &crate::files::RoomReader) -> Result<Self> {
+        let socket = room.open_agent_socket().map_err(transport)?;
+        Self::connect_socket(Socket::Pinned(socket)).await
+    }
+
+    async fn connect_socket(socket: Socket) -> Result<Self> {
+        on_local(move || connect(socket)).await
+    }
+
+    pub async fn call(&self, request: Envelope) -> Result<RoomReply> {
         let timeout = request.timeout()?;
         let mutation = request.request.metadata().mutation;
         let encoded = codec::encode_envelope(&request)?;
@@ -699,8 +744,15 @@ impl Client {
             )),
             Err(_) => Err(Error::new(ErrorCode::Timeout, "query wait timed out")),
         };
-        result.map_err(|mut failure| {
-            if mutation && failure.code == ErrorCode::Transport {
+        // A confirmed Agent error is authoritative. A lost or malformed reply cannot
+        // establish whether a submitted mutation was applied.
+        let reply = result.map_err(|mut failure| {
+            if mutation
+                && matches!(
+                    failure.code,
+                    ErrorCode::Transport | ErrorCode::Protocol | ErrorCode::Overflow
+                )
+            {
                 failure.code = ErrorCode::Unknown;
                 failure.message = format!(
                     "mutation result could not be confirmed ({})",
@@ -708,19 +760,41 @@ impl Client {
                 );
             }
             failure
-        })?
+        })??;
+        if !reply.matches_agent(&request.request, &request.target) {
+            return Err(Error::new(
+                if mutation {
+                    ErrorCode::Unknown
+                } else {
+                    ErrorCode::Protocol
+                },
+                format!(
+                    "invalid Agent {}: unexpected reply type",
+                    request.request.method()
+                ),
+            ));
+        }
+        Ok(reply)
     }
 
-    pub async fn describe(&self) -> Result<Value> {
+    pub async fn game_status(&self) -> Result<GameStatus> {
+        let request = Envelope::new(Target::Room, Request::Status {})?;
+        match self.call(request).await? {
+            RoomReply::Game(game) => Ok(*game),
+            _ => unreachable!("Agent status was checked by call"),
+        }
+    }
+
+    pub async fn describe(&self) -> Result<Description> {
         let (reply, response) = oneshot::channel();
         self.send(ClientMessage::Describe(reply))?;
-        response.await.map_err(transport)??
+        handshake(response).await
     }
 
     pub async fn subscribe(&self, kind: StreamKind) -> Result<Subscription> {
         let (reply, response) = oneshot::channel();
         self.send(ClientMessage::Subscribe(kind, self.clone(), reply))?;
-        response.await.map_err(transport)?
+        handshake(response).await
     }
 
     pub async fn close(&self) -> Result<()> {
@@ -737,34 +811,21 @@ impl Client {
     }
 
     fn send(&self, message: ClientMessage) -> Result<()> {
-        self.requests
-            .try_send(message)
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => {
-                    Error::new(ErrorCode::Busy, "RPC request queue is full")
-                }
-                mpsc::error::TrySendError::Closed(_) => transport("RPC connection is closed"),
-            })
+        self.requests.try_send(message).map_err(queue_error)
     }
 }
 
-async fn connect(path: PathBuf) -> Result<Client> {
-    let stream = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        UnixStream::connect(path),
-    )
-    .await
-    .map_err(transport)?
-    .map_err(transport)?;
-    let (reader, writer) = stream.compat().split();
-    let network = twoparty::VatNetwork::new(
-        reader,
-        writer,
-        rpc_twoparty_capnp::Side::Client,
-        reader_options(MAX_OUTCOME),
-    );
-    let mut rpc = RpcSystem::new(Box::new(network), None);
-    let endpoint: room::Client = rpc.bootstrap(rpc_twoparty_capnp::Side::Server);
+async fn connect(socket: Socket) -> Result<Client> {
+    let path = match socket {
+        Socket::Path(path) => path,
+        Socket::Pinned(ref file) => format!("/proc/self/fd/{}", file.as_raw_fd()).into(),
+    };
+    let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, UnixStream::connect(path))
+        .await
+        .map_err(transport)?
+        .map_err(transport)?;
+    let mut rpc = system(stream, MAX_OUTCOME, None);
+    let endpoint: room::Client = rpc.bootstrap(Side::Server);
     let disconnect = rpc.get_disconnector();
     let mut running = tokio::task::spawn_local(rpc);
     let (requests, mut incoming) = mpsc::channel(64);
@@ -781,7 +842,10 @@ async fn connect(path: PathBuf) -> Result<Client> {
                     match message {
                         None => break,
                         Some(ClientMessage::Close(reply)) => { close_reply = Some(reply); break; },
-                        Some(ClientMessage::Call(_, reply) | ClientMessage::Describe(reply)) if calls.len() >= 64 => {
+                        Some(ClientMessage::Call(_, reply)) if calls.len() >= 64 => {
+                            let _ = reply.send(Err(Error::new(ErrorCode::Busy, "64 RPC requests are already pending")));
+                        }
+                        Some(ClientMessage::Describe(reply)) if calls.len() >= 64 => {
                             let _ = reply.send(Err(Error::new(ErrorCode::Busy, "64 RPC requests are already pending")));
                         }
                         Some(ClientMessage::Subscribe(_, _, reply)) if calls.len() >= 64 => {
@@ -804,7 +868,7 @@ async fn connect(path: PathBuf) -> Result<Client> {
                             let promise = endpoint.describe_request().send().promise;
                             calls.spawn_local(reply_or_cancel(reply, async move {
                                     let response = promise.await.map_err(rpc_error)?;
-                                    read_outcome(response.get().map_err(transport)?.get_result().map_err(transport)?)
+                                    description::read(response.get().map_err(transport)?.get_result().map_err(transport)?)
                             }));
                         }
                         Some(ClientMessage::Subscribe(kind, connection, reply)) => {
@@ -926,19 +990,7 @@ fn subscription_client(endpoint: subscription::Client, connection: Client) -> Su
                     request.get().set_max_items(count);
                     reads.spawn_local(reply_or_cancel(reply, async move {
                         let response = request.send().promise.await.map_err(rpc_error)?;
-                        let batch = response
-                            .get()
-                            .map_err(transport)?
-                            .get_batch()
-                            .map_err(transport)?;
-                        codec::check_size(batch.total_size().map_err(transport)?, MAX_MESSAGE)?;
-                        let records = codec::read_values(batch.get_records().map_err(transport)?)
-                            .map_err(transport)?;
-                        Ok(Batch {
-                            records,
-                            dropped: batch.get_dropped(),
-                            closed: batch.get_closed(),
-                        })
+                        codec::read_batch(response.get().map_err(transport)?)
                     }));
                 }
                 SubscriptionMessage::Close(reply) => {
@@ -979,7 +1031,26 @@ async fn close_subscription(endpoint: &subscription::Client) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::time::Duration;
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn game_status_rejects_incomplete_agent_replies() {
+        let (requests, mut incoming) = mpsc::channel(1);
+        let client = Client { requests };
+        let call = tokio::spawn(async move { client.game_status().await });
+        let ClientMessage::Call(encoded, reply) = incoming.recv().await.unwrap() else {
+            panic!("expected a room call")
+        };
+        let request = codec::read_envelope(encoded.get_root_as_reader().unwrap()).unwrap();
+        assert_eq!(request.target, Target::Room);
+        assert_eq!(request.request, Request::Status {});
+        reply.send(Ok(Ok(RoomReply::Bool(true)))).unwrap();
+        let error = call.await.unwrap().unwrap_err();
+        assert_eq!(error.code, ErrorCode::Protocol);
+        assert!(error.message.starts_with("invalid Agent status: "));
+    }
 
     #[tokio::test]
     async fn another_capability_cannot_dispatch_a_room_call() {
@@ -989,7 +1060,7 @@ mod tests {
                 let endpoint: room::Client = capnp_rpc::new_client(RoomServer {
                     dispatch,
                     events: EventHub::default(),
-                    pending: Rc::new(PendingCalls::default()),
+                    pending: TaskTracker::new(),
                 });
                 let request = endpoint
                     .client
@@ -1055,9 +1126,9 @@ mod tests {
                             state: AsyncMutex::new(Some(SubscriptionState {
                                 receiver,
                                 carry: None,
+                                _drain: TaskTracker::new().token(),
                             })),
                             closed: watch::channel(false).0,
-                            pending: Rc::new(PendingCalls::default()),
                         });
                     let mut dropped = 0;
                     let mut received = Vec::new();
@@ -1119,32 +1190,58 @@ mod tests {
     }
 
     #[test]
+    fn oversized_success_reports_completion() {
+        let mut encoded = capnp::message::Builder::new_default();
+        let reply = RoomReply::Native(Value::String("x".repeat(MAX_OUTCOME)));
+        set_outcome(encoded.init_root(), Ok(reply)).unwrap();
+        let error = read_outcome(encoded.get_root_as_reader().unwrap())
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Overflow);
+        assert_eq!(error.details(), json!({"operation_succeeded":true}));
+    }
+
+    #[test]
     fn oversized_errors_obey_the_same_rpc_limit_as_values() {
         let large = Error::new(ErrorCode::PartialFailure, "x".repeat(MAX_OUTCOME));
+        let outcome = Err(large.clone());
+        assert!(matches!(codec::encode_outcome(&outcome), Err(e) if e.code == ErrorCode::Overflow));
         let mut encoded = capnp::message::Builder::new_default();
-        set_outcome(encoded.init_root(), Err(large.clone())).unwrap();
+        set_outcome(encoded.init_root(), outcome).unwrap();
         let result = read_outcome(encoded.get_root_as_reader().unwrap())
             .unwrap()
             .unwrap_err();
-        assert_eq!(result.code, ErrorCode::Overflow);
+        assert_eq!(result.code, ErrorCode::PartialFailure);
+        assert!(result.public().is_none());
 
         let mut incoming = capnp::message::Builder::new_default();
         incoming
-            .init_root::<room_capnp::outcome::Builder<'_>>()
+            .init_root::<outcome::Builder<'_>>()
             .init_error()
             .set_message(large.message.as_str());
         let result = read_outcome(incoming.get_root_as_reader().unwrap()).unwrap_err();
         assert_eq!(result.code, ErrorCode::Overflow);
     }
 
+    #[test]
+    fn oversized_diagnostics_do_not_turn_unknown_writes_into_failures() {
+        let mut encoded = capnp::message::Builder::new_default();
+        let error = Error::new(ErrorCode::Unknown, "x".repeat(MAX_OUTCOME)).with_public(
+            crate::model::PublicError {
+                submitted: Some(true),
+                ..Default::default()
+            },
+        );
+        set_outcome(encoded.init_root(), Err(error)).unwrap();
+        let error = read_outcome(encoded.get_root_as_reader().unwrap())
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unknown);
+        assert_eq!(error.details(), json!({"submitted":true}));
+    }
+
     #[tokio::test]
     async fn stalled_subscription_close_is_bounded_and_releases_pending_reader() {
-        use crate::room_capnp::{room, subscription};
-        use capnp_rpc::{RpcSystem, rpc_twoparty_capnp, twoparty};
-        use futures::AsyncReadExt;
-        use std::rc::Rc;
-        use tokio_util::compat::TokioAsyncReadCompatExt;
-
         struct SilentSubscription(Arc<Notify>);
         impl subscription::Server for SilentSubscription {
             async fn next(
@@ -1185,15 +1282,8 @@ mod tests {
                 let accepted = started.clone();
                 let server = tokio::task::spawn_local(async move {
                     let (peer, _) = listener.accept().await.unwrap();
-                    let (reader, writer) = peer.compat().split();
-                    let network = twoparty::VatNetwork::new(
-                        reader,
-                        writer,
-                        rpc_twoparty_capnp::Side::Server,
-                        Default::default(),
-                    );
                     let endpoint: room::Client = capnp_rpc::new_client(SilentRoom(accepted));
-                    RpcSystem::new(Box::new(network), Some(endpoint.client)).await
+                    system(peer, MAX_MESSAGE, Some(endpoint.client)).await
                 });
                 let client = Client::connect(&path).await.unwrap();
                 let stream = client.subscribe(StreamKind::Events).await.unwrap();
