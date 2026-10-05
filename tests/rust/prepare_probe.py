@@ -37,11 +37,15 @@ def prepare(directory: Path, shards: int) -> Path:
     (mods / "dedicated_server_mods_setup.lua").touch()
     for index in range(shards):
         name = "surface" if index == 0 else f"world-{index + 1}"
+        # Stock portals bind to advertised names independently of directories and IDs.
+        shard_name = {0: "Master", 1: "Caves"}.get(index, name)
+        shard_id = 1 if index == 0 else index + 6
         shard = cluster / name
         shard.mkdir()
         (shard / "server.ini").write_text(
-            f"[SHARD]\nname = {name}\nis_master = {'true' if index == 0 else 'false'}\n"
-            f"id = {index + 1}\n\n[NETWORK]\nserver_port = {10999 + index}\n\n"
+            f"[SHARD]\nname = {shard_name}\n"
+            f"is_master = {'true' if index == 0 else 'false'}\n"
+            f"id = {shard_id}\n\n[NETWORK]\nserver_port = {10999 + index}\n\n"
             f"[STEAM]\nmaster_server_port = {27018 + index}\n\n"
             "[ACCOUNT]\nencode_user_path = true\n"
         )
