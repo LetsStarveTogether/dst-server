@@ -1,0 +1,102 @@
+[project]
+name = "dst-server"
+version = "0.3.0"
+description = "Start and control a Don't Starve Together server process."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.14.7"
+dependencies = [
+    "cyclopts>=4.25.2,<5",
+    "httpx2[http2]>=2.13,<3",
+    "logbook>=1.10.1",
+    "luaparser>=4.2.0,<5",
+    "opentelemetry-api~=1.44.0",
+    "orjson>=3.12.0,<4",
+    "pycapnp>=2.2.4,<3",
+    "pydantic>=2.13.5",
+    "prompt-toolkit>=3.0.53,<4",
+    "python-ulid>=4.0.1",
+]
+
+[project.optional-dependencies]
+export = ["obstore>=0.11.1,<1", "py7zr>=1.1.3,<2"]
+host = ["dbus-fast>=5.0.22,<6"]
+klei = ["selectolax>=0.4.11,<0.5"]
+otel = ["opentelemetry-exporter-otlp-proto-grpc~=1.44.0"]
+
+[project.scripts]
+dst-server = "dst_server.cli:main"
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.168.0",
+    "prek>=0.5.3",
+    "pytest>=9.1.1",
+    "pytest-asyncio>=1.4.0",
+    "ruff>=0.16.7",
+    "rumdl>=0.2.73",
+    "ty>=0.0.81",
+]
+
+[build-system]
+requires = ["uv_build~=0.12.15"]
+build-backend = "uv_build"
+
+[tool.ruff]
+preview = true
+required-version = '>=0.16.7'
+
+[tool.ruff.lint]
+select = ['ALL']
+ignore = [
+    'missing-trailing-comma',        # Conflicts with `ruff format`.
+    'commented-out-code',            # False positives are common.
+    'TC',                            # Runtime use of typing constructs is common now.
+    'CPY',                           # Covered by the standalone LICENSE file.
+    'too-many-arguments',            # Explicit is better than implicit.
+    'too-many-positional-arguments', # Complex is better than complicated.
+    'no-self-use',                   # Violates the usual practice.
+    'any-type',                      # Framework boundaries carry protocol and DI values.
+    'builtin-argument-shadowing',    # Event(type=...) is part of the public API.
+    'blind-except',                  # Dispatch records handler exceptions before re-raising.
+    'D',                             # Too verbose.
+    'subclass-builtin',              # Message and State intentionally mirror built-in containers.
+    'FBT',                           # Too strict.
+    'import-outside-top-level',      # Optional runtime imports keep hard dependencies lazy.
+    'too-many-return-statements',    # Small resolver functions are branchy by nature.
+]
+
+[tool.ruff.lint.pydoclint]
+ignore-one-line-docstrings = true
+
+[tool.ruff.lint.per-file-ignores]
+'src/dst_server/annotations/visitors.py' = ['invalid-function-name']
+'tests/**/*.py' = [
+    'assert',                     # Assert statements used for pytest.
+    'implicit-namespace-package', # Colocated tests are plain directories, not import packages.
+    'magic-value-comparison',     # Magic value used in test cases.
+    'import-private-name',        # OpenTelemetry still exposes private log modules.
+    'compare-to-empty-string',    # Explicit empty-string comparisons aid assertions.
+    'private-member-access',      # Tests may cover implementation details.
+]
+
+[tool.ty.environment]
+python-platform = "linux"
+
+[tool.pytest]
+minversion = '9.1.1'
+testpaths = ['tests']
+addopts = ['--import-mode=importlib', '-m', 'not system']
+strict = true
+filterwarnings = ['error']
+required_plugins = ['pytest-asyncio>=1.4']
+markers = ['system: requires an explicitly provisioned external system']
+asyncio_mode = 'auto'
+asyncio_debug = true
+asyncio_default_fixture_loop_scope = 'function'
+
+[tool.rumdl]
+enable = ['ALL']
+line-length = 120
+exclude = ['.git', '.github', 'LICENSE']

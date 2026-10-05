@@ -1,0 +1,631 @@
+local root = assert(arg[1], "repository root is required")
+local scenario = assert(arg[2], "scenario is required")
+dofile(root .. "/tests/lua/setup.lua")(root, assert(arg[3]))
+require("class")
+require("bufferedaction")
+
+local outputs = {}
+global = function() end
+toarray = function(...) return { ... } end
+IsNotConsole = function() return false end
+require("debugprint")
+AddPrintLogger(function(value) outputs[#outputs + 1] = value end)
+
+local function entity(prefab, guid, userid)
+    local inst = {
+        prefab = prefab, GUID = guid, userid = userid,
+        components = {}, replica = {}, listeners = {},
+        Transform = { GetWorldPosition = function() return 1, 0, 2 end },
+        IsValid = function() return true end,
+        HasTag = function(_, tag) return tag == "player" and userid ~= nil end,
+        ListenForEvent = function(self, name, callback)
+            self.listeners[name] = self.listeners[name] or {}
+            table.insert(self.listeners[name], callback)
+        end,
+        PushEvent = function(self, name, data)
+            for _, callback in ipairs(self.listeners[name] or {}) do callback(self, data) end
+        end,
+    }
+    return inst
+end
+local player = entity("wilson", 1, "KU_TEST")
+local target = entity("tree", 2)
+TheWorld = entity("world", 3)
+TheWorld.ismastersim = true
+TheWorld.meta = { session_identifier = "SESSION" }
+TheWorld.state = { cycles = 1 }
+TheWorld.watchers = {}
+TheWorld.WatchWorldState = function(self, name, callback) self.watchers[name] = callback end
+AllPlayers = { player }
+Shard_UpdateWorldState = function(...) return ... end
+Networking_ModOutOfDateAnnouncement = function(...) return ... end
+Networking_Say = function(...) return ... end
+Networking_Announcement = function(...) return ... end
+Networking_SkinAnnouncement = function(...) return ... end
+Networking_SystemMessage = function(...) return ... end
+Networking_RollAnnouncement = function(...) return ... end
+OnSimPaused = function(...) return ... end
+OnSimUnpaused = function(...) return ... end
+MAX_CHAT_INPUT_LENGTH = 150
+string.utf8len = function(value) return #value end
+Ents = { [1] = player }
+REMOTESHARDSTATE = { READY = 1 }
+GetTick = function() return 10 end
+GetTimeReal = function() return 20 end
+local saved = false
+local snapshot = 1
+TheWorld.ismastershard = true
+TheNet = {
+    GetCurrentSnapshot = function() return snapshot end,
+    GetWorldSessionFile = function() error("save must not select a snapshot for loading") end,
+}
+ShardGameIndex = { SaveCurrent = function(_, callback)
+    saved = true
+    snapshot = snapshot + 1
+    callback()
+end }
+
+local function options(profile)
+    return {
+        nonce = "01ARZ3NDEKTSV4RRFFQ69G5FAV", generation = 7,
+        profile = profile or "history", actions = { "CHOP", "MINE" },
+    }
+end
+local function install(profile)
+    local driver = require("dst_server")
+    local health = driver.install(options(profile))
+    assert(health.protocol == 2)
+    assert(health.telemetry_status == (profile == "off" and "disabled" or "active"))
+    assert(health.errors == 0 and health.events_emitted == 0 and health.last_error == json.null)
+    return driver
+end
+local function records(name)
+    local result = {}
+    for _, line in ipairs(outputs) do
+        if string.sub(line, 1, 9) == "DST_OTEL|" then
+            local event = json.decode(string.sub(line, 10))
+            if name == nil or event.event == name then result[#result + 1] = event end
+        end
+    end
+    return result
+end
+local function work()
+    player:PushEvent("finishedwork", { target = target, action = { id = "CHOP" } })
+end
+local function action(name, callback)
+    return BufferedAction(player, target, { id = name, fn = callback })
+end
+local function assert_safe()
+    for _, line in ipairs(outputs) do
+        assert(not string.find(line, "SECRET_TOKEN", 1, true), line)
+        assert(not string.find(line, "private chat", 1, true), line)
+    end
+end
+local scenarios = {}
+
+function scenarios.off()
+    TheWorld.WatchWorldState = nil
+    BufferedAction, Shard_UpdateWorldState, GetTick, GetTimeReal = nil, nil, nil, nil
+    local driver = install("off")
+    local result
+    require("dst_server.commands").save({}, function(data, failure)
+        assert(failure == nil)
+        result = data
+    end)
+    assert(saved and result.snapshot == "session/SESSION/0000000001")
+    assert(#outputs == 0)
+end
+
+local function mod_outdated(profile)
+    local driver = install(profile)
+    local callback = Networking_ModOutOfDateAnnouncement
+    assert(not pcall(driver.install, options(profile)))
+    assert(Networking_ModOutOfDateAnnouncement == callback, "installation must not stack wrappers")
+    local packed = require("dst_server.telemetry").pack(Networking_ModOutOfDateAnnouncement("Insight", nil, "tail", nil))
+    assert(packed.n == 4 and packed[1] == "Insight" and packed[2] == nil and packed[3] == "tail")
+    local events = records("dst.mod.outdated")
+    assert(#events == 1 and events[1].data.name == "Insight")
+    assert(driver.health().telemetry_status == (profile == "off" and "disabled" or "active"))
+end
+function scenarios.mod_outdated_off() mod_outdated("off") end
+function scenarios.mod_outdated_history() mod_outdated("history") end
+function scenarios.mod_outdated_native_error()
+    local failure = {}
+    Networking_ModOutOfDateAnnouncement = function() error(failure, 0) end
+    install("off")
+    local ok, result = pcall(Networking_ModOutOfDateAnnouncement, "Insight")
+    assert(not ok and result == failure, "the native exception must be preserved")
+    assert(#records("dst.mod.outdated") == 1, "detection must survive announcement failure")
+end
+function scenarios.mod_outdated_capture_error()
+    local driver = install("off")
+    require("dst_server.telemetry").emit = function() error("capture failed") end
+    assert(Networking_ModOutOfDateAnnouncement("Insight") == "Insight")
+    assert(driver.health().telemetry_status == "disabled")
+end
+function scenarios.mod_outdated_telemetry_failed()
+    TheWorld.ListenForEvent = function() error("optional installation failed") end
+    local driver = require("dst_server")
+    assert(driver.install(options()).telemetry_status == "degraded")
+    assert(Networking_ModOutOfDateAnnouncement("Insight") == "Insight")
+    assert(#records("dst.mod.outdated") == 1)
+end
+function scenarios.mod_outdated_missing_callback()
+    Networking_ModOutOfDateAnnouncement = nil
+    local ok, failure = pcall(require("dst_server").install, options("off"))
+    assert(not ok and string.find(failure, "Networking_ModOutOfDateAnnouncement", 1, true))
+end
+
+function scenarios.chat_wrapper()
+    local driver = install("critical")
+    local callback = Networking_Say
+    assert(not pcall(driver.install, options("critical")))
+    assert(Networking_Say == callback, "installation must not stack chat wrappers")
+    local results = require("dst_server.telemetry").pack(Networking_Say(
+        1, "KU_TEST", "Player", "wilson", "hello", nil, false, true, nil))
+    assert(results.n == 9 and results[5] == "hello" and results[6] == nil and results[9] == nil)
+    local events = records("dst.player.chat")
+    assert(#events == 1 and events[1].data.emote and not events[1].data.whisper)
+end
+
+function scenarios.chat_off()
+    local callback = Networking_Say
+    install("off")
+    assert(Networking_Say == callback)
+    Networking_Say(1, "KU_TEST", "Player", "wilson", "hello")
+    assert(#records("dst.player.chat") == 0)
+end
+
+function scenarios.chat_native_error()
+    local failure = {}
+    Networking_Say = function() error(failure, 0) end
+    install("critical")
+    local ok, result = pcall(Networking_Say, 1, "KU_TEST", "Player", "wilson", "hello")
+    assert(not ok and result == failure, "the native exception must be preserved")
+    assert(#records("dst.player.chat") == 0)
+end
+
+function scenarios.chat_capture_error()
+    install("critical")
+    require("dst_server.telemetry").emit = function() error("capture failed") end
+    assert(Networking_Say(1, "KU_TEST", "Player", "wilson", "hello") == 1)
+    assert(#records("dst.telemetry.error") == 1)
+end
+
+local function player_loaded(profile)
+    POSTACTIVATEHANDSHAKE = { NONE = 0, CTS_LOADED = 1, STC_SENDINGSTATE = 2, READY = 3 }
+    local native = require("prefabs/player_common_extensions")
+    -- A player already loaded before installation must not become a new login.
+    player._PostActivateHandshakeState_Server = POSTACTIVATEHANDSHAKE.READY
+    local driver = install(profile)
+    assert(driver.health().events_emitted == 0)
+    native.OnPostActivateHandshake_Server(player, POSTACTIVATEHANDSHAKE.READY)
+    assert(#records("dst.player.loaded") == 0)
+
+    local joining = entity("wilson", 4, "KU_JOINING")
+    joining._PostActivateHandshakeState_Server = POSTACTIVATEHANDSHAKE.NONE
+    joining.PostActivateHandshake = function() end
+    joining.components.skilltreeupdater = { SendFromSkillTreeBlob = function() end }
+    TheWorld:PushEvent("ms_playerjoined", joining)
+    assert(#records("dst.player.loaded") == 0, "joining precedes the loading handshake")
+    assert(#records("dst.player.shard_entered") == (profile == "off" and 0 or 1))
+    assert(not pcall(driver.install, options(profile)))
+    for _, phase in ipairs({ POSTACTIVATEHANDSHAKE.CTS_LOADED, POSTACTIVATEHANDSHAKE.STC_SENDINGSTATE }) do
+        native.OnPostActivateHandshake_Server(joining, phase)
+        assert(#records("dst.player.loaded") == 0, "loading is not yet complete")
+    end
+    native.OnPostActivateHandshake_Server(joining, POSTACTIVATEHANDSHAKE.READY)
+    local loaded = records("dst.player.loaded")
+    assert(#loaded == 1 and loaded[1].data.player.userid == joining.userid)
+    assert(loaded[1].session_id == "SESSION")
+    native.OnPostActivateHandshake_Server(joining, POSTACTIVATEHANDSHAKE.READY)
+    assert(not pcall(driver.install, options(profile)))
+    assert(#records("dst.player.loaded") == 1, "duplicate handshake or install must not renew activity")
+    assert(driver.health().errors == 0)
+end
+
+function scenarios.loaded_off() player_loaded("off") end
+function scenarios.loaded_critical() player_loaded("critical") end
+function scenarios.loaded_history() player_loaded("history") end
+
+function scenarios.active()
+    local driver = install()
+    TheWorld.watchers.cycles(TheWorld, 2)
+    local event = records()[1]
+    assert(event.v == 2 and event.generation == 7 and event.seq == 1)
+    assert(event.session_id == "SESSION")
+    TheWorld.meta.session_identifier = "NEXT_SESSION"
+    TheWorld.watchers.cycles(TheWorld, 3)
+    assert(records()[2].session_id == "NEXT_SESSION")
+    assert(driver.health().events_emitted == 2)
+    local listeners = #TheWorld.listeners.ms_playerjoined
+    local action_hook, shard_hook, world_hook = BufferedAction.Do, Shard_UpdateWorldState, TheWorld.watchers.cycles
+    for _, generation in ipairs({ 7, 8 }) do
+        local repeated = options()
+        repeated.generation = generation
+        assert(not pcall(driver.install, repeated), "a Lua VM must install only once")
+        local health = driver.health()
+        assert(health.generation == 7 and health.events_emitted == 2 and health.errors == 0)
+        assert(#TheWorld.listeners.ms_playerjoined == listeners)
+        assert(BufferedAction.Do == action_hook and Shard_UpdateWorldState == shard_hook)
+        assert(TheWorld.watchers.cycles == world_hook)
+    end
+end
+
+function scenarios.critical()
+    local original = BufferedAction.Do
+    install("critical")
+    assert(BufferedAction.Do == original)
+    assert(player.listeners.unequip == nil and player.listeners.attacked == nil)
+    assert(player.listeners.ms_becameghost ~= nil)
+end
+
+function scenarios.empty_actions()
+    BufferedAction = nil
+    local configuration = options()
+    configuration.actions = {}
+    local health = require("dst_server").install(configuration)
+    assert(health.protocol == 2 and health.telemetry_status == "active")
+end
+
+function scenarios.finite_positions()
+    local values = require("dst_server.values")
+    for _, value in ipairs({ {}, { x = 1 }, { x = 1, y = 0 }, { x = 0/0, y = 0, z = 1 },
+        { x = 1, y = math.huge, z = 0 }, { x = 1, y = 0, z = -math.huge } }) do
+        assert(values.position(value) == json.null)
+        target.Transform.GetWorldPosition = function() return value.x, value.y, value.z end
+        assert(values.entity_position(target) == json.null)
+    end
+    local position = values.position({ x = 1, y = 0, z = -2 })
+    assert(position.x == 1 and position.y == 0 and position.z == -2)
+    assert(values.position(nil) == json.null and values.entity_position(nil) == json.null)
+end
+
+function scenarios.large_loot()
+    local driver = install()
+    local loot = {}
+    for index = 1, 65 do loot[index] = entity("twigs", 100 + index) end
+    player:PushEvent("picksomething", { object = target, loot = loot })
+    local picked = records("dst.player.picked")
+    assert(#picked == 1 and #picked[1].data.loot == 65)
+    assert(driver.health().errors == 0, "byte limit replaces arbitrary item count loss")
+end
+
+function scenarios.native_action_scope()
+    install()
+    local current = action("CHOP", function() work(); return true, "worked" end)
+    current:AddSuccessAction(work)
+    local success, reason = current:Do()
+    assert(success and reason == "worked")
+    player.bufferedaction = current
+    work()
+    local work_events = records("dst.player.finished_work")
+    assert(#work_events == 3)
+    assert(work_events[1].data.caused_by_action_sequence == 1)
+    assert(work_events[2].data.caused_by_action_sequence == 1)
+    assert(work_events[3].data.caused_by_action_sequence == nil)
+    local completed = records("dst.player.action")[1]
+    assert(completed.data.success and completed.data.error == nil)
+end
+
+function scenarios.nested_action_scope()
+    install()
+    local nested = action("MINE", function() work(); return true end)
+    local untracked = action("WALKTO", function() work(); return true end)
+    local outer = action("CHOP", function()
+        work()
+        nested:Do()
+        work()
+        untracked:Do()
+        work()
+        return true
+    end)
+    outer:Do()
+    work()
+    local expected = { 1, 2, 1, false, 1, false }
+    local observed = records("dst.player.finished_work")
+    assert(#observed == #expected)
+    for index, event in ipairs(observed) do
+        assert((event.data.caused_by_action_sequence or false) == expected[index], tostring(index))
+    end
+end
+
+function scenarios.native_action_failures()
+    local driver = install()
+    local invalid = action("CHOP", function() error("invalid action must not run") end)
+    invalid.validfn = function() return false end
+    assert(invalid:Do() == false)
+    local rejected = action("CHOP", function() return false, "OUT_OF_REACH" end)
+    rejected:AddFailAction(work)
+    assert(rejected:Do() == false)
+    local failure = "SECRET_TOKEN private chat"
+    local crashed = action("CHOP", function() work(); error(failure, 0) end)
+    local ok, error_value = pcall(crashed.Do, crashed)
+    assert(not ok and error_value == failure)
+    work()
+    local events = records("dst.player.action")
+    assert(#events == 3)
+    assert(not events[1].data.success and events[1].data.error == nil)
+    assert(events[2].data.reason == "OUT_OF_REACH" and events[2].data.error == nil)
+    assert(not events[3].data.success and events[3].data.error == "lua_error")
+    local worked = records("dst.player.finished_work")
+    assert(worked[1].data.caused_by_action_sequence == 2)
+    assert(worked[2].data.caused_by_action_sequence == 3)
+    assert(worked[3].data.caused_by_action_sequence == nil)
+    assert(driver.health().errors == 0, "game failure is not instrumentation failure")
+    assert_safe()
+end
+
+function scenarios.action_truthiness()
+    install()
+    for _, value in ipairs({ true, false, 1, 0, "done", {} }) do
+        local succeeded = false
+        local current = action("CHOP", function() return value end)
+        current:AddSuccessAction(function() succeeded = true end)
+        assert(current:Do() == value)
+        local emitted = records("dst.player.action")
+        assert(emitted[#emitted].data.success == succeeded)
+    end
+end
+
+function scenarios.action_traceback()
+    install()
+    local failure = { token = "SECRET_TOKEN private chat" }
+    local explode = assert(loadstring("return function(value) error(value, 0) end", "@original-action-body"))()
+    local crashed = action("CHOP", function() explode(failure) end)
+    local ok, observed = pcall(crashed.Do, crashed)
+    assert(not ok and observed == failure)
+    assert(string.find(table.concat(outputs, "\n"), "original-action-body", 1, true))
+    assert(require("dst_server.state").current_action == nil)
+    assert_safe()
+
+    debug.traceback = function() error("traceback unavailable") end
+    ok, observed = pcall(crashed.Do, crashed)
+    assert(not ok and observed == failure, "diagnostic failure must preserve the game error")
+    assert(require("dst_server.state").current_action == nil)
+end
+
+function scenarios.combat_causality()
+    install()
+    local victim = entity("wendy", 4, "KU_WENDY")
+    require("dst_server.player_events").attach(victim)
+    victim.bufferedaction = { _dst_action_seq = 99 }
+    local summon = entity("abigail", 5)
+    summon.components.follower = setmetatable({ leader = player }, {
+        __index = require("components/follower"),
+    })
+    local current = action("CHOP", function()
+        victim:PushEvent("attacked", { attacker = player, damage = 1 })
+        TheWorld:PushEvent("entity_death", { inst = target, afflicter = summon })
+        TheWorld:PushEvent("entity_death", { inst = target, afflicter = player })
+        return true
+    end)
+    current:Do()
+    local hit = records("dst.player.combat_received")[1]
+    assert(hit.data.caused_by_action_sequence == 1)
+    local deaths = records("dst.entity.death")
+    assert(deaths[1].data.attributed_player.userid == "KU_TEST")
+    assert(deaths[1].data.caused_by_action_sequence == nil)
+    assert(deaths[2].data.caused_by_action_sequence == 1)
+end
+
+function scenarios.wrapper_results()
+    local calls = 0
+    local failure = {}
+    local current
+    BufferedAction.Do = function(...)
+        calls = calls + 1
+        assert(select("#", ...) == 4 and select(1, ...) == current)
+        assert(select(2, ...) == nil and select(4, ...) == nil)
+        if select(3, ...) == "raise" then error(failure, 0) end
+        return nil, "result", nil
+    end
+    install()
+    current = action("CHOP", function() end)
+    local function pack(...) return { n = select("#", ...), ... } end
+    local result = pack(current:Do(nil, "extra", nil))
+    assert(result.n == 3 and result[1] == nil and result[2] == "result" and result[3] == nil)
+    local ok, observed = pcall(current.Do, current, nil, "raise", nil)
+    assert(not ok and observed == failure and calls == 2)
+    assert(require("dst_server.state").current_action == nil)
+end
+
+function scenarios.diagnostics()
+    local driver = install()
+    local telemetry = require("dst_server.telemetry")
+    local guarded = telemetry.guard("test.callback", function() error("SECRET_TOKEN private chat", 0) end)
+    assert(pcall(guarded))
+    local health = driver.health()
+    assert(health.telemetry_status == "degraded" and health.errors == 1)
+    assert(health.last_error.stage == "test.callback")
+    assert(health.last_error.message == "callback_failed" and health.last_error.count == 1)
+    local diagnostics = records("dst.telemetry.error")
+    assert(#diagnostics == 1 and diagnostics[1].data.count == 1)
+    guarded()
+    assert(driver.health().errors == 2 and driver.health().last_error.count == 2)
+    TheWorld.watchers.cycles(TheWorld, 2)
+    assert(#records("dst.world.state_changed") == 1, "degraded hooks remain active")
+    assert_safe()
+end
+
+function scenarios.capture_failure()
+    local driver = install()
+    local calls = 0
+    local current = action("CHOP", function() calls = calls + 1; return true, "ok" end)
+    current.GetDynamicActionPoint = function() error("SECRET_TOKEN private chat", 0) end
+    local ok, result = current:Do()
+    assert(ok and result == "ok" and calls == 1)
+    local health = driver.health()
+    assert(health.errors == 1 and health.telemetry_status == "degraded")
+    assert(health.last_error.stage == "action.capture")
+    assert(#records("dst.player.action") == 0 and #records("dst.telemetry.error") == 1)
+    assert_safe()
+end
+
+function scenarios.encoding_failure()
+    local driver = install()
+    local wire = require("dst_server.wire")
+    local original = wire.encode
+    local failed = false
+    wire.encode = function(value)
+        if not failed then failed = true; error("SECRET_TOKEN private chat", 0) end
+        return original(value)
+    end
+    TheWorld.watchers.cycles(TheWorld, 2)
+    wire.encode = original
+    local health = driver.health()
+    assert(health.errors == 1 and health.last_error.message == "encoding_failed")
+    TheWorld.watchers.cycles(TheWorld, 3)
+    local emitted = records()
+    assert(#emitted == 2 and emitted[1].seq == 1 and emitted[2].seq == 2)
+    assert(health.events_emitted == 1 and driver.health().events_emitted == 2)
+    assert_safe()
+end
+
+function scenarios.diagnostic_failure()
+    local driver = install()
+    local telemetry = require("dst_server.telemetry")
+    local wire = require("dst_server.wire")
+    wire.encode = function() error("SECRET_TOKEN private chat", 0) end
+    local calls = 0
+    local guarded = telemetry.guard("test.callback", function() calls = calls + 1; error("failure", 0) end)
+    assert(pcall(guarded) and calls == 1)
+    local health = driver.health()
+    assert(health.errors == 1 and health.last_error.stage == "test.callback")
+    assert(#outputs <= 1, "diagnostic failure must not recurse")
+    assert_safe()
+end
+
+function scenarios.oversized_event()
+    local driver = install()
+    local telemetry = require("dst_server.telemetry")
+    telemetry.guard("test.oversized", function()
+        telemetry.emit("dst.world.state_changed", { name = "phase", value = string.rep("x", 65536) })
+    end)()
+    local health = driver.health()
+    assert(health.errors == 1 and health.last_error.message == "event_too_large")
+    for _, line in ipairs(outputs) do assert(#line <= 65536) end
+    assert(#records("dst.telemetry.error") == 1)
+    assert(records()[1].seq == 1 and health.events_emitted == 1)
+end
+
+function scenarios.print_boundary()
+    local driver = install()
+    local size = assert(tonumber(arg[4]), "line size is required")
+    PRINT_SOURCE = arg[5] == "source"
+    local tags = {}
+    for index = 1, 512 do tags[index] = "x" end
+    Shard_UpdateWorldState("2", REMOTESHARDSTATE.READY, table.concat(tags, ","), nil, "Caves")
+    -- Measure a real event, then enlarge its tags while keeping each identifier valid.
+    local extra = size - #outputs[1]
+    for index = 1, #tags do
+        local length = 1 + math.floor(extra / #tags) + (index <= extra % #tags and 1 or 0)
+        assert(length >= 1 and length <= 128)
+        tags[index] = string.rep("x", length)
+    end
+    outputs[1] = nil
+    Shard_UpdateWorldState("2", REMOTESHARDSTATE.READY, table.concat(tags, ","), nil, "Caves")
+    assert(driver.health().events_emitted == 2)
+    assert(driver.health().errors == (size > 65536 and 1 or 0))
+end
+
+function scenarios.print_partial_failure()
+    local driver = install()
+    AddPrintLogger(function() error("SECRET_TOKEN private chat", 0) end)
+    assert(pcall(TheWorld.watchers.cycles, TheWorld, 2))
+    local emitted = records()
+    assert(#emitted == 3)
+    assert(emitted[1].event == "dst.world.state_changed")
+    assert(emitted[2].event == "dst.telemetry.error" and emitted[3].event == "dst.telemetry.error")
+    for index, event in ipairs(emitted) do
+        assert(event.seq == index, "a logger may throw after another logger delivered the record")
+    end
+    assert(driver.health().events_emitted == 3 and driver.health().errors == 1)
+    assert_safe()
+end
+
+function scenarios.print_reentrancy()
+    local driver = install()
+    local reentered = false
+    AddPrintLogger(function()
+        if not reentered then
+            reentered = true
+            TheWorld.watchers.cycles(TheWorld, 3)
+        end
+    end)
+    TheWorld.watchers.cycles(TheWorld, 2)
+    local emitted = records()
+    assert(#emitted == 2 and emitted[1].data.value == 2 and emitted[2].data.value == 3)
+    assert(emitted[1].seq == 1 and emitted[2].seq == 2)
+    assert(driver.health().events_emitted == 2 and driver.health().errors == 0)
+end
+
+function scenarios.print_mixed()
+    require("util")
+    require("stacktrace")
+    local driver = install()
+    PRINT_SOURCE = arg[4] == "source"
+    local write_log = assert(({ print = print, nolineprint = nolineprint })[arg[5]])
+    TheWorld.watchers.cycles(TheWorld, 2)
+    local marker = outputs[1]
+    local blocks = {
+        log = function()
+            write_log("ordinary\t" .. marker)
+            write_log("[Say] (KU_TEST) 玩家👩🏽‍💻\226\128\139\226\128\174\238\128\128: " .. marker)
+        end,
+        error = function()
+            local ok, trace = xpcall(function()
+                error("mod failed 玩家👩🏽‍💻\255\n" .. marker, 0)
+            end, DoStackTrace)
+            assert(not ok)
+            write_log(trace)
+        end,
+        event = function() TheWorld.watchers.cycles(TheWorld, 3) end,
+    }
+    for name in string.gmatch(arg[6], "[^_]+") do assert(blocks[name])() end
+    TheWorld.watchers.cycles(TheWorld, 4)
+    assert(driver.health().events_emitted == 3 and driver.health().errors == 0)
+end
+
+function scenarios.partial_failure()
+    TheWorld.ListenForEvent = function() error("SECRET_TOKEN private chat", 0) end
+    local health = require("dst_server").install(options())
+    assert(health.protocol == 2 and health.telemetry_status == "degraded")
+    assert(health.last_error.message == "installation_failed")
+    assert(health.errors == 2 and health.last_error.stage == "world.install")
+    assert(Shard_UpdateWorldState("2", nil, "", nil, "Caves") == "2")
+    Networking_Say(1, "KU_TEST", "Player", "wilson", "hello")
+    assert(#records("dst.shard.connection_changed") == 1)
+    assert(#records("dst.player.chat") == 1, "unrelated collectors survive installation failures")
+    assert_safe()
+end
+
+function scenarios.missing_clocks()
+    GetTick = nil
+    local health = require("dst_server").install(options())
+    assert(health.telemetry_status == "failed")
+    assert(health.last_error.stage == "clocks.install")
+    assert(#records("dst.telemetry.error") == 1)
+end
+
+function scenarios.invalid_options()
+    local driver = require("dst_server")
+    for _, nonce in ipairs({ "0123456789abcdef", "01arz3ndektsv4rrffq69g5fav", "81ARZ3NDEKTSV4RRFFQ69G5FAV" }) do
+        local invalid = options(); invalid.nonce = nonce
+        assert(not pcall(driver.install, invalid))
+    end
+    for _, generation in ipairs({ -1, 0.5, "1", math.huge }) do
+        local invalid = options(); invalid.generation = generation
+        assert(not pcall(driver.install, invalid))
+    end
+    TheWorld.ismastersim = false
+    assert(not pcall(driver.install, options()))
+end
+
+assert(scenarios[scenario], "unknown scenario")()
+for _, line in ipairs(outputs) do
+    if string.sub(line, 1, 9) == "DST_OTEL|" or scenario == "print_boundary" or scenario == "print_mixed" then
+        io.write(line, "\n")
+    end
+end
+io.write("ok\n")
