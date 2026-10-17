@@ -1,4 +1,7 @@
-use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
+use std::{fs, path::PathBuf, time::Duration};
+
+#[path = "fixtures/script.rs"]
+mod script;
 
 use anyhow::Result;
 use dst_server::logs::{
@@ -14,8 +17,7 @@ use tokio::{
 };
 
 const DEADLINE: Duration = Duration::from_secs(5);
-// Concurrent fixture writes can leave an inherited writable FD in another fork,
-// making exec of the new script fail with ETXTBSY before that fork reaches exec.
+// PR_SET_CHILD_SUBREAPER affects all children spawned by this test process.
 static SCRIPT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Script {
@@ -28,7 +30,7 @@ impl Script {
         let directory = tempfile::tempdir()?;
         let executable = directory.path().join("reader");
         let control = UnixListener::bind(executable.with_extension("sock"))?;
-        fs::write(
+        script::write_executable(
             &executable,
             format!(
                 r#"#!/usr/bin/python3
@@ -44,8 +46,7 @@ def checkpoint():
 {body}
 "#
             ),
-        )?;
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))?;
+        );
         Ok(Self {
             directory,
             executable,
@@ -292,9 +293,13 @@ async fn journal_history_rejects_a_leap_second_at_either_boundary() -> Result<()
 
 #[tokio::test]
 async fn history_preserves_utf8_and_rejects_binary_or_repeated_messages_by_cursor() -> Result<()> {
+    use dst_server::logs::history::HistoryQuery;
+
     let _isolation = SCRIPT_TESTS.lock().await;
     let script = Script::new(
         r#"
+args = dict(arg.split('=', 1) for arg in sys.argv[1:] if '=' in arg)
+assert '--all' in sys.argv
 uid = '01ARZ3NDEKTSV4RRFFQ69G5FAV'
 event = {'event_name':'dst.client.authenticated', 'observed_timestamp_ns':0,
         'attributes':{'log.record.uid':uid, 'dst.cluster.name':'001', 'dst.shard.name':'Forest',
@@ -303,37 +308,64 @@ event = {'event_name':'dst.client.authenticated', 'observed_timestamp_ns':0,
         'body':{'userid':'KU_树'}}
 frame = 'DST_RECORD|' + json.dumps(event, ensure_ascii=False)
 data = frame.encode()
-for cursor, message in [('missing', None), ('ordinary', ['output', [255]]),
-                        ('string', frame), ('bytes', list(data)),
-                        ('bad-utf8', list(data.replace('树'.encode(), b'\xff'))),
-                        ('repeated', [frame, ' ']), ('nested', ['output', list(data)])]:
-    entry = {'__CURSOR':cursor,'__REALTIME_TIMESTAMP':'1000000','_SYSTEMD_UNIT':'dst-001.service'}
+records = [('missing', None), ('ordinary', ['output', [255]]),
+           ('string', frame), ('bytes', list(data)),
+           ('bad-utf8', list(data.replace('树'.encode(), b'\xff'))),
+           ('repeated', [frame, ' ']), ('nested', ['output', list(data)])]
+if '--cursor' in args:
+    records = records[next(i for i, (cursor, _) in enumerate(records) if cursor == args['--cursor']):]
+for cursor, message in records:
+    entry = {'_SYSTEMD_UNIT':args.get('--unit'), '_SYSTEMD_USER_UNIT':args.get('--user-unit'),
+             '_UID':str(os.getuid()), 'EXTRA':'x' * 8192}
     if message is not None: entry['MESSAGE'] = message
-    print(json.dumps(entry))
+    if '--output-fields' in args:
+        entry = {k:entry[k] for k in args['--output-fields'].split(',') if k in entry}
+    print(json.dumps(dict(__CURSOR=cursor, __REALTIME_TIMESTAMP='1000000', **entry)))
 "#,
     )?;
-    let query: dst_server::logs::history::HistoryQuery = serde_json::from_value(json!({
-        "selection":{"rooms":[1], "since":"1970-01-01T00:00:00Z", "until":"1970-01-01T00:00:02Z"},
-        "page_size":8
-    }))?;
-    let page = serde_json::to_value(
-        query
-            .read(&script.journal(), DEADLINE, std::future::pending())
-            .await?,
-    )?;
-    let observations = page["observations"].as_array().unwrap();
-    assert_eq!(observations.len(), 2);
-    for (observation, cursor) in observations.iter().zip(["string", "bytes"]) {
-        assert_eq!(observation["cursor"], cursor);
-        assert_eq!(observation["event"]["data"]["userid"], "KU_树");
+    let mut reader = script.journal();
+    reader.max_record_bytes = 4096;
+    for user in [false, true] {
+        let query: HistoryQuery = serde_json::from_value(json!({
+            "selection":{"rooms":[1], "user":user, "since":"1970-01-01T00:00:00Z", "until":"1970-01-01T00:00:02Z"},
+            "page_size":4
+        }))?;
+        let first = query
+            .read(&reader, DEADLINE, std::future::pending())
+            .await?;
+        assert!(first.has_more);
+        assert!(first.rejections.is_empty());
+        assert_eq!(first.next_cursor.as_deref(), Some("bytes"));
+        let observations = serde_json::to_value(first.observations)?;
+        let observations = observations.as_array().unwrap();
+        assert_eq!(observations.len(), 2);
+        for (observation, cursor) in observations.iter().zip(["string", "bytes"]) {
+            assert_eq!(observation["cursor"], cursor);
+            assert_eq!(observation["event"]["data"]["userid"], "KU_树");
+        }
+        let next = HistoryQuery {
+            selection: first.selection,
+            checkpoint: Some(first.checkpoint),
+            cursor: None,
+            page_size: 4,
+        };
+        let last = next.read(&reader, DEADLINE, std::future::pending()).await?;
+        assert!(!last.has_more);
+        assert!(last.observations.is_empty());
+        assert_eq!(last.next_cursor.as_deref(), Some("nested"));
+        let rejections = serde_json::to_value(last.rejections)?;
+        let rejections = rejections.as_array().unwrap();
+        assert_eq!(rejections.len(), 3);
+        for (rejection, cursor) in rejections.iter().zip(["bad-utf8", "repeated", "nested"]) {
+            assert_eq!(rejection["cursor"], cursor);
+            assert_eq!(rejection["reason"], "invalid_envelope");
+        }
     }
-    let rejections = page["rejections"].as_array().unwrap();
-    assert_eq!(rejections.len(), 3);
-    for (rejection, cursor) in rejections.iter().zip(["bad-utf8", "repeated", "nested"]) {
-        assert_eq!(rejection["cursor"], cursor);
-        assert_eq!(rejection["reason"], "invalid_envelope");
-    }
-    assert_eq!(page["next_cursor"], "nested");
+    let raw = script
+        .journal()
+        .query(None, &JournalQuery::default(), DEADLINE)
+        .await?;
+    assert_eq!(raw.records[0].fields["EXTRA"], "x".repeat(8192));
     Ok(())
 }
 
@@ -441,28 +473,28 @@ async fn journal_rejects_invalid_scope_records_and_cursor() -> Result<()> {
         .unwrap_err();
     assert!(error.to_string().contains("invalid journalctl JSON record"));
     assert!(reaped(script.pid()?));
-    for body in [
-        "pass",
-        "print('{\"__CURSOR\":\"different\",\"__REALTIME_TIMESTAMP\":\"1\"}')",
-    ] {
-        let missing = Script::new(body)?;
-        let error = missing
-            .journal()
-            .query(
-                None,
-                &JournalQuery {
-                    cursor: Some("missing".into()),
-                    ..JournalQuery::default()
-                },
-                DEADLINE,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<JournalCursorError>().unwrap().cursor,
-            "missing"
-        );
-        assert!(reaped(missing.pid()?));
+    let request = JournalQuery {
+        cursor: Some("A".into()),
+        limit: Some(1),
+        ..JournalQuery::default()
+    };
+    for cursors in ["", "B", "AAA", "A"] {
+        let script = Script::new(&format!(
+            r#"
+for cursor in '{cursors}':
+    print(json.dumps(dict(__CURSOR=cursor, __REALTIME_TIMESTAMP='1')))
+"#,
+        ))?;
+        let result = script.journal().query(None, &request, DEADLINE).await;
+        if cursors == "A" {
+            let page = result?;
+            assert!(page.records.is_empty() && !page.has_more);
+            assert_eq!(page.next_cursor, None);
+        } else {
+            let error = result.unwrap_err().downcast::<JournalCursorError>()?;
+            assert_eq!(error.cursor, "A");
+        }
+        assert!(reaped(script.pid()?));
     }
     Ok(())
 }
@@ -471,8 +503,12 @@ async fn journal_rejects_invalid_scope_records_and_cursor() -> Result<()> {
 async fn journal_grep_empty_results_preserve_actual_process_errors() -> Result<()> {
     let _isolation = SCRIPT_TESTS.lock().await;
     for grep in [None, Some("search".to_owned())] {
-        for diagnostics in ["", "permission denied"] {
-            let script = Script::new(&format!("sys.stderr.write({diagnostics:?})\nsys.exit(1)"))?;
+        for (stderr, diagnostics, truncated) in [
+            ("''", "", false),
+            ("'permission denied'", "permission denied", false),
+            ("'warning' + ' ' * 65536", "", true),
+        ] {
+            let script = Script::new(&format!("sys.stderr.write({stderr})\nsys.exit(1)"))?;
             let result = script
                 .journal()
                 .query(
@@ -484,16 +520,48 @@ async fn journal_grep_empty_results_preserve_actual_process_errors() -> Result<(
                     DEADLINE,
                 )
                 .await;
-            if grep.is_some() && diagnostics.is_empty() {
+            if grep.is_some() && diagnostics.is_empty() && !truncated {
                 assert!(result?.records.is_empty());
             } else {
-                let error = result.unwrap_err();
-                let process = error.downcast_ref::<LogProcessError>().unwrap();
+                let process = result.unwrap_err().downcast::<LogProcessError>()?;
                 assert_eq!(process.returncode, 1);
                 assert_eq!(process.diagnostics, diagnostics);
+                assert_eq!(process.diagnostics_truncated, truncated);
             }
             assert!(reaped(script.pid()?));
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn journal_grep_reports_failure_after_a_record_or_anchor() -> Result<()> {
+    let _isolation = SCRIPT_TESTS.lock().await;
+    let script = Script::new(
+        r#"
+print(json.dumps({'__CURSOR':'A', '__REALTIME_TIMESTAMP':'1'}))
+sys.exit(1)
+"#,
+    )?;
+    let mut request = JournalQuery {
+        grep: Some("search".into()),
+        ..JournalQuery::default()
+    };
+    let mut stream = script.journal().follow(None, &request).await?;
+    let record = timeout(DEADLINE, stream.next_record()).await??.unwrap();
+    assert_eq!(record.cursor(), "A");
+    let error = timeout(DEADLINE, stream.next_record()).await?.unwrap_err();
+    assert_eq!(error.downcast::<LogProcessError>()?.returncode, 1);
+    assert!(reaped(script.pid()?));
+    for cursor in [None, Some("A".into())] {
+        request.cursor = cursor;
+        let error = script
+            .journal()
+            .query(None, &request, DEADLINE)
+            .await
+            .unwrap_err();
+        assert_eq!(error.downcast::<LogProcessError>()?.returncode, 1);
+        assert!(reaped(script.pid()?));
     }
     Ok(())
 }
@@ -742,6 +810,46 @@ async fn journal_budgets_timeout_and_task_abort_reap_children() -> Result<()> {
 }
 
 #[tokio::test]
+async fn invalid_json_preserves_process_failure_during_cleanup() -> Result<()> {
+    let _isolation = SCRIPT_TESTS.lock().await;
+    let script = Script::new(
+        r#"
+def stop(signum, frame):
+    os.write(2, b'final reader diagnostic\n')
+    os._exit(7)
+signal.signal(signal.SIGTERM, stop)
+os.write(1, b'{\n')
+signal.pause()
+"#,
+    )?;
+    for (journal, expected) in [
+        (true, "invalid journalctl JSON record"),
+        (false, "invalid Netdata NDJSON record"),
+    ] {
+        let error = if journal {
+            script
+                .journal()
+                .query(None, &JournalQuery::default(), DEADLINE)
+                .await
+                .unwrap_err()
+        } else {
+            script
+                .netdata(1, 4096, 65536)?
+                .query(&netdata_request("invalid"), DEADLINE)
+                .await
+                .unwrap_err()
+        };
+        let chain = format!("{error:#}");
+        assert!(error.is::<serde_json::Error>(), "{chain}");
+        for message in [expected, "status 7", "final reader diagnostic"] {
+            assert!(chain.contains(message), "{chain}");
+        }
+        assert!(reaped(script.pid()?));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn query_cancellation_confirms_reaping_before_returning() -> Result<()> {
     let _isolation = SCRIPT_TESTS.lock().await;
     for journal in [true, false] {
@@ -786,9 +894,13 @@ since, until = int(args['since']), int(args['until'])
 query = args.get('query','')
 if query == 'hang':
     time.sleep(60)
-if query == 'empty':
+if query in ('empty', 'empty-warning', 'empty-first', 'empty-last'):
     stream = ', stream=' + args.get('namespace','') + '/' + args['name'] if 'name' in args else ''
+    summary = f'matched=0 returned=0 window={since}..{until}'
+    if query == 'empty-warning': print('reader warning', file=sys.stderr)
+    if query == 'empty-last': print(summary, file=sys.stderr)
     print(f'no WAL/SFST files matched (tenant=default, window={since}..{until}{stream})', file=sys.stderr)
+    if query == 'empty-first': print(summary, file=sys.stderr)
     sys.exit(0)
 count = int(args['limit']) + 1 if query == 'excess' else 2
 for i in range(count):
@@ -903,7 +1015,7 @@ async fn netdata_arguments_window_duplicates_and_reported_counts() -> Result<()>
     assert!(result.records[0].timestamp_ns > result.records[1].timestamp_ns);
     assert_eq!((result.since, result.until), (1_000_000, 1_000_300));
     assert_eq!(result.matched, Some(2));
-    assert_eq!(result.truncated(), Some(false));
+    assert_eq!(result.truncated, Some(false));
     let args = script.args()?;
     for argument in [
         "logs",
@@ -924,17 +1036,25 @@ async fn netdata_arguments_window_duplicates_and_reported_counts() -> Result<()>
         ("count-failure", None, None),
         ("diagnostics", Some(2), Some(false)),
         ("lost-summary", None, None),
-        ("empty", Some(0), Some(false)),
     ] {
         let result = reader.query(&netdata_request(query), DEADLINE).await?;
-        assert_eq!(result.records.len(), if query == "empty" { 0 } else { 2 });
+        assert_eq!(result.records.len(), 2);
         assert_eq!(result.matched, matched);
-        assert_eq!(result.truncated(), truncated);
+        assert_eq!(result.truncated, truncated);
         assert_eq!(
             result.diagnostics_truncated,
             ["diagnostics", "lost-summary"].contains(&query)
         );
         assert!(result.diagnostics.len() <= 65536);
+        assert!(reaped(script.pid()?));
+    }
+    for (query, status) in [("empty", "no_files"), ("empty-warning", "diagnostics")] {
+        let result = reader.query(&netdata_request(query), DEADLINE).await?;
+        assert!(result.records.is_empty());
+        assert_eq!(result.matched, Some(0));
+        assert_eq!(result.truncated, Some(false));
+        assert_eq!(result.file_status(), status);
+        assert!(!result.diagnostics_truncated);
         assert!(reaped(script.pid()?));
     }
     let before = std::time::SystemTime::now()
@@ -962,6 +1082,8 @@ async fn netdata_invalid_protocol_and_query_validation() -> Result<()> {
         ("wrong-count", "returned count"),
         ("wrong-window", "summary window"),
         ("duplicate-summary", "multiple query summaries"),
+        ("empty-first", "multiple query summaries"),
+        ("empty-last", "multiple query summaries"),
         ("excess", "more records"),
     ] {
         let error = reader

@@ -12,16 +12,23 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
+from collections.abc import Generator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
+from unittest.mock import AsyncMock
 
-from dst_server import RoomStream
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _check_helpers import assert_raises
+from dst_server import NetdataLogs, RoomStream, subscribe_history
 from dst_server.history import (
+    CoverageBody,
     CoverageChange,
     EventFilter,
+    HistoryPage,
     HistoryRecord,
+    LogTrace,
     count_by,
     observation_from_journal,
     read_history,
@@ -33,6 +40,7 @@ from dst_server.logs import JournalRecord
 START = datetime(2026, 11, 20, tzinfo=UTC)
 END = START + timedelta(days=1)
 UNIT = "dst-007.service"
+TRACE: LogTrace = {"trace_id": "a" * 32, "span_id": "b" * 16, "trace_flags": 1}
 CHAT = {
     "userid": "KU_a",
     "name": "Survivor",
@@ -100,6 +108,7 @@ def entry(
     generation: int = 1,
     unit: str = UNIT,
     instance: str | None = None,
+    trace: LogTrace | None = None,
 ) -> JournalRecord:
     attrs = {
         "log.record.uid": uid(number) if record_uid is None else record_uid,
@@ -127,6 +136,7 @@ def entry(
         if instance
         else {},
         "attributes": attrs,
+        **(trace or {}),
     })
     return JournalRecord({"_SYSTEMD_UNIT": unit}, str(number), START, UNIT, message)
 
@@ -211,6 +221,7 @@ def history_rows(body: dict) -> tuple[tuple, tuple, int]:
             "world": dict.fromkeys(world_fields),
             "reason": "startup",
         },
+        trace=TRACE,
     )
     coverage, bad_coverage = coverage_rows(body)
     public = entry(3, "dst.player.public_chat", CHAT, tick=2, sequence=3)
@@ -283,6 +294,85 @@ def check_arguments(directory: Path, candidates: tuple, cursor: str | None) -> N
     )
 
 
+async def check_filters(coverage: CoverageChange) -> None:
+    source = RoomStream.from_journal(coverage, tenant="test")
+    assert source == RoomStream(7, "dst-server", "test", "cluster", "agent-1", "test")
+    host = AsyncMock(spec=Host)
+    logs = NetdataLogs()
+    logs._reader = AsyncMock()
+    for where in (False, True, {}, {"userid": "KU_a"}):
+        with assert_raises(TypeError, match="where"):
+            await anext(read_history(host, [7], since=START, until=END, where=where))  # ty: ignore[invalid-argument-type]
+        with assert_raises(TypeError, match="where"):
+            await logs.search(source, since=START, until=END, where=where)  # ty: ignore[invalid-argument-type]
+        with assert_raises(TypeError, match="where"):
+            async with subscribe_history(host, 7, where=where):  # ty: ignore[invalid-argument-type]
+                pass
+    host.history_page.assert_not_called()
+    logs._reader.search.assert_not_called()
+    host.connect.assert_not_called()
+
+
+def check_interrupted_count(record: HistoryRecord) -> None:
+    def interrupted() -> Generator[HistoryRecord]:
+        yield record
+        raise OSError
+
+    seen = {uid(2)}
+    with assert_raises(OSError):
+        count_by(interrupted(), field="generation", seen=seen)
+    assert seen == {uid(2)}
+    assert count_by([record], field="generation", seen=seen) == [(1, 1)]
+    assert seen == {uid(2), record.uid}
+
+
+async def check_page_decoding(host: Host, first: HistoryPage) -> None:
+    raw = await host._host.history_page({
+        "selection": first.selection.to_native(),
+        "page_size": first.candidates_read,
+        "checkpoint": None,
+        "cursor": None,
+    })
+    decoded = HistoryPage.from_native(raw)
+    assert HistoryPage.from_native(raw) == decoded == first
+    assert {r.reason for r in first.rejections} == {
+        "invalid_identity",
+        "invalid_coverage",
+    }
+    assert first.rejections[0].cursor == "1"
+    assert first.rejections[0].receipt_time == START
+    assert first.coverage[0].data.keys() == CoverageBody.__required_keys__
+
+
+async def check_progress(first: HistoryPage) -> None:
+    host = AsyncMock(spec=Host)
+    read = partial(read_history, host, [7], since=START, until=END)
+    filtered = replace(first, observations=(), rejections=(), visible_units=())
+    second = replace(filtered, checkpoint=replace(first.checkpoint, cursor="next"))
+    host.history_page.side_effect = [filtered, second, filtered]
+    pages = read()
+    assert await anext(pages) is filtered
+    assert await anext(pages) is second
+    with assert_raises(ValueError, match="cursor"):
+        await anext(pages)
+
+    host.history_page.side_effect = None
+    empty = replace(filtered, candidates_read=0)
+    for invalid in (
+        empty,
+        replace(first, checkpoint=replace(first.checkpoint, cursor=None)),
+        replace(first, has_more=False),
+    ):
+        host.history_page.return_value = invalid
+        with assert_raises(ValueError, match="cursor"):
+            await anext(read(cursor=first.next_cursor))
+    host.history_page.return_value = replace(empty, has_more=False)
+    with assert_raises(ValueError, match="cursor"):
+        await anext(read())
+    last = await anext(read(checkpoint=first.checkpoint))
+    assert last.checkpoint == first.checkpoint
+
+
 async def check_history(body: dict, directory: Path) -> None:
     initial, tail, invalid_events = history_rows(body)
     coverage, bad_coverage = coverage_rows(body)
@@ -296,6 +386,8 @@ async def check_history(body: dict, directory: Path) -> None:
     ]
     first, *remaining = pages
     check_arguments(directory, initial, first.next_cursor)
+    await check_page_decoding(host, first)
+    await check_progress(first)
     assert first.reader.effective_uid == os.geteuid()
     assert first.reader.effective_gid == os.getegid()
     assert first.reader.groups == tuple(sorted(set(os.getgroups())))
@@ -305,11 +397,10 @@ async def check_history(body: dict, directory: Path) -> None:
     assert first.rejected == len(bad_coverage)
     assert first.coverage[0].data == body
     assert first.coverage[0].shard == "forest"
-    assert RoomStream.from_journal(first.coverage[0], tenant="test") == RoomStream(
-        7, "dst-server", "test", "cluster", "agent-1", "test"
-    )
+    await check_filters(first.coverage[0])
     (fact,) = first.records
     assert fact.unit == UNIT
+    assert fact.trace == TRACE
     assert fact.observed_timestamp_ns == 1_798_000_000_123_456_789
     assert set(fact.participants()) == {
         ("clients[]", "KU_lobby"),
@@ -353,7 +444,7 @@ async def check_history(body: dict, directory: Path) -> None:
         [fact, fact], event="dst.server.presence", field="data.players[].userid"
     ) == [("KU_a", 1)]
     assert count_by([fact], field="data.players[].loaded") == [(True, 1), (None, 1)]
-    assert count_by([fact], field="generation") == [(1, 1)]
+    check_interrupted_count(fact)
     await check_user_history(directory, body, coverage, public, bad_coverage)
     await check_resumed_counts(directory)
 
@@ -453,12 +544,18 @@ async def check_user_history(
     assert record is not None
     assert record.unit == UNIT
     assert record.uid == uid(3)
-    for plain in (None, [255, 254], ["server started", "server stopped"]):
+    for plain in (
+        None,
+        [255, 254],
+        ["server started", "server stopped"],
+        ["server started", list(b"x" * 70_000)],
+    ):
         raw = replace(user_gameplay, fields=user_fields | {"MESSAGE": plain})
         assert HistoryRecord.from_journal(raw, user=True) is None
     for field in (
         list(public.message.encode().replace(b"KU_a", b"KU_\xff")),
         [public.message, public.message],
+        ["server started", list(b"DST_RECORD|" + b"x" * 70_000)],
     ):
         bad = replace(user_gameplay, fields=user_fields | {"MESSAGE": field})
         failure = None

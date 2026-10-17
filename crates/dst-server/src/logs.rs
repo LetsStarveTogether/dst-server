@@ -27,7 +27,8 @@ use tokio::{
     time::timeout,
 };
 
-const RECORD_BYTES: usize = 4 * 1024 * 1024;
+/// Default byte limit for one journal or Netdata record.
+pub const RECORD_BYTES: usize = 4 * 1024 * 1024;
 const OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 const DIAGNOSTIC_BYTES: usize = 64 * 1024;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -48,6 +49,17 @@ pub struct LogProcessError {
     pub returncode: i32,
     pub diagnostics: String,
     pub diagnostics_truncated: bool,
+}
+
+pub(crate) fn finish_read<T>(read: Result<T>, close: Result<()>) -> Result<T> {
+    match (read, close) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(close)) => {
+            let message = format!("{error} (log cleanup failed: {close})");
+            Err(error.context(message))
+        }
+    }
 }
 
 #[derive(Default)]
@@ -117,8 +129,8 @@ impl LogOutput {
                 } => (result, false),
             };
             // Only this supervisor owns cleanup; cancelling a waiter cannot stop it.
-            let (status, terminated) = if interrupted || outcome.is_err() {
-                let (status, drained) = tokio::join!(
+            let (status, drained) = if interrupted || outcome.is_err() {
+                tokio::join!(
                     async {
                         match exit_status {
                             // Buffered lines can outlive the reaped process group.
@@ -127,21 +139,18 @@ impl LogOutput {
                         }
                     },
                     drain_output(&mut stdout, &mut stderr, &captured),
-                );
-                outcome?;
-                let status = status?;
-                drained?;
-                status
-            } else {
-                (
-                    exit_status.expect("completed reader reaped its child"),
-                    false,
                 )
+            } else {
+                let status = exit_status.expect("completed reader reaped its child");
+                (Ok((status, false)), Ok(()))
             };
-            if terminated && matches!(status.signal(), Some(libc::SIGTERM | libc::SIGKILL)) {
-                return Ok(());
-            }
-            check_status(status, command, &captured)
+            let exit = status.and_then(|(status, terminated)| {
+                if terminated && matches!(status.signal(), Some(libc::SIGTERM | libc::SIGKILL)) {
+                    return Ok(());
+                }
+                check_status(status, command, &captured)
+            });
+            finish_read(outcome, finish_read(drained, exit))
         });
         Ok(Self {
             pid,
@@ -222,6 +231,13 @@ async fn read_lines<R: AsyncRead + Unpin>(
                 size <= max_record.saturating_sub(line.len()),
                 "log record exceeds the configured byte limit"
             );
+            received = received
+                .checked_add(size)
+                .context("log query byte count overflow")?;
+            ensure!(
+                max_output.is_none_or(|limit| received <= limit),
+                "log query exceeds the configured output byte limit"
+            );
             let ended = available[size - 1] == b'\n';
             line.extend_from_slice(&available[..size]);
             reader.consume(size);
@@ -232,13 +248,6 @@ async fn read_lines<R: AsyncRead + Unpin>(
         if line.is_empty() {
             return Ok(());
         }
-        received = received
-            .checked_add(line.len())
-            .context("log query byte count overflow")?;
-        ensure!(
-            max_output.is_none_or(|limit| received <= limit),
-            "log query exceeds the configured output byte limit"
-        );
         sender
             .send(line)
             .await
@@ -340,6 +349,48 @@ mod tests {
     use super::*;
     use std::{cell::Cell, pin::Pin, task::Poll};
     use tokio::io::{AsyncWriteExt, ReadBuf};
+
+    #[test]
+    fn cleanup_failure_preserves_the_read_error_type() {
+        let read = std::io::Error::new(std::io::ErrorKind::Interrupted, "query cancelled");
+        let close = Err(anyhow!("journalctl exited with status 7"));
+        let error = finish_read::<()>(Err(read.into()), close).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::Interrupted
+        );
+        assert!(error.to_string().contains("query cancelled"));
+        assert!(error.to_string().contains("status 7"));
+    }
+
+    #[tokio::test]
+    async fn oversized_record_preserves_the_process_exit_status() -> Result<()> {
+        let command = ["/bin/sh", "-c", "trap '' TERM; echo oversized; exit 7"].map(OsString::from);
+        let mut output = LogOutput::spawn(command.into(), 4, Some(4), None, None)?;
+        let message = output.next_line().await.unwrap_err().to_string();
+        assert!(message.contains("record exceeds"), "{message}");
+        assert!(message.contains("status 7"), "{message}");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn output_limit_accepts_an_exact_fit_and_rejects_an_open_partial_line() -> Result<()> {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        writer.write_all(b"one\ntwo\nx").await?;
+        writer.flush().await?;
+        let mut reader = BufReader::with_capacity(2, reader);
+        let (sender, mut lines) = mpsc::channel(2);
+        let error = timeout(
+            Duration::from_secs(1),
+            read_lines(&mut reader, &sender, 4, Some(8), None),
+        )
+        .await?
+        .unwrap_err();
+        assert_eq!(lines.try_recv()?, b"one\n");
+        assert_eq!(lines.try_recv()?, b"two\n");
+        assert!(error.to_string().contains("query exceeds"));
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn cleanup_reports_a_pipe_that_does_not_close() -> Result<()> {

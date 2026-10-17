@@ -16,7 +16,7 @@ use crate::{
     rooms::MAX_ROOM_SLOT,
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HistorySelection {
     pub rooms: BTreeSet<u16>,
@@ -85,7 +85,7 @@ pub struct HistoryPage {
     pub diagnostics_truncated: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HistoryQuery {
     pub selection: HistorySelection,
@@ -182,13 +182,38 @@ fn reader_scope(
     digest.update(executable.as_os_str().as_encoded_bytes());
     digest.update([0]);
     digest.update(serde_json::to_vec(selection)?);
-    let scope = digest
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let scope = crate::hex_lower(&digest.finalize());
     Ok((reader, scope))
 }
+
+impl HistorySelection {
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.rooms.is_empty() && self.rooms.iter().all(|r| *r <= MAX_ROOM_SLOT),
+            "select rooms between 000 and 299"
+        );
+        super::validate_no_leap_seconds(
+            self.since,
+            self.until,
+            "journal history cannot represent leap-second time bounds",
+        )?;
+        ensure!(
+            self.since < self.until && self.since.timestamp() >= 0,
+            "history requires a positive UTC window"
+        );
+        if let Some(ns) = &self.namespace {
+            ensure!(
+                !ns.is_empty() && !ns.starts_with('+') && !ns.contains('*'),
+                "history requires one journal namespace"
+            );
+        }
+        self.filter.validate(self.coverage_only)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("checkpoint belongs to a different history selection or reader")]
+pub(crate) struct CheckpointMismatch;
 
 impl HistoryQuery {
     pub async fn read(
@@ -198,33 +223,13 @@ impl HistoryQuery {
         cancelled: impl Future<Output = ()>,
     ) -> Result<HistoryPage> {
         let selection = self.selection;
-        ensure!(
-            !selection.rooms.is_empty() && selection.rooms.iter().all(|r| *r <= MAX_ROOM_SLOT),
-            "select rooms between 000 and 299"
-        );
-        ensure!(
-            selection.since.timestamp_subsec_nanos() < 1_000_000_000
-                && selection.until.timestamp_subsec_nanos() < 1_000_000_000,
-            "journal history cannot represent leap-second time bounds"
-        );
-        ensure!(
-            self.page_size > 0
-                && selection.since < selection.until
-                && selection.since.timestamp() >= 0,
-            "history requires a positive UTC window and page size"
-        );
-        if let Some(ns) = &selection.namespace {
-            ensure!(
-                !ns.is_empty() && !ns.starts_with('+') && !ns.contains('*'),
-                "history requires one journal namespace"
-            );
-        }
-        selection.filter.validate(selection.coverage_only)?;
+        selection.validate()?;
+        ensure!(self.page_size > 0, "history requires a positive page size");
         let (source, scope) = reader_scope(&selection, &reader.executable)?;
         let cursor = if let Some(saved) = self.checkpoint {
             ensure!(
                 self.cursor.is_none() && saved.scope == scope,
-                "checkpoint belongs to a different history selection or reader"
+                CheckpointMismatch
             );
             saved.cursor
         } else {
@@ -246,9 +251,11 @@ impl HistoryQuery {
         };
         let units: Vec<_> = selection.rooms.iter().copied().map(Host::unit).collect();
         let raw = reader
-            .query_cancellable(
+            .query_fields(
                 Some(JournalUnits::for_manager(selection.user, Some(&units))),
                 &request,
+                // journalctl always includes the cursor and timestamps in JSON.
+                Some("MESSAGE,_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT,_UID"),
                 timeout,
                 cancelled,
             )

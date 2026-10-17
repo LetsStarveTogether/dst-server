@@ -49,6 +49,8 @@ def reaped(reader: Path) -> None:
 JOURNAL = """
 record = {'__CURSOR': 'first', '__REALTIME_TIMESTAMP': '1000001',
           'MESSAGE': '玩家\\nsecond line', '_SYSTEMD_UNIT': 'dst-007.service'}
+if '--grep=large' in sys.argv:
+    record['MESSAGE'] = 'large\\n' * 32768
 if '--follow' in sys.argv:
     print('reader diagnostic', file=sys.stderr, flush=True)
 print(json.dumps(record), flush=True)

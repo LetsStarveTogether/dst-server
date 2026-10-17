@@ -4,6 +4,7 @@ mod journal;
 mod netdata;
 #[cfg(test)]
 mod tests;
+pub(crate) use journal::{CheckpointMismatch, JournalObservation, JournalPosition, RejectedEntry};
 pub use journal::{
     HistoryCheckpoint, HistoryPage, HistoryQuery, HistoryReader, HistorySelection,
     decode_journal_field,
@@ -12,11 +13,17 @@ pub use netdata::{RoomStream, TelemetrySearch, TelemetrySearchResult};
 
 use std::{collections::BTreeSet, sync::LazyLock};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::{events, host::Host, rooms::MAX_ROOM_SLOT, telemetry, validation};
+use crate::{
+    events::{self, GameEvent, coverage::CoverageBody},
+    host::Host,
+    rooms::MAX_ROOM_SLOT,
+    telemetry, validation,
+};
 
 pub const COVERAGE: &str = "dst.telemetry.coverage";
 pub const PREFIX: &str = "DST_RECORD|";
@@ -60,32 +67,33 @@ impl EventFilter {
             && (self.events.is_empty() || self.events.contains(name))
     }
 
-    fn matches(&self, name: &str, data: &Value) -> bool {
-        self.selects_name(name)
-            && self.userid.as_ref().is_none_or(|id| {
-                events::types::participant_fields(name)
-                    .iter()
-                    .any(|path| role_matches(data, path, id))
-            })
+    fn matches(&self, shard: &str, body: &ObservationBody, coverage_only: bool) -> bool {
+        self.selects_shard(shard)
+            && match body {
+                ObservationBody::Coverage { .. } => true,
+                ObservationBody::Gameplay { event } => {
+                    !coverage_only
+                        && self.selects_name(event.body.name())
+                        && self
+                            .userid
+                            .as_deref()
+                            .is_none_or(|id| event.body.has_participant(id))
+                }
+            }
     }
 }
 
-fn role_matches(value: &Value, path: &str, userid: &str) -> bool {
-    let (key, rest) = path.split_once('.').unwrap_or((path, ""));
-    let matches = |item: &Value| {
-        if rest.is_empty() {
-            item.as_str() == Some(userid)
-        } else {
-            role_matches(item, rest, userid)
-        }
-    };
-    if let Some(key) = key.strip_suffix("[]") {
-        value[key]
-            .as_array()
-            .is_some_and(|items| items.iter().any(matches))
-    } else {
-        matches(&value[key])
-    }
+pub(super) fn validate_no_leap_seconds(
+    since: DateTime<Utc>,
+    until: DateTime<Utc>,
+    message: &str,
+) -> Result<()> {
+    ensure!(
+        since.timestamp_subsec_nanos() < 1_000_000_000
+            && until.timestamp_subsec_nanos() < 1_000_000_000,
+        "{message}"
+    );
+    Ok(())
 }
 
 pub fn valid_uid(value: &str) -> bool {
@@ -125,14 +133,111 @@ pub struct Observation {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ObservationBody {
     Gameplay {
-        event: Value,
+        event: Box<GameEvent>,
     },
     Coverage {
         nonce: String,
         generation: u64,
-        data: Value,
+        data: Box<CoverageBody>,
         agent_instance_id: String,
     },
+}
+
+struct Identity<'a> {
+    uid: &'a str,
+    cluster: &'a str,
+    shard: &'a str,
+    nonce: &'a str,
+    generation: u64,
+}
+
+fn identity(attrs: &Map<String, Value>) -> Option<Identity<'_>> {
+    let text = |key: &str| attrs.get(key)?.as_str().filter(|s| !s.is_empty());
+    Some(Identity {
+        uid: text("log.record.uid").filter(|uid| valid_uid(uid))?,
+        cluster: text("dst.cluster.name")?,
+        shard: text("dst.shard.name")?,
+        nonce: text("dst.game.attempt.id").filter(|nonce| valid_uid(nonce))?,
+        generation: attrs
+            .get("dst.runtime.generation")?
+            .as_u64()
+            .filter(|v| *v <= crate::model::MAX_SAFE_INTEGER)?,
+    })
+}
+
+fn coverage_instance(resource: &Map<String, Value>) -> Option<&str> {
+    resource
+        .get("service.instance.id")?
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn validate_headers(severity: Option<&str>, trace: Option<&telemetry::LogTrace>) -> Result<()> {
+    if let Some(text) = severity {
+        telemetry::log_severity(text)?;
+    }
+    if let Some(trace) = trace {
+        trace.ids()?;
+    }
+    Ok(())
+}
+
+impl Observation {
+    /// Wire records carry both the producer's attributes and their typed projections.
+    pub(crate) fn validate(&self, filter: &EventFilter, coverage_only: bool) -> Result<()> {
+        validate_headers(self.severity_text.as_deref(), self.trace.as_ref())?;
+        let attrs = &self.attributes;
+        let id = identity(attrs).context("invalid history observation identity")?;
+        let (nonce, generation) = match &self.body {
+            ObservationBody::Gameplay { event } => {
+                validation::check(event.as_ref())?;
+                event.check_size()?;
+                let session = match attrs.get("dst.session.id") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_str().context("invalid history session ID")?),
+                };
+                let cycle = match attrs.get("dst.world.cycle") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_u64().context("invalid history world cycle")?),
+                };
+                let counter = |key: &str| attrs.get(key).and_then(Value::as_u64);
+                ensure!(
+                    session == event.session_id.as_ref().map(|id| id.0.as_str())
+                        && cycle == event.cycle.as_ref().map(|cycle| cycle.0)
+                        && counter("dst.event.sequence") == Some(event.seq.0)
+                        && counter("dst.tick") == Some(event.tick.0)
+                        && counter("dst.monotonic_ms") == Some(event.monotonic_ms.0),
+                    "inconsistent history gameplay metadata"
+                );
+                (event.nonce.as_str(), event.generation.0)
+            }
+            ObservationBody::Coverage {
+                nonce,
+                generation,
+                agent_instance_id,
+                ..
+            } => {
+                ensure!(
+                    coverage_instance(&self.resource) == Some(agent_instance_id.as_str()),
+                    "inconsistent coverage instance"
+                );
+                (nonce.as_str(), *generation)
+            }
+        };
+        ensure!(
+            id.uid == self.uid
+                && id.cluster == self.cluster
+                && id.shard == self.shard
+                && id.nonce == nonce
+                && id.generation == generation,
+            "inconsistent history observation identity"
+        );
+        ensure!(
+            filter.matches(&self.shard, &self.body, coverage_only),
+            "observation outside history selection"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -148,24 +253,18 @@ pub enum Rejection {
 fn headers(log: &Value) -> Result<(Option<String>, Option<telemetry::LogTrace>), Rejection> {
     let severity = log
         .get("severity_text")
-        .map(|value| {
-            let text = value.as_str().ok_or(Rejection::InvalidEnvelope)?;
-            telemetry::log_severity(text).map_err(|_| Rejection::InvalidEnvelope)?;
-            Ok(text.to_owned())
-        })
+        .map(|value| value.as_str().ok_or(Rejection::InvalidEnvelope))
         .transpose()?;
     let trace = if ["trace_id", "span_id", "trace_flags"]
         .iter()
         .any(|key| log.get(key).is_some())
     {
-        let trace =
-            telemetry::LogTrace::deserialize(log).map_err(|_| Rejection::InvalidEnvelope)?;
-        trace.ids().map_err(|_| Rejection::InvalidEnvelope)?;
-        Some(trace)
+        Some(telemetry::LogTrace::deserialize(log).map_err(|_| Rejection::InvalidEnvelope)?)
     } else {
         None
     };
-    Ok((severity, trace))
+    validate_headers(severity, trace.as_ref()).map_err(|_| Rejection::InvalidEnvelope)?;
+    Ok((severity.map(str::to_owned), trace))
 }
 
 /// Classify unsequenced records using the stream the subscriber registered for.
@@ -251,7 +350,8 @@ fn legacy_meal(mut event: Value) -> Option<()> {
         return None;
     }
     data.insert("food".into(), prefab);
-    events::validate(&event).ok()
+    events::validate(&event).ok()?;
+    Some(())
 }
 
 pub fn decode_message(
@@ -281,7 +381,8 @@ pub fn decode_record(
     let name = log["event_name"]
         .as_str()
         .ok_or(Rejection::InvalidEnvelope)?;
-    if coverage_only && name != COVERAGE {
+    let known = name == COVERAGE || events::EVENT_NAMES.contains(&name);
+    if coverage_only && !known {
         return Ok(None);
     }
     if name == LEGACY_CHAT {
@@ -290,7 +391,7 @@ pub fn decode_record(
     let attrs = log["attributes"]
         .as_object()
         .ok_or(Rejection::InvalidEnvelope)?;
-    if name != COVERAGE && !events::EVENT_NAMES.contains(&name) {
+    if !known {
         return if attrs.contains_key("dst.event.sequence") {
             Err(Rejection::UnsupportedSchema)
         } else {
@@ -301,44 +402,27 @@ pub fn decode_record(
         return Err(Rejection::InvalidEnvelope);
     }
     let (severity_text, trace) = headers(&log)?;
-    let attr = |key: &str| {
-        attrs
-            .get(key)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or(Rejection::InvalidIdentity)
-    };
-    let uid = attr("log.record.uid")?;
-    let nonce = attr("dst.game.attempt.id")?;
-    let cluster = attr("dst.cluster.name")?;
-    let shard = attr("dst.shard.name")?;
-    let generation = attrs
-        .get("dst.runtime.generation")
-        .and_then(Value::as_u64)
-        .filter(|v| *v < (1u64 << 53))
-        .ok_or(Rejection::InvalidIdentity)?;
+    let Identity {
+        uid,
+        cluster,
+        shard,
+        nonce,
+        generation,
+    } = identity(attrs).ok_or(Rejection::InvalidIdentity)?;
     let observed_timestamp_ns = log["observed_timestamp_ns"]
         .as_u64()
         .ok_or(Rejection::InvalidIdentity)?;
-    if !valid_uid(uid) || !valid_uid(nonce) {
-        return Err(Rejection::InvalidIdentity);
-    }
     let data = log.get("body").ok_or(Rejection::InvalidEnvelope)?;
     let body = if name == COVERAGE {
-        let instance = log["resource"]["service.instance.id"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
+        let instance = log["resource"]
+            .as_object()
+            .and_then(coverage_instance)
             .ok_or(Rejection::InvalidCoverage)?;
-        if !events::coverage::CoverageBody::valid(data) {
-            return Err(Rejection::InvalidCoverage);
-        }
-        if !filter.selects_shard(shard) {
-            return Ok(None);
-        }
+        let data = CoverageBody::from_record(data).ok_or(Rejection::InvalidCoverage)?;
         ObservationBody::Coverage {
             nonce: nonce.to_owned(),
             generation,
-            data: data.clone(),
+            data: Box::new(data),
             agent_instance_id: instance.to_owned(),
         }
     } else {
@@ -347,20 +431,20 @@ pub fn decode_record(
             "seq":attrs.get("dst.event.sequence"), "tick":attrs.get("dst.tick"), "monotonic_ms":attrs.get("dst.monotonic_ms"),
             "cycle":attrs.get("dst.world.cycle"), "data":data,
         });
-        if events::validate(&event).is_err() {
-            return Err(
-                if name == "dst.player.ate" && legacy_meal(event).is_some() {
-                    Rejection::UnsupportedSchema
-                } else {
-                    Rejection::InvalidGameplay
-                },
-            );
+        let event = events::validate(&event).map_err(|_| {
+            if name == "dst.player.ate" && legacy_meal(event).is_some() {
+                Rejection::UnsupportedSchema
+            } else {
+                Rejection::InvalidGameplay
+            }
+        })?;
+        ObservationBody::Gameplay {
+            event: Box::new(event),
         }
-        if !filter.selects_shard(shard) || !filter.matches(name, &event["data"]) {
-            return Ok(None);
-        }
-        ObservationBody::Gameplay { event }
     };
+    if !filter.matches(shard, &body, coverage_only) {
+        return Ok(None);
+    }
     let (uid, cluster, shard) = (uid.to_owned(), cluster.to_owned(), shard.to_owned());
     let attributes = std::mem::take(
         log["attributes"]

@@ -153,6 +153,7 @@ impl NetdataLogRecord {
 pub struct NetdataLogResult {
     pub records: Vec<NetdataLogRecord>,
     pub matched: Option<u64>,
+    pub truncated: Option<bool>,
     pub since: u32,
     pub until: u32,
     pub diagnostics: String,
@@ -162,11 +163,6 @@ pub struct NetdataLogResult {
 impl NetdataLogResult {
     pub fn file_status(&self) -> &'static str {
         self.file_status
-    }
-
-    pub fn truncated(&self) -> Option<bool> {
-        self.matched
-            .map(|matched| matched > self.records.len() as u64)
     }
 }
 
@@ -372,6 +368,7 @@ impl NetdataLogs {
                     diagnostics_truncated,
                 )?;
                 Ok(NetdataLogResult {
+                    truncated: matched.map(|count| count > records.len() as u64),
                     records,
                     matched,
                     since: effective.since,
@@ -380,25 +377,22 @@ impl NetdataLogs {
                     diagnostics_truncated,
                     file_status,
                 })
-            }) => result.context("Netdata query timed out").and_then(|result| result),
+            }) => result.context("Netdata query timed out").flatten(),
         };
-        let closed = output.close().await;
-        result
-            .and_then(|result| closed.map(|()| result))
-            .map_err(|error| {
-                let diagnostics = output.diagnostics();
-                if error.is::<super::LogProcessError>()
-                    || (diagnostics.is_empty() && !output.diagnostics_truncated())
-                {
-                    return error;
-                }
-                let failure = NetdataReadFailure {
-                    cause: format!("{error:#}"),
-                    diagnostics,
-                    truncated: output.diagnostics_truncated(),
-                };
-                error.context(failure)
-            })
+        super::finish_read(result, output.close().await).map_err(|error| {
+            let diagnostics = output.diagnostics();
+            if error.is::<super::LogProcessError>()
+                || (diagnostics.is_empty() && !output.diagnostics_truncated())
+            {
+                return error;
+            }
+            let failure = NetdataReadFailure {
+                cause: format!("{error:#}"),
+                diagnostics,
+                truncated: output.diagnostics_truncated(),
+            };
+            error.context(failure)
+        })
     }
 }
 
@@ -447,14 +441,26 @@ fn read_summary(
             request.tenant.as_deref().unwrap_or("default"),
             request.since
         );
-        if returned == 0
-            && let Some(prefix) = diagnostics.strip_suffix(&empty)
-        {
+        if let Some((prefix, suffix)) = diagnostics.split_once(&empty) {
             ensure!(
-                prefix.is_empty() || prefix.ends_with('\n'),
+                (prefix.is_empty() || prefix.ends_with('\n'))
+                    && (suffix.is_empty() || suffix.starts_with('\n')),
                 "Netdata did not return a valid query summary"
             );
-            return Ok((Some(0), status("no_files", !prefix.trim().is_empty())));
+            ensure!(
+                !suffix.contains(&empty)
+                    && prefix
+                        .lines()
+                        .chain(suffix.lines())
+                        .all(|line| summary(line).is_none()),
+                "Netdata returned multiple query summaries"
+            );
+            ensure!(
+                returned == 0,
+                "Netdata returned records without matching files"
+            );
+            let extra = !prefix.trim().is_empty() || !suffix.trim().is_empty();
+            return Ok((Some(0), status("no_files", extra)));
         }
     }
     let mut summaries = diagnostics.lines().filter_map(summary);

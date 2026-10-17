@@ -2,15 +2,17 @@
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use dst_server::logs as native;
+use dst_server::{logs as native, model::positive_duration};
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
     prelude::*,
 };
-use serde_json::{Value, json};
+use pyo3_async_runtimes::tokio::future_into_py;
+use serde::Serialize;
+use serde_json::Value;
 use tokio::sync::{Mutex, watch};
 
-use crate::{from_python, to_python};
+use crate::{PyJson, bounded_int, deserialize_py, from_python, read_json_fields};
 
 pyo3::create_exception!(_native, LogProcessError, PyRuntimeError);
 pyo3::create_exception!(_native, JournalCursorError, PyRuntimeError);
@@ -33,7 +35,7 @@ pub(crate) fn error(error: anyhow::Error) -> PyErr {
             );
             result
         } else if let Some(cursor) = error.downcast_ref::<native::JournalCursorError>() {
-            let result = JournalCursorError::new_err(cursor.to_string());
+            let result = JournalCursorError::new_err(error.to_string());
             let _ = result.value(py).setattr("cursor", &cursor.cursor);
             result
         } else {
@@ -43,74 +45,71 @@ pub(crate) fn error(error: anyhow::Error) -> PyErr {
 }
 
 fn positive_count(value: &Bound<'_, PyAny>) -> PyResult<usize> {
-    from_python(value)?
-        .as_u64()
-        .and_then(|value| usize::try_from(value).ok())
-        .filter(|value| *value > 0)
-        .ok_or_else(|| PyValueError::new_err("log reader limits must be positive integers"))
-}
-fn deadline(value: &Bound<'_, PyAny>) -> PyResult<Duration> {
-    let value = from_python(value)?
-        .as_f64()
-        .filter(|value| value.is_finite() && *value > 0.0)
-        .ok_or_else(|| {
-            PyValueError::new_err("log completion timeout must be positive and finite")
-        })?;
-    Duration::try_from_secs_f64(value)
-        .map_err(|_| PyValueError::new_err("log completion timeout is too large"))
-}
-pub(crate) fn journal_query(value: &Bound<'_, PyAny>) -> PyResult<native::JournalQuery> {
-    native::JournalQuery::from_value(from_python(value)?).map_err(error)
-}
-fn journal_record(record: &native::JournalRecord) -> Value {
-    json!({"fields":record.fields, "cursor":record.cursor(), "timestamp_us":record.timestamp_us(), "unit":record.unit(), "message":record.message()})
-}
-
-pub(crate) fn journal_result(result: &native::JournalResult) -> Value {
-    json!({"records":result.records.iter().map(journal_record).collect::<Vec<_>>(), "next_cursor":result.next_cursor, "has_more":result.has_more, "diagnostics":result.diagnostics, "diagnostics_truncated":result.diagnostics_truncated})
-}
-
-pub(crate) fn wrap_stream(
-    py: Python<'_>,
-    stream: native::JournalStream,
-) -> PyResult<Py<JournalStream>> {
-    let diagnostics = stream.diagnostics_handle();
-    let pid = stream.pid();
-    let (closing, _) = watch::channel(false);
-    Py::new(
-        py,
-        JournalStream {
-            inner: Arc::new(Mutex::new(stream)),
-            diagnostics,
-            pid,
-            closing,
-        },
+    bounded_int(
+        value,
+        1,
+        usize::MAX as u64,
+        "log reader limits must be positive integers",
     )
 }
 
-#[pyclass(name = "JournalLogs", module = "dst_server._native")]
-struct JournalLogs {
+fn deadline(value: &Bound<'_, PyAny>) -> PyResult<Duration> {
+    let seconds = from_python(value)?.as_f64().ok_or_else(|| {
+        PyValueError::new_err("log completion timeout must be positive and finite")
+    })?;
+    positive_duration("completion_timeout", seconds)
+        .map_err(|error| PyValueError::new_err(error.message))
+}
+
+pub(crate) fn journal_query(value: &Bound<'_, PyAny>) -> PyResult<native::JournalQuery> {
+    native::JournalQuery::from_value(from_python(value)?).map_err(error)
+}
+
+fn journal_record(record: native::JournalRecord) -> Value {
+    Value::from_iter([
+        ("cursor", record.cursor().into()),
+        ("timestamp_us", record.timestamp_us().into()),
+        ("unit", record.unit().into()),
+        ("message", record.message().into()),
+        ("fields", Value::Object(record.fields)),
+    ])
+}
+
+pub(crate) fn journal_result(result: native::JournalResult) -> PyJson {
+    let records = result.records.into_iter().map(journal_record).collect();
+    PyJson(Value::from_iter([
+        ("records", Value::Array(records)),
+        ("next_cursor", result.next_cursor.into()),
+        ("has_more", result.has_more.into()),
+        ("diagnostics", result.diagnostics.into()),
+        ("diagnostics_truncated", result.diagnostics_truncated.into()),
+    ]))
+}
+
+#[pyclass(module = "dst_server._native")]
+pub(super) struct JournalLogs {
     inner: Arc<native::JournalLogs>,
     user: bool,
 }
+
 #[pymethods]
 impl JournalLogs {
     #[new]
     #[pyo3(signature = (executable, max_record_bytes, max_output_bytes, user=false))]
     fn new(
         executable: PathBuf,
-        max_record_bytes: &Bound<'_, PyAny>,
-        max_output_bytes: &Bound<'_, PyAny>,
+        #[pyo3(from_py_with = positive_count)] max_record_bytes: usize,
+        #[pyo3(from_py_with = positive_count)] max_output_bytes: usize,
         user: bool,
-    ) -> PyResult<Self> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             inner: Arc::new(native::JournalLogs {
                 executable,
-                max_record_bytes: positive_count(max_record_bytes)?,
-                max_output_bytes: positive_count(max_output_bytes)?,
+                max_record_bytes,
+                max_output_bytes,
             }),
             user,
-        })
+        }
     }
 
     #[pyo3(signature = (units, request, completion_timeout))]
@@ -119,22 +118,21 @@ impl JournalLogs {
         py: Python<'py>,
         units: Option<Vec<String>>,
         request: &Bound<'_, PyAny>,
-        completion_timeout: &Bound<'_, PyAny>,
+        #[pyo3(from_py_with = deadline)] completion_timeout: Duration,
     ) -> PyResult<Bound<'py, PyAny>> {
         let request = journal_query(request)?;
-        let completion_timeout = deadline(completion_timeout)?;
         let reader = self.inner.clone();
         let user = self.user;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let result = reader
+        future_into_py(py, async move {
+            reader
                 .query(
                     Some(native::JournalUnits::for_manager(user, units.as_deref())),
                     &request,
                     completion_timeout,
                 )
                 .await
-                .map_err(error)?;
-            Python::attach(|py| to_python(py, journal_result(&result)))
+                .map(journal_result)
+                .map_err(error)
         })
     }
 
@@ -148,7 +146,7 @@ impl JournalLogs {
         let request = journal_query(request)?;
         let reader = self.inner.clone();
         let user = self.user;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        future_into_py(py, async move {
             let stream = reader
                 .follow(
                     Some(native::JournalUnits::for_manager(user, units.as_deref())),
@@ -156,17 +154,39 @@ impl JournalLogs {
                 )
                 .await
                 .map_err(error)?;
-            Python::attach(|py| wrap_stream(py, stream))
+            Ok(JournalStream::from_native(stream))
         })
     }
 }
 
-#[pyclass(name = "JournalStream", module = "dst_server._native")]
+#[pyclass(module = "dst_server._native")]
 pub(crate) struct JournalStream {
     inner: Arc<Mutex<native::JournalStream>>,
     diagnostics: native::JournalDiagnostics,
     pid: u32,
     closing: watch::Sender<bool>,
+}
+
+impl JournalStream {
+    pub(crate) fn from_native(stream: native::JournalStream) -> Self {
+        let diagnostics = stream.diagnostics_handle();
+        let pid = stream.pid();
+        let (closing, _) = watch::channel(false);
+        Self {
+            inner: Arc::new(Mutex::new(stream)),
+            diagnostics,
+            pid,
+            closing,
+        }
+    }
+
+    fn close_guard(&self) -> CloseOnCancel {
+        CloseOnCancel {
+            inner: self.inner.clone(),
+            closing: self.closing.clone(),
+            armed: true,
+        }
+    }
 }
 
 // A cancelled Python await must not strand a native reader behind its mutex.
@@ -175,11 +195,13 @@ struct CloseOnCancel {
     closing: watch::Sender<bool>,
     armed: bool,
 }
+
 impl CloseOnCancel {
     fn disarm(&mut self) {
         self.armed = false;
     }
 }
+
 impl Drop for CloseOnCancel {
     fn drop(&mut self) {
         if self.armed {
@@ -191,6 +213,7 @@ impl Drop for CloseOnCancel {
         }
     }
 }
+
 impl Drop for JournalStream {
     fn drop(&mut self) {
         self.closing.send_replace(true);
@@ -213,12 +236,8 @@ impl JournalStream {
     }
 
     fn next<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let mut cleanup = CloseOnCancel {
-            inner: self.inner.clone(),
-            closing: self.closing.clone(),
-            armed: true,
-        };
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        let mut cleanup = self.close_guard();
+        future_into_py(py, async move {
             let mut closing = cleanup.closing.subscribe();
             let mut stream = cleanup.inner.lock().await;
             let record = if *closing.borrow_and_update() {
@@ -233,23 +252,14 @@ impl JournalStream {
             };
             drop(stream);
             cleanup.disarm();
-            Python::attach(|py| {
-                to_python(
-                    py,
-                    record.as_ref().map(journal_record).unwrap_or(Value::Null),
-                )
-            })
+            Ok(PyJson(Value::from(record.map(journal_record))))
         })
     }
 
     fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.closing.send_replace(true);
-        let mut cleanup = CloseOnCancel {
-            inner: self.inner.clone(),
-            closing: self.closing.clone(),
-            armed: true,
-        };
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        let mut cleanup = self.close_guard();
+        future_into_py(py, async move {
             cleanup.inner.lock().await.close().await.map_err(error)?;
             cleanup.disarm();
             Ok(())
@@ -257,10 +267,11 @@ impl JournalStream {
     }
 }
 
-#[pyclass(name = "NetdataLogs", module = "dst_server._native")]
-struct NetdataLogs {
+#[pyclass(module = "dst_server._native")]
+pub(super) struct NetdataLogs {
     inner: Arc<native::NetdataLogs>,
 }
+
 #[pymethods]
 impl NetdataLogs {
     #[new]
@@ -268,9 +279,9 @@ impl NetdataLogs {
         executable: PathBuf,
         stock_config: PathBuf,
         config: PathBuf,
-        max_concurrency: &Bound<'_, PyAny>,
-        max_record_bytes: &Bound<'_, PyAny>,
-        max_output_bytes: &Bound<'_, PyAny>,
+        #[pyo3(from_py_with = positive_count)] max_concurrency: usize,
+        #[pyo3(from_py_with = positive_count)] max_record_bytes: usize,
+        #[pyo3(from_py_with = positive_count)] max_output_bytes: usize,
     ) -> PyResult<Self> {
         Ok(Self {
             inner: Arc::new(
@@ -278,9 +289,9 @@ impl NetdataLogs {
                     executable,
                     stock_config,
                     config,
-                    positive_count(max_concurrency)?,
-                    positive_count(max_record_bytes)?,
-                    positive_count(max_output_bytes)?,
+                    max_concurrency,
+                    max_record_bytes,
+                    max_output_bytes,
                 )
                 .map_err(error)?,
             ),
@@ -291,16 +302,16 @@ impl NetdataLogs {
         &self,
         py: Python<'py>,
         request: &Bound<'_, PyAny>,
-        completion_timeout: &Bound<'_, PyAny>,
+        #[pyo3(from_py_with = deadline)] completion_timeout: Duration,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let search: native::history::TelemetrySearch =
-            serde_json::from_value(from_python(request)?)
-                .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let timeout = deadline(completion_timeout)?;
+        let search: native::history::TelemetrySearch = deserialize_py(request)?;
         let reader = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let result = search.read(&reader, timeout).await.map_err(error)?;
-            Python::attach(|py| to_python(py, json!(result)))
+        future_into_py(py, async move {
+            let result = search
+                .read(&reader, completion_timeout)
+                .await
+                .map_err(error)?;
+            PyJson::serialize(result)
         })
     }
 
@@ -308,30 +319,23 @@ impl NetdataLogs {
         &self,
         py: Python<'py>,
         request: &Bound<'_, PyAny>,
-        completion_timeout: &Bound<'_, PyAny>,
+        #[pyo3(from_py_with = deadline)] completion_timeout: Duration,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let request: native::NetdataLogQuery = serde_json::from_value(from_python(request)?)
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let request: native::NetdataLogQuery = deserialize_py(request)?;
         request.validate().map_err(error)?;
-        let completion_timeout = deadline(completion_timeout)?;
         let reader = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        future_into_py(py, async move {
             let result = reader
                 .query(&request, completion_timeout)
                 .await
                 .map_err(error)?;
-            let mut value = serde_json::to_value(&result)
-                .map_err(|error| PyValueError::new_err(error.to_string()))?;
-            value["truncated"] = json!(result.truncated());
-            value["file_status"] = json!(result.file_status());
-            Python::attach(|py| to_python(py, value))
+            PyJson::serialize(result)
         })
     }
 }
 
-fn event_filter(value: &Bound<'_, PyAny>) -> PyResult<native::history::EventFilter> {
-    let filter: native::history::EventFilter = serde_json::from_value(from_python(value)?)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+pub(super) fn event_filter(value: &Bound<'_, PyAny>) -> PyResult<native::history::EventFilter> {
+    let filter: native::history::EventFilter = deserialize_py(value)?;
     filter
         .validate(false)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -339,105 +343,85 @@ fn event_filter(value: &Bound<'_, PyAny>) -> PyResult<native::history::EventFilt
 }
 
 #[pyfunction]
-fn normalize_event_filter(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-    to_python(py, json!(event_filter(value)?))
+pub(super) fn normalize_event_filter(value: &Bound<'_, PyAny>) -> PyResult<PyJson> {
+    PyJson::serialize(event_filter(value)?)
 }
 
 #[pyfunction]
-fn decode_room_message(
-    py: Python<'_>,
+pub(super) fn decode_room_message(
     message: &Bound<'_, PyAny>,
     unit: &str,
     user: bool,
     uid: Option<&str>,
-) -> PyResult<Py<PyAny>> {
+) -> PyResult<Option<PyJson>> {
     if native::history::room_writer(unit, uid, user).is_none() {
-        return Ok(py.None());
+        return Ok(None);
     }
-    let field = if let Ok(bytes) = message.cast::<pyo3::types::PyList>() {
-        Value::Array(
-            bytes
-                .iter()
-                .map(|b| from_python(&b))
-                .collect::<PyResult<_>>()?,
-        )
-    } else {
-        from_python(message)?
-    };
+    // Repeated MESSAGE fields share one budget, including a node per binary byte.
+    let field = read_json_fields(
+        message,
+        0,
+        &mut 0,
+        native::RECORD_BYTES + 1,
+        crate::JsonInput::Plain,
+    )?;
     let result = native::history::decode_journal_field(Some(&field), &Default::default(), false)
         .map_err(|reason| {
             PyValueError::new_err(format!("invalid structured room log ({reason:?})"))
         })?;
-    to_python(py, json!(result))
+    result.map(PyJson::serialize).transpose()
 }
 
-#[pyfunction]
-fn decode_live_batch(
-    py: Python<'_>,
-    records: &Bound<'_, pyo3::types::PyList>,
-    filter: &Bound<'_, PyAny>,
-    stream: &str,
-) -> PyResult<Py<PyAny>> {
-    let filter = event_filter(filter)?;
-    let lifecycle = match stream {
-        "lifecycle" => true,
-        "events" => false,
-        _ => {
-            return Err(PyValueError::new_err(
-                "history requires an events or lifecycle stream",
-            ));
-        }
+#[derive(Serialize)]
+struct LiveRejection {
+    index: usize,
+    reason: native::history::Rejection,
+}
+
+#[derive(Default, Serialize)]
+struct LiveBatch {
+    dropped: u64,
+    closed: bool,
+    observations: Vec<native::history::Observation>,
+    observation_indices: Vec<usize>,
+    rejections: Vec<LiveRejection>,
+    auxiliary: Vec<Value>,
+    auxiliary_indices: Vec<usize>,
+}
+
+pub(super) fn live_batch(
+    batch: dst_server::rpc::Batch,
+    filter: &native::history::EventFilter,
+    lifecycle: bool,
+) -> PyResult<PyJson> {
+    let mut result = LiveBatch {
+        dropped: batch.dropped,
+        closed: batch.closed,
+        ..Default::default()
     };
-    let mut observations = Vec::new();
-    let mut observation_indices = Vec::new();
-    let mut auxiliary = Vec::new();
-    let mut auxiliary_indices = Vec::new();
-    let mut rejections = Vec::new();
-    for (index, record) in records.iter().enumerate() {
-        let result = from_python(&record)
-            .map_err(|_| native::history::Rejection::InvalidEnvelope)
-            .and_then(|log| {
-                if native::history::live_auxiliary(&log, lifecycle)? {
-                    auxiliary.push(log);
-                    auxiliary_indices.push(index);
-                    Ok(None)
-                } else {
-                    native::history::decode_record(log, &filter, false)
-                }
-            });
-        match result {
+    for (index, log) in batch.records.into_iter().enumerate() {
+        let decoded = match native::history::live_auxiliary(&log, lifecycle) {
+            Ok(true) => {
+                result.auxiliary.push(log);
+                result.auxiliary_indices.push(index);
+                continue;
+            }
+            Ok(false) => native::history::decode_record(log, filter, false),
+            Err(reason) => Err(reason),
+        };
+        match decoded {
             Ok(Some(obs)) => {
-                observations.push(obs);
-                observation_indices.push(index);
+                result.observations.push(obs);
+                result.observation_indices.push(index);
             }
             Ok(None) => (),
-            Err(reason) => rejections.push(json!({"index":index, "reason":reason})),
+            Err(reason) => result.rejections.push(LiveRejection { index, reason }),
         }
     }
-    to_python(
-        py,
-        json!({"observations": observations, "observation_indices": observation_indices,
-            "rejections": rejections, "auxiliary": auxiliary, "auxiliary_indices": auxiliary_indices}),
-    )
+    PyJson::serialize(result)
 }
 
 #[pyfunction]
-fn event_userid_fields(name: &str) -> Vec<&'static str> {
+pub(super) fn event_userid_fields(name: &str) -> Vec<&'static str> {
     dst_server::events::types::participant_fields(name).to_vec()
-}
-
-pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_function(wrap_pyfunction!(normalize_event_filter, module)?)?;
-    module.add_function(wrap_pyfunction!(decode_room_message, module)?)?;
-    module.add_function(wrap_pyfunction!(decode_live_batch, module)?)?;
-    module.add_function(wrap_pyfunction!(event_userid_fields, module)?)?;
-    module.add_class::<JournalLogs>()?;
-    module.add_class::<JournalStream>()?;
-    module.add_class::<NetdataLogs>()?;
-    module.add("LogProcessError", module.py().get_type::<LogProcessError>())?;
-    module.add(
-        "JournalCursorError",
-        module.py().get_type::<JournalCursorError>(),
-    )?;
-    Ok(())
 }
