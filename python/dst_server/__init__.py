@@ -8,16 +8,18 @@ lazy from ._native import Client as _Client
 lazy from ._native import DstError, describe, inspect
 lazy from ._native import Subscription as _Subscription
 lazy from .events import SubscriptionBatch
-lazy from .external import KleiClient
+lazy from .external import KleiClient, LobbyFilter, RoomFilter
 lazy from .history import (
     EventFilter,
     HistoryCheckpoint,
     HistoryPage,
     HistoryReader,
     HistorySelection,
+    HistorySource,
     read_history,
 )
 lazy from .host import Host
+lazy from .identity import RoomId
 lazy from .live_history import LiveHistoryBatch, subscribe_history
 lazy from .logs import (
     JournalCursorError,
@@ -32,18 +34,39 @@ lazy from .logs import (
     NetdataLogResult,
     NetdataLogs,
 )
-lazy from .management import Permissions, VoteCommand, VoteStatus
+lazy from .management import (
+    Diagnosis,
+    GameStatus,
+    HostOperation,
+    HostStatus,
+    ModUpdate,
+    Permissions,
+    RoomOutcome,
+    Submission,
+    UnitStatus,
+    VoteCommand,
+    VoteStatus,
+)
+lazy from .manager import BatchCancelled, Manager, RoomResult
+lazy from .remote import RemoteHost
 lazy from .telemetry_history import RoomStream, TelemetryHistory
+lazy from .timeline import Timeline, merge_history, read_timeline
 
 __all__ = [
+    "BatchCancelled",
     "Client",
+    "Diagnosis",
     "DstError",
     "EventFilter",
+    "GameStatus",
     "HistoryCheckpoint",
     "HistoryPage",
     "HistoryReader",
     "HistorySelection",
+    "HistorySource",
     "Host",
+    "HostOperation",
+    "HostStatus",
     "JournalCursorError",
     "JournalLogs",
     "JournalQuery",
@@ -52,21 +75,34 @@ __all__ = [
     "JournalStream",
     "KleiClient",
     "LiveHistoryBatch",
+    "LobbyFilter",
     "LogProcessError",
+    "Manager",
+    "ModUpdate",
     "NetdataLogQuery",
     "NetdataLogRecord",
     "NetdataLogResult",
     "NetdataLogs",
     "Permissions",
+    "RemoteHost",
+    "RoomFilter",
+    "RoomId",
+    "RoomOutcome",
+    "RoomResult",
     "RoomStream",
+    "Submission",
     "Subscription",
     "SubscriptionBatch",
     "TelemetryHistory",
+    "Timeline",
+    "UnitStatus",
     "VoteCommand",
     "VoteStatus",
     "describe",
     "inspect",
+    "merge_history",
     "read_history",
+    "read_timeline",
     "subscribe_history",
 ]
 
