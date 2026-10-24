@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::driver::TelemetryProfile;
+pub use crate::driver::TelemetryProfile;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum TelemetryStatus {
+pub enum TelemetryStatus {
     Disabled,
     Active,
     Degraded,
@@ -18,7 +18,7 @@ pub(crate) enum TelemetryStatus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Capability {
+pub enum Capability {
     Disabled,
     Active,
     Unsupported,
@@ -27,7 +27,7 @@ pub(crate) enum Capability {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Fault {
+pub enum Fault {
     CallbackFailed,
     EncodingFailed,
     EventTooLarge,
@@ -39,25 +39,25 @@ pub(crate) enum Fault {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct LastError {
-    pub(crate) stage: String,
-    pub(crate) message: Fault,
-    pub(crate) count: u64,
-    pub(crate) revision: u64,
+pub struct LastError {
+    pub stage: String,
+    pub message: Fault,
+    pub count: u64,
+    pub revision: u64,
 }
 
 /// Project only telemetry fields from the game's health response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureHealth {
-    pub(crate) profile: TelemetryProfile,
-    pub(crate) telemetry_status: TelemetryStatus,
-    pub(crate) capabilities: BTreeMap<String, Capability>,
-    pub(crate) faults: BTreeMap<String, Fault>,
+    pub profile: TelemetryProfile,
+    pub telemetry_status: TelemetryStatus,
+    pub capabilities: BTreeMap<String, Capability>,
+    pub faults: BTreeMap<String, Fault>,
     pub revision: u64,
     pub errors: u64,
     pub play_queue_dropped: u64,
     #[serde(deserialize_with = "Option::deserialize")]
-    pub(crate) last_error: Option<LastError>,
+    pub last_error: Option<LastError>,
 }
 
 impl CaptureHealth {

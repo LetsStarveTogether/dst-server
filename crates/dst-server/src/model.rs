@@ -9,6 +9,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value, json};
 
+use crate::client;
+
 pub const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub const MAX_SOURCE_BYTES: usize = 3072;
@@ -18,6 +20,11 @@ pub const RELOAD_TIMEOUT: f64 = 900.0;
 pub const STOP_TIMEOUT: f64 = 120.0;
 pub const OUTPUT_DRAIN_TIMEOUT: f64 = 30.0;
 pub const RESTART_TIMEOUT: f64 = 1210.0;
+pub(crate) const SNAPSHOT_LIMIT: u64 = 100;
+pub(crate) const DEFAULT_COUNT: u64 = 1;
+pub(crate) const DEFAULT_PORTAL: u64 = 1;
+pub(crate) const RESTART_AFTER_UPDATE: bool = false;
+pub(crate) const PRESERVE_SETTINGS: bool = true;
 pub(crate) const NOTICE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -126,7 +133,7 @@ crate::validation::object! {
 fn notice_delay() -> f64 {
     60.0
 }
-fn notice_interval() -> f64 {
+pub(crate) fn notice_interval() -> f64 {
     30.0
 }
 
@@ -155,11 +162,11 @@ pub(crate) fn shutdown_notice() -> Option<Countdown> {
     default_notice("本房间{when}关闭，请提前安排游戏进度。")
 }
 
-fn restart_notice() -> Option<Countdown> {
+pub(crate) fn restart_notice() -> Option<Countdown> {
     default_notice("本房间{when}维护重启，预计耗时约 5 分钟，请提前安排游戏进度。")
 }
 
-fn mod_notice() -> Option<Countdown> {
+pub(crate) fn mod_notice() -> Option<Countdown> {
     default_notice(crate::policy::MOD_UPDATE_TEMPLATE)
 }
 
@@ -233,8 +240,22 @@ pub struct Method {
     pub mutation: bool,
     pub scopes: &'static [Scope],
     pub default_timeout: f64,
+    pub(crate) native: Option<fn(Value, Method) -> Result<Value>>,
     arguments: &'static [schema::Argument],
     alternatives: &'static [&'static str],
+}
+
+impl Method {
+    pub(crate) fn invalid_reply(self) -> Error {
+        Error::new(
+            if self.mutation {
+                ErrorCode::Unknown
+            } else {
+                ErrorCode::Protocol
+            },
+            format!("invalid Agent {}: unexpected reply type", self.name),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -251,8 +272,8 @@ pub struct MethodDescription {
 macro_rules! requests {
     ($($variant:ident { $($(#[$attr:meta])* $field:ident: $kind:ty $(= $default:expr)?),* $(,)? }
         $(require_any($label:literal, $message:literal; $($alternative:ident),+))?
-        => ($name:literal, $mutation:expr, $scopes:expr, $timeout:expr)),* $(,)?) => {
-        #[derive(Debug, Clone, PartialEq, Serialize)]
+        => ($name:literal, $mutation:expr, $scopes:expr, $timeout:expr) $(-> $native:ty)?),* $(,)?) => {
+        #[derive(Clone, PartialEq, Serialize)]
         #[serde(tag = "method", content = "arguments")]
         pub enum Request {
             $(#[serde(rename = $name)] $variant { $($(#[$attr])* $field: $kind),* }),*
@@ -266,6 +287,7 @@ macro_rules! requests {
             mutation: $mutation,
             scopes: $scopes,
             default_timeout: $timeout,
+            native: requests!(@native $($native)?),
             arguments: &[$(schema::Argument {
                 name: stringify!($field),
                 describe: <$kind as schema::ArgumentType>::schema,
@@ -285,7 +307,7 @@ macro_rules! requests {
                     $($name => {
                         #[derive(Deserialize)]
                         #[serde(deny_unknown_fields)]
-                        struct Arguments { $($field: $kind),* }
+                        struct Arguments { $($(#[$attr])* $field: $kind),* }
                         METHODS[MethodIndex::$variant as usize].apply_defaults(&mut arguments)
                             .map_err(serde_json::Error::custom)?;
                         let Arguments { $($field),* } = serde_json::from_value(arguments)?;
@@ -324,6 +346,8 @@ macro_rules! requests {
     (@userid (userid, $val:ident) $(, $rest:tt)*) => { Some($val.as_str()) };
     (@userid ($other:ident, $_val:ident) $(, $rest:tt)*) => { requests!(@userid $($rest),*) };
     (@userid) => { None };
+    (@native $ty:ty) => { Some(client::typed::<$ty>) };
+    (@native) => { None };
     (@default $kind:ty, $default:expr) => { Some(|| {
         let value: $kind = $default;
         json!(value)
@@ -349,6 +373,38 @@ impl<'de> Deserialize<'de> for Request {
     }
 }
 
+impl fmt::Debug for Request {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        json!(self).fmt(formatter)
+    }
+}
+
+// A replacement must explicitly identify its shards, even when other fields inherit.
+pub(crate) fn deserialize_cluster<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Box<crate::ClusterConfig>, D::Error> {
+    let value = Value::deserialize(input)?;
+    if value.get("shards").is_none() {
+        return Err(serde::de::Error::missing_field("shards"));
+    }
+    crate::ClusterConfig::from_value(value)
+        .map(Box::new)
+        .map_err(serde::de::Error::custom)
+}
+
+pub(crate) fn serialize_changes<S: serde::Serializer>(
+    changes: &[(String, Value)],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_seq(changes.iter().map(|(path, value)| {
+        let field = path.rsplit('/').next().unwrap_or_default();
+        (
+            path,
+            crate::settings::redact(json!({field: value}))[field].take(),
+        )
+    }))
+}
+
 fn empty_arguments() -> Value {
     json!({})
 }
@@ -367,16 +423,17 @@ requests! {
         => ("restart", true, ROOM, RESTART_TIMEOUT),
     Kill {} => ("kill", true, ROOM, STOP_TIMEOUT + OUTPUT_DRAIN_TIMEOUT),
     UpdateMods {
-        restart: bool = false,
+        restart: bool = RESTART_AFTER_UPDATE,
         notice: Option<Countdown> = mod_notice(),
     } => ("update_mods", true, ROOM, 7210.0),
     ReadConfiguration {} => ("read_configuration", false, ROOM, COMMAND_TIMEOUT),
     Configure {
-        #[serde(serialize_with = "crate::settings::ClusterConfig::serialize_editable")]
-        configuration: Box<crate::settings::ClusterConfig>,
+        #[serde(deserialize_with = "deserialize_cluster")]
+        configuration: Box<crate::ClusterConfig>,
         replace_permissions: bool = false,
     } => ("configure", true, ROOM, COMMAND_TIMEOUT),
     EditConfiguration {
+        #[serde(serialize_with = "serialize_changes")]
         changes: Vec<(String, Value)> = Default::default(),
         unset: Vec<String> = Default::default(),
     } require_any("changes", "provide changes or unset fields"; changes, unset)
@@ -384,42 +441,42 @@ requests! {
     SetPolicy { policy: crate::policy::Policy } => ("set_policy", true, ROOM, COMMAND_TIMEOUT),
     Execute { source: String } => ("execute", true, SHARD, COMMAND_TIMEOUT),
     ExecuteJson { source: String } => ("execute_json", true, SHARD, COMMAND_TIMEOUT),
-    Evaluate { source: String } => ("evaluate", true, SHARD, COMMAND_TIMEOUT),
-    ExecuteAll { source: String } => ("execute_all", true, ROOM, COMMAND_TIMEOUT),
+    Evaluate { source: String } => ("evaluate", true, SHARD, COMMAND_TIMEOUT) -> client::Evaluation,
+    ExecuteAll { source: String } => ("execute_all", true, ROOM, COMMAND_TIMEOUT) -> String,
     Announce {
         message: String,
-        count: u64 = 1,
+        count: u64 = DEFAULT_COUNT,
         interval: f64 = notice_interval(),
     } => ("announce", true, ROOM, COMMAND_TIMEOUT),
     Save {} => ("save", true, ROOM, COMMAND_TIMEOUT),
     SaveMapSnapshot {} => ("save_map_snapshot", true, ROOM, COMMAND_TIMEOUT),
     Pause { paused: bool } => ("pause", true, BOTH, COMMAND_TIMEOUT),
     Reset {} => ("reset", true, ROOM, RELOAD_TIMEOUT),
-    Rollback { count: u64 = 1 }
+    Rollback { count: u64 = DEFAULT_COUNT }
         => ("rollback", true, ROOM, RELOAD_TIMEOUT),
     Regenerate {
         expected_session_id: Option<String>,
         require_empty: Option<bool>,
     } => ("regenerate", true, ROOM, RELOAD_TIMEOUT),
-    RegenerateShard { preserve_settings: bool = true }
+    RegenerateShard { preserve_settings: bool = PRESERVE_SETTINGS }
         => ("regenerate_shard", true, SHARD, RELOAD_TIMEOUT),
     Snapshots {
-        limit: u64 = 100,
+        limit: u64 = SNAPSHOT_LIMIT,
         before: Option<u64>,
     } => ("list_snapshots", false, BOTH, COMMAND_TIMEOUT),
     RollbackToDay { day: u64 } => ("rollback_to_day", true, ROOM, RELOAD_TIMEOUT),
     RollbackToSnapshot { session_id: String, snapshot_id: u64 }
         => ("rollback_to_snapshot", true, ROOM, RELOAD_TIMEOUT),
-    Health {} => ("health", false, BOTH, COMMAND_TIMEOUT),
-    Presence {} => ("presence", false, BOTH, COMMAND_TIMEOUT),
-    Room {} => ("room", false, SHARD, COMMAND_TIMEOUT),
-    World {} => ("world", false, SHARD, COMMAND_TIMEOUT),
-    Runtime {} => ("runtime", false, SHARD, COMMAND_TIMEOUT),
-    Mods {} => ("mods", false, BOTH, COMMAND_TIMEOUT),
-    ConnectedShards {} => ("connected_shards", false, SHARD, COMMAND_TIMEOUT),
-    ListPlayers {} => ("list_players", false, BOTH, COMMAND_TIMEOUT),
-    GetPlayer { userid: String } => ("get_player", false, BOTH, COMMAND_TIMEOUT),
-    Inventory { userid: String } => ("inventory", false, BOTH, COMMAND_TIMEOUT),
+    Health {} => ("health", false, BOTH, COMMAND_TIMEOUT) -> client::Health,
+    Presence {} => ("presence", false, BOTH, COMMAND_TIMEOUT) -> client::Presence,
+    Room {} => ("room", false, SHARD, COMMAND_TIMEOUT) -> client::Room,
+    World {} => ("world", false, SHARD, COMMAND_TIMEOUT) -> client::World,
+    Runtime {} => ("runtime", false, SHARD, COMMAND_TIMEOUT) -> client::Runtime,
+    Mods {} => ("mods", false, BOTH, COMMAND_TIMEOUT) -> Vec<client::Mod>,
+    ConnectedShards {} => ("connected_shards", false, SHARD, COMMAND_TIMEOUT) -> Vec<client::ConnectedShard>,
+    ListPlayers {} => ("list_players", false, BOTH, COMMAND_TIMEOUT) -> Vec<client::Player>,
+    GetPlayer { userid: String } => ("get_player", false, BOTH, COMMAND_TIMEOUT) -> Option<client::Player>,
+    Inventory { userid: String } => ("inventory", false, BOTH, COMMAND_TIMEOUT) -> Option<client::Inventory>,
     Kick { userid: String } => ("kick", true, ROOM, COMMAND_TIMEOUT),
     Ban { userid: String, seconds: Option<u64> }
         => ("ban", true, ROOM, COMMAND_TIMEOUT),
@@ -442,24 +499,24 @@ requests! {
     KillPlayer { userid: String } => ("kill_player", true, BOTH, COMMAND_TIMEOUT),
     Revive { userid: String } => ("revive", true, BOTH, COMMAND_TIMEOUT),
     Despawn { userid: String } => ("despawn", true, BOTH, COMMAND_TIMEOUT),
-    Migrate { userid: String, shard_id: String, portal_id: u64 = 1 }
+    Migrate { userid: String, shard_id: String, portal_id: u64 = DEFAULT_PORTAL }
         => ("migrate", true, BOTH, COMMAND_TIMEOUT),
     Teleport { userid: String, x: f64, y: f64, z: f64 }
         => ("teleport", true, BOTH, COMMAND_TIMEOUT),
-    Give { userid: String, item: String, count: u64 = 1 }
+    Give { userid: String, item: String, count: u64 = DEFAULT_COUNT }
         => ("give", true, BOTH, COMMAND_TIMEOUT),
-    Remove { userid: String, item: String, count: u64 = 1 }
+    Remove { userid: String, item: String, count: u64 = DEFAULT_COUNT }
         => ("remove", true, BOTH, COMMAND_TIMEOUT),
     IsWhitelisted { userid: String } => ("is_whitelisted", false, ROOM, COMMAND_TIMEOUT),
     Whitelist { userid: String } => ("whitelist", true, ROOM, COMMAND_TIMEOUT),
     Unwhitelist { userid: String } => ("unwhitelist", true, ROOM, COMMAND_TIMEOUT),
-    VoteCommands {} => ("list_vote_commands", false, ROOM, COMMAND_TIMEOUT),
-    GetVote {} => ("get_vote", false, ROOM, COMMAND_TIMEOUT),
+    VoteCommands {} => ("list_vote_commands", false, ROOM, COMMAND_TIMEOUT) -> Vec<client::VoteCommand>,
+    GetVote {} => ("get_vote", false, ROOM, COMMAND_TIMEOUT) -> client::VoteStatus,
     StartVote {
         command: String,
         starter_userid: String,
         target_userid: Option<String>,
-    } => ("start_vote", true, ROOM, COMMAND_TIMEOUT),
+    } => ("start_vote", true, ROOM, COMMAND_TIMEOUT) -> client::VoteStatus,
     CancelVote {} => ("cancel_vote", true, ROOM, COMMAND_TIMEOUT),
 }
 

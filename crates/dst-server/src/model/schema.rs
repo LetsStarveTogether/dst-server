@@ -3,7 +3,7 @@ use super::{
     Countdown, Error, MAX_SAFE_INTEGER, MAX_SOURCE_BYTES, Method, MethodDescription, Result,
     finite, identifier, integer, nonnegative, positive_duration, text,
 };
-use crate::{policy::Policy, settings::ClusterConfig};
+use crate::{ClusterConfig, policy::Policy};
 use serde_json::{Map, Value, json};
 
 #[derive(Clone, Copy, Debug)]
@@ -126,7 +126,7 @@ impl ArgumentType for String {
 
 fn integer_bounds(method: &str, field: &str) -> (u64, u64) {
     match (method, field) {
-        (_, "limit") => (1, 100),
+        (_, "limit") => (1, super::SNAPSHOT_LIMIT),
         ("give", "count") => (1, 64),
         (_, "before") | ("rollback", "count") => (0, MAX_SAFE_INTEGER),
         _ => (1, MAX_SAFE_INTEGER),
@@ -204,7 +204,7 @@ impl ArgumentType for Box<ClusterConfig> {
         })
     }
     fn check(&self, _: &str, _: &str) -> Result<()> {
-        Ok(())
+        self.validate_fields()
     }
 }
 impl ArgumentType for Countdown {

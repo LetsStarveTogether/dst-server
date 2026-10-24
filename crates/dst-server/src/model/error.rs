@@ -23,7 +23,56 @@ pub struct Error {
     cleanup_failed: bool,
 }
 
+/// Preserve typed SDK errors and their operation context at adapter boundaries.
+impl From<anyhow::Error> for Error {
+    fn from(error: anyhow::Error) -> Self {
+        if let Some(shared) = error.downcast_ref::<std::sync::Arc<anyhow::Error>>() {
+            return Self::from_ref(shared);
+        }
+        Self::from_ref(&error)
+    }
+}
+
 impl Error {
+    fn from_ref(error: &anyhow::Error) -> Self {
+        if let Some(error) = error.downcast_ref::<Self>() {
+            return error.clone();
+        }
+        if let Some(error) = error.downcast_ref::<crate::logs::JournalCursorError>() {
+            return Self::new(ErrorCode::StaleReference, error.to_string())
+                .with_details(json!({"cursor": error.cursor}));
+        }
+        if let Some(error) = error.downcast_ref::<crate::logs::LogProcessError>() {
+            return Self::new(ErrorCode::Internal, error.to_string()).with_details(json!({
+                "returncode": error.returncode,
+                "diagnostics": error.diagnostics,
+                "diagnostics_truncated": error.diagnostics_truncated,
+            }));
+        }
+        let message = format!("{error:#}");
+        if error.is::<tokio::time::error::Elapsed>() {
+            return Self::new(ErrorCode::Timeout, message);
+        }
+        let Some(io) = error.downcast_ref::<std::io::Error>() else {
+            return Self::new(ErrorCode::Invalid, message);
+        };
+        use std::io::ErrorKind;
+        let code = match io.kind() {
+            ErrorKind::NotFound => ErrorCode::NotFound,
+            ErrorKind::AlreadyExists => ErrorCode::Conflict,
+            ErrorKind::WouldBlock => ErrorCode::Busy,
+            ErrorKind::TimedOut => ErrorCode::Timeout,
+            ErrorKind::Unsupported => ErrorCode::Unsupported,
+            ErrorKind::StorageFull | ErrorKind::FileTooLarge => ErrorCode::Internal,
+            _ => ErrorCode::Invalid,
+        };
+        let failure = Self::new(code, message);
+        match io.raw_os_error() {
+            Some(errno) => failure.with_details(json!({"errno": errno})),
+            None => failure,
+        }
+    }
+
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -50,6 +99,16 @@ impl Error {
 
     pub(crate) fn with_public(self, details: PublicError) -> Self {
         self.with_context(ErrorContext::Public(Box::new(details)))
+    }
+
+    /// Only trusted control replies establish submission. Lua diagnostics are opaque.
+    pub fn submitted(&self) -> Option<bool> {
+        let facts = self.public()?;
+        if facts.applied == Some(true) || facts.operation_succeeded == Some(true) {
+            Some(true)
+        } else {
+            facts.submitted
+        }
     }
 
     pub fn public(&self) -> Option<&PublicError> {
@@ -284,7 +343,7 @@ mod tests {
         assert!(!error.is_shutdown());
         assert!(error.command().is_none());
         assert!(error.failed_shards().is_empty());
-        assert!(error.public().is_none());
+        assert!(error.submitted().is_none());
         assert_eq!(json!(error), raw);
         let shutdown = Error::shutdown(ErrorCode::Unknown);
         assert!(shutdown.is_shutdown());

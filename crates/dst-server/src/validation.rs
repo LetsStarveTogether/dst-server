@@ -139,14 +139,6 @@ pub fn finite(value: &Number, _: &()) -> garde::Result {
     }
 }
 
-pub fn is_true(value: &bool, _: &()) -> garde::Result {
-    if *value {
-        Ok(())
-    } else {
-        Err(garde::Error::new("must be true"))
-    }
-}
-
 /// Retain the producer's integer or floating-point representation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Validate)]
 #[serde(transparent)]

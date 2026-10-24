@@ -3,7 +3,8 @@
 from dataclasses import dataclass
 from unicodedata import category
 
-from ._native import MAX_ROOM_SLOT
+from ._records import Record, error
+lazy from ._native import MAX_ROOM_SLOT
 
 _MAX_NODE_LENGTH = 128
 
@@ -16,11 +17,11 @@ def validate_node(node: str) -> None:
         or any(category(char) in {"Cc", "Cs"} for char in node)
     ):
         message = "expected 1 to 128 characters without controls or outer whitespace"
-        raise ValueError(message)
+        raise error(code="invalid", message=message)
 
 
 @dataclass(frozen=True, slots=True, order=True)
-class RoomId:
+class RoomId(Record):
     """A stable node name and local room slot. Display padding is not part of the ID."""
 
     node: str
@@ -30,4 +31,4 @@ class RoomId:
         validate_node(self.node)
         if type(self.number) is not int or not 0 <= self.number <= MAX_ROOM_SLOT:
             message = f"room number must be an integer from 0 through {MAX_ROOM_SLOT}"
-            raise ValueError(message)
+            raise error(code="invalid", message=message)

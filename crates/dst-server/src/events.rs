@@ -3,6 +3,8 @@
 pub mod coverage;
 pub mod types;
 
+pub use crate::client::{StreamKind, Subscription, SubscriptionBatch};
+pub use crate::validation::FiniteNumber;
 pub use types::{EVENT_NAMES, GameEvent};
 
 use serde::{Deserialize, Serialize};
@@ -62,10 +64,6 @@ impl From<Rejection> for model::Error {
 impl GameEvent {
     pub fn into_value(self) -> Value {
         serde_json::to_value(self).expect("serializable game event")
-    }
-
-    pub(crate) fn check_size(&self) -> model::Result<()> {
-        encode(self).map(drop)
     }
 }
 
