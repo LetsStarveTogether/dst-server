@@ -67,7 +67,8 @@ For game order, compare tick, monotonic time and sequence within one shard run. 
 | `subscribe`, Python `Client.subscribe` | The room socket selects the Agent. The stream kind selects gameplay and diagnostics (`events`), operations and coverage (`lifecycle`) or process output (`logs`). Each batch reports records, drops and closure. |
 
 The CLI and Python bindings delegate native arguments, process lifetime and diagnostics to the Rust readers.
-The journal reader handles cursor anchors and the grep exit status for no matches.
+The journal reader validates the cursor anchor and rejects a page that encounters it again.
+Exit 1 from a finite grep means no match only with no records and empty, untruncated diagnostics.
 The Netdata reader verifies the plugin's returned window and counts.
 A truncated diagnostic can leave the total unknown. [Journal reader](../crates/dst-server/src/logs/journal.rs) · [Netdata reader](../crates/dst-server/src/logs/netdata.rs) · [Process runner](../crates/dst-server/src/logs.rs)
 Python's console script runs the CLI in its installed native extension. [Entry point][entry] · [PyO3 readers][pyo3]
@@ -179,6 +180,7 @@ Unsupported schemas retain a rejection and a raw journal position. [History fixt
    Keep journal iteration order when receipt timestamps tie. Each live stream has its own order.
    The history CLI emits one page with the scan's `next_cursor` and `has_more`.
    Consume empty intermediate pages. Python iterator exhaustion signals completion, including an empty final page.
+   Python tracks the cursor of each page and rejects a repeated cursor when a page has read new candidates.
 3. Commit the processed results, UID deduplication state and the raw page cursor together.
    Bind a persisted checkpoint to host, effective UID/groups, manager, namespace, rooms, absolute window, direction,
    coverage mode, normalized predicates and the reader's file and unit selection rules.
@@ -255,12 +257,15 @@ Keep file warnings, missing-file evidence and unknown totals alongside the count
 With zero rows, `files_found` means the plugin found store files and reported a clean count.
 Room visibility still needs its own evidence.
 A failure on either read gives the structured CLI a failing exit status while its JSON preserves both results.
+Conflicting file and count summaries fail the read, even when the plugin returned zero rows.
 A projected coverage marker identifies an observation.
 Assessing capture also requires its profile, hook and loss data. [Discovery][net-discover] · [Output][net-output]
 
 ### Live Delivery and Capture Evidence
 
 `subscribe_history(host, room, where=...)` opens and drains both socket streams into a bounded queue.
+The RPC client waits up to ten seconds for a description or subscription reply.
+After registration, a read can wait indefinitely for the next event.
 Keep diagnostics, lifecycle snapshots, coverage and transport failures distinct from malformed gameplay.
 For live gameplay with coverage, subscribe to and drain both `events` and `lifecycle`.
 Each starts at its own live tail. They have independent loss counts and no shared cursor or registration barrier.
@@ -273,6 +278,8 @@ A transport failure appears in the affected stream's terminal `batch.error`.
 Its drop count is unknown (`None`) if no native batch arrived.
 The other stream continues. Keep the affected interval open for reconciliation.
 Process records on a final `closed=true` batch. An empty filtered batch still carries its drops and closure.
+During Agent shutdown, subscribers share a two-second window with in-flight calls to drain buffered records.
+Reconcile an interrupted drain against journal history.
 Recover batch order using `observation_indices`, `auxiliary_indices` and each rejection's `index`.
 A subscription's `dropped` applies to the original stream for that subscriber, including records outside its filter.
 An OTLP acknowledgement applies to the receiving hop. Partial success counts rejected rows without identifying their UIDs.
@@ -311,10 +318,70 @@ Compare returned row counts, duplicates and UID differences after exhausting jou
 Account for receipt versus observation time at both boundaries, and retain the result of each source independently.
 [Coverage producer][coverage] · [Native acceptance procedure][acceptance]
 
+## Merge Observations Across Sources
+
+Use a stable node name for each independent Host and keep the same name for every source attributed to it.
+The identifier `RoomId(node, number)` separates matching slot numbers on different machines.
+
+```python
+from datetime import UTC, datetime, timedelta
+from dst_server import read_timeline
+
+end = datetime.now(UTC)
+timeline = await read_timeline(
+    host, "east", [7, 8], since=end - timedelta(hours=1), until=end
+)
+print(timeline.public_summary())
+print(timeline.counts("room", "shard", "event"))
+```
+
+Pass `where=EventFilter(...)` to narrow the query.
+Journal scans stop after `max_pages` pages.
+For Netdata, pass `netdata=reader` and the known `streams` for the same node.
+The timeline takes a snapshot of the requested streams and queries each distinct stream once.
+Use `merge_history([(node, page), ...], since_ns=start_ns, until_ns=end_ns)` for already fetched sources.
+It accepts journal pages, structured telemetry searches and live batches.
+The observation window is half-open.
+Extend the journal receipt window with `receipt_until` if records can arrive late.
+
+An entry retains every delivery of a UID in one managed room.
+Conflicting copies and telemetry-only projections are visible separately and excluded from full gameplay counts.
+`player_activity()` reports observed roles and times, including passive roles and appearances in rosters.
+It cannot determine continuous play time.
+`public_summary()` exposes counts and an incomplete flag only.
+Keep source pages, exception details, participant IDs and arbitrary event text private.
+Check `timeline.failures`, the source diagnostics and capture evidence before interpreting an empty window.
+Journal warnings make a timeline incomplete even when no rows were returned.
+
+To combine two nodes, read the same observation window on each and keep both pages and failures.
+
+```python
+import asyncio
+
+from dst_server import merge_history, read_timeline
+
+start = end - timedelta(hours=1)
+reads = (
+    read_timeline(manager.nodes[node], node, [7], since=start, until=end)
+    for node in ("west", "east")
+)
+west, east = await asyncio.gather(*reads)
+combined = merge_history(
+    west.pages + east.pages,
+    since_ns=west.since_ns,
+    until_ns=west.until_ns,
+    failures=west.failures + east.failures,
+)
+print(combined.counts("room", "event"))
+```
+
+Use `Timeline.counts` for multiple rooms.
+Call `count_by` separately for each room because it deduplicates by UID alone.
+
 ## Resuming and Reconciling Bot Results
 
-In the consumer's database, store facts with a unique key on (report, event UID).
-Store journal occurrences by reader, emitting unit and cursor so retries preserve raw multiplicity.
+In the consumer's database, store facts with a unique key on (report, node, room number, event UID).
+Store journal occurrences by node, reader, emitting unit and cursor so retries preserve raw multiplicity.
 Commit the page's occurrences, new facts, aggregate changes and checkpoint in one transaction.
 A page with no gameplay can still carry rejections, coverage or further pages.
 If the reader's file visibility widens, recompute affected retained windows from their original start.

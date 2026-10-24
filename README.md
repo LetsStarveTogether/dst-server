@@ -8,8 +8,11 @@ The Agent stays reachable on a local Unix socket while the room is closed betwee
 
 ```mermaid
 flowchart LR
+    Manager["Embedded Python Manager"] -->|local| Host
+    Manager -->|RemoteHost · Cap'n Proto RPC over mTLS| Node["host serve"]
+    Node --> Host
     Host["Host CLI / Python Host"] -->|systemd + Podman| Agent
-    Client["CLI / Rust / Python client"] <-->|Unix socket| Agent
+    Client["CLI / Rust / Python client"] <-->|Cap'n Proto RPC · Unix socket| Agent
     Agent <-->|commands and events| Game["Forest, caves, other shards · Lua"]
     Agent -->|stdout| Journal["systemd journal"]
     Agent -->|optional OTLP| Backend["Telemetry backend"]
@@ -22,7 +25,7 @@ Install the CPython 3.15 wheel from the same release as the game image.
 The wheel includes the `dst-server` command.
 To build a matching image and CLI locally, follow the [source build instructions](docs/deployment.md#build-from-source).
 
-The example creates room 299 under `/srv/dst` using a system service.
+The example creates room 299 under `/srv/dst` using the native forest and caves preset and a system service.
 Run it as the account that manages the system Quadlet directory.
 Put a Klei server token in `/run/secrets/dst_cluster_token` and pull the image before the first start.
 
@@ -35,13 +38,13 @@ import asyncio
 from pathlib import Path
 
 from dst_server import Host
-from dst_server.settings import Room, build_template
+from dst_server.settings import Catalog, Room
 
 token = Path("/run/secrets/dst_cluster_token").read_text().strip()
+preset = Catalog().preset("FOREST_CAVES")
 room = Room(
     number=299,
-    template="pure_survival",
-    cluster=build_template("pure_survival", number=299, token=token),
+    cluster=preset.build(token=token, settings={"cluster_name": "Forest 299"}),
     deployment={"volume_idmap": "uids=0-1000-1;gids=0-1000-1"},
 )
 asyncio.run(Host("/srv/dst", "/etc/containers/systemd").create(room))
@@ -78,6 +81,8 @@ dst-server host start --room 299
 
 ## Guides
 
+- [Multi-host management](docs/management.md) covers node permissions, deployment, batch control and archive downloads.
+- [Maps and world generation](docs/maps.md) covers offline rendering, batch generation in Rust and modded servers.
 - [Room configuration, SDK calls and archives](docs/rooms.md) covers templates, Mods, players and restoring game progress.
 - [Gameplay history and telemetry](docs/observability.md) shows how to select events and count a player's actions.
 - [Deployment](docs/deployment.md) covers scheduled openings, maintenance, recovery and replacing an existing room.
