@@ -97,7 +97,8 @@ fn preset_path(shard: &str, id: &str, ext: &str) -> Result<Option<PathBuf>> {
     let path = Path::new(shard)
         .join("save/world_presets")
         .join(format!("{id}.{ext}"));
-    validate_path(&path)?;
+    // Sharing validates Windows names when inserting the file. Native readers use host paths.
+    files::relative_components(&path)?;
     Ok(Some(path))
 }
 
@@ -118,7 +119,7 @@ pub(crate) fn world_presets(shard: &str, world: &WorldgenOverride) -> Result<Vec
     Ok(paths)
 }
 
-pub(super) fn read_preset(room: &RoomReader, path: &Path) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read_preset(room: &RoomReader, path: &Path) -> Result<Option<Vec<u8>>> {
     let parent = path.parent().unwrap();
     if room.entry_type(parent)?.is_some() {
         let name = path.file_name().unwrap().to_str().unwrap();
@@ -149,7 +150,7 @@ fn custom_kind(text: &str) -> Result<Option<&'static str>> {
 }
 
 pub(super) fn select_shards<'a>(
-    conversion: Conversion<'_>,
+    allow_client: bool,
     directories: impl Iterator<Item = &'a str> + Clone,
     mut entry_type: impl FnMut(&Path) -> Result<Option<libc::mode_t>>,
 ) -> Result<BTreeSet<String>> {
@@ -171,11 +172,42 @@ pub(super) fn select_shards<'a>(
                 shards.insert(name.to_owned());
             }
         }
-        if !shards.is_empty() || conversion != Conversion::Import {
+        if !shards.is_empty() || !allow_client {
             break;
         }
     }
     Ok(shards)
+}
+
+pub(crate) fn directory_shards(room: &RoomReader) -> Result<BTreeSet<String>> {
+    let directories = room.shard_directories()?;
+    select_shards(true, directories.iter().map(String::as_str), |path| {
+        room.entry_type(path)
+    })
+}
+
+pub(crate) fn memory_shards(files: &BTreeMap<PathBuf, Vec<u8>>) -> Result<BTreeSet<String>> {
+    let directories = files
+        .keys()
+        .filter_map(|path| path.iter().next()?.to_str())
+        .collect::<BTreeSet<_>>();
+    select_shards(true, directories.iter().copied(), |path| {
+        Ok(files.contains_key(path).then_some(libc::S_IFREG))
+    })
+}
+
+pub(crate) fn validate_files(files: &BTreeMap<PathBuf, Vec<u8>>) -> Result<()> {
+    ensure!(files.len() <= MAX_ENTRIES, "native save has too many files");
+    let mut paths = Paths::default();
+    let mut remaining = MAX_BYTES;
+    for (path, contents) in files {
+        files::relative_components(path)?;
+        paths.insert(path, false)?;
+        remaining = remaining
+            .checked_sub(contents.len() as u64)
+            .context("native save exceeds the byte limit")?;
+    }
+    Ok(())
 }
 
 /// Include directory prefixes; raw Klei player IDs retain their significant case.
@@ -258,6 +290,24 @@ pub(super) struct NativeFiles {
 }
 
 impl NativeFiles {
+    /// Configuration reads already bounded these files relative to the native save root.
+    pub(super) fn from_config(
+        entries: crate::config::ConfigFiles,
+        names: &BTreeSet<String>,
+    ) -> Result<Self> {
+        let mut files = Self {
+            entries,
+            ..Default::default()
+        };
+        for name in names {
+            let index = Path::new(name).join("save/shardindex");
+            if files.entries.contains_key(&index) {
+                files.read_index(name, &index)?;
+            }
+        }
+        Ok(files)
+    }
+
     pub(super) fn read_directory(
         room: &RoomReader,
         conversion: Conversion<'_>,
@@ -267,7 +317,9 @@ impl NativeFiles {
             .iter()
             .filter(|(_, kind)| kind.is_dir())
             .map(|(name, _)| name.as_str());
-        let shards = select_shards(conversion, directories, |path| room.entry_type(path))?;
+        let shards = select_shards(conversion == Conversion::Import, directories, |path| {
+            room.entry_type(path)
+        })?;
         let mut files = Self::default();
         for (name, entry) in entries {
             if selected(Path::new(&name), &shards) || !(entry.is_file() || entry.is_dir()) {
@@ -393,16 +445,20 @@ impl NativeFiles {
         let mut parts = path.iter();
         let shard = parts.next().unwrap();
         if parts.as_path() == Path::new("save/shardindex") {
-            let index = lua::parse_return_table(self.text(path)?)
-                .with_context(|| format!("read {}", path.display()))?;
-            ensure!(
-                index["server"].is_object(),
-                "{} must contain a server table",
-                path.display()
-            );
-            self.indexes
-                .insert(shard.to_str().unwrap().to_owned(), index);
+            self.read_index(shard.to_str().unwrap(), path)?;
         }
+        Ok(())
+    }
+
+    fn read_index(&mut self, name: &str, path: &Path) -> Result<()> {
+        let index = lua::parse_return_table(self.text(path)?)
+            .with_context(|| format!("read {}", path.display()))?;
+        ensure!(
+            index["server"].is_object(),
+            "{} must contain a server table",
+            path.display()
+        );
+        self.indexes.insert(name.to_owned(), index);
         Ok(())
     }
 
@@ -425,10 +481,6 @@ impl NativeFiles {
             "configuration file exceeds the byte limit"
         );
         std::str::from_utf8(bytes).context("native configuration is not UTF-8")
-    }
-
-    pub(super) fn configuration(&self) -> Result<ClusterConfig> {
-        ClusterConfig::from_files(&self.entries)
     }
 
     fn snapshot(
@@ -752,6 +804,9 @@ pub(super) fn sanitize_shard_index(mut index: Value, encode: bool) -> Result<Vec
         "cluster_token",
         "token",
         "clan",
+        "steam_group_id",
+        "steam_group_only",
+        "steam_group_admins",
     ] {
         server.remove(key);
     }

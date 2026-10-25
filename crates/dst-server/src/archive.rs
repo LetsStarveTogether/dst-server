@@ -22,18 +22,21 @@ use tokio::sync::{Semaphore, SemaphorePermit, watch};
 
 use crate::files::RoomReader;
 use crate::rooms::RoomStore;
-use crate::settings::ClusterConfig;
 mod configuration;
 mod importing;
 mod native;
 mod reader;
 pub(crate) mod zip;
 
-pub(crate) use importing::read_map_archive;
-pub use importing::{ImportLevel, ImportSource, ImportedCluster, import_cluster};
+pub(crate) use configuration::{inherit_server, read_config};
+pub use importing::{ImportLevel, ImportSource, ImportedCluster};
+pub(crate) use importing::{read_config_archive, read_map_archive};
 pub use native::encode_klei_id;
 use native::validate_path;
-pub(crate) use native::{sanitize_ini, sdk_entry, world_presets};
+pub(crate) use native::{
+    directory_shards, memory_shards, read_preset, sanitize_ini, sdk_entry, validate_files,
+    world_presets,
+};
 
 pub const DEFAULT_COMPRESSION_LEVEL: u32 = 9;
 const PART_BYTES: usize = 8 * 1024 * 1024;
@@ -44,7 +47,65 @@ static COMPRESSION: Semaphore = Semaphore::const_new(1);
 pub struct ExportOptions {
     pub room_id: Option<String>,
     pub client_compatible: bool,
-    pub configuration: Option<ClusterConfig>,
+    pub configuration: Option<crate::config::ClusterConfig>,
+}
+
+/// Normalize one directory or archive for an explicit import, without publishing any files.
+pub async fn import_cluster(source: impl Into<ImportSource>) -> crate::Result<ImportedCluster> {
+    Ok(importing::import_cluster(source.into()).await?)
+}
+
+/// Restore game progress and runtime settings to a stopped room.
+pub async fn restore(
+    source: impl Into<ImportSource>,
+    destination: impl AsRef<Path>,
+) -> crate::Result<crate::config::ClusterConfig> {
+    restore_with(source, destination, ImportLevel::default()).await
+}
+
+pub async fn restore_with(
+    source: impl Into<ImportSource>,
+    destination: impl AsRef<Path>,
+    level: ImportLevel,
+) -> crate::Result<crate::config::ClusterConfig> {
+    let imported = import_cluster(source).await?;
+    let destination = destination.as_ref().to_owned();
+    tokio::task::spawn_blocking(move || imported.restore_with(destination, level))
+        .await
+        .context("restore worker stopped")?
+}
+
+pub async fn export(rooms: &RoomStore, number: u16) -> crate::Result<ClusterArchive> {
+    export_with(
+        rooms,
+        number,
+        ExportOptions::default(),
+        DEFAULT_COMPRESSION_LEVEL,
+    )
+    .await
+}
+
+pub async fn export_with(
+    rooms: &RoomStore,
+    number: u16,
+    options: ExportOptions,
+    compression_level: u32,
+) -> crate::Result<ClusterArchive> {
+    Ok(export_room(rooms, number, options, compression_level).await?)
+}
+
+pub async fn upload(archive: ClusterArchive, options: S3Options) -> crate::Result<UploadResult> {
+    upload_with(archive, options, "", None).await
+}
+
+pub async fn upload_with(
+    archive: ClusterArchive,
+    options: S3Options,
+    object_prefix: &str,
+    url_prefix: Option<&str>,
+) -> crate::Result<UploadResult> {
+    let task = archive.start_upload(options.build()?, object_prefix, url_prefix)?;
+    Ok(task.wait().await?)
 }
 
 /// Native files captured in memory while the game may continue saving.
@@ -83,7 +144,7 @@ impl ClusterArchive {
     }
 
     /// Publish the complete archive without replacing any existing destination.
-    pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
+    pub fn save(&self, path: impl AsRef<Path>) -> crate::Result<()> {
         let path = path.as_ref();
         // file_name strips trailing / and /. even though both require a directory.
         let bytes = path.as_os_str().as_encoded_bytes();
@@ -115,7 +176,8 @@ impl ClusterArchive {
             .context("publish archive output (must not already exist)")?;
         parent.sync_all().context(
             "archive published but durability is unconfirmed because parent directory sync failed",
-        )
+        )?;
+        Ok(())
     }
 
     pub fn file_mut(&mut self) -> &mut File {
@@ -151,7 +213,7 @@ impl ClusterArchive {
         };
         tokio::spawn(async move {
             let cancelled = || cancel.load(Ordering::Relaxed) || send.is_closed();
-            let outcome = upload(self, store, location, result, cancelled)
+            let outcome = upload_parts(self, store, location, result, cancelled)
                 .await
                 .map_err(|error| UploadFailure::from(error.into_boxed_dyn_error()));
             if let Err(watch::error::SendError(Some(Err(error)))) = send.send(Some(outcome)) {
@@ -167,7 +229,7 @@ impl ClusterArchive {
 }
 
 /// Read a room directly; exports do not need its Agent, service or ownership lock.
-pub async fn export_room(
+pub(crate) async fn export_room(
     rooms: &RoomStore,
     number: u16,
     options: ExportOptions,
@@ -324,7 +386,7 @@ impl S3Options {
     }
 }
 
-async fn upload(
+async fn upload_parts(
     archive: ClusterArchive,
     store: Arc<dyn ObjectStore>,
     location: object_store::path::Path,
@@ -418,13 +480,14 @@ pub fn prepare(room: &RoomReader, number: u16, options: &ExportOptions) -> Resul
         native::Conversion::None
     };
     let (files, _) = native::NativeFiles::read_directory(room, conversion)?;
-    let configuration = files.configuration()?;
-    let files = files.normalize(
-        configuration,
-        options.configuration.as_ref(),
-        conversion,
-        Some(room),
-    )?;
+    let configuration =
+        crate::settings::ClusterConfig::from_files_with_indexes(&files.entries, &files.indexes)?;
+    let replacement = options
+        .configuration
+        .as_ref()
+        .map(crate::config::ClusterConfig::validated)
+        .transpose()?;
+    let files = files.normalize(configuration, replacement.as_ref(), conversion, Some(room))?;
     Ok(PreparedArchive {
         filename: format!("DST-{room_id}-{}.7z", ulid::Ulid::generate()),
         room_id,

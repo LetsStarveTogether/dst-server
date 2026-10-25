@@ -18,10 +18,11 @@ use crate::{
     configuration::{reserved_game_storage, validate_shard_name},
     files::{self, RoomLock, RoomReader},
     lua,
-    maps::{MapFields, MapView, SnapshotRef},
+    maps::{MapFields, SnapshotRef},
     saves,
     settings::{ClusterConfig, PERMISSION_FIELDS, event_game_mode, types},
 };
+use dst_worldgen::MapView;
 
 /// Cumulative layers applied to an existing, stopped room.
 #[derive(
@@ -44,7 +45,7 @@ pub enum ImportLevel {
     /// Also replace Mod settings and world overrides.
     #[default]
     Runtime,
-    /// Also replace cluster.ini and server.ini, including network settings and ports.
+    /// Also restore network settings and ports, retaining local password and Steam restrictions.
     All,
 }
 
@@ -56,8 +57,13 @@ pub struct ImportedCluster {
 }
 
 impl ImportedCluster {
-    pub fn configuration(&self) -> &ClusterConfig {
+    #[cfg(test)]
+    pub(crate) fn configuration(&self) -> &ClusterConfig {
         &self.configuration
+    }
+
+    pub fn config(&self) -> crate::config::ClusterConfig {
+        self.configuration.clone().into()
     }
 
     pub fn files(&self) -> &BTreeMap<PathBuf, Vec<u8>> {
@@ -65,65 +71,77 @@ impl ImportedCluster {
     }
 
     /// Publish a new directory; existing destinations are never replaced.
-    pub fn save(&self, destination: impl AsRef<Path>) -> Result<()> {
-        ensure!(
-            std::fs::symlink_metadata(destination.as_ref())
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
-            "import destination already exists or cannot be inspected"
-        );
-        files::write_new_directory(destination.as_ref(), &self.files)
+    pub fn save(&self, destination: impl AsRef<Path>) -> crate::Result<()> {
+        match std::fs::symlink_metadata(destination.as_ref()) {
+            Ok(_) => {
+                return Err(crate::Error::new(
+                    crate::ErrorCode::Conflict,
+                    "import destination already exists",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(anyhow::Error::new(error)
+                    .context("inspect import destination")
+                    .into());
+            }
+        }
+        Ok(files::write_new_directory(
+            destination.as_ref(),
+            &self.files,
+        )?)
     }
 
-    /// Replace selected layers while preserving the destination's other files.
-    pub fn apply(
+    /// Restore progress and runtime settings. Stop the destination Agent and games first.
+    pub fn restore(
+        &self,
+        destination: impl AsRef<Path>,
+    ) -> crate::Result<crate::config::ClusterConfig> {
+        self.restore_with(destination, ImportLevel::default())
+    }
+
+    /// Every level retains the destination password, Steam group, token and permission lists.
+    pub fn restore_with(
+        &self,
+        destination: impl AsRef<Path>,
+        level: ImportLevel,
+    ) -> crate::Result<crate::config::ClusterConfig> {
+        Ok(self.apply(destination, level)?.into())
+    }
+
+    pub(super) fn apply(
         &self,
         destination: impl AsRef<Path>,
         level: ImportLevel,
     ) -> Result<ClusterConfig> {
         let room = RoomLock::try_acquire(destination)?;
         let source = self.configuration.data();
+        let target = ClusterConfig::load_base(&room, level != ImportLevel::All)?;
+        let shards = match_shards(source, &target, level)?;
+        let local = target.settings.unwrap_or_default();
         let mut replaced = BTreeSet::new();
-        let mut match_saves = |target: &types::ClusterConfig| -> Result<_> {
-            if level != ImportLevel::All {
-                let from = source.settings().game_mode();
-                let to = target.settings().game_mode();
-                ensure!(
-                    event_game_mode(&from) == event_game_mode(&to),
-                    "cannot apply {from} saves while keeping destination game mode {to}. Use level all to import the source game mode"
-                );
-            }
-            let shards = match_shards(source, target, level)?;
-            for (from, to) in &shards {
-                let snapshot = self
-                    .worlds
-                    .get(from)
-                    .with_context(|| format!("shard {from} has no game saves to apply"))?;
-                native::validate_world(&self.files, snapshot)?;
-                replaced.insert(Path::new(to).join("save"));
-            }
-            Ok(shards)
-        };
-        let (configuration, shards) = if level == ImportLevel::Data {
-            let target = ClusterConfig::load(&room)?;
-            let shards = match_saves(target.data())?;
-            (target, shards)
+        if level == ImportLevel::All {
+            replaced.insert(PathBuf::from("cluster.ini"));
         } else {
-            let mut target = ClusterConfig::load_base(&room)?;
-            let shards = match_saves(&target)?;
-            target.mod_settings.clone_from(&source.mod_settings);
-            target.downloads.clone_from(&source.downloads);
+            let from = source.settings().game_mode();
+            let to = local.game_mode();
+            ensure!(
+                event_game_mode(&from) == event_game_mode(&to),
+                "cannot apply {from} saves while keeping destination game mode {to}. Use level all to import the source game mode"
+            );
+        }
+        if level >= ImportLevel::Runtime {
             replaced.extend(["mods/modsettings.lua", crate::mods::SETUP].map(PathBuf::from));
-            if level == ImportLevel::All {
-                target.settings.clone_from(&source.settings);
-                replaced.insert(PathBuf::from("cluster.ini"));
-            }
-            for (from, to) in &shards {
-                let src = &source.shards[from];
-                let dst = target.shards.get_mut(to).expect("matched shard");
-                dst.mods.clone_from(&src.mods);
-                dst.world = Some(src.world());
-                dst.level = Some(src.level());
-                let directory = Path::new(to);
+        }
+        for (from, to) in &shards {
+            let snapshot = self
+                .worlds
+                .get(from)
+                .with_context(|| format!("shard {from} has no game saves to apply"))?;
+            native::validate_world(&self.files, snapshot)?;
+            let directory = Path::new(to);
+            replaced.insert(directory.join("save"));
+            if level >= ImportLevel::Runtime {
                 replaced.extend(
                     [
                         "modoverrides.lua",
@@ -132,24 +150,29 @@ impl ImportedCluster {
                     ]
                     .map(|file| directory.join(file)),
                 );
-                if level == ImportLevel::All {
-                    dst.settings.clone_from(&src.settings);
-                    replaced.insert(directory.join("server.ini"));
-                }
             }
-            (ClusterConfig::from_data(target)?, shards)
-        };
+            if level == ImportLevel::All {
+                replaced.insert(directory.join("server.ini"));
+            }
+        }
         let mut changes = BTreeMap::new();
         let mut paths = Paths::default();
         for (path, bytes) in &self.files {
             let mut destination = path.clone();
             let mut contents = Cow::Borrowed(bytes.as_slice());
-            if let Some(name) = path.iter().next().and_then(|part| part.to_str())
+            if level == ImportLevel::All && path == Path::new("cluster.ini") {
+                let settings = types::ClusterSettings {
+                    cluster_password: local.cluster_password.clone(),
+                    steam_group_id: local.steam_group_id,
+                    steam_group_only: local.steam_group_only,
+                    steam_group_admins: local.steam_group_admins,
+                    ..source.settings()
+                };
+                contents = Cow::Owned(settings.render()?.into_bytes());
+            } else if let Some(name) = path.iter().next().and_then(|part| part.to_str())
                 && let Some(to) = shards.get(name)
             {
-                let encoded = configuration.data().shards[to].settings.encode_user_path();
-                let converted = native::player_path(path, encoded)?;
-                let relative = converted.strip_prefix(name)?;
+                let relative = path.strip_prefix(name)?;
                 destination = Path::new(to).join(relative);
                 if relative.starts_with("save/world_presets") {
                     if level == ImportLevel::Data {
@@ -164,14 +187,18 @@ impl ImportedCluster {
                         continue;
                     }
                 }
-                if path == &Path::new(name).join("save/shardindex") {
-                    contents = Cow::Owned(native::sanitize_shard_index(
-                        lua::parse_return_table(std::str::from_utf8(bytes)?)?,
-                        encoded,
-                    )?);
+                if level != ImportLevel::All {
+                    let encoded = target.shards[to].settings.encode_user_path();
+                    if relative == Path::new("save/shardindex") {
+                        let mut index = lua::parse_return_table(std::str::from_utf8(bytes)?)?;
+                        index["server"] = configuration::retained_server(&local);
+                        contents = Cow::Owned(native::sanitize_shard_index(index, encoded)?);
+                    } else if encoded && relative.starts_with("save/session") {
+                        destination = native::player_path(&destination, true)?;
+                    }
                 }
             }
-            if replaced.iter().any(|root| destination.starts_with(root)) {
+            if destination.ancestors().any(|path| replaced.contains(path)) {
                 native::validate_path(&destination)?;
                 paths.insert(&destination, false)?;
                 changes.insert(destination, contents);
@@ -191,8 +218,7 @@ impl ImportedCluster {
                 );
             }
         }
-        room.replace_import(&changes, &replaced)?;
-        Ok(configuration)
+        room.replace_import(&changes, &replaced, ClusterConfig::load)
     }
 }
 
@@ -283,6 +309,18 @@ pub enum ImportSource {
     Archive(File),
 }
 
+impl<P: AsRef<Path>> From<P> for ImportSource {
+    fn from(path: P) -> Self {
+        Self::Path(path.as_ref().to_owned())
+    }
+}
+
+impl From<super::ClusterArchive> for ImportSource {
+    fn from(archive: super::ClusterArchive) -> Self {
+        Self::Archive(archive.into_file())
+    }
+}
+
 /// Detect the layout, rebuild configuration and normalize saves entirely in memory.
 pub async fn import_cluster(source: ImportSource) -> Result<ImportedCluster> {
     compression_worker(move || {
@@ -299,13 +337,13 @@ pub async fn import_cluster(source: ImportSource) -> Result<ImportedCluster> {
             ImportSource::Path(path) => read_archive(open_archive_path(&path)?)?,
             ImportSource::Archive(file) => read_archive(file)?,
         };
-        let configuration = files.configuration()?;
         let worlds = files.worlds;
         let mut files = files.entries;
         // The destination's empty credentials and permission lists are never archive members.
         for field in std::iter::once("cluster_token").chain(PERMISSION_FIELDS) {
             files.insert(PathBuf::from(format!("{field}.txt")), Vec::new());
         }
+        let configuration = ClusterConfig::from_files(&files)?;
         Ok(ImportedCluster {
             configuration,
             files,
@@ -358,7 +396,7 @@ fn is_room(
         .iter()
         .map(String::as_str)
         .filter(|name| !inside_shard || *name != "save");
-    Ok(!native::select_shards(native::Conversion::Import, children, entry_type)?.is_empty())
+    Ok(!native::select_shards(true, children, entry_type)?.is_empty())
 }
 
 fn directory_root(path: &Path) -> Result<PathBuf> {
@@ -460,7 +498,7 @@ impl Entry {
     fn verify_header(&self, reader: &mut Reader<'_>) -> Result<()> {
         ensure!(
             reader.next()?.as_ref() == Some(self),
-            "archive changed during map read"
+            "archive changed during read"
         );
         Ok(())
     }
@@ -601,11 +639,9 @@ fn inspect_archive(file: &mut File) -> Result<ArchiveDirectory> {
         })
     })?;
     let children = directories(&root);
-    let shards = native::select_shards(
-        native::Conversion::Import,
-        children.iter().map(String::as_str),
-        |marker| Ok(paths.entry_type(&root.join(marker))),
-    )?;
+    let shards = native::select_shards(true, children.iter().map(String::as_str), |marker| {
+        Ok(paths.entry_type(&root.join(marker)))
+    })?;
     for (path, _) in paths.entries() {
         if let Ok(relative) = path.strip_prefix(&root)
             && !relative.as_os_str().is_empty()
@@ -642,10 +678,7 @@ fn read_archive(mut file: File) -> Result<NativeFiles> {
     file.rewind()?;
     let mut reader = Reader::open(&mut file, format)?;
     for entry in &entries {
-        ensure!(
-            reader.next()?.as_ref() == Some(entry),
-            "archive changed during import"
-        );
+        entry.verify_header(&mut reader)?;
         if entry.directory {
             continue;
         }
@@ -677,10 +710,7 @@ fn read_archive(mut file: File) -> Result<NativeFiles> {
         file.rewind()?;
         let mut reader = Reader::open(&mut file, format)?;
         for entry in entries {
-            ensure!(
-                reader.next()?.as_ref() == Some(&entry),
-                "archive changed during import"
-            );
+            entry.verify_header(&mut reader)?;
             if let Ok(path) = entry.path.strip_prefix(&root)
                 && presets.remove(path)
             {
@@ -697,6 +727,53 @@ fn read_archive(mut file: File) -> Result<NativeFiles> {
         }
         Ok(())
     })
+}
+
+/// Read static generation settings from a share archive without materializing progress.
+pub(crate) async fn read_config_archive(path: PathBuf) -> Result<crate::config::ConfigFiles> {
+    compression_worker(move || {
+        let mut file = open_archive_path(&path)?;
+        let archive = inspect_archive(&mut file)?;
+        let mut entries = BTreeMap::new();
+        let mut size = 0;
+        file.rewind()?;
+        let mut reader = Reader::open(&mut file, archive.format)?;
+        for entry in &archive.entries {
+            entry.verify_header(&mut reader)?;
+            let Ok(relative) = entry.path.strip_prefix(&archive.root) else {
+                continue;
+            };
+            if entry.directory || !native::selected(relative, &archive.shards) {
+                continue;
+            }
+            let preset = relative.components().count() == 4
+                && relative
+                    .parent()
+                    .is_some_and(|p| p.ends_with("save/world_presets"))
+                && relative
+                    .extension()
+                    .is_some_and(|ext| ext == "wgp" || ext == "wsp");
+            if !preset
+                && (native::kind(relative) != Some(Kind::Configuration)
+                    || relative.ends_with("save/saveindex"))
+            {
+                continue;
+            }
+            entry.check_size(relative, files::MAX_FILE_BYTES)?;
+            size += entry.size;
+            ensure!(
+                entries.len() < files::MAX_CONFIG_FILES && size <= files::MAX_CONFIG_BYTES as u64,
+                "configuration exceeds the file count or byte limit"
+            );
+            entries.insert(relative.to_owned(), entry.read_bytes(&mut reader)?);
+        }
+        ensure!(
+            reader.next()?.is_none(),
+            "archive changed during configuration read"
+        );
+        Ok(entries)
+    })
+    .await
 }
 
 /// Read a single verified archive member. Solid archives may need to traverse earlier members.

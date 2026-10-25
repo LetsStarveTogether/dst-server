@@ -22,7 +22,7 @@ from _check_helpers import (
     fake_s3_server,
     run_cli,
 )
-from dst_server.settings import Room, RoomStore, build_template
+from dst_server.rooms import Catalog, Room, RoomStore
 
 
 def arguments(directory: Path) -> list[str]:
@@ -46,12 +46,12 @@ def command(
 def check(directory: Path) -> None:
     store = RoomStore(directory / "rooms")
     store.save(
-        Room({
-            "number": 7,
-            "cluster": build_template(
+        Room(
+            number=7,
+            cluster=Catalog.lst().build_template(
                 "pure_survival", number=7, token="archive-cli-fixture-token"
-            ).dump(secrets=True),
-        })
+            ),
+        )
     )
     output = directory / "room.7z"
     result = command(directory, output, "--room-id", "shared-room")
@@ -134,6 +134,8 @@ def check_runtime_apply(apply: list[str], client_output: Path) -> None:
         "[NETWORK]\ncluster_name = Existing\ncluster_password = private-password\n"
         "[SHARD]\nshard_enabled = true\nmaster_ip = localhost\n"
         "cluster_key = private-key\n"
+        "[STEAM]\nsteam_group_id = 456\nsteam_group_only = true\n"
+        "steam_group_admins = true\n"
     )
     retained = {
         "cluster_token.txt": b"private-token\n",
@@ -161,14 +163,25 @@ def check_runtime_apply(apply: list[str], client_output: Path) -> None:
         assert secret not in result.stdout + result.stderr
     for name, contents in retained.items():
         assert (client_output / name).read_bytes() == contents
+    result = run_cli([*apply, "--level", "all"])
+    assert result.returncode == 0, result.stderr
+    settings = json.loads(result.stdout)["configuration"]["settings"]
+    assert settings["cluster_name"] != "Existing"
+    assert settings["cluster_password"] == masked
+    assert settings["steam_group_id"] == 456
+    assert settings["steam_group_only"] is True
+    assert settings["steam_group_admins"] is True
+    assert "private-password" not in result.stdout + result.stderr
+    assert "cluster_password = private-password" in cluster_ini.read_text()
+    for name, contents in retained.items():
+        assert (client_output / name).read_bytes() == contents
 
 
 def check_apply(directory: Path, client_input: Path, client_output: Path) -> None:
     apply = [
         *arguments(directory),
-        "import",
+        "restore",
         str(client_input),
-        "--into",
         str(client_output),
     ]
     check_runtime_apply(apply, client_output)
@@ -196,22 +209,22 @@ def check_apply(directory: Path, client_input: Path, client_output: Path) -> Non
         assert world.read_bytes() == before
 
     invalid = directory / os.fsdecode(b"destination-\xff")
-    for option in ["--output", "--into"]:
-        if option == "--into":
+    for operation in ["import", "restore"]:
+        if operation == "restore":
             shutil.copytree(client_output, invalid)
             (invalid / world.relative_to(client_output)).write_bytes(
                 b"keep previous world"
             )
         result = run_cli([
             *arguments(directory),
-            "import",
+            operation,
             str(client_input),
-            option,
+            *(["--output"] if operation == "import" else []),
             str(invalid),
         ])
         assert result.returncode == 1, result.stderr
         assert "valid UTF-8" in result.stderr
-        if option == "--output":
+        if operation == "import":
             assert not invalid.exists()
         else:
             assert (

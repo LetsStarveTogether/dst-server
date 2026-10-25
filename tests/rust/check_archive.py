@@ -17,14 +17,19 @@ from _check_helpers import (
     assert_raises,
     fake_s3_server,
 )
+from dst_server import ClusterConfig, DstError, maps
 from dst_server.archive import (
     ArchiveUploadResult,
     ClusterArchive,
     ImportedCluster,
-    export_cluster,
+    export,
     import_cluster,
+    restore,
+    upload,
 )
-from dst_server.settings import Room, RoomStore, build_template
+from dst_server.config import LevelDataOverride
+from dst_server.rooms import Catalog, Room, RoomStore
+from dst_server.saves import Save, SnapshotRef
 
 SHARD_INDEX = (
     b'KLEI     1 return {session_id="0123456789ABCDEF",server={},world={options={'
@@ -36,15 +41,19 @@ async def check_export(directory: Path) -> None:
     root = directory / "rooms"
     rooms = RoomStore(root)
     rooms.save(
-        Room({
-            "number": 3,
-            "cluster": build_template(
+        Room(
+            number=3,
+            cluster=Catalog.lst().build_template(
                 "pure_survival", number=3, token="archive-fixture-token"
-            ).dump(secrets=True),
-        })
+            ),
+        )
     )
     token = (root / "003/cluster_token.txt").read_bytes()
-    async with export_cluster(rooms, 3, room_id="shared") as archive:
+    replacement = ClusterConfig.from_dir(root / "003")
+    assert not Save.from_files(replacement.to_files()).has_worlds()
+    replacement.settings.cluster_name = "Share fixture"
+    replacement.settings.cluster_password = "private-password"
+    with await export(rooms, 3, room_id="shared", configuration=replacement) as archive:
         assert archive.filename.startswith("DST-shared-")
         assert archive.stream.seekable()
         contents = archive.stream.read()
@@ -53,12 +62,14 @@ async def check_export(directory: Path) -> None:
         await archive.save(output)
         assert output.read_bytes() == contents
         await check_import(directory, archive, output, len(contents))
-        with assert_raises(FileExistsError, message="existing archive was overwritten"):
+        with assert_raises(DstError, message="existing archive was overwritten"):
             await archive.save(output)
     assert archive.stream.closed
-    with assert_raises(ValueError, match="master session"):
-        async with export_cluster(rooms, 3, client_compatible=True):
-            pass
+    with (
+        assert_raises(DstError, match="master session"),
+        await export(rooms, 3, client_compatible=True),
+    ):
+        pass
     assert (root / "003/cluster_token.txt").read_bytes() == token
 
 
@@ -67,40 +78,85 @@ async def check_import(
 ) -> None:
     restored = directory / "restored-memory"
     imported = await import_cluster(archive)
-    config = imported.configuration
+    config = imported.config()
+    assert config.settings.cluster_name == "Share fixture"
+    assert b"cluster_password" not in imported.read_file("cluster.ini")
     assert not restored.exists()
     assert "cluster.ini" in imported.files
-    key = config.dump(defaults=True, secrets=True)["settings"]["cluster_key"]
+    key = config.settings.cluster_key
+    assert isinstance(key, str)
     assert key in imported.read_file("cluster.ini").decode()
     assert await imported.save(restored) is None
-    assert config.model == "ClusterConfig"
-    assert config.dump(defaults=True, secrets=True)["token"] == ""
+    assert isinstance(config, ClusterConfig)
+    assert config.token == ""
     assert (restored / "cluster_token.txt").read_bytes() == b""
     assert (restored / "cluster.ini").is_file()
     assert archive.stream.tell() == length
     for source in (output, restored):
         parsed = await import_cluster(source)
-        assert parsed.configuration.model == "ClusterConfig"
-        assert (
-            parsed.configuration.dump(defaults=True, secrets=True)["settings"][
-                "cluster_key"
-            ]
-            != key
-        )
+        assert isinstance(parsed.config(), ClusterConfig)
+        assert parsed.config().settings.cluster_key != key
     assert imported.read_file("cluster.ini") == (restored / "cluster.ini").read_bytes()
     # Both saves must be able to create the same missing parent.
     targets = [directory / "batch" / name for name in ("first", "second")]
     await asyncio.gather(*(imported.save(path) for path in targets))
     for path in targets:
         assert (path / "cluster.ini").read_bytes() == imported.read_file("cluster.ini")
-    with assert_raises(KeyError, message="read_file accepted a missing path"):
+    with assert_raises(DstError, message="read_file accepted a missing path"):
         imported.read_file("../cluster.ini")
     with assert_raises(
-        ValueError,
+        DstError,
         match="already exists",
         message="existing import destination was replaced",
     ):
         await imported.save(restored)
+
+
+async def check_open(directory: Path, index: str) -> None:
+    root = directory / "client"
+    session = "Master/save/session/0123456789ABCDEF"
+    files = {
+        "Master/save/shardindex": index.encode(),
+        f"{session}/0000000001": SAVED_WORLD,
+        f"{session}/0000000001.meta": b"original-meta",
+        f"{session}/0000000002": b"return {",
+        f"{session}/A7K1NP32JUC8/savelocation": b"location\x00\xff",
+    }
+    for name, value in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(value)
+    for config in (
+        ClusterConfig.from_dir(root, world_kinds={}),
+        ClusterConfig.from_dir(root, level_kinds={"Master": "forest"}),
+    ):
+        assert config.settings.cluster_password == "client-password"
+        assert config.shards["Master"].settings.encode_user_path is True
+        level = config.shards["Master"].level
+        assert isinstance(level, LevelDataOverride)
+        assert level.location == "forest"
+    for number, save in enumerate([await Save.open(root), Save.from_files(files)]):
+        config = save.config()
+        assert config.shards["Master"].settings.encode_user_path is True
+        assert config.settings.cluster_password == "client-password"
+        assert config.settings.steam_group_id == 123
+        assert "client-password" not in repr(config)
+        assert save.has_worlds()
+        assert save.get_session("Master") == "0123456789ABCDEF"
+        latest, complete = save.list_snapshots("Master")
+        assert complete == SnapshotRef("Master", "0123456789ABCDEF", 1)
+        assert latest.snapshot_id == 2
+        assert (await save.read_map("Master")).origin.snapshot_id == 1
+        assert (await maps.read(save, shard="Master")).origin.snapshot_id == 1
+        with assert_raises(DstError, match="incomplete"):
+            await save.read_map("Master", snapshot=2)
+        assert (await save.read_snapshot(complete)).origin.session == complete.session
+        target = directory / f"selected-{number}"
+        await save.export_snapshots([complete], target)
+        assert (target / session / "0000000001").read_bytes() == SAVED_WORLD
+        assert (target / session / "0000000001.meta").read_bytes() == b"original-meta"
+    assert (await maps.read(root, shard="Master")).origin.snapshot_id == 1
+    assert all((root / name).read_bytes() == value for name, value in files.items())
 
 
 async def check_client_import(directory: Path) -> None:
@@ -110,10 +166,12 @@ async def check_client_import(directory: Path) -> None:
     index = (
         'KLEI     1 return {session_id="0123456789ABCDEF",version=5,'
         'server={name="Client fixture",server_language="zh",'
+        'password="client-password",privacy_type=3,clan={id="123",only=true},'
         "encode_user_path=true,online_mode=false},"
         'world={options={id="SURVIVAL_TOGETHER",name="World",desc="",location="forest",overrides={task_set="default"}}},'
         'enabled_mods={["workshop-123"]={enabled=true}}}'
     )
+    await check_open(directory, index)
     with ZipFile(source, "w") as archive:
         archive.writestr("Cluster_9/Master/save/shardindex", index)
         archive.writestr(
@@ -127,14 +185,17 @@ async def check_client_import(directory: Path) -> None:
         archive.writestr("Cluster_9/Master/save/server_temp/cache", b"discard")
     destination = directory / "client-import"
     imported = await import_cluster(source)
-    config = imported.configuration
+    config = imported.config()
     assert not destination.exists()
     await imported.save(destination)
-    assert config.dump(defaults=True)["settings"]["cluster_name"] == "Client fixture"
-    assert config.dump(defaults=True)["settings"]["cluster_language"] == "zh"
-    shard = config.dump(defaults=True)["shards"]["Master"]
-    assert shard["settings"]["name"] == "Master"
-    assert shard["settings"]["encode_user_path"] is False
+    assert config.settings.cluster_name == "Client fixture"
+    assert (
+        "client-password" not in imported.read_file("Master/save/shardindex").decode()
+    )
+    assert config.settings.cluster_language == "zh"
+    shard = config.shards["Master"]
+    assert shard.settings.name == "Master"
+    assert shard.settings.encode_user_path is False
     assert (
         destination / "Master/save/session/0123456789ABCDEF/0000000001"
     ).read_bytes() == SAVED_WORLD
@@ -143,12 +204,13 @@ async def check_client_import(directory: Path) -> None:
     ).read_bytes() == b"player\x00\xff"
     assert not (destination / "Master/save/server_temp").exists()
     assert "123" in (destination / "mods/dedicated_server_mods_setup.lua").read_text()
-    (destination / "cluster.ini").write_text("[NETWORK]\ncluster_language = en\n")
-    restored = await import_cluster(destination)
-    assert (
-        restored.configuration.dump(defaults=True)["settings"]["cluster_language"]
-        == "en"
+    (destination / "cluster.ini").write_text(
+        "[NETWORK]\ncluster_language = en\ncluster_password = target-password\n"
+        "[STEAM]\nsteam_group_id = 456\nsteam_group_only = true\n"
+        "steam_group_admins = true\n"
     )
+    restored = await import_cluster(destination)
+    assert restored.config().settings.cluster_language == "en"
     await check_apply(imported, destination)
 
 
@@ -156,21 +218,27 @@ async def check_apply(imported: ImportedCluster, destination: Path) -> None:
     (destination / "cluster_token.txt").write_text("keep-token")
     overrides = destination / "Master/modoverrides.lua"
     overrides.write_text("return {}\n")
-    applied = await imported.apply(destination, level="data")
-    assert applied.dump(defaults=True)["settings"]["cluster_language"] == "en"
+    applied = await imported.restore(destination, level="data")
+    assert applied.settings.cluster_language == "en"
     assert overrides.read_text() == "return {}\n"
-    applied = await imported.apply(destination)
-    assert applied.dump(defaults=True)["settings"]["cluster_language"] == "en"
+    applied = await imported.restore(destination)
+    assert applied.settings.cluster_language == "en"
     assert overrides.read_bytes() == imported.read_file("Master/modoverrides.lua")
-    applied = await imported.apply(destination, level="all")
-    assert applied.dump(defaults=True)["settings"]["cluster_language"] == "zh"
+    applied = await restore(imported, destination, level="all")
+    assert applied.settings.cluster_language == "zh"
+    saved = ClusterConfig.from_dir(destination)
+    for config in (applied, saved):
+        assert config.settings.cluster_password == "target-password"
+        assert config.settings.steam_group_id == 456
+        assert config.settings.steam_group_only is True
+        assert config.settings.steam_group_admins is True
     assert (destination / "cluster_token.txt").read_text() == "keep-token"
     with assert_raises(
-        ValueError,
+        DstError,
         match="level must be",
         message="invalid import level was accepted",
     ):
-        await imported.apply(destination, level="invalid")
+        await imported.restore(destination, level="invalid")  # ty: ignore[invalid-argument-type]
     from zipfile import ZipFile
 
     partial_path = destination.parent / "partial.zip"
@@ -181,11 +249,11 @@ async def check_apply(imported: ImportedCluster, destination: Path) -> None:
     world = destination / "Master/save/session/0123456789ABCDEF/0000000001"
     before = world.read_bytes()
     with assert_raises(
-        ValueError,
+        DstError,
         match="no game saves",
         message="standalone recipe progress replaced an existing world",
     ):
-        await partial.apply(destination)
+        await partial.restore(destination)
     assert world.read_bytes() == before
     await check_apply_acl(imported, destination.parent)
 
@@ -213,7 +281,7 @@ async def check_apply_acl(imported: ImportedCluster, directory: Path) -> None:
     for path in [target, cache]:
         for name, value in acls.items():
             os.setxattr(path, name, value)
-    await imported.apply(target, level="data")
+    await imported.restore(target, level="data")
     for path in [target, cache]:
         for name, value in acls.items():
             assert os.getxattr(path, name) == value
@@ -231,7 +299,7 @@ async def check_apply_acl(imported: ImportedCluster, directory: Path) -> None:
     for name in acls:
         os.removexattr(target, name)
     mode = target.stat().st_mode
-    await imported.apply(target, level="data")
+    await imported.restore(target, level="data")
     assert target.stat().st_mode == mode
     assert acls.keys().isdisjoint(os.listxattr(target))
 
@@ -276,7 +344,7 @@ async def check_formats() -> None:
         writer.addfile(link)
     with (
         ClusterArchive("links.tar", stream) as source,
-        assert_raises(ValueError, match="links"),
+        assert_raises(DstError, match="links"),
     ):
         await import_cluster(source)
 
@@ -285,7 +353,7 @@ async def check_formats() -> None:
     for data in (compressed[:-1], bytes(corrupt)):
         with (
             ClusterArchive("damaged.tar.gz", BytesIO(data)) as source,
-            assert_raises((ValueError, OSError)),
+            assert_raises(DstError),
         ):
             await import_cluster(source)
 
@@ -315,8 +383,10 @@ async def check_upload() -> None:
         with patch.dict(os.environ, environment), BytesIO(payload) as source:
             with ClusterArchive("room.7z", source) as archive:
                 assert archive.stream.read(3) == payload[:3]
-                result = await archive.upload(
-                    object_prefix="shared/", url_prefix="https://assets.invalid/"
+                result = await upload(
+                    archive,
+                    object_prefix="shared/",
+                    url_prefix="https://assets.invalid/",
                 )
                 assert result == ArchiveUploadResult(
                     "shared/room.7z", "https://assets.invalid/room.7z"
@@ -352,7 +422,7 @@ async def check_upload() -> None:
                 for stage, status, error, message in (
                     ("complete", 204, asyncio.CancelledError, "first cancellation"),
                     ("part", 204, asyncio.CancelledError, "first cancellation"),
-                    ("part", 403, ValueError, "multipart abort failed"),
+                    ("part", 403, DstError, "multipart abort failed"),
                 ):
                     s3.pause_at = stage
                     s3.abort_status = status

@@ -9,11 +9,20 @@ use serde_json::{Value, json};
 use super::native::{self, NativeFiles};
 use crate::{
     files::RoomReader,
+    maps::Location,
     settings::{
         self, ClusterConfig, ClusterSettings, LevelDataOverride, ModOverrides, ModSettings,
         ShardSettings, WorkshopDownloads, WorldgenOverride, types,
     },
 };
+
+fn base_preset(location: &Value) -> Option<&'static str> {
+    match location.as_str()? {
+        "forest" => Some(Location::Surface.preset()),
+        "cave" => Some(Location::Cave.preset()),
+        _ => None,
+    }
+}
 
 // savefileupgrades.lua moves these server modes into the world options at version 5.
 fn old_mode(index: &Value) -> Option<&str> {
@@ -26,7 +35,7 @@ fn old_mode(index: &Value) -> Option<&str> {
     }
 }
 
-fn indexed_level(index: &Value) -> Result<LevelDataOverride> {
+fn indexed_level(index: &Value, kind: Option<&str>) -> Result<LevelDataOverride> {
     let mut level = index["world"]["options"].clone();
     ensure!(level.is_object(), "shard index has no world options");
     let version = index["version"].as_u64();
@@ -34,15 +43,10 @@ fn indexed_level(index: &Value) -> Result<LevelDataOverride> {
         && let Some(suffix) = level["id"]
             .as_str()
             .and_then(|id| id.strip_prefix("CUSTOM_PRESET_"))
-        && let Some(location @ ("forest" | "cave")) = level["location"].as_str()
+        && let Some(preset) = base_preset(&level["location"])
     {
         let custom = format!("CUSTOM_CUSTOM PRESET {suffix}");
-        level["id"] = if location == "forest" {
-            "SURVIVAL_TOGETHER"
-        } else {
-            "DST_CAVE"
-        }
-        .into();
+        level["id"] = preset.into();
         for category in ["settings", "worldgen"] {
             level[format!("custom_{category}_id")] = json!(custom);
             level[format!("custom_{category}_name")] = level["name"].clone();
@@ -62,7 +66,7 @@ fn indexed_level(index: &Value) -> Result<LevelDataOverride> {
             overrides["portalresurection"] = "always".into();
         }
     }
-    LevelDataOverride::from_native_table(level, None)
+    LevelDataOverride::from_native_table(level, kind)
 }
 
 fn indexed_mods(mods: Option<&Value>) -> Result<ModOverrides> {
@@ -95,6 +99,79 @@ fn inherit<T: serde::de::DeserializeOwned>(
     Ok(())
 }
 
+pub(crate) fn inherit_server(
+    settings: &mut types::ClusterSettings,
+    index: &Value,
+    include_access: bool,
+) -> Result<()> {
+    let server = &index["server"];
+    if old_mode(index).is_some() {
+        settings.game_mode.get_or_insert_with(|| "survival".into());
+    }
+    // Old dedicated saves can have placeholders instead of lobby text.
+    if include_access || server["name"].is_string() {
+        inherit(server, "name", &mut settings.cluster_name)?;
+    }
+    if include_access || server["description"].is_string() {
+        inherit(server, "description", &mut settings.cluster_description)?;
+    }
+    inherit(server, "game_mode", &mut settings.game_mode)?;
+    inherit(server, "server_language", &mut settings.cluster_language)?;
+    inherit(server, "pvp", &mut settings.pvp)?;
+    inherit(server, "max_players", &mut settings.max_players)?;
+    if include_access {
+        inherit(server, "password", &mut settings.cluster_password)?;
+        inherit(server, "cluster_key", &mut settings.cluster_key)?;
+        if server["privacy_type"] == 3 {
+            let clan = &server["clan"];
+            inherit(clan, "only", &mut settings.steam_group_only)?;
+            inherit(clan, "admin", &mut settings.steam_group_admins)?;
+            if settings.steam_group_id.is_none()
+                && let Some(id) = clan.get("id")
+            {
+                settings.steam_group_id = Some(
+                    id.as_u64()
+                        .or_else(|| id.as_str()?.parse().ok())
+                        .context("invalid Steam group ID")?,
+                );
+            }
+        }
+    }
+    if settings.offline_cluster.is_none()
+        && let Some(value) = server.get("online_mode")
+    {
+        let online = value
+            .as_bool()
+            .context("shard online_mode must be boolean")?;
+        settings.offline_cluster = Some(!online);
+    }
+    if settings.lan_only_cluster.is_none()
+        && let Some(value) = server.get("privacy_type")
+    {
+        let privacy = value
+            .as_u64()
+            .context("shard privacy_type must be an integer")?;
+        settings.lan_only_cluster = Some(privacy == 2);
+    }
+    Ok(())
+}
+
+// A restored index must supply the same fallbacks without copying local credentials.
+pub(super) fn retained_server(settings: &types::ClusterSettings) -> Value {
+    let mut server = json!({
+        "name": settings.cluster_name,
+        "description": settings.cluster_description,
+        "game_mode": settings.game_mode,
+        "server_language": settings.cluster_language,
+        "pvp": settings.pvp,
+        "max_players": settings.max_players,
+        "online_mode": settings.offline_cluster.map(|offline| !offline),
+        "privacy_type": settings.lan_only_cluster.map(|lan| if lan { 2 } else { 0 }),
+    });
+    server.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+    server
+}
+
 impl NativeFiles {
     fn parse_optional<T>(
         &self,
@@ -125,28 +202,66 @@ pub(super) fn import(
     local: Option<&RoomReader>,
     read_presets: impl FnOnce(&mut NativeFiles, BTreeSet<PathBuf>) -> Result<()>,
 ) -> Result<NativeFiles> {
-    let mut worlds = BTreeMap::new();
-    let mut paths = BTreeSet::new();
-    for name in names {
-        let path = Path::new(name).join("worldgenoverride.lua");
-        if let Some((world, enabled)) =
-            files.parse_optional(path, |s| WorldgenOverride::parse_native(s, None))?
-        {
-            paths.extend(native::world_presets(name, world.data())?);
-            worlds.insert(name.as_str(), (world, enabled));
-        }
-    }
-    read_presets(&mut files, paths)?;
-    let config = configuration(&files, names, worlds)?;
+    let config = configuration(
+        &mut files,
+        names,
+        read_presets,
+        true,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )?;
     files.normalize(config, None, native::Conversion::Import, local)
 }
 
-fn configuration(
-    files: &NativeFiles,
-    names: &BTreeSet<String>,
-    mut worlds: BTreeMap<&str, (WorldgenOverride, Option<bool>)>,
+/// Client save slots have no server.ini. Infer the room from their shard indexes.
+pub(crate) fn read_config(
+    entries: crate::config::ConfigFiles,
+    world_kinds: &BTreeMap<String, String>,
+    level_kinds: &BTreeMap<String, String>,
+    mut add: impl FnMut(&mut crate::config::ConfigFiles, PathBuf) -> Result<()>,
 ) -> Result<ClusterConfig> {
-    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let names = native::memory_shards(&entries)?;
+    let mut files = NativeFiles::from_config(entries, &names)?;
+    configuration(
+        &mut files,
+        &names,
+        |files, paths| {
+            paths
+                .into_iter()
+                .try_for_each(|path| add(&mut files.entries, path))
+        },
+        false,
+        world_kinds,
+        level_kinds,
+    )
+}
+
+fn configuration(
+    files: &mut NativeFiles,
+    names: &BTreeSet<String>,
+    read_presets: impl FnOnce(&mut NativeFiles, BTreeSet<PathBuf>) -> Result<()>,
+    importing: bool,
+    world_kinds: &BTreeMap<String, String>,
+    level_kinds: &BTreeMap<String, String>,
+) -> Result<ClusterConfig> {
+    let mut worlds = Vec::new();
+    let mut paths = BTreeSet::new();
+    for name in names {
+        let path = Path::new(name).join("worldgenoverride.lua");
+        let kind = world_kinds.get(name).map(String::as_str);
+        let mut enabled = None;
+        let world = files.parse_optional(path, |s| {
+            if s == settings::CLEAR_OVERRIDE {
+                return Ok(None);
+            }
+            let (world, switch) = WorldgenOverride::parse_native(s, kind)?;
+            enabled = switch;
+            paths.extend(native::world_presets(name, world.data())?);
+            Ok(Some(world.into_data()))
+        })?;
+        worlds.push((name.as_str(), world, enabled));
+    }
+    read_presets(files, paths)?;
     ensure!(!names.is_empty(), "import contains no shards");
     // Shard selection uses server.ini for dedicated rooms and shardindex for client slots.
     let dedicated = names.iter().any(|name| {
@@ -158,7 +273,7 @@ fn configuration(
     let indexes = &files.indexes;
     let mut candidates = BTreeMap::<_, Vec<_>>::new();
     let mut active_kinds = BTreeSet::new();
-    for &name in &names {
+    for (name, mut world, enabled) in worlds {
         let base = Path::new(name);
         // ClusterConfig checks field relationships after we infer roles and inherit settings.
         let settings = if dedicated {
@@ -171,14 +286,20 @@ fn configuration(
             dedicated || index.is_some(),
             "shard {name} has neither server.ini nor shardindex"
         );
-        let (world, enabled, presets) = if let Some((world, enabled)) = worlds.remove(name) {
-            let kinds = files.preset_kinds(name, world.data())?;
-            (Some(world.into_data()), enabled, kinds)
-        } else {
-            (None, None, [None, None])
+        let declared = world.as_ref().and_then(Option::as_ref);
+        let presets = match declared {
+            Some(world) => files.preset_kinds(name, world)?,
+            None => [None, None],
         };
-        let mut level =
-            files.parse_optional(base.join("leveldataoverride.lua"), LevelDataOverride::parse)?;
+        let level_kind = level_kinds.get(name).map(String::as_str);
+        let mut level = files.parse_optional(base.join("leveldataoverride.lua"), |s| {
+            (s != settings::CLEAR_OVERRIDE)
+                .then(|| {
+                    LevelDataOverride::parse_with_kind(s, level_kind)
+                        .map(LevelDataOverride::into_data)
+                })
+                .transpose()
+        })?;
         let mods = files.parse_optional(base.join("modoverrides.lua"), ModOverrides::parse)?;
         let options = index.map_or(&Value::Null, |index| &index["world"]["options"]);
         // Dedicated saves may have just a session or a location in the index.
@@ -187,12 +308,12 @@ fn configuration(
                 .as_object()
                 .is_some_and(|fields| fields.keys().all(|key| key == "location"));
         let preset = presets.into_iter().flatten().next();
-        let active = preset
-            .filter(|_| enabled == Some(true))
-            .or_else(|| level.as_ref().map(|level| level.data().location.as_str()));
+        let active = preset.filter(|_| enabled == Some(true)).or(match &level {
+            Some(Some(level)) => Some(level.location.as_str()),
+            _ => None,
+        });
         let hint = preset.or_else(|| {
-            world
-                .as_ref()?
+            declared?
                 .overrides
                 .as_ref()
                 .map(|overrides| overrides.kind().trim_start_matches("loaded_"))
@@ -220,18 +341,28 @@ fn configuration(
             && matches!(preset, Some("forest" | "cave"));
         if level.is_none()
             && !replaces
-            && !(dedicated && minimal)
             && let Some(index) = index
         {
-            level =
-                Some(indexed_level(index).with_context(|| format!("read {name}/save/shardindex"))?);
+            if minimal && !dedicated && world.is_none() && !options["location"].is_null() {
+                let preset = base_preset(&options["location"])
+                    .with_context(|| format!("unknown world location in {name}/save/shardindex"))?;
+                world = Some(Some(types::WorldgenOverride {
+                    worldgen_preset: Some(Some(preset.into())),
+                    settings_preset: Some(Some(preset.into())),
+                    ..Default::default()
+                }));
+            } else if !minimal || (importing && !dedicated) {
+                let saved = indexed_level(index, level_kind)
+                    .with_context(|| format!("read {name}/save/shardindex"))?;
+                level = Some(Some(saved.into_data()));
+            }
         }
         shards.insert(
             name.to_owned(),
             types::ShardConfig {
                 settings,
-                world: world.map(Some),
-                level: level.map(|level| Some(level.into_data())),
+                world,
+                level,
                 mods: mods.map(ModOverrides::into_data),
             },
         );
@@ -259,32 +390,7 @@ fn configuration(
     };
     let master = *master;
     if let Some(index) = indexes.get(master) {
-        let server = &index["server"];
-        if old_mode(index).is_some() {
-            settings.game_mode.get_or_insert_with(|| "survival".into());
-        }
-        inherit(server, "name", &mut settings.cluster_name)?;
-        inherit(server, "description", &mut settings.cluster_description)?;
-        inherit(server, "game_mode", &mut settings.game_mode)?;
-        inherit(server, "server_language", &mut settings.cluster_language)?;
-        inherit(server, "pvp", &mut settings.pvp)?;
-        inherit(server, "max_players", &mut settings.max_players)?;
-        if settings.offline_cluster.is_none()
-            && let Some(value) = server.get("online_mode")
-        {
-            let online = value
-                .as_bool()
-                .context("shard online_mode must be boolean")?;
-            settings.offline_cluster = Some(!online);
-        }
-        if settings.lan_only_cluster.is_none()
-            && let Some(value) = server.get("privacy_type")
-        {
-            let privacy = value
-                .as_u64()
-                .context("shard privacy_type must be an integer")?;
-            settings.lan_only_cluster = Some(privacy == 2);
-        }
+        inherit_server(&mut settings, index, !importing && !dedicated)?;
     }
     if let Some(event) = settings
         .game_mode
@@ -299,7 +405,9 @@ fn configuration(
     settings
         .master_ip
         .get_or_insert_with(|| Some("127.0.0.1".into()));
-    settings.cluster_key = None;
+    if importing {
+        settings.cluster_key = None;
+    }
     let cluster_port = settings.master_port();
     let mut ports: BTreeSet<u64> = shards
         .values()
@@ -315,15 +423,14 @@ fn configuration(
         })
         .collect();
     let defaults = types::ShardSettings::default();
-    let mut order = names;
-    order.sort_by_key(|name| *name != master);
+    let mut order: Vec<_> = shards.iter_mut().collect();
+    order.sort_by_key(|(name, _)| name.as_str() != master);
     let enabled_mods = |name: &str| {
         indexes
             .get(name)
             .and_then(|index| index.get("enabled_mods"))
     };
-    for name in order {
-        let shard = shards.get_mut(name).unwrap();
+    for (name, shard) in order {
         let settings = &mut shard.settings;
         settings.is_master = Some(name == master);
         settings.name.get_or_insert_with(|| Some(name.to_owned()));
@@ -341,30 +448,49 @@ fn configuration(
                 *field = Some(port);
             }
         }
-        // Import detects player names directly; stale index/INI encoding flags are irrelevant.
-        settings.encode_user_path = Some(false);
-        settings.cluster_key = None;
+        if importing {
+            // Import detects player names directly, independent of stale encoding flags.
+            settings.encode_user_path = Some(false);
+            settings.cluster_key = None;
+        } else if let Some(index) = indexes.get(name) {
+            inherit(
+                &index["server"],
+                "encode_user_path",
+                &mut settings.encode_user_path,
+            )?;
+            // shardsaveindex.lua opens client player paths with encode_user_path == true.
+            settings.encode_user_path.get_or_insert(false);
+        }
         if shard.mods.is_none() {
             let mut mods = enabled_mods(name);
             if !dedicated && mods.is_none_or(|mods| mods.as_object().is_some_and(|m| m.is_empty()))
             {
                 mods = enabled_mods(master);
             }
-            shard.mods = Some(indexed_mods(mods)?.into_data());
+            if importing || mods.is_some() {
+                shard.mods = Some(indexed_mods(mods)?.into_data());
+            }
         }
     }
-    ClusterConfig::from_data(types::ClusterConfig {
+    let mut config = types::ClusterConfig {
         settings: Some(settings),
         shards,
         mod_settings: files
             .parse_optional("mods/modsettings.lua", ModSettings::parse)?
             .map(ModSettings::into_data),
-        downloads: files
+        ..Default::default()
+    };
+    if importing {
+        config.downloads = files
             .parse_optional(crate::mods::SETUP, WorkshopDownloads::parse)?
-            .map(WorkshopDownloads::into_data),
-        adminlist: None,
-        blocklist: None,
-        token: None,
-        whitelist: None,
-    })
+            .map(WorkshopDownloads::into_data);
+    } else {
+        config.downloads = files
+            .parse_optional(crate::mods::SETUP, |s| {
+                WorkshopDownloads::read_extras(s, &config)
+            })?
+            .flatten();
+        ClusterConfig::read_access(&files.entries, &mut config)?;
+    }
+    ClusterConfig::from_data(config)
 }
