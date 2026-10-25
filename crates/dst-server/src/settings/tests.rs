@@ -33,59 +33,57 @@ fn native_configuration_limits_apply_across_shards() -> Result<()> {
 }
 
 #[test]
-fn bundled_templates_round_trip_through_native_files() {
-    let templates = crate::rooms::template_names();
+fn bundled_templates_round_trip_through_native_files() -> Result<()> {
+    let templates = crate::rooms::Catalog::lst().template_names();
     assert!(!templates.is_empty());
     for name in templates {
-        let directory = tempfile::tempdir().unwrap();
-        let cluster =
-            crate::rooms::build_template(name, 0, "private-token", Some("private-key"), None)
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-        let expected = cluster.files().unwrap();
+        let directory = tempfile::tempdir()?;
+        let cluster = crate::rooms::Catalog::lst()
+            .validated_template(name, 0, Some("private-token"), Some("private-key"), None)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let expected = cluster.files()?;
         match name {
             "forge" => assert_eq!(cluster.resolved()["settings"]["game_mode"], "lavaarena"),
             "gorge" => assert_eq!(cluster.resolved()["settings"]["game_mode"], "quagmire"),
             _ => {}
         }
-        let expanded = ClusterConfig::from_value(cluster.resolved())
-            .unwrap()
-            .files()
-            .unwrap();
+        let expanded = ClusterConfig::from_value(cluster.resolved())?.files()?;
         for (path, source) in &expected {
             if matches!(
                 path.file_name().and_then(|name| name.to_str()),
                 Some("worldgenoverride.lua" | "leveldataoverride.lua")
             ) {
                 assert_eq!(
-                    lua::parse_return_table(&expanded[path]).unwrap(),
-                    lua::parse_return_table(source).unwrap(),
+                    lua::parse_return_table(&expanded[path])?,
+                    lua::parse_return_table(source)?,
                     "{name}: {}",
                     path.display()
                 );
             }
         }
-        let mut room = RoomLock::try_acquire(directory.path()).unwrap();
+        let mut room = RoomLock::try_acquire(directory.path())?;
         cluster
             .save(&mut room.while_stopped(), files::PermissionFiles::Preserve)
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         let loaded = ClusterConfig::load(&room).unwrap_or_else(|error| panic!("{name}: {error}"));
-        assert_eq!(loaded.files().unwrap(), expected, "{name}");
+        assert_eq!(loaded.files()?, expected, "{name}");
         assert!(
             loaded
-                .save(&mut room.while_stopped(), files::PermissionFiles::Preserve)
-                .unwrap()
+                .save(&mut room.while_stopped(), files::PermissionFiles::Preserve)?
                 .is_empty(),
             "{name}"
         );
-        let public = serde_json::to_string(&loaded).unwrap();
+        let public = serde_json::to_string(&loaded)?;
         assert!(!public.contains("private-key") && !public.contains("private-token"));
         assert!(loaded.as_value()["token"] == "private-token");
     }
+    Ok(())
 }
 
 #[test]
 fn event_modes_require_matching_levels_and_enabled_presets() {
-    let mut cluster = crate::rooms::build_template("gorge", 0, "", None, None)
+    let mut cluster = crate::rooms::Catalog::lst()
+        .validated_template("gorge", 0, None, None, None)
         .unwrap()
         .into_value();
     let level = cluster["shards"]["gorge"]["level"].take();
@@ -109,7 +107,7 @@ fn event_modes_require_matching_levels_and_enabled_presets() {
 }
 
 #[test]
-fn resolved_sharding_matches_the_native_files_when_the_flag_is_omitted() {
+fn resolved_sharding_matches_the_native_files_when_the_flag_is_omitted() -> Result<()> {
     let mut value = json!({
         "settings":{"master_ip":"127.0.0.1"},
         "shards":{
@@ -117,7 +115,7 @@ fn resolved_sharding_matches_the_native_files_when_the_flag_is_omitted() {
             "Caves":{"settings":{"is_master":false,"name":"Caves","server_port":11000,"master_server_port":27017}}
         }
     });
-    let cluster = ClusterConfig::from_value(value.clone()).unwrap();
+    let cluster = ClusterConfig::from_value(value.clone())?;
     assert!(
         cluster.as_value()["settings"]
             .get("shard_enabled")
@@ -125,44 +123,41 @@ fn resolved_sharding_matches_the_native_files_when_the_flag_is_omitted() {
     );
     let expanded = cluster.resolved();
     assert_eq!(expanded["settings"]["shard_enabled"], true);
-    let directory = tempfile::tempdir().unwrap();
-    let mut room = RoomLock::try_acquire(directory.path()).unwrap();
-    ClusterConfig::from_value(expanded)
-        .unwrap()
-        .save(&mut room.while_stopped(), files::PermissionFiles::Preserve)
-        .unwrap();
+    let directory = tempfile::tempdir()?;
+    let mut room = RoomLock::try_acquire(directory.path())?;
+    ClusterConfig::from_value(expanded)?
+        .save(&mut room.while_stopped(), files::PermissionFiles::Preserve)?;
     assert_eq!(
-        ClusterConfig::load(&room).unwrap().as_value()["settings"]["shard_enabled"],
+        ClusterConfig::load(&room)?.as_value()["settings"]["shard_enabled"],
         true
     );
     value["settings"]["shard_enabled"] = json!(false);
     assert!(ClusterConfig::from_value(value).is_err());
+    Ok(())
 }
 
 #[test]
-fn expanding_a_preset_keeps_inherited_room_settings() {
-    let base = crate::rooms::preset("FOREST_CAVES").unwrap();
+fn expanding_a_preset_keeps_inherited_room_settings() -> Result<()> {
+    let base = RoomPreset(crate::rooms::Catalog::native().preset("FOREST_CAVES")?);
     let weekend =
         json!({"settings":{"cluster_name":"Weekend","cluster_password":"fixture","pvp":true}});
     let capacity = json!({"settings":{"max_players":12,"cluster_password":null}});
     let parts = [
         base,
-        RoomPreset::from_value(weekend).unwrap(),
-        RoomPreset::from_value(resolved("RoomPreset", &capacity).unwrap()).unwrap(),
+        RoomPreset::from_value(weekend)?,
+        RoomPreset::from_value(resolved("RoomPreset", &capacity)?)?,
     ];
-    let cluster = RoomPreset::compose(&parts)
-        .unwrap()
-        .build("", None, None)
-        .unwrap();
+    let cluster = RoomPreset::compose(&parts)?.build(None, None, None)?;
     let settings = cluster.data().settings();
     assert_eq!(settings.cluster_name().as_deref(), Some("Weekend"));
     assert_eq!(settings.cluster_password, Some(None));
     assert!(settings.pvp() && settings.shard_enabled());
     assert_eq!(settings.max_players(), 12);
+    Ok(())
 }
 
 #[test]
-fn preset_relationships_are_checked_when_the_cluster_is_built() {
+fn preset_relationships_are_checked_when_the_cluster_is_built() -> Result<()> {
     let base = RoomPreset::from_value(json!({
         "settings":{"max_players":32, "steam_group_id":123, "master_ip":"localhost"},
         "shards":{
@@ -171,14 +166,12 @@ fn preset_relationships_are_checked_when_the_cluster_is_built() {
                 "is_master":false, "name":"Caves", "server_port":11000, "master_server_port":27017
             }}
         }
-    }))
-    .unwrap();
+    }))?;
     let patch = RoomPreset::from_value(json!({
         "settings":{"whitelist_slots":20, "steam_group_only":true},
         "shards":{"caves":{"settings":{"id":2}}}
-    }))
-    .unwrap();
-    let composed = RoomPreset::compose(&[base, patch]).unwrap();
+    }))?;
+    let composed = RoomPreset::compose(&[base, patch])?;
     let overrides = Map::from_iter([
         ("steam_group_admins".into(), true.into()),
         ("cluster_key".into(), false.into()),
@@ -188,10 +181,9 @@ fn preset_relationships_are_checked_when_the_cluster_is_built() {
         error.to_string(),
         "invalid ClusterConfig at settings.cluster_key"
     );
-    let final_settings = RoomPreset::settings_patch(overrides, Some("shared")).unwrap();
+    let final_settings = RoomPreset::settings_patch(overrides, Some("shared"))?;
     let cluster = composed
-        .build("", Some("shared"), Some(final_settings))
-        .unwrap()
+        .build(None, Some("shared"), Some(final_settings))?
         .into_value();
     assert_eq!(cluster["settings"]["cluster_key"], "shared");
     assert_eq!(cluster["settings"]["whitelist_slots"], 20);
@@ -199,9 +191,9 @@ fn preset_relationships_are_checked_when_the_cluster_is_built() {
     assert_eq!(cluster["settings"]["steam_group_admins"], true);
     assert_eq!(cluster["shards"]["caves"]["settings"]["id"], 2);
 
-    let invalid = RoomPreset::from_value(json!({"settings":{"steam_group_id":0}})).unwrap();
-    let invalid = RoomPreset::compose(&[composed, invalid]).unwrap();
-    assert!(invalid.build("", None, None).is_err());
+    let invalid = RoomPreset::from_value(json!({"settings":{"steam_group_id":0}}))?;
+    let invalid = RoomPreset::compose(&[composed, invalid])?;
+    assert!(invalid.build(None, None, None).is_err());
     for fields in [
         json!({"settings":{"whitelist_slots":"twenty"}}),
         json!({"settings":{"master_ip":"not a host"}}),
@@ -210,6 +202,7 @@ fn preset_relationships_are_checked_when_the_cluster_is_built() {
     ] {
         assert!(RoomPreset::from_value(fields).is_err());
     }
+    Ok(())
 }
 
 #[test]
@@ -222,24 +215,35 @@ fn preset_mods_apply_in_order_to_existing_and_future_shards() -> Result<()> {
             "client_mods_disabled":null, "entries":{"local":{"enabled":false}}
         }}}
     }))?;
-    let parts = [
-        crate::rooms::preset("FOREST")?,
-        patch,
-        crate::rooms::preset("CAVES")?,
-    ];
-    let cluster = RoomPreset::compose(&parts)?
-        .build("", None, None)?
-        .into_value();
+    let catalog = crate::rooms::Catalog::native();
+    let base = RoomPreset::compose(&[RoomPreset(catalog.preset("FOREST")?), patch])?;
+    let cluster = base.build(None, None, None)?.into_value();
     assert_eq!(
         cluster["shards"]["forest"]["mods"],
         json!({
             "client_mods_disabled":null, "entries":{"local":{"enabled":false}}
         })
     );
+    let global = base.as_value()["mods"].clone();
+    let patch = |entries| {
+        RoomPreset::from_value(json!({"shards":{"forest":{
+            "settings":{}, "mods":{"entries":entries}
+        }}}))
+    };
+    let cluster = RoomPreset::compose(&[
+        base,
+        patch(json!({}))?,
+        patch(json!({"other":{"enabled":true}}))?,
+    ])?;
+    let cluster = RoomPreset::compose(&[cluster, RoomPreset(catalog.preset("CAVES")?)])?
+        .build(None, None, None)?
+        .into_value();
     assert_eq!(
-        cluster["shards"]["cave"]["mods"],
-        parts[1].as_value()["mods"]
+        cluster["shards"]["forest"]["mods"]["entries"],
+        json!({"other":{"enabled":true}})
     );
+    assert_eq!(cluster["shards"]["cave"]["mods"], global);
+    assert_eq!(global["entries"]["local"]["enabled"], true);
     Ok(())
 }
 
@@ -250,12 +254,17 @@ fn loaded_world_patches_keep_unmentioned_native_and_custom_values() -> Result<()
             "settings":{}, "world":{"overrides":{"kind":"loaded_forest", "values":values}}
         }}}))
     };
+    let ordinary = RoomPreset::from_value(json!({"shards":{"forest":{
+        "settings":{},"world":{"overrides":{"kind":"forest","values":{"day":"onlynight"}}}
+    }}}))?;
     let parts = [
-        world(json!({"day":"onlynight", "islands":"always", "density":0.5, "feature":true}))?,
+        ordinary.clone(),
+        world(json!({"islands":"always", "density":0.5, "feature":true}))?,
+        ordinary,
         world(json!({"islands":null, "density":0.75}))?,
     ];
     let cluster = RoomPreset::compose(&parts)?
-        .build("", None, None)?
+        .build(None, None, None)?
         .into_value();
     assert_eq!(
         cluster["shards"]["forest"]["world"]["overrides"]["values"],
@@ -273,7 +282,7 @@ fn preset_limits_include_mods_copied_into_each_shard() -> Result<()> {
         "mods":{"entries":{"local":{"configuration_options":{"flags":vec![true;256]}}}},
         "shards":shards
     }))?;
-    let build = preset.build("", None, None).unwrap_err();
+    let build = preset.build(None, None, None).unwrap_err();
     let compose = RoomPreset::compose(&[preset]).unwrap_err();
     for error in [build, compose] {
         assert!(error.to_string().contains("complexity limit"), "{error:#}");
@@ -282,11 +291,15 @@ fn preset_limits_include_mods_copied_into_each_shard() -> Result<()> {
 }
 
 #[test]
-fn sparse_composition_preserves_defaults_and_explicit_null() {
-    let base = RoomPreset::from_value(json!({"settings":{"cluster_name":"first"},"shards":{"forest":{"settings":{"encode_user_path":false},"world":{"overrides":{"kind":"forest","values":{"day":"onlynight"}}},"mods":{"entries":{"local":{"enabled":true,"configuration_options":{"value":1}}}}}}})).unwrap();
-    let patch = RoomPreset::from_value(json!({"settings":{"cluster_name":null},"shards":{"forest":{"settings":{"server_port":12000},"world":null}},"mods":{"entries":{"local":{"enabled":false},"other":{"enabled":true}}}})).unwrap();
-    let merged = RoomPreset::compose(&[base.clone(), patch]).unwrap();
-    let cluster = merged.build("token", Some("key"), None).unwrap();
+fn sparse_composition_preserves_defaults_and_explicit_null() -> Result<()> {
+    let base = RoomPreset::from_value(
+        json!({"settings":{"cluster_name":"first"},"shards":{"forest":{"settings":{"encode_user_path":false},"world":{"overrides":{"kind":"forest","values":{"day":"onlynight"}}},"mods":{"entries":{"local":{"enabled":true,"configuration_options":{"value":1}}}}}}}),
+    )?;
+    let patch = RoomPreset::from_value(
+        json!({"settings":{"cluster_name":null},"shards":{"forest":{"settings":{"server_port":12000},"world":null}},"mods":{"entries":{"local":{"enabled":false},"other":{"enabled":true}}}}),
+    )?;
+    let merged = RoomPreset::compose(&[base.clone(), patch])?;
+    let cluster = merged.build(Some("token"), Some("key"), None)?;
     assert_eq!(cluster.as_value()["settings"]["cluster_name"], Value::Null);
     assert_eq!(cluster.as_value()["shards"]["forest"]["world"], Value::Null);
     assert_eq!(
@@ -299,13 +312,11 @@ fn sparse_composition_preserves_defaults_and_explicit_null() {
     );
     let preset_only = RoomPreset::from_value(json!({"shards":{"forest":{
         "settings":{}, "world":{"worldgen_preset":"ENDLESS","settings_preset":"ENDLESS"}
-    }}}))
-    .unwrap();
-    let expanded = RoomPreset::from_value(preset_only.resolved()).unwrap();
+    }}}))?;
+    let expanded = RoomPreset::from_value(preset_only.resolved())?;
     for preset in [preset_only, expanded] {
-        let world = &RoomPreset::compose(&[preset, base.clone()])
-            .unwrap()
-            .as_value()["shards"]["forest"]["world"];
+        let world =
+            &RoomPreset::compose(&[preset, base.clone()])?.as_value()["shards"]["forest"]["world"];
         assert_eq!(world["worldgen_preset"], "ENDLESS");
         assert_eq!(world["settings_preset"], "ENDLESS");
         assert_eq!(
@@ -315,8 +326,7 @@ fn sparse_composition_preserves_defaults_and_explicit_null() {
     }
     let caves = RoomPreset::from_value(json!({"shards":{"forest":{
         "settings":{}, "world":{"overrides":{"kind":"cave","values":{}}}
-    }}}))
-    .unwrap();
+    }}}))?;
     assert!(
         RoomPreset::compose(&[base.clone(), caves])
             .unwrap_err()
@@ -325,97 +335,67 @@ fn sparse_composition_preserves_defaults_and_explicit_null() {
     );
     assert_eq!(base.as_value()["settings"]["cluster_name"], "first");
     assert!(
-        ClusterSettings::from_value(json!({}))
-            .unwrap()
+        ClusterSettings::from_value(json!({}))?
             .as_value()
             .get("cluster_name")
             .is_none()
     );
+    assert_eq!(ClusterSettings::from_value(json!({}))?.render(false)?, "");
     assert_eq!(
-        ClusterSettings::from_value(json!({}))
-            .unwrap()
-            .render(false)
-            .unwrap(),
-        ""
+        ShardSettings::from_value(json!({}))?.render(true)?,
+        "[SHARD]\nis_master = true\n\n[ACCOUNT]\nencode_user_path = true\n"
     );
-    assert_eq!(
-        ShardSettings::from_value(json!({}))
-            .unwrap()
-            .render(true)
-            .unwrap(),
-        "[SHARD]\nis_master = true\n\n[ACCOUNT]\nencode_user_path = false\n"
-    );
+    Ok(())
 }
 
 #[test]
-fn saving_writes_default_encoding_and_preserves_explicit_encoding() {
-    let directory = tempfile::tempdir().unwrap();
-    fs::create_dir(directory.path().join("forest")).unwrap();
+fn saving_writes_default_encoding_and_preserves_explicit_encoding() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::create_dir(root.join("forest"))?;
     fs::write(
-        directory.path().join("cluster.ini"),
+        root.join("cluster.ini"),
         "[SHARD]\ncluster_key = existing-key\n",
-    )
-    .unwrap();
-    let server = directory.path().join("forest/server.ini");
-    fs::write(&server, "[NETWORK]\nserver_port = 12000\n").unwrap();
-    let mut room = RoomLock::try_acquire(directory.path()).unwrap();
-    let cluster = ClusterConfig::load(&room).unwrap();
-    assert!(
-        cluster.as_value()["shards"]["forest"]["settings"]
-            .get("encode_user_path")
-            .is_none()
-    );
-    assert_eq!(
-        cluster.resolved()["shards"]["forest"]["settings"]["encode_user_path"],
-        false
-    );
-    assert!(
-        cluster.files().unwrap()[Path::new("forest/server.ini")]
-            .contains("encode_user_path = false\n")
-    );
-    cluster
-        .save(&mut room.while_stopped(), files::PermissionFiles::Preserve)
-        .unwrap();
-    assert!(
-        fs::read_to_string(&server)
-            .unwrap()
-            .contains("encode_user_path = false\n")
-    );
+    )?;
+    let server = root.join("forest/server.ini");
+    fs::write(&server, "[NETWORK]\nserver_port = 12000\n")?;
+    let mut room = RoomLock::try_acquire(root)?;
+    let cluster = ClusterConfig::load(&room)?;
+    let settings = &cluster.data().shards["forest"].settings;
+    assert_eq!(settings.encode_user_path, None);
+    assert!(settings.encode_user_path());
+    assert!(cluster.files()?[Path::new("forest/server.ini")].contains("encode_user_path = true\n"));
+    cluster.save(&mut room.while_stopped(), files::PermissionFiles::Preserve)?;
+    assert!(fs::read_to_string(&server)?.contains("encode_user_path = true\n"));
 
     // Maintenance must repair a file that omits the setting even when its effective value agrees.
-    let source = fs::read_to_string(&server)
-        .unwrap()
-        .replace("encode_user_path = false\n", "");
-    fs::write(&server, source).unwrap();
-    let cluster = ClusterConfig::load(&room).unwrap();
+    let source = fs::read_to_string(&server)?.replace("encode_user_path = true\n", "");
+    fs::write(&server, source)?;
+    let cluster = ClusterConfig::load(&room)?;
     assert_eq!(
-        cluster
-            .save(&mut room.while_stopped(), files::PermissionFiles::Preserve)
-            .unwrap(),
+        cluster.save(&mut room.while_stopped(), files::PermissionFiles::Preserve)?,
         vec![PathBuf::from("forest/server.ini")]
     );
     assert!(
         cluster
-            .save(&mut room.while_stopped(), files::PermissionFiles::Preserve)
-            .unwrap()
+            .save(&mut room.while_stopped(), files::PermissionFiles::Preserve)?
             .is_empty()
     );
 
-    let mut value = cluster.into_value();
-    value["shards"]["forest"]["settings"]["encode_user_path"] = json!(true);
-    let encoded = ClusterConfig::from_value(value).unwrap();
-    encoded
-        .save(&mut room.while_stopped(), files::PermissionFiles::Preserve)
-        .unwrap();
-    assert!(
-        fs::read_to_string(&server)
-            .unwrap()
-            .contains("encode_user_path = true\n")
-    );
+    let mut data = cluster.into_data();
+    data.shards
+        .get_mut("forest")
+        .unwrap()
+        .settings
+        .encode_user_path = Some(false);
+    let unencoded = ClusterConfig::from_data(data)?;
+    unencoded.save(&mut room.while_stopped(), files::PermissionFiles::Preserve)?;
+    assert!(fs::read_to_string(&server)?.contains("encode_user_path = false\n"));
     assert_eq!(
-        ClusterConfig::load(&room).unwrap().resolved()["shards"]["forest"]["settings"]["encode_user_path"],
-        true
+        ClusterConfig::load(&room)?.resolved()["shards"]["forest"]["settings"]["encode_user_path"],
+        false
     );
+    Ok(())
 }
 
 #[test]
@@ -578,18 +558,17 @@ fn native_choices_keep_their_spelling_in_json_and_lua() -> Result<()> {
 }
 
 #[test]
-fn native_mod_calls_and_world_tables_are_static_and_bounded() {
-    let downloads = WorkshopDownloads::parse("ServerModSetup('')\nServerModSetup('42')\nreturn ServerModCollectionSetup('18446744073709551615')").unwrap();
+fn native_mod_calls_and_world_tables_are_static_and_bounded() -> Result<()> {
+    let downloads = WorkshopDownloads::parse(
+        "ServerModSetup('')\nServerModSetup('42')\nreturn ServerModCollectionSetup('18446744073709551615')",
+    )?;
     assert!(WorkshopDownloads::from_value(json!({"items":[42.0]})).is_err());
     assert_eq!(
-        downloads.render().unwrap(),
+        downloads.render()?,
         "ServerModSetup(\"42\")\nServerModCollectionSetup(\"18446744073709551615\")\n"
     );
     assert_eq!(
-        ModSettings::parse("ForceEnableMod('local')\nreturn EnableModError()")
-            .unwrap()
-            .render()
-            .unwrap(),
+        ModSettings::parse("ForceEnableMod('local')\nreturn EnableModError()")?.render()?,
         "ForceEnableMod(\"local\")\nEnableModError()\n"
     );
     for source in [
@@ -622,64 +601,53 @@ fn native_mod_calls_and_world_tables_are_static_and_bounded() {
     assert!(
         ModOverrides::parse(
             "return {['workshop-42']={enabled=true}, ['workshop-43']={enabled=false}}"
-        )
-        .unwrap()
+        )?
         .workshop_items()
             == BTreeSet::from([42])
     );
-    let untyped = WorldgenOverride::parse("return {overrides={day='onlynight'}}").unwrap();
+    let untyped = WorldgenOverride::parse("return {overrides={day='onlynight'}}")?;
     assert_eq!(
         untyped.as_value()["overrides"],
         json!({"kind":"custom","values":{"day":"onlynight"}})
     );
-    let event =
-        WorldgenOverride::parse("return {overrides={task_set='quagmire_taskset'}}").unwrap();
+    let event = WorldgenOverride::parse("return {overrides={task_set='quagmire_taskset'}}")?;
     assert_eq!(event.as_value()["overrides"]["kind"], "quagmire");
     let modded = WorldgenOverride::parse(
         "return {preset='SURVIVAL_TOGETHER',overrides={custom_density=0.25}}",
-    )
-    .unwrap();
+    )?;
     assert_eq!(modded.as_value()["overrides"]["kind"], "loaded_forest");
     for (name, kind) in [
         ("ENDLESS", "forest"),
         ("DST_CAVE", "cave"),
         ("MOD_PRESET", "world"),
     ] {
-        let preset = WorldgenOverride::from_value(json!({"worldgen_preset":name})).unwrap();
-        let source = preset.render().unwrap();
+        let preset = WorldgenOverride::from_value(json!({"worldgen_preset":name}))?;
+        let source = preset.render()?;
         assert_eq!(
-            WorldgenOverride::parse(&source).unwrap().as_value()["overrides"]["kind"],
+            WorldgenOverride::parse(&source)?.as_value()["overrides"]["kind"],
             kind
         );
         let expanded = preset.resolved();
         assert!(expanded.get("overrides").is_none());
-        assert_eq!(
-            WorldgenOverride::from_value(expanded)
-                .unwrap()
-                .render()
-                .unwrap(),
-            source
-        );
+        assert_eq!(WorldgenOverride::from_value(expanded)?.render()?, source);
     }
     let world =
-        WorldgenOverride::parse_with_kind("return {overrides={day='onlynight'}}", Some("forest"))
-            .unwrap();
+        WorldgenOverride::parse_with_kind("return {overrides={day='onlynight'}}", Some("forest"))?;
     assert_eq!(world.as_value()["enabled"], false);
     assert_eq!(
-        WorldgenOverride::parse(&world.render().unwrap().replace('\n', "\r")).unwrap(),
+        WorldgenOverride::parse(&world.render()?.replace('\n', "\r"))?,
         world
     );
-    let native = WorldgenOverride::parse("return {preset='SURVIVAL_TOGETHER', override_enabled=true, overrides={day='onlynight',grass='often'}}").unwrap();
+    let native = WorldgenOverride::parse(
+        "return {preset='SURVIVAL_TOGETHER', override_enabled=true, overrides={day='onlynight',grass='often'}}",
+    )?;
     assert_eq!(
         native.as_value()["overrides"]["values"],
         json!({"day":"onlynight","grass":"often"})
     );
     assert_eq!(native.as_value()["worldgen_preset"], "SURVIVAL_TOGETHER");
     assert_eq!(native.as_value()["settings_preset"], "SURVIVAL_TOGETHER");
-    assert_eq!(
-        WorldgenOverride::parse(&native.render().unwrap()).unwrap(),
-        native
-    );
+    assert_eq!(WorldgenOverride::parse(&native.render()?)?, native);
     for source in [
         "return {actualpreset='SURVIVAL_TOGETHER'}",
         "return {preset='SURVIVAL_TOGETHER',presetdata={overrides={{'day','onlynight'}}}}",
@@ -695,12 +663,12 @@ fn native_mod_calls_and_world_tables_are_static_and_bounded() {
         .is_err()
     );
     assert!(LevelDataOverride::from_value(json!({"id":"CUSTOM","name":"name","desc":"","location":"forest","overrides":{"kind":"forest","values":{}}})).is_err());
-    let level = LevelDataOverride::parse("return {id='SAVED',name='world',desc='',location='forest',overrides={task_set='default',islands='always',custom_density=0.25}}").unwrap();
+    let level = LevelDataOverride::parse(
+        "return {id='SAVED',name='world',desc='',location='forest',overrides={task_set='default',islands='always',custom_density=0.25}}",
+    )?;
     assert_eq!(level.as_value()["overrides"]["kind"], "loaded_forest");
-    assert_eq!(
-        LevelDataOverride::parse(&level.render().unwrap()).unwrap(),
-        level
-    );
+    assert_eq!(LevelDataOverride::parse(&level.render()?)?, level);
+    Ok(())
 }
 
 #[test]
@@ -731,19 +699,16 @@ fn only_cave_ranges_allow_extra_safe_integers() {
 }
 
 #[test]
-fn explicit_downloads_replace_extras_and_follow_current_enabled_mods() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut lock = RoomLock::try_acquire(directory.path()).unwrap();
-    let reader = files::RoomReader::open(directory.path()).unwrap();
+fn explicit_downloads_replace_extras_and_follow_current_enabled_mods() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut lock = RoomLock::try_acquire(directory.path())?;
+    let reader = files::RoomReader::open(directory.path())?;
     let mut save = |fields: &Value| {
         ClusterConfig::from_ref(fields)?
             .save(&mut lock.while_stopped(), files::PermissionFiles::Preserve)
     };
-    let setup = || {
-        let source = reader
-            .read_text("mods/dedicated_server_mods_setup.lua")
-            .unwrap();
-        WorkshopDownloads::parse(&source).unwrap().into_value()
+    let setup = || -> Result<Value> {
+        Ok(WorkshopDownloads::parse(&reader.read_text(crate::mods::SETUP)?)?.into_value())
     };
     let shard_mods = json!({"entries":{"workshop-20":{"enabled":true}}});
     let mut fields = json!({
@@ -754,97 +719,96 @@ fn explicit_downloads_replace_extras_and_follow_current_enabled_mods() {
         },
         "mod_settings":{"force_enabled":["30"]}, "downloads":{"items":[11],"collections":[41]}
     });
-    save(&fields).unwrap();
+    save(&fields)?;
     let fresh = json!({"shards":{"forest":{"settings":{}}}, "mod_settings":{}});
-    save(&fresh).unwrap();
-    assert_eq!(setup(), json!({"items":[11],"collections":[41]}));
-    save(&fields).unwrap();
-    fields.as_object_mut().unwrap().remove("mod_settings");
+    save(&fresh)?;
+    assert_eq!(setup()?, json!({"items":[11],"collections":[41]}));
+    save(&fields)?;
+    fields
+        .as_object_mut()
+        .expect("object")
+        .remove("mod_settings");
     fields["downloads"] = json!({"items":[12],"collections":[42]});
-    save(&fields).unwrap();
-    assert_eq!(setup(), json!({"items":[12,20,30],"collections":[42]}));
+    save(&fields)?;
+    assert_eq!(setup()?, json!({"items":[12,20,30],"collections":[42]}));
 
-    fields.as_object_mut().unwrap().remove("downloads");
-    save(&resolved("ClusterConfig", &fields).unwrap()).unwrap();
-    assert_eq!(setup(), json!({"items":[12,20,30],"collections":[42]}));
+    fields.as_object_mut().expect("object").remove("downloads");
+    save(&resolved("ClusterConfig", &fields)?)?;
+    assert_eq!(setup()?, json!({"items":[12,20,30],"collections":[42]}));
     fields["downloads"] = json!({});
-    save(&fields).unwrap();
-    assert_eq!(setup(), json!({"items":[20,30],"collections":[]}));
+    save(&fields)?;
+    assert_eq!(setup()?, json!({"items":[20,30],"collections":[]}));
 
-    let mut loaded = ClusterConfig::load(&reader).unwrap().into_value();
+    let mut loaded = ClusterConfig::load(&reader)?.into_value();
     assert_eq!(loaded["downloads"]["items"], json!([]));
     loaded["shards"]["forest"]["mods"] = json!({});
-    save(&loaded).unwrap();
-    assert_eq!(setup(), json!({"items":[20,30],"collections":[]}));
+    save(&loaded)?;
+    assert_eq!(setup()?, json!({"items":[20,30],"collections":[]}));
     loaded["shards"]["caves"]["mods"] = json!({});
-    save(&loaded).unwrap();
-    assert_eq!(setup(), json!({"items":[30],"collections":[]}));
+    save(&loaded)?;
+    assert_eq!(setup()?, json!({"items":[30],"collections":[]}));
     loaded["mod_settings"] = json!({});
-    save(&loaded).unwrap();
-    assert_eq!(setup(), json!({"items":[],"collections":[]}));
+    save(&loaded)?;
+    assert_eq!(setup()?, json!({"items":[],"collections":[]}));
+    Ok(())
 }
 
 #[test]
-fn expanded_config_preserves_omitted_launch_token_and_mod_settings_on_disk() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut lock = RoomLock::try_acquire(directory.path()).unwrap();
+fn expanded_config_preserves_omitted_launch_token_and_mod_settings_on_disk() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut lock = RoomLock::try_acquire(directory.path())?;
     let token = directory.path().join("cluster_token.txt");
     let mods = directory.path().join("mods/modsettings.lua");
-    fs::create_dir(directory.path().join("mods")).unwrap();
+    fs::create_dir(directory.path().join("mods"))?;
     let existing_token = "fixture-token\n";
     let existing_mods = "local name = '42'\nForceEnableMod(name)\n";
-    fs::write(&token, existing_token).unwrap();
-    fs::write(&mods, existing_mods).unwrap();
+    fs::write(&token, existing_token)?;
+    fs::write(&mods, existing_mods)?;
     let setup = directory
         .path()
         .join("mods/dedicated_server_mods_setup.lua");
     let existing_setup = "local id = '42'\nServerModSetup(id)\n";
-    fs::write(&setup, existing_setup).unwrap();
+    fs::write(&setup, existing_setup)?;
 
     let replacement = ClusterConfig::from_value(json!({
         "shards":{"forest":{"settings":{}}}, "downloads":{}
-    }))
-    .unwrap();
+    }))?;
     let error = replacement
         .save(&mut lock.while_stopped(), files::PermissionFiles::Preserve)
         .unwrap_err();
     assert!(error.to_string().contains("provide mod_settings"));
-    assert_eq!(fs::read_to_string(&setup).unwrap(), existing_setup);
+    assert_eq!(fs::read_to_string(&setup)?, existing_setup);
 
     for (mut fields, expected_token, expected_mods) in [
         (json!({}), existing_token, existing_mods),
         (json!({"token":"","mod_settings":{}}), "", ""),
     ] {
         fields["shards"] = json!({"forest":{"settings":{}}});
-        let expanded = resolved("ClusterConfig", &fields).unwrap();
-        ClusterConfig::from_value(expanded)
-            .unwrap()
-            .save(&mut lock.while_stopped(), files::PermissionFiles::Preserve)
-            .unwrap();
-        assert_eq!(fs::read_to_string(&token).unwrap(), expected_token);
-        assert_eq!(fs::read_to_string(&mods).unwrap(), expected_mods);
-        assert_eq!(fs::read_to_string(&setup).unwrap(), existing_setup);
+        let expanded = resolved("ClusterConfig", &fields)?;
+        ClusterConfig::from_value(expanded)?
+            .save(&mut lock.while_stopped(), files::PermissionFiles::Preserve)?;
+        assert_eq!(fs::read_to_string(&token)?, expected_token);
+        assert_eq!(fs::read_to_string(&mods)?, expected_mods);
+        assert_eq!(fs::read_to_string(&setup)?, existing_setup);
     }
-    replacement
-        .save(&mut lock.while_stopped(), files::PermissionFiles::Preserve)
-        .unwrap();
-    assert_eq!(fs::read_to_string(&setup).unwrap(), "");
+    replacement.save(&mut lock.while_stopped(), files::PermissionFiles::Preserve)?;
+    assert_eq!(fs::read_to_string(&setup)?, "");
+    Ok(())
 }
 
 #[test]
-fn offline_save_repairs_a_missing_native_shard_key() {
-    let directory = tempfile::tempdir().unwrap();
+fn offline_save_repairs_a_missing_native_shard_key() -> Result<()> {
+    let directory = tempfile::tempdir()?;
     let root = directory.path();
-    let mut lock = RoomLock::try_acquire(root).unwrap();
-    fs::create_dir(root.join("Master")).unwrap();
+    let mut lock = RoomLock::try_acquire(root)?;
+    fs::create_dir(root.join("Master"))?;
     fs::write(
         root.join("Master/server.ini"),
         "[SHARD]\nis_master = true\nname =\n",
-    )
-    .unwrap();
-    fs::write(root.join("cluster.ini"), "[SHARD]\ncluster_key =\n").unwrap();
-    assert!(!configuration::discover(root).unwrap().shard_enabled);
-    let standalone = ClusterConfig::load(&lock).unwrap();
+    )?;
+    fs::write(root.join("cluster.ini"), "[SHARD]\ncluster_key =\n")?;
+    assert!(!configuration::discover(root)?.shard_enabled);
+    let standalone = ClusterConfig::load(&lock)?;
     assert_eq!(standalone.as_value()["settings"]["cluster_key"], "");
     assert_eq!(
         standalone.as_value()["shards"]["Master"]["settings"]["name"],
@@ -854,102 +818,93 @@ fn offline_save_repairs_a_missing_native_shard_key() {
     fs::write(
         root.join("cluster.ini"),
         "[SHARD]\nshard_enabled = true\nmaster_ip = localhost\n",
-    )
-    .unwrap();
+    )?;
     assert!(
         configuration::discover(root)
             .unwrap_err()
             .to_string()
             .contains("cluster_key")
     );
-    fs::create_dir(root.join("Caves")).unwrap();
-    fs::write(root.join("Caves/server.ini"), "[SHARD]\nis_master = false\nname = Caves\n[NETWORK]\nserver_port = 11000\n[STEAM]\nmaster_server_port = 27017\n").unwrap();
+    fs::create_dir(root.join("Caves"))?;
+    fs::write(
+        root.join("Caves/server.ini"),
+        "[SHARD]\nis_master = false\nname = Caves\n[NETWORK]\nserver_port = 11000\n[STEAM]\nmaster_server_port = 27017\n",
+    )?;
     assert!(
         configuration::discover(root)
             .unwrap_err()
             .to_string()
             .contains("cluster_key")
     );
-    let editable = ClusterConfig::load(&lock).unwrap();
-    editable
-        .save(&mut lock.while_stopped(), files::PermissionFiles::Preserve)
-        .unwrap();
-    assert_eq!(configuration::discover(root).unwrap().shards.len(), 2);
+    let editable = ClusterConfig::load(&lock)?;
+    editable.save(&mut lock.while_stopped(), files::PermissionFiles::Preserve)?;
+    assert_eq!(configuration::discover(root)?.shards.len(), 2);
     assert!(
-        ClusterConfig::load(&lock).unwrap().as_value()["settings"]["cluster_key"]
+        ClusterConfig::load(&lock)?.as_value()["settings"]["cluster_key"]
             .as_str()
             .is_some_and(|key| !key.is_empty())
     );
+    Ok(())
 }
 
 #[test]
-fn saving_retains_live_permissions_keys_and_retired_worlds() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut lock = RoomLock::try_acquire(directory.path()).unwrap();
-    let cluster = ClusterConfig::from_value(json!({"settings":{"master_ip":"127.0.0.1"},"shards":{"A":{"settings":{}},"B":{"settings":{"is_master":false,"name":"Caves","id":2,"server_port":11000,"master_server_port":27017}}},"token":"token"})).unwrap();
-    cluster
-        .save(&mut lock.while_stopped(), files::PermissionFiles::Preserve)
-        .unwrap();
-    let loaded = ClusterConfig::load(&lock).unwrap();
-    let key = loaded.as_value()["settings"]["cluster_key"].clone();
-    fs::write(directory.path().join("blocklist.txt"), "KU_NEW\r\n").unwrap();
-    fs::create_dir_all(directory.path().join("B/save")).unwrap();
-    fs::write(directory.path().join("B/save/world"), "saved cave").unwrap();
-    let mut changed = loaded.into_value();
-    changed["settings"]["max_players"] = json!(8);
-    changed["settings"]
-        .as_object_mut()
-        .unwrap()
-        .remove("cluster_key");
-    changed["shards"].as_object_mut().unwrap().remove("B");
-    let changed = ClusterConfig::from_value(changed).unwrap();
-    let written = changed
-        .save(&mut lock.while_stopped(), files::PermissionFiles::Preserve)
-        .unwrap();
+fn saving_retains_live_permissions_keys_and_retired_worlds() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let mut lock = RoomLock::try_acquire(root)?;
+    let cluster = ClusterConfig::from_value(json!({
+        "token":"token", "settings":{"master_ip":"127.0.0.1"},
+        "shards":{"A":{"settings":{}}, "B":{"settings":{
+            "is_master":false,"name":"Caves","id":2,"server_port":11000,"master_server_port":27017
+        }}}
+    }))?;
+    cluster.save(&mut lock.while_stopped(), files::PermissionFiles::Preserve)?;
+    let mut changed = ClusterConfig::load(&lock)?.into_data();
+    fs::write(root.join("blocklist.txt"), "KU_NEW\r\n")?;
+    fs::create_dir_all(root.join("B/save"))?;
+    fs::write(root.join("B/save/world"), "saved cave")?;
+    let settings = changed.settings.as_mut().unwrap();
+    settings.max_players = Some(8);
+    let key = settings.cluster_key.take();
+    changed.shards.remove("B");
+    let changed = ClusterConfig::from_data(changed)?;
+    let written = changed.save(&mut lock.while_stopped(), files::PermissionFiles::Preserve)?;
     assert!(
         written.contains(&PathBuf::from("cluster.ini"))
             && written.contains(&PathBuf::from("B/server.ini"))
     );
-    assert!(!directory.path().join("B/server.ini").exists());
+    assert!(!root.join("B/server.ini").exists());
+    assert_eq!(fs::read_to_string(root.join("B/save/world"))?, "saved cave");
     assert_eq!(
-        fs::read_to_string(directory.path().join("B/save/world")).unwrap(),
-        "saved cave"
-    );
-    assert_eq!(
-        fs::read_to_string(directory.path().join("blocklist.txt")).unwrap(),
+        fs::read_to_string(root.join("blocklist.txt"))?,
         "KU_NEW\r\n"
     );
     assert_eq!(
-        ClusterConfig::load(&lock).unwrap().as_value()["settings"]["cluster_key"],
+        ClusterConfig::load(&lock)?.data().settings().cluster_key,
         key
     );
     fs::write(
-        directory.path().join("A/worldgenoverride.lua"),
+        root.join("A/worldgenoverride.lua"),
         "return {overrides={day='onlynight'}}",
-    )
-    .unwrap();
+    )?;
     assert_eq!(
-        ClusterConfig::load(&lock).unwrap().as_value()["shards"]["A"]["world"]["overrides"]["kind"],
+        ClusterConfig::load(&lock)?.as_value()["shards"]["A"]["world"]["overrides"]["kind"],
         "custom"
     );
     let kinds = BTreeMap::from([("A".to_owned(), "forest".to_owned())]);
     assert_eq!(
-        ClusterConfig::load_with_kinds(&lock, &kinds, &BTreeMap::new())
-            .unwrap()
-            .as_value()["shards"]["A"]["world"]["overrides"]["kind"],
+        ClusterConfig::load_with_kinds(&lock, &kinds, &BTreeMap::new())?.as_value()["shards"]["A"]
+            ["world"]["overrides"]["kind"],
         "forest"
     );
-    fs::write(
-        directory.path().join("A/modoverrides.lua"),
-        "return generate_mods()",
-    )
-    .unwrap();
+    fs::write(root.join("A/modoverrides.lua"), "return generate_mods()")?;
     assert!(ClusterConfig::load(&lock).is_err());
-    assert!(configuration::discover(directory.path()).is_ok());
+    assert!(configuration::discover(root).is_ok());
+    Ok(())
 }
 
 #[tokio::test]
-async fn native_room_and_archive_keep_world_and_level_override_models() {
+async fn native_room_and_archive_keep_world_and_level_override_models() -> Result<()> {
     use crate::archive::{ImportSource, import_cluster};
 
     let world = json!({"kind":"forest","values":{"day":"onlynight"}});
@@ -957,18 +912,13 @@ async fn native_room_and_archive_keep_world_and_level_override_models() {
     let cluster = ClusterConfig::from_value(json!({"settings":{}, "shards":{
         "Master":{"settings":{"is_master":true}, "world":{"overrides":world},
             "level":{"id":"SAVED","name":"world","desc":"","location":"forest","overrides":level}}
-    }}))
-    .unwrap();
-    let directory = tempfile::tempdir().unwrap();
-    let mut lock = RoomLock::try_acquire(directory.path()).unwrap();
-    cluster
-        .save(&mut lock.while_stopped(), files::PermissionFiles::Preserve)
-        .unwrap();
-    let from_room = ClusterConfig::load(&lock).unwrap();
+    }}))?;
+    let directory = tempfile::tempdir()?;
+    let mut lock = RoomLock::try_acquire(directory.path())?;
+    cluster.save(&mut lock.while_stopped(), files::PermissionFiles::Preserve)?;
+    let from_room = ClusterConfig::load(&lock)?;
     drop(lock);
-    let archive = import_cluster(ImportSource::Path(directory.path().to_owned()))
-        .await
-        .unwrap();
+    let archive = import_cluster(ImportSource::Path(directory.path().to_owned())).await?;
     for read in [&from_room, archive.configuration()] {
         assert_eq!(
             read.as_value()["shards"]["Master"]["world"]["overrides"],
@@ -979,4 +929,58 @@ async fn native_room_and_archive_keep_world_and_level_override_models() {
             level
         );
     }
+    Ok(())
+}
+
+#[test]
+fn settings_only_patch_preserves_dynamic_scripts_saved_paths_and_credentials() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let cluster = crate::config::ClusterConfig::default();
+    cluster.save(root)?;
+    let world = root.join("Master/worldgenoverride.lua");
+    fs::write(
+        &world,
+        "local p = 'CUSTOM_FROST'\nreturn {override_enabled=true,preset=p}",
+    )?;
+    fs::create_dir_all(root.join("Master/save"))?;
+    fs::write(
+        root.join("Master/save/shardindex"),
+        "KLEI 1 local t={server={max_players=32},mods={{[2]='two',label='custom'},nil}}; t.mods[2]=t.mods[1]; return t",
+    )?;
+    let mut lock = RoomLock::try_acquire(root)?;
+    let before = fs::read(&world)?;
+    let server = lock.read_text("Master/server.ini")?;
+    let key = native_key("cluster.ini", &lock.read_text("cluster.ini")?)?;
+    let edit = |lock: &mut RoomLock, field: &str, value| {
+        let pointer = format!("/cluster/settings/{field}");
+        ClusterConfig::edit_settings(&mut lock.while_stopped(), &[(pointer, value)], &[])
+    };
+    edit(&mut lock, "whitelist_slots", json!(20))?;
+    edit(&mut lock, "cluster_password", Value::Null)?;
+    let original = lock.read_text("cluster.ini")?;
+    assert!(edit(&mut lock, "max_players", json!(16)).is_err());
+    assert_eq!(lock.read_text("cluster.ini")?, original);
+    assert_eq!(
+        edit(&mut lock, "max_players", json!(24))?,
+        [Path::new("cluster.ini")]
+    );
+    let ini = lock.read_text("cluster.ini")?;
+    assert_eq!(native_key("cluster.ini", &ini)?, key);
+    let settings = ClusterSettings::parse_fields(&ini)?;
+    assert_eq!(settings.max_players, Some(24));
+    assert_eq!(settings.cluster_password, Some(None));
+    assert_eq!(fs::read(&world)?, before);
+    assert_eq!(lock.read_text("Master/server.ini")?, server);
+    ClusterConfig::edit_settings(
+        &mut lock.while_stopped(),
+        &[],
+        &["/cluster/settings/max_players".into()],
+    )?;
+    assert_eq!(
+        ClusterSettings::parse_fields(&lock.read_text("cluster.ini")?)?.max_players,
+        None
+    );
+    assert_eq!(fs::read(&world)?, before);
+    Ok(())
 }

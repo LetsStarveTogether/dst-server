@@ -20,6 +20,7 @@ ini_model! { ClusterSettings {
         #[garde(range(min = 1_024, max = 65_535))]
         master_port: u64 = 10_888,
         #[garde(pattern(crate::configuration::INI_VALUE))]
+        #[serde(serialize_with = "masked")]
         cluster_key: Option<String>,
     }
     "STEAM" {
@@ -31,6 +32,7 @@ ini_model! { ClusterSettings {
         #[garde(length(chars, max = 80), pattern(crate::configuration::INI_VALUE))]
         cluster_name: Option<String>,
         #[garde(length(chars, max = 254), pattern(crate::configuration::INI_VALUE))]
+        #[serde(serialize_with = "masked")]
         cluster_password: Option<String>,
         #[garde(length(chars, max = 254), pattern(crate::configuration::INI_VALUE))]
         cluster_description: String,
@@ -58,7 +60,7 @@ ini_model! { ClusterSettings {
         pause_when_empty: bool,
         vote_enabled: bool = true,
     }
-} }
+} when_present { master_ip, cluster_key, cluster_name, cluster_password, override_dns } }
 
 ini_model! { ShardSettings {
     "SHARD" {
@@ -74,6 +76,7 @@ ini_model! { ShardSettings {
         #[garde(range(min = 1_024, max = 65_535))]
         master_port: Option<u64>,
         #[garde(pattern(crate::configuration::INI_VALUE))]
+        #[serde(serialize_with = "masked")]
         cluster_key: Option<String>,
     }
     "STEAM" {
@@ -85,11 +88,12 @@ ini_model! { ShardSettings {
         server_port: u64 = 10_999,
     }
     "ACCOUNT" {
-        encode_user_path: bool,
+        encode_user_path: bool = true,
     }
-} }
+} when_present { name, id, bind_ip, master_ip, master_port, cluster_key } }
 
 sparse_model! {
+    #[derive(Default)]
     ClusterConfig {
         required {
             #[garde(dive, length(min = 1))]
@@ -97,8 +101,10 @@ sparse_model! {
         }
         optional {
             #[garde(pattern("^[^\\x00\\r]*$"))]
+            #[serde(serialize_with = "masked")]
             adminlist: String,
             #[garde(pattern("^[^\\x00\\r]*$"))]
+            #[serde(serialize_with = "masked")]
             blocklist: String,
             #[garde(dive)]
             downloads: WorkshopDownloads,
@@ -107,15 +113,18 @@ sparse_model! {
             #[garde(dive)]
             settings: ClusterSettings => for_cluster,
             #[garde(pattern("^[!-~]*$"))]
+            #[serde(serialize_with = "masked")]
             token: String,
             #[garde(pattern("^[^\\x00\\r]*$"))]
+            #[serde(serialize_with = "masked")]
             whitelist: String,
         }
-        when_present { token, mod_settings, downloads }
+        when_present { token, mod_settings, downloads, adminlist, whitelist, blocklist }
     }
 }
 
 sparse_model! {
+    #[derive(Default)]
     ShardConfig {
         required {
             #[garde(dive)]
@@ -129,6 +138,7 @@ sparse_model! {
             #[garde(dive)]
             world: Option<WorldgenOverride>,
         }
+        when_present { world, level, mods }
     }
 }
 
@@ -149,7 +159,11 @@ sparse_model! {
     }
 }
 
-scalar_resolve!(RoomPreset);
+impl Resolve for RoomPreset {
+    fn resolved(&self) -> Value {
+        self.to_value()
+    }
+}
 
 impl ClusterSettings {
     pub(super) fn for_shards(mut self, multi: bool) -> Self {
@@ -228,7 +242,7 @@ sparse_model! {
             #[garde(length(chars, min = 1))]
             worldgen_preset: Option<String>,
         }
-        when_present { overrides }
+        when_present { overrides, settings_preset, worldgen_preset }
     }
 }
 

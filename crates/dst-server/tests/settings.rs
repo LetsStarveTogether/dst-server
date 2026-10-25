@@ -1,11 +1,11 @@
 use dst_server::{
-    files::{PermissionFiles, RoomLock},
-    lua::{MAX_SOURCE_BYTES, parse_return_table},
-    rooms::{build_template, preset},
-    settings::{
-        ClusterConfig, LevelDataOverride, ModSettings, RoomPreset, WorkshopDownloads,
-        types::ClusterSettings,
+    config::RoomPreset,
+    rooms::{Catalog, TemplateOptions},
+    runtime::files::{PermissionFiles, RoomLock},
+    runtime::settings::{
+        ClusterConfig, LevelDataOverride, ModSettings, WorkshopDownloads, types::ClusterSettings,
     },
+    tools::lua::{MAX_SOURCE_BYTES, parse_return_table},
 };
 use serde_json::json;
 
@@ -16,7 +16,17 @@ fn event_templates_reject_the_other_game_mode_after_settings_are_merged() {
             game_mode: Some(mode.into()),
             ..Default::default()
         };
-        assert!(build_template(template, 0, "", None, Some(settings)).is_err());
+        assert!(
+            Catalog::lst()
+                .build_template_with(
+                    template,
+                    TemplateOptions {
+                        settings: Some(settings),
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+        );
     }
 }
 
@@ -37,13 +47,14 @@ fn event_modes_check_imported_secondary_levels_when_the_cluster_is_built() {
         }}
     }))
     .unwrap();
-    let composed = RoomPreset::compose(&[preset("QUAGMIRE").unwrap(), patch]).unwrap();
-    assert!(composed.build("", None, None).is_err());
+    let composed =
+        RoomPreset::compose(&[Catalog::native().preset("QUAGMIRE").unwrap(), patch]).unwrap();
+    assert!(composed.build().is_err());
     let settings = ClusterSettings {
         game_mode: Some("custom".into()),
         ..Default::default()
     };
-    composed.build("", None, Some(settings)).unwrap();
+    composed.build_with(None, None, Some(settings)).unwrap();
 }
 
 #[test]

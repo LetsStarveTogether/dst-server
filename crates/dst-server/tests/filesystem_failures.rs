@@ -14,7 +14,7 @@ use std::{
 
 use dst_server::{
     archive::{ClusterArchive, memory_file},
-    files::{FileChanges, PermissionFiles, RoomLock},
+    runtime::files::{FileChanges, PermissionFiles, RoomLock},
 };
 use serde_json::json;
 
@@ -185,14 +185,23 @@ fn archive_size_worker() {
     assert_eq!(mode & 0o777, 0o600);
     assert_eq!(fs::read("saved.7z").unwrap(), [1; 8192]);
     fs::write("saved.7z", b"existing").unwrap();
-    assert_errno(&archive.save("saved.7z").unwrap_err(), libc::EEXIST);
+    assert_eq!(
+        archive.save("saved.7z").unwrap_err().details()["errno"],
+        libc::EEXIST
+    );
     std::os::unix::fs::symlink("saved.7z", "link.7z").unwrap();
-    assert_errno(&archive.save("link.7z").unwrap_err(), libc::EEXIST);
+    assert_eq!(
+        archive.save("link.7z").unwrap_err().details()["errno"],
+        libc::EEXIST
+    );
     assert!(Path::new("link.7z").is_symlink());
     assert_eq!(fs::read("saved.7z").unwrap(), b"existing");
 
     limit_file_size();
-    assert_errno(&archive.save("partial.7z").unwrap_err(), libc::EFBIG);
+    assert_eq!(
+        archive.save("partial.7z").unwrap_err().details()["errno"],
+        libc::EFBIG
+    );
     assert_eq!(fs::read_dir(".").unwrap().count(), 2);
 
     extern "C" fn interrupt(_: i32) {

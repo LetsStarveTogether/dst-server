@@ -8,6 +8,10 @@ use super::{types::*, validate_mod_name, validate_world_values, workshop_id};
 use crate::configuration;
 
 pub trait Check {
+    fn check_fields(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn check(&self) -> Result<()>;
 }
 
@@ -42,6 +46,13 @@ impl Check for ShardSettings {
 }
 
 impl Check for ShardConfig {
+    fn check_fields(&self) -> Result<()> {
+        if let Some(mods) = &self.mods {
+            mods.check()?;
+        }
+        Ok(())
+    }
+
     fn check(&self) -> Result<()> {
         self.settings.check()?;
         if let Some(world) = self.world.as_ref().and_then(Option::as_ref) {
@@ -64,6 +75,17 @@ impl ShardConfig {
 }
 
 impl Check for ClusterConfig {
+    fn check_fields(&self) -> Result<()> {
+        for (name, shard) in &self.shards {
+            configuration::validate_configured_shard_name(name)?;
+            shard.check_fields()?;
+        }
+        if let Some(settings) = &self.mod_settings {
+            settings.check()?;
+        }
+        Ok(())
+    }
+
     fn check(&self) -> Result<()> {
         let settings = self.settings();
         settings.check()?;
@@ -161,7 +183,9 @@ impl ClusterSettings {
             "all enabled shards require the same non-empty cluster_key or must omit it"
         );
         ensure!(
-            !sharded || key == configuration::ClusterKey::GenerateOnSave || !keys.contains(&None),
+            !sharded
+                || !keys.contains(&None)
+                || (key == configuration::ClusterKey::GenerateOnSave && self.cluster_key.is_none()),
             "enabled shards require a non-empty shared cluster_key"
         );
         Ok(master_port.try_into()?)
@@ -169,6 +193,10 @@ impl ClusterSettings {
 }
 
 impl Check for RoomPreset {
+    fn check_fields(&self) -> Result<()> {
+        self.check()
+    }
+
     fn check(&self) -> Result<()> {
         if let Some(mods) = &self.mods {
             mods.check()?;
@@ -185,6 +213,10 @@ impl Check for RoomPreset {
 }
 
 impl Check for ModOverrides {
+    fn check_fields(&self) -> Result<()> {
+        self.check()
+    }
+
     fn check(&self) -> Result<()> {
         for name in self.entries.iter().flat_map(|entries| entries.keys()) {
             validate_mod_name(name)?;
@@ -194,6 +226,10 @@ impl Check for ModOverrides {
 }
 
 impl Check for ModSettings {
+    fn check_fields(&self) -> Result<()> {
+        self.check()
+    }
+
     fn check(&self) -> Result<()> {
         static LUA_NUMBER: LazyLock<regex::Regex> = LazyLock::new(|| {
             regex::Regex::new(r"(?i)^\s*[+-]?(?:nan|inf(?:inity)?|0x(?:[0-9a-f]+(?:\.[0-9a-f]*)?|\.[0-9a-f]+)(?:p[+-]?[0-9]+)?|(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?)\s*$").expect("numeric Mod name pattern")
@@ -209,7 +245,7 @@ impl Check for ModSettings {
 }
 
 impl WorldgenOverride {
-    fn preset_kinds(&self) -> impl Iterator<Item = &'static str> {
+    pub(crate) fn preset_kinds(&self) -> impl Iterator<Item = &'static str> {
         self.worldgen_preset
             .iter()
             .chain(&self.settings_preset)

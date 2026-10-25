@@ -13,6 +13,17 @@ pub trait Resolve {
     fn resolved(&self) -> Value;
 }
 
+fn masked<T: Serialize, S: serde::Serializer>(value: &T, serializer: S) -> Result<S::Ok, S::Error> {
+    if serde_json::to_value(value)
+        .map_err(serde::ser::Error::custom)?
+        .is_null()
+    {
+        serializer.serialize_none()
+    } else {
+        serializer.serialize_str("**********")
+    }
+}
+
 macro_rules! scalar_resolve {
     ($($ty:ty),* $(,)?) => {$(
         impl Resolve for $ty {
@@ -116,12 +127,14 @@ macro_rules! sparse_model {
             }
         }
     };
-    (patch $name:ident { $($(#[$meta:meta])* $field:ident: $ty:ty $(= $default:expr)?,)* }) => {
+    (patch $name:ident { $($(#[$meta:meta])* $field:ident: $ty:ty $(= $default:expr)?,)* }
+        $(when_present { $($present:ident),+ })?) => {
         sparse_model! {
             #[derive(Default)]
             $name {
                 required {}
                 optional { $($(#[$meta])* $field: $ty $(= $default)?,)* }
+                $(when_present { $($present),+ })?
             }
         }
 
@@ -211,6 +224,12 @@ macro_rules! world_model {
         sparse_model! { patch $name {
             $($(#[$meta])* $field: $ty $(= $default)?,)*
         } }
+
+        impl $name {
+            fn loaded(&self) -> $loaded {
+                $loaded { $($field: self.$field.clone(),)* ..Default::default() }
+            }
+        }
 
         impl $loaded {
             fn overlay(&mut self, patch: &Self) {
@@ -309,10 +328,11 @@ impl IniValue for ClusterLanguage {
 }
 
 macro_rules! ini_model {
-    ($name:ident { $($section:literal { $($(#[$meta:meta])* $field:ident: $ty:ty $(= $default:expr)?,)* })* }) => {
+    ($name:ident { $($section:literal { $($(#[$meta:meta])* $field:ident: $ty:ty $(= $default:expr)?,)* })* }
+        when_present { $($present:ident),+ }) => {
         sparse_model! { patch $name {
             $($($(#[$meta])* $field: $ty $(= $default)?,)*)*
-        } }
+        } when_present { $($present),+ } }
 
         impl $name {
             pub const SECTIONS: &'static [(&'static str, &'static [&'static str])] = &[
@@ -333,6 +353,16 @@ macro_rules! ini_model {
                 Ok(settings)
             }
 
+            pub(super) fn with_clears(mut self, source: &str) -> Result<Self> {
+                for field in source.lines().filter_map(|line| line.trim().strip_prefix(super::CLEAR_INI_FIELD)) {
+                    match field {
+                        $(stringify!($present) => ensure!(self.$present.replace(None).is_none(), "duplicate INI option"),)+
+                        _ => bail!("invalid nullable INI option"),
+                    }
+                }
+                Ok(self)
+            }
+
             pub(super) fn from_ini_fields(document: crate::files::IniDocument) -> Result<Self> {
                 let mut settings = Self::default();
                 for (section, fields) in document {
@@ -351,7 +381,7 @@ macro_rules! ini_model {
                         _ => bail!("unknown INI section"),
                     }
                 }
-                settings.validate()?;
+                Validate::validate(&settings)?;
                 Ok(settings)
             }
         }

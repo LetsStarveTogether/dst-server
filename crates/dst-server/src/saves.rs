@@ -1,5 +1,10 @@
 //! Native save names and the evidence required to load an existing shard.
 
+mod save;
+
+pub use crate::maps::SnapshotRef;
+pub use save::Save;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};

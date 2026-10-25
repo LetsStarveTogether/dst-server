@@ -23,6 +23,12 @@ use types::Resolve;
 
 pub const PERMISSION_FIELDS: [&str; 3] = ["adminlist", "whitelist", "blocklist"];
 
+// An absent file means inherit. Only an explicit clear removes an override on application.
+pub(crate) const CLEAR_OVERRIDE: &str = "-- dst-server clear override\n";
+const CLEAR_INI_FIELD: &str = "; dst-server clear ";
+const CLEAR_LUA_FIELD: &str = "-- dst-server clear ";
+const AUTO_DOWNLOADS: &str = "-- dst-server enabled Mods only\n";
+
 /// A file and a diagnostic that can be shown without exposing native configuration values.
 #[derive(Debug, thiserror::Error)]
 #[error("{path}: {message}")]
@@ -49,7 +55,7 @@ fn object(value: &Value) -> Result<&Map<String, Value>> {
     value.as_object().context("configuration must be an object")
 }
 
-fn check_input(value: &Value) -> Result<()> {
+pub(crate) fn check_input(value: &Value) -> Result<()> {
     let mut stack = vec![(value, 0)];
     let mut nodes = 0;
     while let Some((value, depth)) = stack.pop() {
@@ -78,6 +84,7 @@ pub fn redact(mut value: Value) -> Value {
                 for (key, value) in fields {
                     let secret =
                         matches!(key.as_str(), "token" | "cluster_key" | "cluster_password")
+                            || PERMISSION_FIELDS.contains(&key.as_str())
                             || key.starts_with("OTEL_EXPORTER_OTLP_") && key.ends_with("_HEADERS")
                             || key
                                 .rsplit_once('_')
@@ -103,10 +110,33 @@ pub fn redact(mut value: Value) -> Value {
 }
 
 macro_rules! configuration_models {
-    ($($name:ident => $wire:literal),+ $(,)?) => {
+    ($($name:ident => $wire:literal $(, $expose:ident)?;)+) => {
         $(
             #[derive(Clone, PartialEq)]
             pub struct $name(types::$name);
+
+            impl types::$name {
+                /// Read explicit fields. Cross-field constraints apply after composition.
+                pub fn from_value(value: Value) -> crate::Result<Self> {
+                    check_input(&value)?;
+                    let data: Self = crate::validation::decode(value).map_err(|error| {
+                        crate::Error::invalid($wire, format!("invalid {} at {}", $wire, error.path))
+                    })?;
+                    data.check_fields()?;
+                    Ok(data)
+                }
+
+                /// Trusted editable data, including credentials. Use Serialize for display.
+                pub fn to_value(&self) -> Value {
+                    let value = serde_json::to_value(self).expect("serializable configuration");
+                    $(let value = self.$expose(value);)?
+                    value
+                }
+
+                pub fn validate(&self) -> crate::Result<()> {
+                    check_data($wire, self, &self.to_value()).map_err(Into::into)
+                }
+            }
 
             impl $name {
                 pub fn from_value(value: Value) -> Result<Self> {
@@ -123,12 +153,8 @@ macro_rules! configuration_models {
 
                 pub fn data(&self) -> &types::$name { &self.0 }
                 pub fn into_data(self) -> types::$name { self.0 }
-                pub fn as_value(&self) -> Value {
-                    serde_json::to_value(&self.0).expect("serializable configuration")
-                }
-                pub fn into_value(self) -> Value {
-                    serde_json::to_value(self.0).expect("serializable configuration")
-                }
+                pub fn as_value(&self) -> Value { self.0.to_value() }
+                pub fn into_value(self) -> Value { self.0.to_value() }
                 pub fn resolved(&self) -> Value { self.0.resolved() }
             }
 
@@ -158,6 +184,17 @@ macro_rules! configuration_models {
             }
         }
 
+        #[doc(hidden)]
+        pub fn validate_fields(name: &str, value: &Value) -> crate::Result<()> {
+            if name == "ClusterConfig" {
+                return crate::config::ClusterConfig::from_value(value.clone()).map(drop);
+            }
+            match name {
+                $($wire => types::$name::from_value(value.clone()).map(drop),)+
+                _ => Err(crate::Error::invalid("model", "unknown configuration model")),
+            }
+        }
+
         /// Apply model defaults. A preset keeps its explicit fields until it is built.
         pub fn resolved(name: &str, value: &Value) -> Result<Value> {
             match name {
@@ -169,25 +206,90 @@ macro_rules! configuration_models {
 }
 
 configuration_models! {
-    ClusterConfig => "ClusterConfig",
-    ClusterSettings => "ClusterSettings",
-    ShardConfig => "ShardConfig",
-    ShardSettings => "ShardSettings",
-    RoomPreset => "RoomPreset",
-    WorldgenOverride => "WorldgenOverride",
-    LevelDataOverride => "LevelDataOverride",
-    ModOverride => "ModOverride",
-    ModOverrides => "ModOverrides",
-    ModSettings => "ModSettings",
-    WorkshopDownloads => "WorkshopDownloads",
-    WorldOverrides => "WorldOverrides",
-    ForestOverrides => "ForestOverrides",
-    CaveOverrides => "CaveOverrides",
-    QuagmireOverrides => "QuagmireOverrides",
-    LavaArenaOverrides => "LavaArenaOverrides",
-    CustomWorldOverrides => "CustomWorldOverrides",
-    LoadedForestOverrides => "_LoadedForestOverrides",
-    LoadedCaveOverrides => "_LoadedCaveOverrides",
+    ClusterConfig => "ClusterConfig", expose;
+    ClusterSettings => "ClusterSettings", expose;
+    ShardConfig => "ShardConfig", expose;
+    ShardSettings => "ShardSettings", expose;
+    RoomPreset => "RoomPreset", expose;
+    WorldgenOverride => "WorldgenOverride";
+    LevelDataOverride => "LevelDataOverride";
+    ModOverride => "ModOverride";
+    ModOverrides => "ModOverrides";
+    ModSettings => "ModSettings";
+    WorkshopDownloads => "WorkshopDownloads";
+    WorldOverrides => "WorldOverrides";
+    ForestOverrides => "ForestOverrides";
+    CaveOverrides => "CaveOverrides";
+    QuagmireOverrides => "QuagmireOverrides";
+    LavaArenaOverrides => "LavaArenaOverrides";
+    CustomWorldOverrides => "CustomWorldOverrides";
+    LoadedForestOverrides => "_LoadedForestOverrides";
+    LoadedCaveOverrides => "_LoadedCaveOverrides";
+}
+
+impl types::ClusterSettings {
+    fn expose(&self, mut value: Value) -> Value {
+        if let Some(secret) = &self.cluster_key {
+            value["cluster_key"] = json!(secret);
+        }
+        if let Some(secret) = &self.cluster_password {
+            value["cluster_password"] = json!(secret);
+        }
+        value
+    }
+}
+
+impl types::ShardSettings {
+    fn expose(&self, mut value: Value) -> Value {
+        if let Some(secret) = &self.cluster_key {
+            value["cluster_key"] = json!(secret);
+        }
+        value
+    }
+}
+
+impl types::ShardConfig {
+    fn expose(&self, mut value: Value) -> Value {
+        value["settings"] = self.settings.expose(value["settings"].take());
+        value
+    }
+}
+
+fn expose_settings<'a>(
+    mut value: Value,
+    settings: Option<&types::ClusterSettings>,
+    shards: impl Iterator<Item = (&'a String, &'a types::ShardConfig)>,
+) -> Value {
+    if let Some(settings) = settings {
+        value["settings"] = settings.expose(value["settings"].take());
+    }
+    for (name, shard) in shards {
+        let item = &mut value["shards"][name];
+        *item = shard.expose(item.take());
+    }
+    value
+}
+
+impl types::RoomPreset {
+    fn expose(&self, value: Value) -> Value {
+        expose_settings(value, self.settings.as_ref(), self.shards.iter().flatten())
+    }
+}
+
+impl types::ClusterConfig {
+    fn expose(&self, mut value: Value) -> Value {
+        for (name, secret) in [
+            ("token", &self.token),
+            ("adminlist", &self.adminlist),
+            ("whitelist", &self.whitelist),
+            ("blocklist", &self.blocklist),
+        ] {
+            if let Some(secret) = secret {
+                value[name] = json!(secret);
+            }
+        }
+        expose_settings(value, self.settings.as_ref(), self.shards.iter())
+    }
 }
 
 pub(crate) fn preset_kind(preset: &str) -> Option<&'static str> {
@@ -247,13 +349,63 @@ pub(crate) fn workshop_id(value: &str) -> Result<u64> {
     value.parse().context("Workshop id exceeds uint64")
 }
 
-pub fn parse_ini(model: &str, source: &str) -> Result<Value> {
-    match model {
-        "ClusterSettings" => Ok(ClusterSettings::parse(source)?.into_value()),
-        "ShardSettings" => Ok(ShardSettings::parse(source)?.into_value()),
-        _ => bail!("unknown INI model"),
-    }
+macro_rules! ini_file {
+    ($($name:ident => $path:literal, $shard:literal);+) => {$(
+        impl $name {
+            pub fn parse(source: &str) -> Result<Self> {
+                let settings = Self::parse_fields(source)?;
+                settings.check()?;
+                Ok(Self(settings))
+            }
+
+            pub(crate) fn parse_fields(source: &str) -> Result<types::$name> {
+                let ini = configuration::Ini::parse(Path::new($path), source, Some($shard))?;
+                types::$name::from_ini_fields(ini.into_sections())?.with_clears(source)
+            }
+        }
+
+        impl types::$name {
+            pub fn parse(source: &str) -> crate::Result<Self> {
+                Ok($name::parse_fields(source)?)
+            }
+
+            /// Render explicit fields only, before inheriting other settings.
+            pub fn render(&self) -> crate::Result<String> {
+                crate::validation::check(self).map_err(|e| crate::Error::invalid(stringify!($name), e.to_string()))?;
+                Ok(render_ini_fields(Self::SECTIONS, self.to_value())?)
+            }
+
+            /// Render a launchable INI, including required native shard defaults.
+            pub fn render_with(&self, multi_shard: bool) -> crate::Result<String> {
+                self.validate()?;
+                Ok($name(self.clone()).render(multi_shard)?)
+            }
+        }
+    )+};
 }
+ini_file!(ClusterSettings => "cluster.ini", false; ShardSettings => "server.ini", true);
+
+macro_rules! lua_file {
+    ($($name:ident),+ $(,)?) => {$(
+        impl types::$name {
+            pub fn parse(source: &str) -> crate::Result<Self> {
+                Ok($name::parse(source)?.into_data())
+            }
+
+            pub fn render(&self) -> crate::Result<String> {
+                self.validate()?;
+                Ok($name(self.clone()).render()?)
+            }
+        }
+    )+};
+}
+lua_file!(
+    WorldgenOverride,
+    LevelDataOverride,
+    ModOverrides,
+    ModSettings,
+    WorkshopDownloads
+);
 
 pub fn render_ini(model: &str, sparse: &Value, multi: bool) -> Result<String> {
     match model {
@@ -264,66 +416,41 @@ pub fn render_ini(model: &str, sparse: &Value, multi: bool) -> Result<String> {
 }
 
 fn render_ini_fields(spec: &[(&str, &[&str])], value: Value) -> Result<String> {
-    let mut sections = Vec::new();
+    let mut source = String::new();
     for (section, fields) in spec {
-        let mut lines = Vec::new();
+        let mut first = true;
         for field in *fields {
-            if let Some(value) = value.get(*field).filter(|value| !value.is_null()) {
-                let text = value
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| value.to_string());
-                lines.push(format!("{field} = {text}"));
+            let Some(value) = value.get(*field) else {
+                continue;
+            };
+            if first {
+                if !source.is_empty() {
+                    source.push('\n');
+                }
+                writeln!(source, "[{section}]")?;
+                first = false;
+            }
+            match value {
+                Value::Null => writeln!(source, "{CLEAR_INI_FIELD}{field}")?,
+                Value::String(text) => writeln!(source, "{field} = {text}")?,
+                value => writeln!(source, "{field} = {value}")?,
             }
         }
-        if !lines.is_empty() {
-            sections.push(format!("[{section}]\n{}", lines.join("\n")));
-        }
     }
-    let source = sections.join("\n\n");
     ensure!(
-        source.len() < files::MAX_FILE_BYTES,
+        source.len() <= files::MAX_FILE_BYTES,
         "INI configuration exceeds the byte limit"
     );
-    Ok(if source.is_empty() {
-        source
-    } else {
-        format!("{source}\n")
-    })
+    Ok(source)
 }
 
 impl ClusterSettings {
-    pub fn parse(source: &str) -> Result<Self> {
-        let settings = Self::parse_fields(source)?;
-        settings.check()?;
-        Ok(Self(settings))
-    }
-
-    pub(crate) fn parse_fields(source: &str) -> Result<types::ClusterSettings> {
-        types::ClusterSettings::from_ini_fields(
-            configuration::Ini::parse(Path::new("cluster.ini"), source, Some(false))?
-                .into_sections(),
-        )
-    }
-
     pub fn render(&self, multi: bool) -> Result<String> {
         let settings = Self(self.0.clone().for_shards(multi));
         render_ini_fields(types::ClusterSettings::SECTIONS, settings.into_value())
     }
 }
 impl ShardSettings {
-    pub fn parse(source: &str) -> Result<Self> {
-        let settings = Self::parse_fields(source)?;
-        settings.check()?;
-        Ok(Self(settings))
-    }
-
-    pub(crate) fn parse_fields(source: &str) -> Result<types::ShardSettings> {
-        types::ShardSettings::from_ini_fields(
-            configuration::Ini::parse(Path::new("server.ini"), source, Some(true))?.into_sections(),
-        )
-    }
-
     pub fn render(&self, multi: bool) -> Result<String> {
         let mut value = self.as_value();
         value["encode_user_path"] = json!(self.0.encode_user_path());
@@ -350,7 +477,7 @@ impl ModOverrides {
         Self::from_value(value)
     }
     pub fn render(&self) -> Result<String> {
-        self.0.render()
+        self.0.render_native()
     }
     pub fn workshop_items(&self) -> BTreeSet<u64> {
         self.0.workshop_items().collect()
@@ -358,7 +485,7 @@ impl ModOverrides {
 }
 
 impl types::ModOverrides {
-    fn render(&self) -> Result<String> {
+    fn render_native(&self) -> Result<String> {
         let mut entries = Map::new();
         for (name, entry) in self.entries.iter().flatten() {
             let mut entry = serde_json::to_value(entry)?;
@@ -418,7 +545,14 @@ impl ModSettings {
                 );
                 value[*field] = json!(true);
             } else {
-                bail!("unsupported Mod settings function");
+                bail!(lua::unsupported("unsupported Mod settings function"));
+            }
+        }
+        for field in annotations(source, CLEAR_LUA_FIELD) {
+            if field == "force_enabled" {
+                value[field] = json!([]);
+            } else if MOD_FUNCTIONS.iter().any(|(_, flag)| *flag == field) {
+                value[field] = json!(false);
             }
         }
         if !enabled.is_empty() {
@@ -427,6 +561,10 @@ impl ModSettings {
         Self::from_value(value)
     }
     pub fn render(&self) -> Result<String> {
+        self.render_native(true)
+    }
+
+    fn render_native(&self, editable: bool) -> Result<String> {
         let mut output = String::new();
         let names: BTreeSet<_> = self.0.force_enabled.iter().flatten().collect();
         for name in names {
@@ -434,14 +572,15 @@ impl ModSettings {
             lua::render_string(name, &mut output)?;
             output.push_str(")\n");
         }
-        for (function, enabled) in [
-            ("EnableModDebugPrint", self.0.debug_print()),
-            ("EnableModError", self.0.mod_errors()),
-            ("DisableModDisabling", self.0.disable_mod_disabling()),
-            ("DisableLocalModWarning", self.0.disable_local_mod_warning()),
-        ] {
-            if enabled {
+        let fields = self.as_value();
+        for (function, field) in MOD_FUNCTIONS {
+            if fields[field] == true {
                 writeln!(output, "{function}()")?;
+            }
+        }
+        for (field, value) in object(&fields)? {
+            if editable && (value == false || value.as_array().is_some_and(Vec::is_empty)) {
+                writeln!(output, "{CLEAR_LUA_FIELD}{field}")?;
             }
         }
         lua::literal_calls(&output)?;
@@ -458,17 +597,49 @@ impl ModSettings {
 }
 
 impl WorkshopDownloads {
+    fn with_enabled(mut extra: types::WorkshopDownloads, mut enabled: BTreeSet<u64>) -> Self {
+        enabled.extend(extra.items.take().unwrap_or_default());
+        extra.items = Some(enabled.into_iter().collect());
+        extra.collections.get_or_insert_default();
+        Self(extra)
+    }
+
+    pub(crate) fn read_extras(
+        source: &str,
+        cluster: &types::ClusterConfig,
+    ) -> Result<Option<types::WorkshopDownloads>> {
+        let list = Self::parse(source).map_err(|error| {
+            crate::Error::new(
+                crate::Error::from(error).code,
+                format!(
+                    "{}: cannot read Workshop setup as a download list. Edit this file directly",
+                    crate::mods::SETUP
+                ),
+            )
+        })?;
+        Ok(list.extras(source, &cluster.enabled_items()))
+    }
+
     // The native file lists each item once, including Mods enabled by this room.
-    fn exclude_enabled(&mut self, enabled: &BTreeSet<u64>) {
+    fn extras(mut self, source: &str, enabled: &BTreeSet<u64>) -> Option<types::WorkshopDownloads> {
         if let Some(items) = &mut self.0.items {
             items.retain(|id| !enabled.contains(id));
         }
+        let automatic = source.starts_with(AUTO_DOWNLOADS)
+            && self.0.items.as_ref().is_none_or(Vec::is_empty)
+            && self.0.collections.as_ref().is_none_or(Vec::is_empty);
+        (!automatic).then_some(self.0)
     }
 
     pub fn parse(source: &str) -> Result<Self> {
         let mut items = BTreeSet::new();
         let mut collections = BTreeSet::new();
         for (function, arguments) in lua::literal_calls(source)? {
+            let target = match function.as_str() {
+                "ServerModSetup" => &mut items,
+                "ServerModCollectionSetup" => &mut collections,
+                _ => bail!(lua::unsupported("unsupported Workshop setup function")),
+            };
             ensure!(
                 arguments.len() == 1,
                 "Workshop setup requires one string id"
@@ -476,15 +647,8 @@ impl WorkshopDownloads {
             let id = arguments[0]
                 .as_str()
                 .context("Workshop id must be a string")?;
-            match function.as_str() {
-                "ServerModSetup" if id.is_empty() => {}
-                "ServerModSetup" => {
-                    items.insert(workshop_id(id)?);
-                }
-                "ServerModCollectionSetup" => {
-                    collections.insert(workshop_id(id)?);
-                }
-                _ => bail!("unsupported Workshop setup function"),
+            if function != "ServerModSetup" || !id.is_empty() {
+                target.insert(workshop_id(id)?);
             }
         }
         Self::from_value(json!({"items":items,"collections":collections}))
@@ -548,27 +712,30 @@ fn level_kind(location: &str) -> &'static str {
 // The game reads only the returned table. Some SDK models share the same native fields.
 const OVERRIDE_KIND_COMMENT: &str = "-- dst-server overrides.kind = ";
 
-fn saved_override_kind(source: &str) -> Option<&str> {
+fn annotations<'a>(source: &'a str, prefix: &'static str) -> impl Iterator<Item = &'a str> {
     source
         .trim_end()
         .trim_end_matches('\0')
         .rsplit(['\r', '\n'])
         .map(str::trim)
         .take_while(|line| line.is_empty() || line.starts_with("--"))
-        .find_map(|line| line.strip_prefix(OVERRIDE_KIND_COMMENT))
+        .filter_map(move |line| line.strip_prefix(prefix))
 }
 
-fn render_override(table: &Value, kind: &str, inferred: &str) -> Result<String> {
+fn saved_override_kind(source: &str) -> Option<&str> {
+    annotations(source, OVERRIDE_KIND_COMMENT).next()
+}
+
+fn render_override(table: &Value, kind: &str, inferred: &str, clears: &str) -> Result<String> {
     let mut source = files::render_lua_table(table)?;
     if kind != inferred {
-        source.push_str(OVERRIDE_KIND_COMMENT);
-        source.push_str(kind);
-        source.push('\n');
-        ensure!(
-            source.len() <= lua::MAX_SOURCE_BYTES,
-            "Lua source exceeds the byte limit"
-        );
+        writeln!(source, "{OVERRIDE_KIND_COMMENT}{kind}")?;
     }
+    source.push_str(clears);
+    ensure!(
+        source.len() <= lua::MAX_SOURCE_BYTES,
+        "Lua source exceeds the byte limit"
+    );
     Ok(source)
 }
 
@@ -585,6 +752,11 @@ pub(crate) fn native_worldgen_table(source: &str) -> Result<Map<String, Value>> 
     ];
     if let Some(name) = table.keys().find(|name| !known.contains(&name.as_str())) {
         bail!("unknown world override field {name}");
+    }
+    for field in annotations(source, CLEAR_LUA_FIELD) {
+        if matches!(field, "worldgen_preset" | "settings_preset") {
+            table.entry(field).or_insert(Value::Null);
+        }
     }
     if let Some(preset) = table.remove("preset") {
         table
@@ -620,25 +792,28 @@ impl WorldgenOverride {
 
     pub fn render(&self) -> Result<String> {
         let mut table = json!({"override_enabled":self.0.enabled(), "overrides":{}});
+        let mut clears = String::new();
         for (field, preset) in [
-            ("worldgen_preset", self.0.worldgen_preset()),
-            ("settings_preset", self.0.settings_preset()),
+            ("worldgen_preset", &self.0.worldgen_preset),
+            ("settings_preset", &self.0.settings_preset),
         ] {
-            if let Some(preset) = preset {
-                table[field] = json!(preset);
+            match preset {
+                Some(Some(preset)) => table[field] = json!(preset),
+                Some(None) => writeln!(clears, "{CLEAR_LUA_FIELD}{field}")?,
+                None => {}
             }
         }
-        let Some(overrides) = &self.0.overrides else {
-            return files::render_lua_table(&table);
-        };
-        let mut values = overrides.values();
-        values
-            .as_object_mut()
-            .context("overrides must be an object")?
-            .retain(|_, value| !value.is_null());
-        table["overrides"] = values;
+        let kind = self.0.overrides.as_ref().map(|overrides| {
+            let mut values = overrides.values();
+            values
+                .as_object_mut()
+                .unwrap()
+                .retain(|_, value| !value.is_null());
+            table["overrides"] = values;
+            overrides.kind()
+        });
         let inferred = worldgen_kind(object(&table)?, &table["overrides"]);
-        render_override(&table, overrides.kind(), inferred)
+        render_override(&table, kind.unwrap_or(inferred), inferred, &clears)
     }
 }
 
@@ -697,11 +872,18 @@ impl LevelDataOverride {
             &table,
             self.0.overrides.kind(),
             level_kind(&self.0.location),
+            "",
         )
     }
 }
 
 impl types::ClusterConfig {
+    pub(crate) fn validate_fields(&self) -> Result<()> {
+        check_input(&self.to_value())?;
+        crate::validation::check(self)?;
+        self.check_fields()
+    }
+
     pub(crate) fn enabled_items(&self) -> BTreeSet<u64> {
         let mut items = ModSettings(self.mod_settings()).workshop_items();
         for mods in self.shards.values().filter_map(|shard| shard.mods.as_ref()) {
@@ -713,25 +895,18 @@ impl types::ClusterConfig {
 
 fn check_data(
     name: &str,
-    data: &(impl Serialize + garde::Validate<Context = ()> + Check),
+    data: &(impl garde::Validate<Context = ()> + Check),
+    value: &Value,
 ) -> Result<()> {
-    check_input(&serde_json::to_value(data)?)?;
+    check_input(value)?;
     crate::validation::check(data)
         .map_err(|error| anyhow::anyhow!("invalid {name} at {}", error.path))?;
     data.check()
 }
 
 impl ClusterConfig {
-    /// Trusted configuration reads and writes must preserve sparse fields and secrets.
-    pub(crate) fn serialize_editable<S: Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        self.0.serialize(serializer)
-    }
-
     pub(crate) fn from_data(data: types::ClusterConfig) -> Result<Self> {
-        check_data("ClusterConfig", &data)?;
+        data.validate()?;
         Ok(Self(data))
     }
 
@@ -742,77 +917,111 @@ impl ClusterConfig {
     }
 
     pub fn files(&self) -> Result<FileChanges> {
-        let settings = self.0.settings();
+        self.render_files(
+            self.0.settings(),
+            true,
+            Some(self.resolved_downloads()?.render()?),
+        )
+    }
+
+    pub(crate) fn editable_files(&self) -> Result<FileChanges> {
+        let setup = self
+            .0
+            .downloads
+            .is_some()
+            .then(|| self.resolved_downloads()?.render())
+            .transpose()?;
+        self.render_files(self.0.settings(), false, setup)
+    }
+
+    fn render_files(
+        &self,
+        settings: types::ClusterSettings,
+        complete: bool,
+        setup: Option<String>,
+    ) -> Result<FileChanges> {
         let sharded = settings.shard_enabled();
-        let mut files = FileChanges::new();
-        files.insert(
+        let mut files = FileChanges::from([(
             PathBuf::from("cluster.ini"),
-            render_ini_fields(
-                types::ClusterSettings::SECTIONS,
-                ClusterSettings(settings).into_value(),
-            )?,
-        );
-        let token = self.0.token();
-        files.insert(
-            PathBuf::from("cluster_token.txt"),
-            if token.is_empty() {
-                String::new()
-            } else {
-                format!("{token}\n")
-            },
-        );
+            render_ini_fields(types::ClusterSettings::SECTIONS, settings.to_value())?,
+        )]);
+        if complete || self.0.token.is_some() {
+            let mut token = self.0.token();
+            if !token.is_empty() {
+                token.push('\n');
+            }
+            files.insert("cluster_token.txt".into(), token);
+        }
         for (field, users) in [
-            ("adminlist", self.0.adminlist()),
-            ("whitelist", self.0.whitelist()),
-            ("blocklist", self.0.blocklist()),
+            ("adminlist", &self.0.adminlist),
+            ("whitelist", &self.0.whitelist),
+            ("blocklist", &self.0.blocklist),
         ] {
-            files.insert(PathBuf::from(format!("{field}.txt")), users);
+            if complete || users.is_some() {
+                files.insert(
+                    format!("{field}.txt").into(),
+                    users.clone().unwrap_or_default(),
+                );
+            }
         }
-        files.insert(
-            PathBuf::from("mods/modsettings.lua"),
-            ModSettings(self.0.mod_settings()).render()?,
-        );
-        files.insert(
-            PathBuf::from("mods/dedicated_server_mods_setup.lua"),
-            self.resolved_downloads()?.render()?,
-        );
+        if complete || self.0.mod_settings.is_some() {
+            files.insert(
+                "mods/modsettings.lua".into(),
+                ModSettings(self.0.mod_settings()).render_native(!complete)?,
+            );
+        }
+        if let Some(setup) = setup {
+            files.insert(crate::mods::SETUP.into(), setup);
+        }
         for (name, shard) in &self.0.shards {
-            files.insert(
-                PathBuf::from(name).join("server.ini"),
-                ShardSettings(shard.settings.clone()).render(sharded)?,
-            );
-            files.insert(
-                PathBuf::from(name).join("modoverrides.lua"),
-                shard
-                    .mods
-                    .as_ref()
-                    .unwrap_or(&types::ModOverrides::default())
-                    .render()?,
-            );
-            if let Some(world) = shard.world() {
+            let directory = Path::new(name);
+            let mut settings = shard.settings.clone();
+            if sharded {
+                settings.is_master.get_or_insert(true);
+            }
+            if complete {
+                settings.encode_user_path = Some(settings.encode_user_path());
+            }
+            files.insert(directory.join("server.ini"), settings.render()?);
+            if complete || shard.mods.is_some() {
                 files.insert(
-                    PathBuf::from(name).join("worldgenoverride.lua"),
-                    WorldgenOverride(world).render()?,
+                    directory.join("modoverrides.lua"),
+                    shard
+                        .mods
+                        .as_ref()
+                        .unwrap_or(&types::ModOverrides::default())
+                        .render_native()?,
                 );
             }
+            let world_path = directory.join("worldgenoverride.lua");
+            if let Some(world) = shard.world() {
+                files.insert(world_path, WorldgenOverride(world).render()?);
+            } else if !complete && shard.world.is_some() {
+                files.insert(world_path, CLEAR_OVERRIDE.into());
+            }
+            let level_path = directory.join("leveldataoverride.lua");
             if let Some(level) = shard.level() {
-                files.insert(
-                    PathBuf::from(name).join("leveldataoverride.lua"),
-                    LevelDataOverride(level).render()?,
-                );
+                files.insert(level_path, LevelDataOverride(level).render()?);
+            } else if !complete && shard.level.is_some() {
+                files.insert(level_path, CLEAR_OVERRIDE.into());
             }
         }
+        ensure!(
+            files.len() <= files::MAX_CONFIG_FILES
+                && files
+                    .values()
+                    .all(|text| text.len() <= files::MAX_FILE_BYTES)
+                && files.values().map(String::len).sum::<usize>() <= files::MAX_CONFIG_BYTES,
+            "configuration exceeds the file count or byte limit"
+        );
         Ok(files)
     }
 
     pub fn resolved_downloads(&self) -> Result<WorkshopDownloads> {
-        let downloads = self.0.downloads();
-        let mut items = self.0.enabled_items();
-        items.extend(downloads.items());
-        Ok(WorkshopDownloads(types::WorkshopDownloads {
-            items: Some(items.into_iter().collect()),
-            collections: Some(downloads.collections()),
-        }))
+        Ok(WorkshopDownloads::with_enabled(
+            self.0.downloads(),
+            self.0.enabled_items(),
+        ))
     }
 
     /// Apply a complete offline configuration while retaining saves and live lists.
@@ -821,161 +1030,182 @@ impl ClusterConfig {
         room: &mut StoppedRoom<'_>,
         permissions: files::PermissionFiles,
     ) -> Result<Vec<PathBuf>> {
-        let mut configuration = self.0.clone();
-        let directories = room.shard_directories()?;
-        let has_key = self.0.settings().cluster_key().is_some()
-            || self
+        self.save_inner(room, permissions, true)
+    }
+
+    pub(crate) fn save_editable(
+        &self,
+        room: &mut StoppedRoom<'_>,
+        permissions: files::PermissionFiles,
+    ) -> Result<Vec<PathBuf>> {
+        self.save_inner(room, permissions, false)
+    }
+
+    fn save_inner(
+        &self,
+        room: &mut StoppedRoom<'_>,
+        permissions: files::PermissionFiles,
+        complete: bool,
+    ) -> Result<Vec<PathBuf>> {
+        let mut active = BTreeSet::new();
+        for name in room.shard_directories()? {
+            if room.has_file(&Path::new(&name).join("server.ini"))? {
+                active.insert(name);
+            }
+        }
+        let mut settings = self.0.settings();
+        if (complete || settings.shard_enabled())
+            && settings.cluster_key().is_none()
+            && self
                 .0
                 .shards
                 .values()
-                .any(|shard| shard.settings.cluster_key().is_some());
-        if !has_key {
-            let old_cluster_key = room
+                .all(|s| s.settings.cluster_key().is_none())
+        {
+            let old = room
                 .read_optional_text("cluster.ini")?
                 .map(|source| native_key("cluster.ini", &source))
                 .transpose()?
                 .flatten();
             let mut keys = BTreeSet::new();
-            for name in &directories {
-                if let Some(source) = room.read_optional_text(Path::new(name).join("server.ini"))? {
-                    keys.insert(
-                        native_key("server.ini", &source)?.or_else(|| old_cluster_key.clone()),
-                    );
-                }
-            }
-            if keys.is_empty() {
-                keys.insert(old_cluster_key);
+            for name in &active {
+                let source = room.read_text(Path::new(name).join("server.ini"))?;
+                keys.insert(native_key("server.ini", &source)?.or_else(|| old.clone()));
             }
             ensure!(
-                keys.len() == 1,
+                keys.len() <= 1,
                 "existing shards do not share one cluster_key"
             );
             let key = keys
-                .into_iter()
-                .next()
-                .flatten()
+                .pop_first()
+                .unwrap_or(old)
                 .filter(|key| !key.is_empty())
                 .map(Ok)
                 .unwrap_or_else(new_cluster_key)?;
-            configuration
-                .settings
-                .get_or_insert_with(Default::default)
-                .cluster_key = Some(Some(key));
+            settings.cluster_key = Some(Some(key));
         }
-        let existing_mod_settings =
-            if configuration.mod_settings.is_none() || configuration.downloads.is_none() {
-                room.read_optional_bytes("mods/modsettings.lua")?
-                    .map(|source| ModSettings::parse(&String::from_utf8_lossy(&source)))
-            } else {
-                None
-            };
-        let inherited_settings = existing_mod_settings
-            .as_ref()
-            .filter(|_| configuration.mod_settings.is_none());
-        if let Some(settings) = inherited_settings {
-            match settings {
-                Ok(settings) => configuration.mod_settings = Some(settings.0.clone()),
-                Err(_) if configuration.downloads.is_some() => bail!(
-                    "provide mod_settings with downloads or edit the native setup file because enabled Mods cannot be determined from mods/modsettings.lua"
-                ),
-                Err(_) => {}
-            }
-        }
-        let mut preserve_download_script = false;
-        if configuration.downloads.is_none()
-            && let Some(source) =
-                room.read_optional_bytes("mods/dedicated_server_mods_setup.lua")?
-        {
-            match WorkshopDownloads::parse(&String::from_utf8_lossy(&source)) {
-                Ok(mut downloads) => {
-                    if downloads
-                        .0
-                        .items
-                        .as_ref()
-                        .is_some_and(|items| !items.is_empty())
-                        && let Some(enabled) = existing_enabled_items(
-                            room,
-                            &directories,
-                            existing_mod_settings.as_ref(),
-                        )?
-                    {
-                        downloads.exclude_enabled(&enabled);
-                    }
-                    configuration.downloads = Some(downloads.0);
-                }
-                Err(_) => preserve_download_script = true,
-            }
-        }
-        let target = Self::from_data(configuration)?;
-        let mut files = target.files()?;
+        let setup = self.download_script(room, &active, complete)?;
+        let mut files = self.render_files(settings, complete, setup)?;
         if permissions == files::PermissionFiles::Preserve {
             for field in PERMISSION_FIELDS {
                 files.remove(Path::new(&format!("{field}.txt")));
             }
         }
-        if self.0.token.is_none() && room.read_optional_text("cluster_token.txt")?.is_some() {
-            files.remove(Path::new("cluster_token.txt"));
-        }
-        if inherited_settings.is_some() {
-            files.remove(Path::new("mods/modsettings.lua"));
-        }
-        if preserve_download_script {
-            files.remove(Path::new("mods/dedicated_server_mods_setup.lua"));
-        }
-        let mut removed = Vec::new();
-        for name in directories {
-            if !target.0.shards.contains_key(&name)
-                && room
-                    .read_optional_text(Path::new(&name).join("server.ini"))?
-                    .is_some()
-            {
-                removed.push(PathBuf::from(name).join("server.ini"));
+        for (name, omitted) in [
+            ("cluster_token.txt", self.0.token.is_none()),
+            ("mods/modsettings.lua", self.0.mod_settings.is_none()),
+        ] {
+            if complete && omitted && room.has_file(Path::new(name))? {
+                files.remove(Path::new(name));
             }
         }
-        for name in target.0.shards.keys() {
+        let mut removed: Vec<_> = active
+            .into_iter()
+            .filter(|name| !self.0.shards.contains_key(name))
+            .map(|name| PathBuf::from(name).join("server.ini"))
+            .collect();
+        for name in self.0.shards.keys() {
             for filename in ["worldgenoverride.lua", "leveldataoverride.lua"] {
-                let path = PathBuf::from(name).join(filename);
-                if !files.contains_key(&path) && room.read_optional_text(&path)?.is_some() {
-                    removed.push(path);
+                let path = Path::new(name).join(filename);
+                if files
+                    .get(&path)
+                    .map_or(complete, |source| source == CLEAR_OVERRIDE)
+                {
+                    files.remove(&path);
+                    if room.has_file(&path)? {
+                        removed.push(path);
+                    }
                 }
             }
         }
         let mut changed = FileChanges::new();
         for (path, contents) in files {
-            if room.read_optional_bytes(&path)?.as_deref() != Some(contents.as_bytes()) {
-                changed.insert(path, contents);
+            if let Some(old) = room.read_optional_bytes(&path)? {
+                if old == contents.as_bytes() {
+                    continue;
+                }
+                if !complete
+                    && path.ends_with("server.ini")
+                    && let Ok(previous) = ShardSettings::parse_fields(std::str::from_utf8(&old)?)
+                    && previous == ShardSettings::parse_fields(&contents)?
+                {
+                    continue;
+                }
             }
+            changed.insert(path, contents);
         }
         room.write_files(changed, removed, permissions)
     }
-}
 
-fn existing_enabled_items(
-    room: &files::RoomReader,
-    directories: &[String],
-    mod_settings: Option<&Result<ModSettings>>,
-) -> Result<Option<BTreeSet<u64>>> {
-    let mut enabled = match mod_settings {
-        Some(Ok(settings)) => settings.workshop_items(),
-        Some(Err(_)) => return Ok(None),
-        None => BTreeSet::new(),
-    };
-    for name in directories {
-        let directory = Path::new(name);
-        if room
-            .read_optional_bytes(directory.join("server.ini"))?
-            .is_none()
-        {
-            continue;
-        }
-        if let Some(source) = room.read_optional_bytes(directory.join("modoverrides.lua"))? {
-            let Ok(mods) = ModOverrides::parse(&String::from_utf8_lossy(&source)) else {
-                return Ok(None);
+    // A native setup lists both enabled Mods and extra downloads. Remove the old
+    // enabled set before adding the new one so disabling a Mod also stops downloads.
+    fn download_script(
+        &self,
+        room: &files::RoomReader,
+        active: &BTreeSet<String>,
+        complete: bool,
+    ) -> Result<Option<String>> {
+        let inherit = self.0.downloads.is_none();
+        let previous =
+            if inherit && let Some(source) = room.read_optional_text(crate::mods::SETUP)? {
+                let Ok(list) = WorkshopDownloads::parse(&source) else {
+                    return Ok(None);
+                };
+                Some((source, list))
+            } else {
+                None
             };
-            enabled.extend(mods.workshop_items());
+        let need_old = previous
+            .as_ref()
+            .and_then(|(_, list)| list.0.items.as_ref())
+            .is_some_and(|items| !items.is_empty());
+        let mut enabled = self.0.enabled_items();
+        let mut old = BTreeSet::new();
+        let mut include =
+            |path: &Path, keep: bool, parse: fn(&str) -> Result<BTreeSet<u64>>| -> Result<()> {
+                if (need_old || keep)
+                    && let Some(source) = room.read_optional_text(path)?
+                {
+                    let items = match parse(&source) {
+                        Ok(items) => items,
+                        Err(_) if inherit => return Ok(()),
+                        Err(error) => return Err(error),
+                    };
+                    old.extend(&items);
+                    if keep {
+                        enabled.extend(items);
+                    }
+                }
+                Ok(())
+            };
+        include(
+            Path::new("mods/modsettings.lua"),
+            self.0.mod_settings.is_none(),
+            |source| Ok(ModSettings::parse(source)?.workshop_items()),
+        )
+        .context("provide mod_settings with downloads or edit the native setup file")?;
+        for name in active {
+            let keep = !complete && self.0.shards.get(name).is_some_and(|s| s.mods.is_none());
+            include(&Path::new(name).join("modoverrides.lua"), keep, |source| {
+                Ok(ModOverrides::parse(source)?.workshop_items())
+            })
+            .context("cannot resolve inherited shard Mods for downloads")?;
         }
+        if !complete && inherit && previous.is_none() && enabled.is_empty() {
+            return Ok(None);
+        }
+        let extras = match previous {
+            Some((source, list)) => list.extras(&source, &old),
+            None => self.0.downloads.clone(),
+        };
+        let automatic = !complete && extras.is_none();
+        let mut script =
+            WorkshopDownloads::with_enabled(extras.unwrap_or_default(), enabled).render()?;
+        if automatic {
+            script.insert_str(0, AUTO_DOWNLOADS);
+        }
+        Ok(Some(script))
     }
-    Ok(Some(enabled))
 }
 
 fn native_key(path: &str, source: &str) -> Result<Option<String>> {
@@ -999,25 +1229,16 @@ impl types::ModOverrides {
             self.client_mods_disabled = patch.client_mods_disabled;
         }
         if let Some(entries) = &patch.entries {
-            self.entries.get_or_insert_default().extend(entries.clone());
+            if entries.is_empty() {
+                self.entries = Some(BTreeMap::new());
+            } else {
+                self.entries.get_or_insert_default().extend(entries.clone());
+            }
         }
     }
 }
 
 impl types::ShardConfig {
-    fn with_mods(&self, global: &types::ModOverrides) -> Self {
-        let mut mods = global.clone();
-        if let Some(patch) = &self.mods {
-            mods.overlay(patch);
-        }
-        Self {
-            settings: self.settings.clone(),
-            world: self.world.clone(),
-            level: self.level.clone(),
-            mods: Some(mods),
-        }
-    }
-
     fn overlay(&mut self, patch: &Self) -> Result<()> {
         self.settings.overlay(&patch.settings);
         if let Some(mods) = &patch.mods {
@@ -1037,34 +1258,49 @@ impl types::ShardConfig {
 
 impl RoomPreset {
     pub fn compose(parts: &[Self]) -> Result<Self> {
+        Self::compose_data(parts.iter().map(Self::data))
+    }
+
+    pub(crate) fn compose_data<'a>(
+        parts: impl IntoIterator<Item = &'a types::RoomPreset>,
+    ) -> Result<Self> {
         let mut settings = types::ClusterSettings::default();
-        let mut mods = types::ModOverrides::default();
+        let mut mods: Option<types::ModOverrides> = None;
         let mut shards = BTreeMap::<String, types::ShardConfig>::new();
-        for Self(part) in parts {
+        for part in parts {
             if let Some(patch) = &part.settings {
                 settings.overlay(patch);
             }
             // Later global entries also replace earlier shard-specific entries.
             if let Some(patch) = &part.mods {
-                mods.overlay(patch);
+                mods.get_or_insert_default().overlay(patch);
                 for shard in shards.values_mut() {
                     shard.mods.get_or_insert_default().overlay(patch);
                 }
             }
             for (name, patch) in part.shards.iter().flatten() {
-                if let Some(base) = shards.get_mut(name) {
-                    base.overlay(patch)?;
-                } else {
-                    shards.insert(name.clone(), patch.with_mods(&mods));
+                let base = shards
+                    .entry(name.clone())
+                    .or_insert_with(|| types::ShardConfig {
+                        mods: mods.clone(),
+                        ..Default::default()
+                    });
+                // A shard list in the same preset already accounts for its global defaults.
+                if let (Some(global), Some(local)) = (&part.mods, &patch.mods)
+                    && global.entries.is_some()
+                    && local.entries.is_some()
+                {
+                    base.mods.get_or_insert_default().entries = None;
                 }
+                base.overlay(patch)?;
             }
         }
         let data = types::RoomPreset {
             settings: Some(settings),
-            mods: Some(mods),
+            mods,
             shards: Some(shards),
         };
-        check_data("RoomPreset", &data)?;
+        check_data("RoomPreset", &data, &data.to_value())?;
         Ok(Self(data))
     }
 
@@ -1084,35 +1320,42 @@ impl RoomPreset {
 
     pub fn build(
         &self,
-        token: &str,
+        token: Option<&str>,
         cluster_key: Option<&str>,
         patch: Option<types::ClusterSettings>,
     ) -> Result<ClusterConfig> {
-        let mut settings = self.0.settings.clone().unwrap_or_default();
+        Self::build_data(&self.0, token, cluster_key, patch)
+    }
+
+    pub(crate) fn build_data(
+        data: &types::RoomPreset,
+        token: Option<&str>,
+        cluster_key: Option<&str>,
+        patch: Option<types::ClusterSettings>,
+    ) -> Result<ClusterConfig> {
+        let mut shards = data.shards.clone().unwrap_or_default();
+        if let Some(global) = &data.mods {
+            for shard in shards.values_mut() {
+                let mods = shard.mods.get_or_insert_default();
+                if mods.entries.is_none() {
+                    mods.entries.clone_from(&global.entries);
+                }
+                mods.client_mods_disabled =
+                    mods.client_mods_disabled.or(global.client_mods_disabled);
+            }
+        }
+        let mut settings = data.settings.clone().unwrap_or_default();
         if let Some(patch) = patch {
             settings.overlay(&patch);
         }
         if let Some(key) = cluster_key {
             settings.cluster_key = Some(Some(key.to_owned()));
         }
-        let defaults = types::ModOverrides::default();
-        let mods = self.0.mods.as_ref().unwrap_or(&defaults);
-        let shards = self
-            .0
-            .shards
-            .iter()
-            .flatten()
-            .map(|(name, shard)| (name.clone(), shard.with_mods(mods)))
-            .collect();
         ClusterConfig::from_data(types::ClusterConfig {
             settings: Some(settings),
-            token: Some(token.to_owned()),
+            token: token.map(str::to_owned),
             shards,
-            adminlist: None,
-            blocklist: None,
-            whitelist: None,
-            downloads: None,
-            mod_settings: None,
+            ..Default::default()
         })
     }
 }
