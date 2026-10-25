@@ -3,18 +3,24 @@
 use std::{borrow::Cow, collections::BTreeMap, path::PathBuf};
 
 use dst_server::{
-    annotations,
-    files::{self, PermissionFiles, RoomLock, RoomReader},
-    lua, rooms, scripts, settings as native,
+    config, rooms,
+    runtime::files::{PermissionFiles, RoomReader},
+    runtime::settings as native,
+    tools::annotations,
+    tools::lua,
+    tools::scripts,
 };
 use pyo3::{
-    exceptions::PyValueError,
     prelude::*,
     types::{PyDict, PySequence},
 };
 use serde_json::{Map, Value, json};
 
-use crate::{JsonInput, PyJson, anyhow_error as error, bounded_int, from_python};
+use crate::{JsonInput, PyJson, anyhow_error as error, bounded_int, from_python, py_error};
+
+fn invalid(message: impl Into<String>) -> PyErr {
+    py_error(dst_server::Error::invalid("configuration", message))
+}
 
 const WORLD_MODELS: &[(&str, &str)] = &[
     ("world", "WorldOverrides"),
@@ -72,6 +78,7 @@ impl JsonInput<'_> {
                 Model("ClusterConfig")
             }
             ("Policy", "schedule") => List("DailyWindow"),
+            ("DeploymentOptions", "ports") => List("PortMapping"),
             ("Catalog", "base") | ("Template", "preset") => Model("RoomPreset"),
             ("Catalog", "parts" | "shared") => Map("RoomPreset"),
             ("Catalog", "templates") => List("Template"),
@@ -118,25 +125,25 @@ impl JsonInput<'_> {
                 let (kind, _) = WORLD_MODELS
                     .iter()
                     .find(|(_, model)| *model == config.model)
-                    .ok_or_else(|| {
-                        PyValueError::new_err("overrides requires a world override model")
-                    })?;
+                    .ok_or_else(|| invalid("overrides requires a world override model"))?;
                 Ok(json!({"kind":kind,"values":config.value}))
             }
             Self::Model(model) if config.model == model => Ok(config.value.clone()),
-            Self::Model("Policy") => Err(PyValueError::new_err(
-                "policy must be a Policy or a mapping",
-            )),
-            Self::Model(model) => Err(PyValueError::new_err(format!(
-                "expected {model}, got {}",
-                config.model
-            ))),
-            _ => Err(PyValueError::new_err(format!(
-                "{} is not valid here",
-                config.model
-            ))),
+            Self::Model("Policy") => Err(invalid("policy must be a Policy or a mapping")),
+            Self::Model(model) => Err(invalid(format!("expected {model}, got {}", config.model))),
+            _ => Err(invalid(format!("{} is not valid here", config.model))),
         }
     }
+}
+
+pub(crate) fn config_files(files: BTreeMap<String, Vec<u8>>) -> PyResult<config::ConfigFiles> {
+    let mut source = BTreeMap::new();
+    for (name, bytes) in files {
+        if source.insert(PathBuf::from(name), bytes).is_some() {
+            return Err(invalid("duplicate configuration path"));
+        }
+    }
+    Ok(source)
 }
 
 fn settings_patch(
@@ -150,117 +157,61 @@ fn settings_patch(
         Value::Object(fields) => native::RoomPreset::settings_patch(fields, cluster_key)
             .map(Some)
             .map_err(error),
-        _ => Err(PyValueError::new_err(
-            "settings overrides must be a mapping",
-        )),
+        _ => Err(invalid("settings overrides must be a mapping")),
     }
 }
 
-fn extend_object(
-    target: &mut Value,
-    fields: Option<&Bound<'_, PyDict>>,
-    model: &str,
-    object_error: &str,
-) -> PyResult<()> {
-    let object = target
-        .as_object_mut()
-        .ok_or_else(|| PyValueError::new_err(object_error.to_owned()))?;
-    if let Some(fields) = fields
-        && let Value::Object(entries) = JsonInput::Model(model).read(fields.as_any())?
-    {
-        object.extend(entries);
-    }
-    Ok(())
-}
-
-fn dump_value(value: Value, secrets: bool) -> PyJson {
-    PyJson(if secrets {
-        value
-    } else {
-        native::redact(value)
-    })
-}
-
-fn check_typed<T>(
-    value: &Value,
-    message: &str,
-    validate: impl FnOnce(&T) -> anyhow::Result<()>,
-) -> PyResult<()>
-where
-    T: serde::de::DeserializeOwned,
-{
-    let parsed = T::deserialize(value).map_err(|_| PyValueError::new_err(message.to_owned()))?;
-    validate(&parsed).map_err(error)
-}
-
-fn checked(model: &str, value: Value) -> PyResult<Configuration> {
-    match model {
-        "Policy" => check_typed::<dst_server::policy::Policy>(
-            &value,
-            "invalid Policy configuration",
-            dst_server::policy::Policy::validate,
-        )?,
-        "DeploymentOptions" => check_typed::<dst_server::deployment::DeploymentOptions>(
-            &value,
-            "invalid DeploymentOptions configuration",
-            dst_server::deployment::DeploymentOptions::validate,
-        )?,
-        "DailyWindow" => check_typed::<dst_server::policy::DailyWindow>(
-            &value,
-            "invalid DailyWindow configuration",
-            dst_server::policy::DailyWindow::validate,
-        )?,
-        "Room" | "RoomDeployment" => {
-            return Err(PyValueError::new_err("use Room or DeploymentOptions"));
-        }
-        _ => native::validate(model, &value).map_err(error)?,
-    }
-    Ok(Configuration {
-        model: model.into(),
-        value,
-    })
-}
-
-fn roundtrip_defaults<T>(value: &Value, message: &str) -> PyResult<Value>
-where
-    T: serde::de::DeserializeOwned + serde::Serialize,
-{
-    let parsed = T::deserialize(value).map_err(|_| PyValueError::new_err(message.to_owned()))?;
-    Ok(serde_json::to_value(parsed).unwrap())
-}
-
-#[derive(Clone)]
 #[pyclass(module = "dst_server._native", frozen)]
 pub(crate) struct Configuration {
-    pub(crate) model: String,
-    pub(crate) value: Value,
+    model: String,
+    value: Value,
 }
 
 impl Configuration {
-    fn from_preset(preset: native::RoomPreset) -> Self {
+    fn snapshot(model: &str, value: Value) -> Self {
         Self {
-            model: "RoomPreset".into(),
-            value: preset.into_value(),
+            model: model.into(),
+            value,
         }
     }
 
-    pub(crate) fn from_cluster(cluster: &native::ClusterConfig) -> Self {
-        Self {
-            model: "ClusterConfig".into(),
-            value: cluster.as_value(),
+    fn typed<T: serde::de::DeserializeOwned>(&self) -> PyResult<T> {
+        T::deserialize(&self.value)
+            .map_err(|_| invalid(format!("invalid {} configuration", self.model)))
+    }
+
+    fn from_cluster(cluster: &native::ClusterConfig) -> Self {
+        let mut value = cluster.as_value();
+        // An unset INI still exposes an editable ClusterSettings in Python.
+        if cluster.data().settings.is_none() {
+            value["settings"] = json!({});
         }
+        Self::snapshot("ClusterConfig", value)
+    }
+
+    pub(crate) fn from_config(cluster: &config::ClusterConfig) -> Self {
+        Self::snapshot("ClusterConfig", cluster.to_value())
+    }
+
+    pub(crate) fn cluster(&self) -> PyResult<config::ClusterConfig> {
+        if self.model != "ClusterConfig" {
+            return Err(invalid("expected ClusterConfig"));
+        }
+        config::ClusterConfig::from_value(self.value.clone()).map_err(py_error)
+    }
+
+    pub(crate) fn into_python(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let model = py
+            .import("dst_server.config")?
+            .getattr(self.model.as_str())?;
+        Ok(model.call_method1("_from_native", (self,))?.unbind())
     }
 
     fn defaults(&self) -> PyResult<Value> {
         match self.model.as_str() {
-            "Policy" => {
-                roundtrip_defaults::<dst_server::policy::Policy>(&self.value, "invalid policy")
-            }
-            "DeploymentOptions" => roundtrip_defaults::<dst_server::deployment::DeploymentOptions>(
-                &self.value,
-                "invalid deployment",
-            ),
-            "DailyWindow" => Ok(self.value.clone()),
+            "Policy" => Ok(json!(self.typed::<config::Policy>()?)),
+            "DeploymentOptions" => Ok(self.typed::<config::DeploymentOptions>()?.as_value()),
+            "DailyWindow" | "PortMapping" => Ok(self.value.clone()),
             model => native::resolved(model, &self.value).map_err(error),
         }
     }
@@ -269,87 +220,108 @@ impl Configuration {
 #[pymethods]
 impl Configuration {
     #[new]
-    #[pyo3(signature = (model, values=None, **fields))]
-    fn new(
-        model: &str,
-        values: Option<&Bound<'_, PyAny>>,
-        fields: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<Self> {
-        let mut value = values
-            .map(|value| JsonInput::Model(model).read(value))
-            .transpose()?
-            .unwrap_or_else(|| json!({}));
-        extend_object(&mut value, fields, model, "configuration must be an object")?;
-        checked(model, value)
+    fn new(model: &str, values: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let value = JsonInput::Model(model).read(values)?;
+        if model == "ClusterConfig" {
+            return config::ClusterConfig::from_value(value)
+                .map(|cluster| Self::from_config(&cluster))
+                .map_err(py_error);
+        }
+        let snapshot = Self::snapshot(model, value);
+        match model {
+            "Policy" => snapshot.typed::<config::Policy>()?.validate(),
+            "DeploymentOptions" => snapshot
+                .typed::<config::DeploymentOptions>()?
+                .validate()
+                .map_err(anyhow::Error::from),
+            "DailyWindow" => snapshot.typed::<config::DailyWindow>()?.validate(),
+            "PortMapping" => snapshot.typed::<config::PortMapping>()?.validate(),
+            _ => {
+                native::validate_fields(model, &snapshot.value).map_err(py_error)?;
+                return Ok(snapshot);
+            }
+        }
+        .map_err(error)?;
+        Ok(snapshot)
     }
 
-    #[getter]
-    fn model(&self) -> &str {
-        &self.model
+    fn validate(&self) -> PyResult<()> {
+        match self.model.as_str() {
+            "Policy" | "DeploymentOptions" | "DailyWindow" | "PortMapping" => Ok(()),
+            model => native::validate(model, &self.value).map_err(error),
+        }
     }
 
     #[pyo3(signature = (*, defaults=false, secrets=false))]
-    fn dump(&self, defaults: bool, secrets: bool) -> PyResult<PyJson> {
-        let value = if defaults {
-            self.defaults()?
+    fn dump(&self, defaults: bool, secrets: bool) -> PyResult<PyJson<Cow<'_, Value>>> {
+        let mut value = if defaults {
+            Cow::Owned(self.defaults()?)
         } else {
-            self.value.clone()
+            Cow::Borrowed(&self.value)
         };
-        Ok(dump_value(value, secrets))
-    }
-
-    #[pyo3(signature = (**changes))]
-    fn replace(&self, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
-        let mut value = self.value.clone();
-        extend_object(
-            &mut value,
-            changes,
-            &self.model,
-            "configuration must be an object",
-        )?;
-        checked(&self.model, value)
+        if !secrets {
+            value = Cow::Owned(native::redact(value.into_owned()));
+        }
+        Ok(PyJson(value))
     }
 
     #[staticmethod]
     #[pyo3(signature = (model, source, *, kind=None))]
     fn parse(model: &str, source: &str, kind: Option<&str>) -> PyResult<Self> {
-        let result = match model {
-            "ClusterSettings" | "ShardSettings" => native::parse_ini(model, source),
-            "WorldgenOverride" => native::WorldgenOverride::parse_with_kind(source, kind)
-                .map(native::WorldgenOverride::into_value),
-            "LevelDataOverride" => native::LevelDataOverride::parse_with_kind(source, kind)
-                .map(native::LevelDataOverride::into_value),
-            "ModOverrides" => {
-                native::ModOverrides::parse(source).map(native::ModOverrides::into_value)
+        let value = match model {
+            "ClusterConfig" => config::ClusterConfig::parse(source).map(|v| v.to_value()),
+            "ClusterSettings" => config::ClusterSettings::parse(source).map(|v| v.to_value()),
+            "ShardSettings" => config::ShardSettings::parse(source).map(|v| v.to_value()),
+            "WorldgenOverride" => {
+                config::WorldgenOverride::parse_with_kind(source, kind).map(|v| v.to_value())
             }
-            "ModSettings" => {
-                native::ModSettings::parse(source).map(native::ModSettings::into_value)
+            "LevelDataOverride" => {
+                config::LevelDataOverride::parse_with_kind(source, kind).map(|v| v.to_value())
             }
-            "WorkshopDownloads" => {
-                native::WorkshopDownloads::parse(source).map(native::WorkshopDownloads::into_value)
-            }
-            _ => {
-                return Err(PyValueError::new_err(
-                    "this model has no standalone native file",
-                ));
-            }
-        };
-        Ok(Self {
-            model: model.into(),
-            value: result.map_err(error)?,
-        })
+            "ModOverrides" => config::ModOverrides::parse(source).map(|v| v.to_value()),
+            "ModSettings" => config::ModSettings::parse(source).map(|v| v.to_value()),
+            "WorkshopDownloads" => config::WorkshopDownloads::parse(source).map(|v| v.to_value()),
+            _ => return Err(invalid("this model has no standalone native file")),
+        }
+        .map_err(py_error)?;
+        Ok(Self::snapshot(model, value))
     }
 
     #[staticmethod]
-    #[pyo3(signature = (directory, *, world_kinds=None, level_kinds=None))]
-    fn load(
+    fn from_file(py: Python<'_>, model: &str, source: PathBuf) -> PyResult<Self> {
+        let value = py
+            .detach(|| -> dst_server::Result<Value> {
+                Ok(match model {
+                    "ClusterConfig" => config::ClusterConfig::from_file(source)?.to_value(),
+                    "ClusterSettings" => config::ClusterSettings::from_file(source)?.to_value(),
+                    "ShardSettings" => config::ShardSettings::from_file(source)?.to_value(),
+                    "WorldgenOverride" => config::WorldgenOverride::from_file(source)?.to_value(),
+                    "LevelDataOverride" => config::LevelDataOverride::from_file(source)?.to_value(),
+                    "ModOverrides" => config::ModOverrides::from_file(source)?.to_value(),
+                    "ModSettings" => config::ModSettings::from_file(source)?.to_value(),
+                    "WorkshopDownloads" => config::WorkshopDownloads::from_file(source)?.to_value(),
+                    _ => {
+                        return Err(dst_server::Error::invalid(
+                            "model",
+                            "this model has no standalone native file",
+                        ));
+                    }
+                })
+            })
+            .map_err(py_error)?;
+        Ok(Self::snapshot(model, value))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (source, *, world_kinds=None, level_kinds=None))]
+    fn from_dir(
         py: Python<'_>,
-        directory: PathBuf,
+        source: PathBuf,
         world_kinds: Option<BTreeMap<String, String>>,
         level_kinds: Option<BTreeMap<String, String>>,
     ) -> PyResult<Self> {
         py.detach(|| {
-            let room = RoomReader::open(directory)?;
+            let room = RoomReader::open(source)?;
             native::ClusterConfig::load_with_kinds(
                 &room,
                 &world_kinds.unwrap_or_default(),
@@ -360,40 +332,45 @@ impl Configuration {
         .map_err(error)
     }
 
-    #[pyo3(signature = (*, multi_shard=false))]
-    fn render(&self, multi_shard: bool) -> PyResult<String> {
-        match self.model.as_str() {
-            "ClusterSettings" | "ShardSettings" => {
-                native::render_ini(&self.model, &self.value, multi_shard)
-            }
-            "WorldgenOverride" => {
-                native::WorldgenOverride::from_ref(&self.value).and_then(|v| v.render())
-            }
-            "LevelDataOverride" => {
-                native::LevelDataOverride::from_ref(&self.value).and_then(|v| v.render())
-            }
-            "ModOverrides" => native::ModOverrides::from_ref(&self.value).and_then(|v| v.render()),
-            "ModSettings" => native::ModSettings::from_ref(&self.value).and_then(|v| v.render()),
-            "WorkshopDownloads" => {
-                native::WorkshopDownloads::from_ref(&self.value).and_then(|v| v.render())
-            }
-            _ => {
-                return Err(PyValueError::new_err(
-                    "use files() for complete cluster configuration",
-                ));
-            }
-        }
-        .map_err(error)
+    #[staticmethod]
+    fn from_files(py: Python<'_>, files: BTreeMap<String, Vec<u8>>) -> PyResult<Self> {
+        let source = config_files(files)?;
+        py.detach(|| config::ClusterConfig::from_files(&source))
+            .map(|cluster| Self::from_config(&cluster))
+            .map_err(py_error)
     }
 
-    fn files(&self) -> PyResult<PyJson> {
-        if self.model != "ClusterConfig" {
-            return Err(PyValueError::new_err("files requires ClusterConfig"));
+    #[pyo3(signature = (*, multi_shard=None))]
+    fn render(&self, multi_shard: Option<bool>) -> PyResult<String> {
+        if let Some(multi) = multi_shard {
+            return native::render_ini(&self.model, &self.value, multi).map_err(error);
         }
-        let files = native::ClusterConfig::from_ref(&self.value)
-            .and_then(|cluster| cluster.files())
-            .map_err(error)?;
-        PyJson::serialize_with(files, "configuration path is not UTF-8")
+        match self.model.as_str() {
+            "ClusterConfig" => self.cluster()?.render(),
+            "ClusterSettings" => self.typed::<config::ClusterSettings>()?.render(),
+            "ShardSettings" => self.typed::<config::ShardSettings>()?.render(),
+            "WorldgenOverride" => self.typed::<config::WorldgenOverride>()?.render(),
+            "LevelDataOverride" => self.typed::<config::LevelDataOverride>()?.render(),
+            "ModOverrides" => self.typed::<config::ModOverrides>()?.render(),
+            "ModSettings" => self.typed::<config::ModSettings>()?.render(),
+            "WorkshopDownloads" => self.typed::<config::WorkshopDownloads>()?.render(),
+            _ => return Err(invalid("this model has no standalone native file")),
+        }
+        .map_err(py_error)
+    }
+
+    fn to_files(&self) -> PyResult<BTreeMap<String, Vec<u8>>> {
+        self.cluster()?
+            .to_files()
+            .map_err(py_error)?
+            .into_iter()
+            .map(|(path, bytes)| {
+                path.into_os_string()
+                    .into_string()
+                    .map(|path| (path, bytes))
+                    .map_err(|_| invalid("configuration path is not UTF-8"))
+            })
+            .collect()
     }
 
     #[pyo3(signature = (directory, *, replace_permissions=false))]
@@ -403,32 +380,18 @@ impl Configuration {
         directory: PathBuf,
         replace_permissions: bool,
     ) -> PyResult<Vec<PathBuf>> {
-        if self.model != "ClusterConfig" {
-            return Err(PyValueError::new_err(
-                "save requires complete ClusterConfig",
-            ));
-        }
-        let cluster = native::ClusterConfig::from_ref(&self.value).map_err(error)?;
+        let cluster = self.cluster()?;
         py.detach(|| {
-            files::create_directory(&directory)?;
-            let mut room = RoomLock::try_acquire(&directory)?;
-            let mut stopped = room.while_stopped();
-            let changed = cluster.save(
-                &mut stopped,
+            cluster.save_with(
+                directory,
                 if replace_permissions {
                     PermissionFiles::ReplaceOffline
                 } else {
                     PermissionFiles::Preserve
                 },
-            )?;
-            Ok::<_, anyhow::Error>(
-                changed
-                    .into_iter()
-                    .map(|path| directory.join(path))
-                    .collect(),
             )
         })
-        .map_err(error)
+        .map_err(py_error)
     }
 
     #[staticmethod]
@@ -437,25 +400,25 @@ impl Configuration {
             .iter()
             .map(|part| {
                 if part.model != "RoomPreset" {
-                    return Err(PyValueError::new_err("compose requires RoomPreset values"));
+                    return Err(invalid("compose requires RoomPreset values"));
                 }
                 native::RoomPreset::from_ref(&part.value).map_err(error)
             })
             .collect::<PyResult<Vec<_>>>()?;
         native::RoomPreset::compose(&parts)
-            .map(Self::from_preset)
+            .map(|preset| Self::snapshot("RoomPreset", preset.into_value()))
             .map_err(error)
     }
 
-    #[pyo3(signature = (*, token="", cluster_key=None, settings=None))]
+    #[pyo3(signature = (*, token=None, cluster_key=None, settings=None))]
     fn build(
         &self,
-        token: &str,
+        token: Option<&str>,
         cluster_key: Option<&str>,
         settings: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if self.model != "RoomPreset" {
-            return Err(PyValueError::new_err("build requires a RoomPreset"));
+            return Err(invalid("build requires a RoomPreset"));
         }
         let settings = settings_patch(settings, cluster_key)?;
         native::RoomPreset::from_ref(&self.value)
@@ -469,6 +432,14 @@ impl Configuration {
     }
 }
 
+fn room_record(py: Python<'_>, name: &str, value: PyJson) -> PyResult<Py<PyAny>> {
+    Ok(py
+        .import("dst_server.rooms")?
+        .getattr(name)?
+        .call_method1("from_dict", (value,))?
+        .unbind())
+}
+
 #[derive(Clone)]
 #[pyclass(module = "dst_server._native", frozen)]
 pub(crate) struct Room {
@@ -478,16 +449,26 @@ pub(crate) struct Room {
 #[pymethods]
 impl Room {
     #[new]
-    #[pyo3(signature = (value=None, **fields))]
-    fn new(value: Option<&Bound<'_, PyAny>>, fields: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
-        let mut value = value
-            .map(|value| JsonInput::Model("Room").read(value))
-            .transpose()?
-            .unwrap_or_else(|| json!({}));
-        if fields.is_some() {
-            extend_object(&mut value, fields, "Room", "room must be an object")?;
+    #[pyo3(signature = (*, number, cluster, template=None, policy=None, deployment=None))]
+    fn new(
+        py: Python<'_>,
+        #[pyo3(from_py_with = self::number)] number: u16,
+        cluster: &Bound<'_, PyAny>,
+        template: Option<&str>,
+        policy: Option<&Bound<'_, PyAny>>,
+        deployment: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let data = PyDict::new(py);
+        data.set_item("number", number)?;
+        data.set_item("cluster", cluster)?;
+        data.set_item("template", template)?;
+        if let Some(policy) = policy {
+            data.set_item("policy", policy)?;
         }
-        rooms::Room::from_value(value)
+        if let Some(deployment) = deployment {
+            data.set_item("deployment", deployment)?;
+        }
+        rooms::Room::from_value(JsonInput::Model("Room").read(data.as_any())?)
             .map(|inner| Self { inner })
             .map_err(error)
     }
@@ -498,24 +479,26 @@ impl Room {
     }
 
     #[getter]
-    fn cluster(&self) -> Configuration {
-        Configuration::from_cluster(&self.inner.cluster)
+    fn cluster(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Configuration::from_cluster(&self.inner.cluster).into_python(py)
     }
 
     /// Return only public settings and mapped game ports, never connection secrets.
     #[pyo3(signature = (address=None))]
-    fn public_info(&self, address: Option<&str>) -> PyResult<PyJson> {
-        PyJson::serialize(self.inner.public_info(address).map_err(error)?)
+    fn public_info(&self, py: Python<'_>, address: Option<&str>) -> PyResult<Py<PyAny>> {
+        let info = PyJson::serialize(self.inner.public_info(address).map_err(error)?)?;
+        room_record(py, "RoomInfo", info)
     }
 
-    #[pyo3(signature = (*, defaults=false, secrets=false))]
-    fn dump(&self, defaults: bool, secrets: bool) -> PyJson {
-        let value = if defaults {
-            self.inner.resolved()
-        } else {
-            self.inner.as_value()
-        };
-        dump_value(value, secrets)
+    fn to_dict(&self) -> PyJson {
+        PyJson(native::redact(self.inner.as_value()))
+    }
+
+    fn _spec(&self) -> PyJson {
+        let mut data = self.inner.as_value();
+        data["cluster"] = self.inner.cluster.as_value();
+        data.as_object_mut().unwrap().remove("number");
+        PyJson(data)
     }
 
     #[pyo3(signature = (pointer=""))]
@@ -594,8 +577,8 @@ impl RoomStore {
         self.inner.root().to_owned()
     }
 
-    fn path(&self, #[pyo3(from_py_with = number)] room_number: u16) -> PyResult<PathBuf> {
-        self.inner.path(room_number).map_err(error)
+    fn path(&self, #[pyo3(from_py_with = self::number)] number: u16) -> PyResult<PathBuf> {
+        self.inner.path(number).map_err(error)
     }
 
     fn numbers(&self, py: Python<'_>) -> PyResult<Vec<u16>> {
@@ -605,9 +588,9 @@ impl RoomStore {
     fn load(
         &self,
         py: Python<'_>,
-        #[pyo3(from_py_with = number)] room_number: u16,
+        #[pyo3(from_py_with = self::number)] number: u16,
     ) -> PyResult<Room> {
-        py.detach(|| self.inner.load(room_number))
+        py.detach(|| self.inner.load(number))
             .map(|inner| Room { inner })
             .map_err(error)
     }
@@ -665,114 +648,75 @@ impl Catalog {
         self.inner.preset_names()
     }
 
-    fn preset(&self, name: &str) -> PyResult<Configuration> {
-        self.inner
-            .preset(name)
-            .map(Configuration::from_preset)
-            .map_err(error)
+    fn preset(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+        let preset = self.inner.preset(name).map_err(py_error)?;
+        Configuration::snapshot("RoomPreset", preset.to_value()).into_python(py)
     }
 
     fn room_numbers(&self) -> Vec<u16> {
         self.inner.room_numbers()
     }
 
-    #[pyo3(signature = (name, *, number=None, token="", cluster_key=None, settings=None))]
+    #[pyo3(signature = (name, *, number=None, token=None, cluster_key=None, settings=None))]
     fn build_template(
         &self,
+        py: Python<'_>,
         name: &str,
         number: Option<&Bound<'_, PyAny>>,
-        token: &str,
+        token: Option<&str>,
         cluster_key: Option<&str>,
         settings: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Configuration> {
+    ) -> PyResult<Py<PyAny>> {
         let number = number.map(self::number).transpose()?.unwrap_or(0);
         let settings = settings_patch(settings, cluster_key)?;
-        self.inner
-            .build_template(name, number, token, cluster_key, settings)
-            .map(|cluster| Configuration::from_cluster(&cluster))
-            .map_err(error)
+        let cluster = self
+            .inner
+            .build_template_with(
+                name,
+                rooms::TemplateOptions {
+                    number,
+                    token,
+                    cluster_key,
+                    settings,
+                },
+            )
+            .map_err(py_error)?;
+        Configuration::from_config(&cluster).into_python(py)
     }
 
-    #[pyo3(signature = (room_number, *, token="", cluster_key=None))]
+    #[pyo3(signature = (number, *, token=None, cluster_key=None))]
     fn fleet_room(
         &self,
-        #[pyo3(from_py_with = number)] room_number: u16,
-        token: &str,
+        #[pyo3(from_py_with = self::number)] number: u16,
+        token: Option<&str>,
         cluster_key: Option<&str>,
     ) -> PyResult<Room> {
-        self.inner
-            .fleet_room(room_number, token, cluster_key)
-            .map(|inner| Room { inner })
-            .map_err(error)
+        let inner = self
+            .inner
+            .fleet_room(number, token, cluster_key)
+            .map_err(error)?;
+        Ok(Room { inner })
     }
 
-    fn room_name(&self, #[pyo3(from_py_with = number)] room_number: u16) -> PyResult<String> {
-        self.inner.room_name(room_number).map_err(error)
+    fn room_name(&self, #[pyo3(from_py_with = self::number)] number: u16) -> PyResult<String> {
+        self.inner.room_name(number).map_err(error)
     }
 
     fn room_schedule(
         &self,
-        #[pyo3(from_py_with = number)] room_number: u16,
-    ) -> PyResult<Option<PyJson>> {
+        py: Python<'_>,
+        #[pyo3(from_py_with = self::number)] number: u16,
+    ) -> PyResult<Option<Py<PyAny>>> {
         self.inner
-            .room_schedule(room_number)
+            .room_schedule(number)
             .map_err(error)?
             .map(|(label, window)| {
                 let mut data = PyJson::serialize(window)?;
                 data.0["label"] = label.into();
-                Ok(data)
+                room_record(py, "RoomSchedule", data)
             })
             .transpose()
     }
-}
-
-#[pyfunction]
-pub(super) fn template_names() -> Vec<&'static str> {
-    rooms::template_names()
-}
-#[pyfunction]
-pub(super) fn preset_names() -> Vec<&'static str> {
-    rooms::preset_names()
-}
-#[pyfunction]
-pub(super) fn preset(name: &str) -> PyResult<Configuration> {
-    rooms::preset(name)
-        .map(Configuration::from_preset)
-        .map_err(error)
-}
-#[pyfunction]
-pub(super) fn room_numbers() -> Vec<u16> {
-    rooms::room_numbers()
-}
-#[pyfunction]
-#[pyo3(signature = (name, *, number=None, token="", cluster_key=None, settings=None))]
-pub(super) fn build_template(
-    name: &str,
-    number: Option<&Bound<'_, PyAny>>,
-    token: &str,
-    cluster_key: Option<&str>,
-    settings: Option<&Bound<'_, PyAny>>,
-) -> PyResult<Configuration> {
-    Catalog::lst().build_template(name, number, token, cluster_key, settings)
-}
-#[pyfunction]
-#[pyo3(signature = (room_number, *, token="", cluster_key=None))]
-pub(super) fn fleet_room(
-    #[pyo3(from_py_with = number)] room_number: u16,
-    token: &str,
-    cluster_key: Option<&str>,
-) -> PyResult<Room> {
-    Catalog::lst().fleet_room(room_number, token, cluster_key)
-}
-#[pyfunction]
-pub(super) fn room_name(#[pyo3(from_py_with = number)] room_number: u16) -> PyResult<String> {
-    rooms::room_name(room_number).map_err(error)
-}
-#[pyfunction]
-pub(super) fn room_schedule(
-    #[pyo3(from_py_with = number)] room_number: u16,
-) -> PyResult<Option<(&'static str, u8, u8)>> {
-    rooms::room_schedule(room_number).map_err(error)
 }
 
 #[pyfunction]
