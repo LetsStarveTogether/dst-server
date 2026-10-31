@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    model::{Envelope, Request, Target},
+    model::{Envelope, Outcome, Request, Target},
     room::{Room, RoomReply},
     steam,
 };
@@ -103,7 +103,7 @@ struct EnabledMod {
 
 pub(crate) async fn check(
     room: &Arc<Room>,
-    client: &std::result::Result<steam::Client, steam::Error>,
+    client: &std::result::Result<steam::SteamClient, steam::Error>,
     required: &UpdateTargets,
 ) -> Result<Check> {
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -191,7 +191,7 @@ fn report(loaded: LoadedMods) -> Check {
 }
 
 async fn query(
-    client: &steam::Client,
+    client: &steam::SteamClient,
     loaded: &LoadedMods,
     required: &UpdateTargets,
 ) -> Result<Check> {
@@ -199,10 +199,12 @@ async fn query(
     let ids: BTreeSet<_> = loaded.keys().chain(required.keys()).copied().collect();
     let ids: Vec<_> = ids.into_iter().map(steam::PublishedFileId).collect();
     for batch in ids.chunks(steam::MAX_PUBLISHED_FILES) {
-        for file in client.published_file_details(batch).await? {
+        for file in client.get_published_file_details(batch).await? {
             let id = file.id.0;
             let compared = (|| -> Result<()> {
-                let remote = file.details.context("Workshop item is unavailable")?;
+                let Outcome::Success { value: remote } = file.result else {
+                    anyhow::bail!("Workshop item is unavailable");
+                };
                 ensure!(
                     remote.consumer_app_id == steam::AppId(322330),
                     "Workshop item is not for DST"

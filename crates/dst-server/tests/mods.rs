@@ -10,9 +10,9 @@ use std::{
 mod script;
 
 use dst_server::{
-    files::RoomLock,
-    model::ErrorCode,
-    mods::{
+    runtime::files::RoomLock,
+    runtime::model::ErrorCode,
+    runtime::mods::{
         PreparedMods, UPDATE_COMPLETE, download_environment, prepare_shared, scan_setup,
         update_native,
     },
@@ -52,9 +52,9 @@ fn output(lines: &[&str], status: i32) -> String {
 
 fn configured_maintenance() -> (tempfile::TempDir, RoomLock) {
     use dst_server::{
-        mods::UpdateTarget,
-        policy::{ModPhase, PolicyState},
-        settings::ClusterConfig,
+        runtime::mods::UpdateTarget,
+        runtime::policy::{ModPhase, PolicyState},
+        runtime::settings::ClusterConfig,
     };
     let directory = tempfile::tempdir().unwrap();
     let mut lock = RoomLock::try_acquire(directory.path()).unwrap();
@@ -68,7 +68,7 @@ fn configured_maintenance() -> (tempfile::TempDir, RoomLock) {
     config
         .save(
             &mut lock.while_stopped(),
-            dst_server::files::PermissionFiles::Preserve,
+            dst_server::runtime::files::PermissionFiles::Preserve,
         )
         .unwrap();
     let mut state = PolicyState::default();
@@ -94,7 +94,7 @@ fn configured_maintenance() -> (tempfile::TempDir, RoomLock) {
 
 #[test]
 fn invalid_maintenance_blocks_mod_edits_and_shard_removal_before_writing() {
-    use dst_server::files::{PermissionFiles, STATE_FILE};
+    use dst_server::runtime::files::{PermissionFiles, STATE_FILE};
     let (_directory, mut lock) = configured_maintenance();
     lock.update_state(|document| {
         document.get_mut("policy_state").unwrap()["mods"]["origin"] = Value::Null;
@@ -136,7 +136,10 @@ fn invalid_maintenance_blocks_mod_edits_and_shard_removal_before_writing() {
 
 #[test]
 fn structured_and_raw_saves_reconcile_active_shards_and_shared_enablement() {
-    use dst_server::{files::PermissionFiles, policy::PolicyState, settings::ClusterConfig};
+    use dst_server::{
+        runtime::files::PermissionFiles, runtime::policy::PolicyState,
+        runtime::settings::ClusterConfig,
+    };
     let (directory, mut lock) = configured_maintenance();
     let before = PolicyState::load(&lock).unwrap().mods;
     let mut configuration = ClusterConfig::load(&lock).unwrap().into_value();
@@ -146,7 +149,7 @@ fn structured_and_raw_saves_reconcile_active_shards_and_shared_enablement() {
         .save(&mut lock.while_stopped(), PermissionFiles::Preserve)
         .unwrap();
     assert!(changed.contains(&PathBuf::from("Caves/modoverrides.lua")));
-    assert!(!changed.contains(&PathBuf::from(dst_server::files::STATE_FILE)));
+    assert!(!changed.contains(&PathBuf::from(dst_server::runtime::files::STATE_FILE)));
     let mut expected = before.clone();
     expected
         .targets
@@ -234,9 +237,9 @@ fn structured_and_raw_saves_reconcile_active_shards_and_shared_enablement() {
 #[test]
 fn ambiguous_mod_names_preserve_maintenance_without_implying_downloads() {
     use dst_server::{
-        files::PermissionFiles,
-        policy::PolicyState,
-        settings::{ClusterConfig, ModOverrides},
+        runtime::files::PermissionFiles,
+        runtime::policy::PolicyState,
+        runtime::settings::{ClusterConfig, ModOverrides},
     };
     let canonical = "return {['workshop-42']={enabled=true}}\n";
     let numeric = "return {['42']={enabled=true}}\n";
@@ -298,7 +301,7 @@ fn ambiguous_mod_names_preserve_maintenance_without_implying_downloads() {
 
 #[test]
 fn ambiguous_mod_names_allow_proven_shard_changes() {
-    use dst_server::{files::PermissionFiles, policy::PolicyState};
+    use dst_server::{runtime::files::PermissionFiles, runtime::policy::PolicyState};
     let (_directory, mut lock) = configured_maintenance();
     let mut expected = PolicyState::load(&lock).unwrap().mods;
     lock.while_stopped()
@@ -345,8 +348,8 @@ fn ambiguous_mod_names_allow_proven_shard_changes() {
 #[test]
 fn configuration_uncertainty_and_initialization_preserve_existing_targets() {
     use dst_server::{
-        files::PermissionFiles,
-        policy::{ModPhase, PolicyState},
+        runtime::files::PermissionFiles,
+        runtime::policy::{ModPhase, PolicyState},
     };
     for scenario in [
         "opaque",
@@ -405,7 +408,7 @@ fn configuration_uncertainty_and_initialization_preserve_existing_targets() {
 
 #[test]
 fn partial_configuration_failures_reconcile_only_changes_that_reached_disk() {
-    use dst_server::{files::PermissionFiles, policy::PolicyState};
+    use dst_server::{runtime::files::PermissionFiles, runtime::policy::PolicyState};
     for blocked in ["Caves", "Master"] {
         let (directory, mut lock) = configured_maintenance();
         fs::create_dir(directory.path().join(blocked).join(".dst-config-write.tmp")).unwrap();
@@ -446,7 +449,7 @@ fn partial_configuration_failures_reconcile_only_changes_that_reached_disk() {
 
 #[test]
 fn state_write_failure_reports_applied_configuration_without_claiming_retry_repairs_it() {
-    use dst_server::{files::PermissionFiles, policy::PolicyState};
+    use dst_server::{runtime::files::PermissionFiles, runtime::policy::PolicyState};
     for config_failure in [false, true] {
         let (directory, mut lock) = configured_maintenance();
         let before = PolicyState::load(&lock).unwrap().mods;
@@ -457,7 +460,7 @@ fn state_write_failure_reports_applied_configuration_without_claiming_retry_repa
             "return {}\n".into(),
         )]
         .into_iter()
-        .collect::<dst_server::files::FileChanges>();
+        .collect::<dst_server::runtime::files::FileChanges>();
         if config_failure {
             fs::create_dir(directory.path().join("Master/.dst-config-write.tmp")).unwrap();
             files.insert("Master/modoverrides.lua".into(), "return {}\n".into());

@@ -29,11 +29,31 @@ fn parse(value: &Value, ids: &[PublishedFileId]) -> Result<Vec<PublishedFile>, E
     decode(&serde_json::to_vec(value).unwrap(), ids)
 }
 
+fn metadata(file: &PublishedFile) -> &PublishedFileDetails {
+    let Outcome::Success { value } = &file.result else {
+        panic!("unexpected item failure for {}", file.id);
+    };
+    assert_eq!(file.result_code, Some(ResultCode::OK));
+    value
+}
+
+fn assert_invalid_first_item(files: &[PublishedFile], code: Option<ResultCode>) {
+    let Outcome::Failure { error } = &files[0].result else {
+        panic!("malformed metadata accepted");
+    };
+    assert_eq!(files[0].id, IDS[0]);
+    assert_eq!(files[0].result_code, code);
+    assert_eq!(error.code, ErrorCode::Protocol);
+    assert_eq!(error.details()["result_code"], json!(code));
+    assert_eq!(metadata(&files[1]).title, "Test MOD 2");
+    assert_eq!(files[2].result_code, Some(ResultCode::FILE_NOT_FOUND));
+}
+
 #[test]
 fn real_response_shapes_keep_typed_metadata_and_individual_failures() {
     let files = decode(FIXTURE, &IDS).unwrap();
     assert_eq!(files.iter().map(|file| file.id).collect::<Vec<_>>(), IDS);
-    let details = files[0].details.as_ref().unwrap();
+    let details = metadata(&files[0]);
     assert_eq!(details.consumer_app_id, AppId(322330));
     assert_eq!(details.creator_app_id, AppId(245850));
     assert_eq!(details.creator, SteamId(76561198000000001));
@@ -41,7 +61,7 @@ fn real_response_shapes_keep_typed_metadata_and_individual_failures() {
     assert_eq!(details.preview_handle, UgcHandle(1479948484468384018));
     assert_eq!(details.file_size, 33439940);
     assert_eq!(details.updated_at.timestamp(), 1793675412);
-    assert_eq!(details.visibility, Visibility::Public);
+    assert_eq!(details.visibility, Visibility::PUBLIC);
     assert!(!details.banned);
     assert_eq!(details.file_url, None);
     assert_eq!(details.preview_url.as_ref().unwrap().scheme(), "https");
@@ -52,7 +72,8 @@ fn real_response_shapes_keep_typed_metadata_and_individual_failures() {
             .iter()
             .any(|tag| tag.tag == "all_clients_require_mod")
     );
-    assert_eq!(files[2].details, Err(ResultCode::FILE_NOT_FOUND));
+    assert_eq!(files[2].result_code, Some(ResultCode::FILE_NOT_FOUND));
+    assert!(matches!(files[2].result, Outcome::Failure { .. }));
     assert_eq!(
         serde_json::from_slice::<Vec<PublishedFile>>(&serde_json::to_vec(&files).unwrap()).unwrap(),
         files
@@ -104,12 +125,9 @@ fn integer_fields_reject_lossy_or_malformed_values() {
     for field in ["creator", "file_size", "hcontent_file", "hcontent_preview"] {
         let mut value = fixture();
         value["response"]["publishedfiledetails"][0][field] = json!(u64::MAX);
-        assert!(parse(&value, &IDS).is_ok(), "{field}");
+        metadata(&parse(&value, &IDS).unwrap()[0]);
         value["response"]["publishedfiledetails"][0][field] = json!(1.5);
-        assert!(
-            matches!(parse(&value, &IDS), Err(Error::Decode { .. })),
-            "{field}"
-        );
+        assert_invalid_first_item(&parse(&value, &IDS).unwrap(), Some(ResultCode::OK));
     }
 }
 
@@ -128,11 +146,11 @@ fn future_codes_fields_and_native_sentinels_are_preserved() {
     rows[0]["tags"][0]["future_tag"] = json!("extension");
     rows[2]["result"] = json!(9999);
     let files = parse(&value, &IDS).unwrap();
-    let details = files[0].details.as_ref().unwrap();
-    assert_eq!(details.visibility, Visibility::Unknown(500));
+    let details = metadata(&files[0]);
+    assert_eq!(details.visibility, Visibility(500));
     assert_eq!(details.content_handle, UgcHandle(0));
     assert_eq!(details.preview_handle, UgcHandle(u64::MAX));
-    assert_eq!(files[2].details, Err(ResultCode(9999)));
+    assert_eq!(files[2].result_code, Some(ResultCode(9999)));
     assert_eq!(
         serde_json::from_value::<Vec<PublishedFile>>(serde_json::to_value(&files).unwrap())
             .unwrap(),
@@ -158,30 +176,33 @@ fn successes_require_complete_metadata() {
         .unwrap()
         .keys();
     for field in fields {
-        let mut value = original.clone();
-        value["response"]["publishedfiledetails"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove(field);
-        assert!(
-            matches!(parse(&value, &IDS), Err(Error::Decode { .. })),
-            "missing {field}"
-        );
-        let mut value = original.clone();
-        value["response"]["publishedfiledetails"][0][field] = Value::Null;
-        assert!(
-            matches!(parse(&value, &IDS), Err(Error::Decode { .. })),
-            "null {field}"
-        );
+        for remove in [true, false] {
+            let mut value = original.clone();
+            let row = &mut value["response"]["publishedfiledetails"][0];
+            if remove {
+                row.as_object_mut().unwrap().remove(field);
+            } else {
+                row[field] = Value::Null;
+            }
+            let result = parse(&value, &IDS);
+            match field.as_str() {
+                "publishedfileid" => assert!(matches!(result, Err(Error::InvalidData))),
+                "result" => assert_invalid_first_item(&result.unwrap(), None),
+                _ => assert_invalid_first_item(&result.unwrap(), Some(ResultCode::OK)),
+            }
+        }
     }
     for value in [
         json!({}),
         json!({"response":{}}),
         json!({"response":{"result":1}}),
         json!({"response":{"result":"1","resultcount":0,"publishedfiledetails":[]}}),
-        json!({"response":{"result":1,"resultcount":1,"publishedfiledetails":[{"publishedfileid":"2189004162","result":1}]}}),
+        json!({"response":{"result":1,"resultcount":1,"publishedfiledetails":[{"publishedfileid":false,"result":1}]}}),
     ] {
-        assert!(matches!(parse(&value, &IDS), Err(Error::Decode { .. })));
+        assert!(matches!(
+            parse(&value, &IDS),
+            Err(Error::Decode { .. } | Error::InvalidData)
+        ));
     }
 }
 
@@ -202,31 +223,39 @@ fn malformed_types_and_duplicate_fields_never_become_successes() {
     ] {
         let mut value = fixture();
         value["response"]["publishedfiledetails"][0][field] = bad;
-        assert!(
-            matches!(parse(&value, &IDS), Err(Error::Decode { .. })),
-            "{field}"
-        );
+        assert_invalid_first_item(&parse(&value, &IDS).unwrap(), Some(ResultCode::OK));
     }
     let raw = String::from_utf8(FIXTURE.to_vec()).unwrap();
+    let duplicate = raw.replacen("\"result\": 1", "\"result\": 2, \"result\": 1", 1);
+    assert_invalid_first_item(&decode(duplicate.as_bytes(), &IDS).unwrap(), None);
     for (needle, replacement) in [
-        ("\"result\": 1", "\"result\": 2, \"result\": 1"),
+        ("\"resultcount\":", "\"result\": 2, \"resultcount\":"),
         (
             "\"resultcount\": 3",
             "\"resultcount\": 0, \"resultcount\": 3",
         ),
         (
-            "\"hcontent_file\":",
-            "\"hcontent_file\": \"1\", \"hcontent_file\":",
+            "\"publishedfileid\":",
+            "\"publishedfileid\": \"1\", \"publishedfileid\":",
         ),
     ] {
         assert!(
             matches!(
                 decode(raw.replacen(needle, replacement, 1).as_bytes(), &IDS),
-                Err(Error::Decode { .. })
+                Err(Error::Decode { .. } | Error::InvalidData)
             ),
             "{needle}"
         );
     }
+    let duplicate = raw.replacen(
+        "\"hcontent_file\":",
+        "\"hcontent_file\": \"1\", \"hcontent_file\":",
+        1,
+    );
+    assert_invalid_first_item(
+        &decode(duplicate.as_bytes(), &IDS).unwrap(),
+        Some(ResultCode::OK),
+    );
     for raw in [
         b"not JSON: private upstream text".as_slice(),
         b"[]",
@@ -249,21 +278,14 @@ fn typed_booleans_and_visibility_roundtrip() {
     ] {
         let mut value = fixture();
         value["response"]["publishedfiledetails"][0]["banned"] = wire;
-        assert_eq!(
-            parse(&value, &IDS).unwrap()[0]
-                .details
-                .as_ref()
-                .unwrap()
-                .banned,
-            expected
-        );
+        assert_eq!(metadata(&parse(&value, &IDS).unwrap()[0]).banned, expected);
     }
     for (raw, expected) in [
-        (0, Visibility::Public),
-        (1, Visibility::FriendsOnly),
-        (2, Visibility::Private),
-        (3, Visibility::Unlisted),
-        (u32::MAX, Visibility::Unknown(u32::MAX)),
+        (0, Visibility::PUBLIC),
+        (1, Visibility::FRIENDS_ONLY),
+        (2, Visibility::PRIVATE),
+        (3, Visibility::UNLISTED),
+        (u32::MAX, Visibility(u32::MAX)),
     ] {
         assert_eq!(
             serde_json::from_value::<Visibility>(json!(raw)).unwrap(),
@@ -278,7 +300,7 @@ fn responses_are_correlated_to_request_order_including_repeated_ids() {
     let order = [IDS[2], IDS[0], IDS[1]];
     let files = decode(FIXTURE, &order).unwrap();
     assert_eq!(files.iter().map(|file| file.id).collect::<Vec<_>>(), order);
-    assert_eq!(files[0].details, Err(ResultCode::FILE_NOT_FOUND));
+    assert_eq!(files[0].result_code, Some(ResultCode::FILE_NOT_FOUND));
     let mut value = fixture();
     let row = value["response"]["publishedfiledetails"][0].clone();
     value["response"]["publishedfiledetails"] = json!([row, row]);
@@ -294,43 +316,27 @@ fn responses_are_correlated_to_request_order_including_repeated_ids() {
 
 #[test]
 fn missing_extra_unexpected_and_duplicate_results_fail_the_batch() {
-    for mode in [
-        "declared_count",
-        "missing",
-        "extra",
-        "unexpected",
-        "duplicate",
+    let [a, b, c] = IDS;
+    for (count, ids) in [
+        (2, vec![a, b, c]),
+        (3, vec![a, b]),
+        (3, vec![a, b, c, a]),
+        (3, vec![a, b, PublishedFileId(123)]),
+        (3, vec![a, a, c]),
     ] {
-        let mut value = fixture();
-        match mode {
-            "declared_count" => value["response"]["resultcount"] = json!(2),
-            "missing" => {
-                value["response"]["publishedfiledetails"]
-                    .as_array_mut()
-                    .unwrap()
-                    .pop();
-            }
-            "extra" => {
-                value["response"]["publishedfiledetails"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!({"publishedfileid":"123", "result":9}));
-            }
-            "unexpected" => {
-                value["response"]["publishedfiledetails"][0]["publishedfileid"] = json!("123")
-            }
-            "duplicate" => {
-                value["response"]["publishedfiledetails"][1]["publishedfileid"] =
-                    json!(IDS[0].0.to_string())
-            }
-            _ => unreachable!(),
-        }
+        let rows: Vec<_> = ids
+            .iter()
+            .map(|id| json!({"publishedfileid": id, "result": 9}))
+            .collect();
+        let value = json!({"response": {
+            "result": 1, "resultcount": count, "publishedfiledetails": rows,
+        }});
         assert!(
             matches!(
                 parse(&value, &IDS),
                 Err(Error::ItemCountMismatch { .. } | Error::MissingItem(_))
             ),
-            "{mode}"
+            "{count} {ids:?}"
         );
     }
 }
@@ -400,10 +406,16 @@ impl Server {
         }
     }
 
-    pub(crate) fn client(&self) -> Client {
-        let mut client = Client::new().unwrap();
-        client.endpoint = self.endpoint.clone();
-        client
+    pub(crate) fn client(&self) -> SteamClient {
+        SteamClient::new_with(SteamConfig {
+            endpoint: self.endpoint.clone(),
+            ..SteamConfig::default()
+        })
+        .unwrap()
+    }
+
+    async fn query(&self) -> crate::Result<Vec<PublishedFile>> {
+        self.client().get_published_file_details(&IDS).await
     }
 
     pub(crate) fn count(&self) -> usize {
@@ -414,7 +426,7 @@ impl Server {
 #[tokio::test]
 async fn request_uses_anonymous_indexed_form_and_exact_ids() {
     let mut server = Server::start(vec![response(200, "", FIXTURE)]).await;
-    let files = server.client().published_file_details(&IDS).await.unwrap();
+    let files = server.query().await.unwrap();
     assert_eq!(files.len(), 3);
     let request = server.requests.recv().await.unwrap();
     let (headers, body) = request.split_once("\r\n\r\n").unwrap();
@@ -442,9 +454,9 @@ async fn request_uses_anonymous_indexed_form_and_exact_ids() {
 async fn agent_connects_directly_with_an_ambient_proxy() {
     const ENDPOINT: &str = "DST_TEST_STEAM_DIRECT_ENDPOINT";
     if let Ok(endpoint) = std::env::var(ENDPOINT) {
-        let mut client = Client::with_explicit_proxy(None).unwrap();
+        let mut client = SteamClient::with_explicit_proxy(None).unwrap();
         client.endpoint = endpoint;
-        client.published_file_details(&IDS).await.unwrap();
+        client.get_published_file_details(&IDS).await.unwrap();
         return;
     }
     let server = Server::start(vec![response(200, "", FIXTURE)]).await;
@@ -478,11 +490,11 @@ async fn explicit_proxy_receives_https_tunnels_and_preserves_safe_errors() {
     let mut url = Url::parse(&proxy.endpoint).unwrap();
     url.set_username("user").unwrap();
     url.set_password(Some(SECRET)).unwrap();
-    let mut client = Client::with_explicit_proxy(Some(url.as_str())).unwrap();
+    let mut client = SteamClient::with_explicit_proxy(Some(url.as_str())).unwrap();
     client.endpoint =
         "https://steam.invalid/ISteamRemoteStorage/GetPublishedFileDetails/v1/".into();
-    let error = client.published_file_details(&IDS).await.unwrap_err();
-    assert!(matches!(error, Error::Transport(_)));
+    let error = client.get_published_file_details(&IDS).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Transport);
     assert_eq!(proxy.count(), MAX_ATTEMPTS);
     for _ in 0..MAX_ATTEMPTS {
         let request = proxy.requests.recv().await.unwrap();
@@ -504,34 +516,74 @@ async fn explicit_proxy_receives_https_tunnels_and_preserves_safe_errors() {
 
 #[test]
 fn invalid_proxy_configuration_does_not_expose_credentials() {
-    let error =
-        Client::with_proxy(Some("http://user:private-proxy-password@[invalid]")).unwrap_err();
-    assert!(matches!(
-        error,
-        Error::Transport(TransportError::Configuration)
-    ));
+    let error = SteamClient::new_with(SteamConfig {
+        proxy: Some("http://user:private-proxy-password@[invalid]".into()),
+        ..SteamConfig::default()
+    })
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Invalid);
     assert!(!format!("{error} {error:?}").contains("private-proxy-password"));
+    let client = SteamClient::new_with(SteamConfig {
+        proxy: Some("http://user:private-proxy-password@localhost".into()),
+        endpoint: "http://localhost/?token=private".into(),
+        ..SteamConfig::default()
+    })
+    .unwrap();
+    assert!(!format!("{client:?}").contains("private"));
 }
 
 #[tokio::test]
 async fn invalid_batches_are_rejected_before_network_io() {
     let server = Server::start(vec![response(200, "", FIXTURE)]).await;
     let client = server.client();
-    assert!(matches!(
-        client.published_file_details(&[]).await,
-        Err(Error::EmptyBatch)
-    ));
-    assert!(matches!(
-        client.published_file_details(&[PublishedFileId(0)]).await,
-        Err(Error::InvalidPublishedFileId(PublishedFileId(0)))
-    ));
-    assert!(matches!(
-        client
-            .published_file_details(&[IDS[0]; MAX_PUBLISHED_FILES + 1])
-            .await,
-        Err(Error::BatchTooLarge { .. })
-    ));
+    for ids in [
+        &[][..],
+        &[PublishedFileId(0)],
+        &[IDS[0]; MAX_PUBLISHED_FILES + 1],
+    ] {
+        let error = client.get_published_file_details(ids).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Invalid);
+        assert_eq!(error.details()["field"], "ids");
+    }
+    for invalid in [Duration::ZERO, Duration::MAX] {
+        let options = QueryOptions {
+            timeout: Some(invalid),
+            ..QueryOptions::default()
+        };
+        let error = client
+            .get_published_file_details_with(&IDS, options)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Invalid);
+        assert_eq!(error.details()["field"], "timeout");
+    }
     assert_eq!(server.count(), 0);
+}
+
+#[tokio::test]
+async fn all_item_failures_are_retained_in_request_order() {
+    let raw = br#"{"response":{"result":1,"resultcount":3,"publishedfiledetails":[
+        {"publishedfileid":"2","result":15},
+        {"publishedfileid":"1","result":9},
+        {"publishedfileid":"2","result":9999}
+    ]}}"#;
+    let server = Server::start(vec![response(200, "", raw)]).await;
+    let ids = [1, 2, 2].map(PublishedFileId);
+    let rows = server
+        .client()
+        .get_published_file_details(&ids)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), ids.len());
+    for ((row, id), code) in rows.into_iter().zip(ids).zip([9, 15, 9999]) {
+        assert_eq!(row.id, id);
+        assert_eq!(row.result_code, Some(ResultCode(code)));
+        let Outcome::Failure { error } = row.result else {
+            panic!("failed Steam file {id} reported as a success");
+        };
+        assert_eq!(error.details()["result_code"], code);
+    }
+    assert_eq!(server.count(), 1);
 }
 
 #[tokio::test]
@@ -548,14 +600,14 @@ async fn the_maximum_batch_preserves_repeated_entries() {
     .await;
     let files = server
         .client()
-        .published_file_details(&[IDS[0]; MAX_PUBLISHED_FILES])
+        .get_published_file_details(&[IDS[0]; MAX_PUBLISHED_FILES])
         .await
         .unwrap();
     assert_eq!(files.len(), MAX_PUBLISHED_FILES);
     assert!(
         files
             .iter()
-            .all(|file| file.id == IDS[0] && file.details.is_ok())
+            .all(|file| file.id == IDS[0] && matches!(file.result, Outcome::Success { .. }))
     );
 }
 
@@ -567,7 +619,7 @@ async fn read_only_post_retries_temporary_http_failures_with_the_same_form() {
         response(200, "", FIXTURE),
     ])
     .await;
-    assert!(server.client().published_file_details(&IDS).await.is_ok());
+    assert!(server.query().await.is_ok());
     assert_eq!(server.count(), 3);
     let first = server.requests.recv().await.unwrap();
     for _ in 0..2 {
@@ -587,18 +639,9 @@ async fn repeated_temporary_failures_exhaust_the_attempt_budget() {
         b"private upstream text",
     )])
     .await;
-    let error = server
-        .client()
-        .published_file_details(&IDS)
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        error,
-        Error::Http {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            ..
-        }
-    ));
+    let error = server.query().await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Transport);
+    assert_eq!(error.details()["status"], 503);
     assert_eq!(server.count(), MAX_ATTEMPTS);
     assert!(!format!("{error} {error:?}").contains("private upstream"));
 }
@@ -612,12 +655,9 @@ async fn permanent_failures_and_redirects_are_not_retried_or_followed() {
             b"private upstream text",
         )])
         .await;
-        let error = server
-            .client()
-            .published_file_details(&IDS)
-            .await
-            .unwrap_err();
-        assert!(matches!(error, Error::Http { status: actual, .. } if actual.as_u16() == status));
+        let error = server.query().await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Transport);
+        assert_eq!(error.details()["status"], status);
         assert_eq!(server.count(), 1);
         assert!(!format!("{error:?} {error}").contains("private upstream"));
         assert!(!format!("{error:?} {error}").contains("/leak"));
@@ -632,15 +672,14 @@ async fn malformed_responses_and_steam_failures_are_not_retried() {
         br#"{"response":{}}"#,
     ] {
         let server = Server::start(vec![response(200, "", body)]).await;
-        assert!(server.client().published_file_details(&IDS).await.is_err());
+        assert!(server.query().await.is_err());
         assert_eq!(server.count(), 1);
     }
     let server = Server::start(vec![response(200, "", FIXTURE)]).await;
-    assert!(
-        server.client().published_file_details(&IDS).await.unwrap()[2]
-            .details
-            .is_err()
-    );
+    assert!(matches!(
+        server.query().await.unwrap()[2].result,
+        Outcome::Failure { .. }
+    ));
     assert_eq!(server.count(), 1);
 }
 
@@ -660,13 +699,9 @@ async fn retry_after_beyond_the_deadline_returns_without_early_replay() {
             b"",
         )])
         .await;
-        let error = server
-            .client()
-            .published_file_details(&IDS)
-            .await
-            .unwrap_err();
+        let error = server.query().await.unwrap_err();
         assert!(
-            matches!(error, Error::Http { retry_after: Some(delay), .. } if delay >= OPERATION_TIMEOUT)
+            error.details()["retry_after"].as_f64().unwrap() >= OPERATION_TIMEOUT.as_secs_f64()
         );
         assert_eq!(server.count(), 1);
     }
@@ -685,36 +720,40 @@ async fn expired_retry_after_dates_retry_without_delay() {
             b"",
         )])
         .await;
-        let error = server
-            .client()
-            .published_file_details(&IDS)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(
-                error,
-                Error::Http {
-                    retry_after: Some(Duration::ZERO),
-                    ..
-                }
-            ),
-            "{after}: {error:?}"
-        );
+        let error = server.query().await.unwrap_err();
+        assert_eq!(error.details()["retry_after"], 0.0, "{after}: {error:?}");
         assert_eq!(server.count(), MAX_ATTEMPTS);
     }
 }
 
 #[tokio::test]
-async fn retry_after_delays_the_next_attempt() {
+async fn retry_after_respects_client_and_per_call_timeouts() {
     let server = Server::start(vec![
+        response(429, "Retry-After: 1\r\n", b""),
         response(429, "Retry-After: 1\r\n", b""),
         response(200, "", FIXTURE),
     ])
     .await;
+    let client = SteamClient::new_with(SteamConfig {
+        endpoint: server.endpoint.clone(),
+        timeout: Duration::from_secs(1),
+        ..SteamConfig::default()
+    })
+    .unwrap();
+    let error = client.get_published_file_details(&IDS).await.unwrap_err();
+    assert_eq!(error.details()["status"], 429);
+    assert_eq!(server.count(), 1);
     let started = Instant::now();
-    assert!(server.client().published_file_details(&IDS).await.is_ok());
+    let options = QueryOptions {
+        timeout: Some(Duration::from_secs(5)),
+        ..QueryOptions::default()
+    };
+    client
+        .get_published_file_details_with(&IDS, options)
+        .await
+        .unwrap();
     assert!(started.elapsed() >= Duration::from_secs(1));
-    assert_eq!(server.count(), 2);
+    assert_eq!(server.count(), 3);
 }
 
 #[tokio::test]
@@ -722,14 +761,13 @@ async fn truncated_bodies_retry_without_accepting_partial_metadata() {
     let mut truncated = response(200, "", FIXTURE);
     truncated.truncate(truncated.len() - 32);
     let server = Server::start(vec![truncated.clone(), response(200, "", FIXTURE)]).await;
-    server.client().published_file_details(&IDS).await.unwrap();
+    server.query().await.unwrap();
     assert_eq!(server.count(), 2);
 
     let server = Server::start(vec![truncated]).await;
-    assert!(matches!(
-        server.client().published_file_details(&IDS).await,
-        Err(Error::Transport(TransportError::ResponseBody))
-    ));
+    let error = server.query().await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Transport);
+    assert_eq!(error.details()["category"], "response_body");
     assert_eq!(server.count(), MAX_ATTEMPTS);
 }
 
@@ -761,10 +799,8 @@ async fn declared_and_streamed_oversize_bodies_are_rejected_without_retry() {
     );
     for reply in [declared, chunked, compressed] {
         let server = Server::start(vec![reply]).await;
-        assert!(matches!(
-            server.client().published_file_details(&IDS).await,
-            Err(Error::ResponseTooLarge)
-        ));
+        let error = server.query().await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Overflow);
         assert_eq!(server.count(), 1);
     }
 }
@@ -774,7 +810,7 @@ async fn the_exact_response_size_limit_is_accepted() {
     let mut body = FIXTURE.to_vec();
     body.resize(MAX_RESPONSE_BYTES, b' ');
     let server = Server::start(vec![response(200, "", &body)]).await;
-    assert!(server.client().published_file_details(&IDS).await.is_ok());
+    assert!(server.query().await.is_ok());
 }
 
 #[tokio::test]
@@ -782,11 +818,27 @@ async fn cancelling_a_read_stops_its_retry_work() {
     let mut server = Server::start(vec![vec![], response(200, "", FIXTURE)]).await;
     let client = server.client();
     let running = client.clone();
-    let task = tokio::spawn(async move { running.published_file_details(&IDS).await });
+    let task = tokio::spawn(async move { running.get_published_file_details(&IDS).await });
     server.requests.recv().await.unwrap();
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
-    assert!(client.published_file_details(&IDS).await.is_ok());
+    assert!(client.get_published_file_details(&IDS).await.is_ok());
+    assert_eq!(server.count(), 2);
+}
+
+#[tokio::test]
+async fn a_stalled_attempt_can_retry_within_the_total_budget() {
+    let server = Server::start(vec![vec![], response(200, "", FIXTURE)]).await;
+    let options = QueryOptions {
+        timeout: Some(Duration::from_secs(5)),
+        request_timeout: Some(Duration::from_secs(1)),
+    };
+    let files = server
+        .client()
+        .get_published_file_details_with(&IDS, options)
+        .await
+        .unwrap();
+    assert_eq!(metadata(&files[0]).title, "Test MOD 1");
     assert_eq!(server.count(), 2);
 }
 
@@ -794,11 +846,11 @@ async fn cancelling_a_read_stops_its_retry_work() {
 async fn the_overall_deadline_bounds_a_stalled_request() {
     let mut server = Server::start(vec![vec![]]).await;
     let client = server.client();
-    let task = tokio::spawn(async move { client.published_file_details(&IDS).await });
+    let task = tokio::spawn(async move { client.get_published_file_details(&IDS).await });
     server.requests.recv().await.unwrap();
     tokio::time::pause();
     tokio::time::advance(OPERATION_TIMEOUT + Duration::from_secs(1)).await;
-    assert!(matches!(task.await.unwrap(), Err(Error::Timeout)));
+    assert_eq!(task.await.unwrap().unwrap_err().code, ErrorCode::Timeout);
     assert_eq!(server.count(), 1);
 }
 
@@ -843,7 +895,7 @@ async fn http2_errors_discard_peer_text_from_every_error_output() {
             }
         }
     });
-    let client = Client {
+    let client = SteamClient {
         http: reqwest::Client::builder()
             .http2_prior_knowledge()
             .timeout(REQUEST_TIMEOUT)
@@ -851,11 +903,14 @@ async fn http2_errors_discard_peer_text_from_every_error_output() {
             .build()
             .unwrap(),
         endpoint,
+        timeout: OPERATION_TIMEOUT,
+        request_timeout: REQUEST_TIMEOUT,
     };
     let raw = client.http.post(&client.endpoint).send().await.unwrap_err();
     assert!(format!("{raw:?}").contains(MARKER));
-    let error = client.published_file_details(&IDS).await.unwrap_err();
-    assert!(matches!(error, Error::Transport(TransportError::Request)));
+    let error = client.get_published_file_details(&IDS).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Transport);
+    assert_eq!(error.details()["category"], "request");
     tokio::time::timeout(REQUEST_TIMEOUT, server)
         .await
         .unwrap()
@@ -873,10 +928,8 @@ async fn invalid_request_configuration_fails_without_retry() {
     let mut client = server.client();
     client.endpoint = "http://[invalid-request-config]".into();
     let started = Instant::now();
-    assert!(matches!(
-        client.published_file_details(&IDS).await,
-        Err(Error::Transport(TransportError::Configuration))
-    ));
+    let error = client.get_published_file_details(&IDS).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Invalid);
     assert_eq!(started.elapsed(), Duration::ZERO);
     assert_eq!(server.count(), 0);
 }
@@ -884,16 +937,14 @@ async fn invalid_request_configuration_fails_without_retry() {
 #[tokio::test]
 async fn connection_failures_keep_their_category_without_request_details() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::new().unwrap();
+    let mut client = SteamClient::new().unwrap();
     client.endpoint = format!(
         "http://{}/private-request-details",
         listener.local_addr().unwrap()
     );
     drop(listener);
-    let error = client.published_file_details(&IDS).await.unwrap_err();
-    assert!(matches!(
-        error,
-        Error::Transport(TransportError::Connection)
-    ));
+    let error = client.get_published_file_details(&IDS).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Transport);
+    assert_eq!(error.details()["category"], "connection");
     assert!(!format!("{error} {error:?}").contains("private-request-details"));
 }

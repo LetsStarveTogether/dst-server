@@ -1,17 +1,17 @@
 //! Typed, anonymous Steam Web API reads, independent of room and Mod policy.
 //!
-//! Reuse a [`Client`] to share its connection pool. [`Client::published_file_details`]
+//! Reuse a [`SteamClient`] to share its connection pool. [`SteamClient::get_published_file_details`]
 //! preserves individual Steam failures inside a successful batch.
 //!
 //! ```no_run
-//! use dst_server::steam::{Client, PublishedFileId};
+//! use dst_server::{SteamClient, Outcome, steam::PublishedFileId};
 //!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let client = Client::new()?;
-//! for file in client.published_file_details(&[PublishedFileId(2189004162)]).await? {
-//!     match file.details {
-//!         Ok(details) => println!("{}: {} ({})", file.id, details.title, details.updated_at),
-//!         Err(code) => eprintln!("{}: {code}", file.id),
+//! # async fn example() -> dst_server::Result<()> {
+//! let client = SteamClient::new()?;
+//! for file in client.get_published_file_details(&[PublishedFileId(2189004162)]).await? {
+//!     match file.result {
+//!         Outcome::Success { value } => println!("{}: {}", file.id, value.title),
+//!         Outcome::Failure { error } => eprintln!("{}: {error}", file.id),
 //!     }
 //! }
 //! # Ok(())
@@ -28,7 +28,10 @@ use std::{
 use chrono::{DateTime, Utc};
 use reqwest::{StatusCode, Url, header::RETRY_AFTER, redirect::Policy};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde_json::json;
 use tokio::time::Instant;
+
+use crate::model::{self, ErrorCode, Outcome};
 
 const PUBLISHED_FILE_DETAILS: &str =
     "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/";
@@ -90,37 +93,14 @@ impl ResultCode {
 
 /// Workshop visibility, preserving future values without guessing their meaning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "u32", into = "u32")]
-pub enum Visibility {
-    Public,
-    FriendsOnly,
-    Private,
-    Unlisted,
-    Unknown(u32),
-}
+#[serde(transparent)]
+pub struct Visibility(pub u32);
 
-impl From<u32> for Visibility {
-    fn from(value: u32) -> Self {
-        match value {
-            0 => Self::Public,
-            1 => Self::FriendsOnly,
-            2 => Self::Private,
-            3 => Self::Unlisted,
-            value => Self::Unknown(value),
-        }
-    }
-}
-
-impl From<Visibility> for u32 {
-    fn from(value: Visibility) -> Self {
-        match value {
-            Visibility::Public => 0,
-            Visibility::FriendsOnly => 1,
-            Visibility::Private => 2,
-            Visibility::Unlisted => 3,
-            Visibility::Unknown(value) => value,
-        }
-    }
+impl Visibility {
+    pub const PUBLIC: Self = Self(0);
+    pub const FRIENDS_ONLY: Self = Self(1);
+    pub const PRIVATE: Self = Self(2);
+    pub const UNLISTED: Self = Self(3);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,15 +146,18 @@ pub struct PublishedFileDetails {
 }
 
 /// The ID remains available even when Steam cannot return that item's metadata.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PublishedFile {
     pub id: PublishedFileId,
-    pub details: Result<PublishedFileDetails, ResultCode>,
+    /// Steam's EResult, or None for a missing or malformed code.
+    pub result_code: Option<ResultCode>,
+    pub result: Outcome<PublishedFileDetails>,
 }
 
 /// A transport failure category, without URLs or underlying peer messages.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum TransportError {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TransportError {
     /// The HTTP client or request could not be constructed.
     #[error("client or request configuration failed")]
     Configuration,
@@ -191,13 +174,7 @@ pub enum TransportError {
 
 /// Request failures expose only typed values and fixed messages, never upstream error text.
 #[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error("at least one published file ID is required")]
-    EmptyBatch,
-    #[error("requested {count} files; the batch limit is {MAX_PUBLISHED_FILES}")]
-    BatchTooLarge { count: usize },
-    #[error("invalid published file ID: {0}")]
-    InvalidPublishedFileId(PublishedFileId),
+pub(crate) enum Error {
     #[error("Steam HTTP {0}")]
     Transport(#[source] TransportError),
     #[error("Steam returned HTTP {status}")]
@@ -211,6 +188,8 @@ pub enum Error {
     ResponseTooLarge,
     #[error("invalid Steam response at line {line}, column {column}")]
     Decode { line: usize, column: usize },
+    #[error("Steam reported success with missing or invalid data")]
+    InvalidData,
     #[error(
         "Steam item count mismatch: requested {requested}, reported {reported}, received {received}"
     )]
@@ -254,68 +233,188 @@ impl Error {
     }
 }
 
-/// An anonymous client with a shared connection pool and bounded requests.
-#[derive(Clone, Debug)]
-pub struct Client {
-    http: reqwest::Client,
-    endpoint: String,
+impl From<Error> for model::Error {
+    fn from(error: Error) -> Self {
+        let message = error.to_string();
+        match error {
+            Error::Transport(TransportError::Configuration) => Self::invalid("steam", message),
+            Error::Transport(category) => {
+                Self::new(ErrorCode::Transport, message).with_details(json!({"category": category}))
+            }
+            Error::Http {
+                status,
+                retry_after,
+            } => Self::new(ErrorCode::Transport, message).with_details(json!({
+                "status": status.as_u16(),
+                "retry_after": retry_after.map(|delay| delay.as_secs_f64()),
+            })),
+            Error::Timeout => Self::new(ErrorCode::Timeout, message),
+            Error::ResponseTooLarge => Self::new(ErrorCode::Overflow, message),
+            Error::Decode { line, column } => Self::new(ErrorCode::Protocol, message)
+                .with_details(json!({"line": line, "column": column})),
+            Error::InvalidData => Self::new(ErrorCode::Protocol, message)
+                .with_details(json!({"result_code": ResultCode::OK})),
+            Error::ItemCountMismatch {
+                requested,
+                reported,
+                received,
+            } => Self::new(ErrorCode::Protocol, message).with_details(
+                json!({"requested": requested, "reported": reported, "received": received}),
+            ),
+            Error::MissingItem(id) => {
+                Self::new(ErrorCode::Protocol, message).with_details(json!({"id": id.0}))
+            }
+            Error::Api(code) => {
+                let kind = if code == ResultCode::FILE_NOT_FOUND {
+                    ErrorCode::NotFound
+                } else {
+                    ErrorCode::Unknown
+                };
+                Self::new(kind, message).with_details(json!({"result_code": code}))
+            }
+        }
+    }
 }
 
-impl Client {
-    pub fn new() -> Result<Self, Error> {
-        Self::with_proxy(None)
+/// Trusted endpoint, proxy and time budgets for a reusable client.
+#[derive(Clone)]
+pub struct SteamConfig {
+    pub endpoint: String,
+    pub proxy: Option<String>,
+    pub connect_timeout: Duration,
+    pub request_timeout: Duration,
+    pub timeout: Duration,
+}
+
+impl Default for SteamConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: PUBLISHED_FILE_DETAILS.into(),
+            proxy: None,
+            connect_timeout: Duration::from_secs(3),
+            request_timeout: REQUEST_TIMEOUT,
+            timeout: OPERATION_TIMEOUT,
+        }
+    }
+}
+
+/// Omitted values inherit the client's time budgets. Both limits must be positive.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QueryOptions {
+    /// Total budget including retries, response bodies and decoding.
+    pub timeout: Option<Duration>,
+    /// Maximum duration of one HTTP attempt.
+    pub request_timeout: Option<Duration>,
+}
+
+fn deadline(field: &str, timeout: Duration) -> crate::Result<Instant> {
+    Instant::now()
+        .checked_add(timeout)
+        .filter(|_| !timeout.is_zero())
+        .ok_or_else(|| {
+            model::Error::invalid(field, "Steam timeout must be positive and representable")
+        })
+}
+
+/// An anonymous client with a shared connection pool and bounded requests.
+#[derive(Clone)]
+pub struct SteamClient {
+    http: reqwest::Client,
+    endpoint: String,
+    timeout: Duration,
+    request_timeout: Duration,
+}
+
+impl fmt::Debug for SteamClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SteamClient")
+            .field("timeout", &self.timeout)
+            .field("request_timeout", &self.request_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SteamClient {
+    pub fn new() -> crate::Result<Self> {
+        Self::new_with(SteamConfig::default())
     }
 
-    /// Use an explicit proxy when supplied; otherwise retain the HTTP client's defaults.
-    pub fn with_proxy(proxy: Option<&str>) -> Result<Self, Error> {
-        Self::build(reqwest::Client::builder(), proxy)
+    /// An explicit proxy overrides the HTTP client's defaults.
+    pub fn new_with(config: SteamConfig) -> crate::Result<Self> {
+        crate::http_endpoint(&config.endpoint)?;
+        deadline("connect_timeout", config.connect_timeout)?;
+        deadline("request_timeout", config.request_timeout)?;
+        deadline("timeout", config.timeout)?;
+        Self::build(reqwest::Client::builder(), config).map_err(Into::into)
     }
 
     pub(crate) fn with_explicit_proxy(proxy: Option<&str>) -> Result<Self, Error> {
-        Self::build(reqwest::Client::builder().no_proxy(), proxy)
+        Self::build(
+            reqwest::Client::builder().no_proxy(),
+            SteamConfig {
+                proxy: proxy.map(str::to_owned),
+                ..SteamConfig::default()
+            },
+        )
     }
 
-    fn build(http: reqwest::ClientBuilder, proxy: Option<&str>) -> Result<Self, Error> {
+    fn build(http: reqwest::ClientBuilder, config: SteamConfig) -> Result<Self, Error> {
         let mut http = http
             .redirect(Policy::none())
             .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(REQUEST_TIMEOUT)
+            .connect_timeout(config.connect_timeout)
             .user_agent(concat!("dst-server/", env!("CARGO_PKG_VERSION")));
-        if let Some(proxy) = proxy {
+        if let Some(proxy) = config.proxy {
             http = http.proxy(reqwest::Proxy::all(proxy).map_err(Error::transport)?);
         }
         Ok(Self {
             http: http.build().map_err(Error::transport)?,
-            endpoint: PUBLISHED_FILE_DETAILS.into(),
+            endpoint: config.endpoint,
+            timeout: config.timeout,
+            request_timeout: config.request_timeout,
         })
     }
 
     /// Query up to [`MAX_PUBLISHED_FILES`] IDs without a Steam token.
     ///
     /// Results follow request order, including explicitly repeated IDs.
-    /// Unknown fields are ignored; missing, extra or mismatched items fail the batch.
-    /// Item failures remain in [`PublishedFile::details`].
+    /// Missing, extra or mismatched IDs fail the batch. Invalid metadata fails only its item.
+    /// Item failures remain in [`PublishedFile::result`].
     ///
     /// This read-only POST retries temporary transport and HTTP failures at most twice,
-    /// honors `Retry-After` within the call, and has a 30 second budget including body reads and decoding.
-    /// Synchronous decoding runs to completion; a late result is returned as [`Error::Timeout`].
+    /// honors `Retry-After` within the call, and defaults to a 30 second budget.
+    /// Synchronous decoding runs to completion. A late result is reported as a timeout.
     ///
     /// <https://partner.steamgames.com/doc/webapi/ISteamRemoteStorage#GetPublishedFileDetails>
-    pub async fn published_file_details(
+    pub async fn get_published_file_details(
         &self,
         ids: &[PublishedFileId],
-    ) -> Result<Vec<PublishedFile>, Error> {
-        if ids.is_empty() {
-            return Err(Error::EmptyBatch);
+    ) -> crate::Result<Vec<PublishedFile>> {
+        self.get_published_file_details_with(ids, QueryOptions::default())
+            .await
+    }
+
+    /// Query Workshop metadata with per-call time budgets.
+    pub async fn get_published_file_details_with(
+        &self,
+        ids: &[PublishedFileId],
+        options: QueryOptions,
+    ) -> crate::Result<Vec<PublishedFile>> {
+        if !(1..=MAX_PUBLISHED_FILES).contains(&ids.len()) {
+            return Err(model::Error::invalid(
+                "ids",
+                format!("expected 1 to {MAX_PUBLISHED_FILES} published file IDs"),
+            ));
         }
-        if ids.len() > MAX_PUBLISHED_FILES {
-            return Err(Error::BatchTooLarge { count: ids.len() });
+        if ids.contains(&PublishedFileId(0)) {
+            return Err(model::Error::invalid(
+                "ids",
+                "published file IDs must be positive",
+            ));
         }
-        if let Some(id) = ids.iter().find(|id| id.0 == 0) {
-            return Err(Error::InvalidPublishedFileId(*id));
-        }
-        let deadline = Instant::now() + OPERATION_TIMEOUT;
+        let request_timeout = options.request_timeout.unwrap_or(self.request_timeout);
+        deadline("request_timeout", request_timeout)?;
+        let deadline = deadline("timeout", options.timeout.unwrap_or(self.timeout))?;
         let mut params = vec![("itemcount".to_owned(), ids.len().to_string())];
         params.extend(
             ids.iter()
@@ -324,7 +423,7 @@ impl Client {
         );
         let result = tokio::time::timeout_at(deadline, async {
             for attempt in 0..MAX_ATTEMPTS {
-                let error = match self.request(&params).await {
+                let error = match self.request(&params, request_timeout).await {
                     Ok(bytes) => return decode(&bytes, ids),
                     Err(error) => error,
                 };
@@ -345,15 +444,20 @@ impl Client {
         })
         .await;
         match result {
-            Ok(result) if Instant::now() < deadline => result,
-            _ => Err(Error::Timeout),
+            Ok(result) if Instant::now() < deadline => result.map_err(Into::into),
+            _ => Err(Error::Timeout.into()),
         }
     }
 
-    async fn request(&self, params: &[(String, String)]) -> Result<Vec<u8>, Error> {
+    async fn request(
+        &self,
+        params: &[(String, String)],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, Error> {
         let response = self
             .http
             .post(&self.endpoint)
+            .timeout(timeout)
             .form(params)
             .send()
             .await
@@ -397,53 +501,24 @@ struct FileResponse {
     #[serde(rename = "publishedfileid")]
     id: PublishedFileId,
     #[serde(flatten)]
-    result: ApiResult<PublishedFileDetails>,
+    result: Option<ApiResult<PublishedFileDetails>>,
 }
 
-// Both the batch and each item carry their own numeric success discriminator.
+// Read the discriminator separately so invalid metadata cannot erase a known item ID.
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum ApiResult<T> {
-    Success {
-        #[serde(rename = "result")]
-        _success: Success,
-        #[serde(flatten)]
-        data: T,
-    },
-    Failure {
-        result: Failure,
-    },
+struct ApiResult<T> {
+    #[serde(rename = "result")]
+    code: ResultCode,
+    #[serde(flatten)]
+    data: Option<T>,
 }
 
 impl<T> ApiResult<T> {
-    fn into_result(self) -> Result<T, ResultCode> {
-        match self {
-            Self::Success { data, .. } => Ok(data),
-            Self::Failure { result } => Err(result.0),
-        }
-    }
-}
-
-struct Success;
-struct Failure(ResultCode);
-
-impl<'de> Deserialize<'de> for Success {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        if ResultCode::deserialize(deserializer)? == ResultCode::OK {
-            Ok(Self)
+    fn into_result(self) -> Result<T, Error> {
+        if self.code == ResultCode::OK {
+            self.data.ok_or(Error::InvalidData)
         } else {
-            Err(de::Error::custom("expected a successful Steam result"))
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for Failure {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let code = ResultCode::deserialize(deserializer)?;
-        if code == ResultCode::OK {
-            Err(de::Error::custom("expected a failed Steam result"))
-        } else {
-            Ok(Self(code))
+            Err(Error::Api(self.code))
         }
     }
 }
@@ -453,7 +528,7 @@ fn decode(bytes: &[u8], ids: &[PublishedFileId]) -> Result<Vec<PublishedFile>, E
         line: error.line(),
         column: error.column(),
     })?;
-    let batch = envelope.response.into_result().map_err(Error::Api)?;
+    let batch = envelope.response.into_result()?;
     if batch.resultcount != ids.len() || batch.publishedfiledetails.len() != ids.len() {
         return Err(Error::ItemCountMismatch {
             requested: ids.len(),
@@ -463,9 +538,18 @@ fn decode(bytes: &[u8], ids: &[PublishedFileId]) -> Result<Vec<PublishedFile>, E
     }
     let mut by_id: HashMap<PublishedFileId, VecDeque<PublishedFile>> = HashMap::new();
     for file in batch.publishedfiledetails {
+        let result_code = file.result.as_ref().map(|result| result.code);
+        let result = match file.result {
+            Some(result) => result.into_result().map_err(model::Error::from),
+            None => Err(model::Error::new(
+                ErrorCode::Protocol,
+                "Steam item has no valid result code",
+            )),
+        };
         by_id.entry(file.id).or_default().push_back(PublishedFile {
             id: file.id,
-            details: file.result.into_result(),
+            result_code,
+            result: result.into(),
         });
     }
     ids.iter()
