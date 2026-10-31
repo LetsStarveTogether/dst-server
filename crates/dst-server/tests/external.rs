@@ -9,11 +9,11 @@ use std::{
 
 use chrono::NaiveDate;
 use dst_server::{
-    external::{
-        KleiClient, KleiConfig, KleiEndpoints, Platform, Region, Room, RoomQuery, VersionType,
-        parse_players, parse_versions,
+    ErrorCode, KleiClient, Outcome,
+    klei::{
+        BatchOptions, KleiConfig, KleiEndpoints, Platform, Region, RequestOptions, Room, RoomQuery,
+        SearchOptions, VersionOptions, VersionType, parse_players, parse_versions,
     },
-    model::{ErrorCode, Outcome},
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -191,6 +191,16 @@ fn lobby_discovery_uses_exact_wire_names() -> anyhow::Result<()> {
         json!(Platform::ALL),
         json!(["Steam", "PSN", "Rail", "XBone", "Switch"])
     );
+    for id in ["", " ", "bad\0id", &"x".repeat(4097)] {
+        assert_eq!(
+            RoomQuery::new(id, Region::UsEast).unwrap_err().code,
+            ErrorCode::Invalid
+        );
+        assert!(
+            serde_json::from_value::<RoomQuery>(json!({"row_id": id, "region": "us-east-1"}))
+                .is_err()
+        );
+    }
     assert_eq!("xbone".parse::<Platform>()?.lobby_name(), "XBone");
     assert!(serde_json::from_value::<Platform>(json!("xbone")).is_err());
     Ok(())
@@ -200,7 +210,7 @@ fn lobby_discovery_uses_exact_wire_names() -> anyhow::Result<()> {
 fn versions_and_lua_players_preserve_source_fields() -> anyhow::Result<()> {
     let html = VERSION_HTML
         .replace("736959", "736960")
-        .replace("06/11/26", "06/10/26")
+        .replace("06/11/26", "06/10/26...")
         + &VERSION_HTML.replace("736959", "736958")
         + VERSION_HTML;
     let versions = parse_versions(&html)?;
@@ -228,6 +238,8 @@ fn versions_and_lua_players_preserve_source_fields() -> anyhow::Result<()> {
         VERSION_HTML.replace("736959 ", "736959.1 "),
         VERSION_HTML.replace("736959 ", "736959 736960 "),
         VERSION_HTML.replace("06/11/26", "06/11/20260"),
+        VERSION_HTML.replace("06/11/26", "06/11/26.."),
+        VERSION_HTML.replace("06/11/26", "06/11/26...extra"),
         VERSION_HTML.replace("06/11/26", "106/11/26"),
         VERSION_HTML.replace("06/11/26", "02/29/26"),
         VERSION_HTML.replace("Release</span>", "unknown</span>"),
@@ -329,16 +341,31 @@ async fn endpoints_preserve_strict_data_and_successful_empty_results() -> anyhow
         }
     })
     .await?;
-    let client = KleiClient::new(server.config())?;
-    assert_eq!(client.get_latest_build("release").await?, 736959);
-    assert_eq!(client.get_latest_build("updatebeta").await?, 736961);
+    let client = KleiClient::new_with(server.config())?;
+    assert_eq!(client.get_latest_build().await?, 736959);
+    assert_eq!(
+        client
+            .get_latest_build_with(VersionOptions {
+                branch: Some("updatebeta".into()),
+                ..Default::default()
+            })
+            .await?,
+        736961
+    );
     for invalid in ["unavailable", "empty", "missing", "metadata"] {
         assert_eq!(
-            client.get_latest_build(invalid).await.unwrap_err().code,
+            client
+                .get_latest_build_with(VersionOptions {
+                    branch: Some(invalid.into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code,
             ErrorCode::Protocol
         );
     }
-    let summary = client.get_version_summary("release").await;
+    let summary = client.get_version_summary().await?;
     let Outcome::Success { value } = summary.announcements else {
         panic!("expected version announcements");
     };
@@ -349,24 +376,132 @@ async fn endpoints_preserve_strict_data_and_successful_empty_results() -> anyhow
     );
     assert_eq!(client.get_regions().await?, ["us-east-1", "eu-central-1"]);
     let lobby = client
-        .lobby(Region::UsEast, Platform::Steam)
+        .get_lobby(Region::UsEast, Platform::Steam)
         .await?
+        .rows
         .remove(0);
     assert_eq!(lobby.region, Region::UsEast);
     assert_eq!(lobby.connect_code(), "c_connect('127.0.0.1', 10999)");
     let secondaries = lobby.secondaries.unwrap();
     assert_eq!(secondaries["2"].addr.unwrap().octets(), [127, 0, 0, 2]);
     assert!(secondaries["3"].addr.is_none());
-    let room = client.room("row-1", Region::UsEast).await?.unwrap();
+    let room = client.get_room("row-1", Region::UsEast).await?.unwrap();
     assert_eq!(room.players[0].prefab, "workshop-123-character");
     assert_eq!(room.mods_info.unwrap()[1], Value::Null);
-    assert!(client.room("missing", Region::UsEast).await?.is_none());
+    assert!(client.get_room("missing", Region::UsEast).await?.is_none());
     assert!(
         client
-            .lobby(Region::ApEast, Platform::Steam)
+            .get_lobby(Region::ApEast, Platform::Steam)
             .await?
+            .rows
             .is_empty()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn defaults_can_be_overridden_and_invalid_calls_never_reach_the_service() -> anyhow::Result<()>
+{
+    let requests = Arc::new(AtomicUsize::new(0));
+    let server = Server::start({
+        let requests = requests.clone();
+        move |request| {
+            requests.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match request.path.as_str() {
+                    "/builds" => Response::json(json!({"release":[1], "test":[2]})),
+                    "/ap-east-1-Steam" => Response {
+                        body_delay: Duration::from_millis(200),
+                        ..Response::json(json!({"GET": []}))
+                    },
+                    _ => Response {
+                        status: 503,
+                        ..Response::json(Value::Null)
+                    },
+                }
+            }
+        }
+    })
+    .await?;
+    let client = KleiClient::new_with(KleiConfig {
+        branch: "test".into(),
+        platforms: vec![Platform::Steam],
+        regions: vec![Region::ApEast],
+        ..server.config()
+    })?;
+    assert_eq!(client.get_latest_build().await?, 2);
+    assert_eq!(
+        client
+            .get_latest_build_with(VersionOptions {
+                branch: Some("release".into()),
+                ..Default::default()
+            })
+            .await?,
+        1
+    );
+    assert_eq!(client.get_version_summary().await?.branch, "test");
+    assert_eq!(
+        client
+            .get_lobby_with(
+                Region::ApEast,
+                Platform::Steam,
+                RequestOptions {
+                    timeout: Some(Duration::from_millis(50))
+                }
+            )
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Timeout
+    );
+    let results = client.get_lobbies().await?;
+    assert_eq!(results.len(), 1);
+    assert!(matches!(results[0].result, Outcome::Success { .. }));
+    let dispatched = requests.load(Ordering::SeqCst);
+    assert_eq!(
+        client
+            .get_version_summary_with(VersionOptions {
+                branch: Some(" ".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Invalid
+    );
+    assert_eq!(
+        client
+            .get_rooms_with(
+                [],
+                BatchOptions {
+                    concurrency: Some(0),
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Invalid
+    );
+    assert_eq!(
+        client
+            .get_lobbies_with(SearchOptions {
+                timeout: Some(Duration::ZERO),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Invalid
+    );
+    let empty = client
+        .search_rooms_with(SearchOptions {
+            platforms: Some(vec![]),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(empty.summary, Default::default());
+    assert_eq!(requests.load(Ordering::SeqCst), dispatched);
     Ok(())
 }
 
@@ -399,14 +534,14 @@ async fn successful_http_responses_must_identify_results_for_the_query() -> anyh
         Response::json(response)
     })
     .await?;
-    let client = KleiClient::new(server.config())?;
+    let client = KleiClient::new_with(server.config())?;
     assert_eq!(
         client.get_regions().await.unwrap_err().code,
         ErrorCode::Protocol
     );
     assert_eq!(
         client
-            .lobby(Region::UsEast, Platform::Steam)
+            .get_lobby(Region::UsEast, Platform::Steam)
             .await
             .unwrap_err()
             .code,
@@ -421,7 +556,7 @@ async fn successful_http_responses_must_identify_results_for_the_query() -> anyh
         "different-region",
     ] {
         assert_eq!(
-            client.room(id, Region::UsEast).await.unwrap_err().code,
+            client.get_room(id, Region::UsEast).await.unwrap_err().code,
             ErrorCode::Protocol,
             "{id}"
         );
@@ -451,13 +586,13 @@ async fn failed_and_redirected_queries_never_become_empty_successes() -> anyhow:
         }
     })
     .await?;
-    let client = KleiClient::new(server.config())?;
-    let error = client.room("row", Region::UsEast).await.unwrap_err();
+    let client = KleiClient::new_with(server.config())?;
+    let error = client.get_room("row", Region::UsEast).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::Transport);
     assert_eq!(error.details()["status"], 307);
     assert!(!error.message.contains("test-credential"));
     let error = client
-        .lobby(Region::UsEast, Platform::Steam)
+        .get_lobby(Region::UsEast, Platform::Steam)
         .await
         .unwrap_err();
     assert_eq!(error.details()["status"], 503);
@@ -468,9 +603,7 @@ async fn failed_and_redirected_queries_never_become_empty_successes() -> anyhow:
             .is_err()
     );
     assert!("moon-base-1".parse::<Region>().is_err());
-    let mut config = server.config();
-    config.access_token = None;
-    let client = KleiClient::new(config)?;
+    let client = KleiClient::new()?;
     assert_eq!(
         client.get_rooms(Vec::new()).await.unwrap_err().code,
         ErrorCode::Invalid
@@ -505,14 +638,14 @@ async fn body_limits_cover_chunking_gzip_and_time_after_headers() -> anyhow::Res
         .await?;
         let mut config = server.config();
         config.max_response_bytes = 64;
-        config.request_timeout = if mode == "timeout" {
+        config.timeout = if mode == "timeout" {
             Duration::from_millis(50)
         } else {
             Duration::from_secs(2)
         };
-        let client = KleiClient::new(config)?;
+        let client = KleiClient::new_with(config)?;
         let error = client
-            .lobby(Region::UsEast, Platform::Steam)
+            .get_lobby(Region::UsEast, Platform::Steam)
             .await
             .unwrap_err();
         assert_eq!(
@@ -586,7 +719,7 @@ async fn room_batches_bound_pending_work_and_keep_order_with_partial_failures() 
     .await?;
     let mut config = server.config();
     config.room_concurrency = 3;
-    let client = Arc::new(KleiClient::new(config)?);
+    let client = Arc::new(KleiClient::new_with(config)?);
     let task = tokio::spawn({
         let client = client.clone();
         let consumed = consumed.clone();
@@ -594,10 +727,7 @@ async fn room_batches_bound_pending_work_and_keep_order_with_partial_failures() 
             client
                 .get_rooms((0..20).map(move |index| {
                     consumed.fetch_add(1, Ordering::SeqCst);
-                    RoomQuery {
-                        row_id: index.to_string(),
-                        region: Region::UsEast,
-                    }
+                    RoomQuery::new(index.to_string(), Region::UsEast).unwrap()
                 }))
                 .await
         }
@@ -610,7 +740,7 @@ async fn room_batches_bound_pending_work_and_keep_order_with_partial_failures() 
     assert_eq!(
         results
             .iter()
-            .map(|result| result.query.row_id.clone())
+            .map(|result| result.query.row_id().to_owned())
             .collect::<Vec<_>>(),
         (0..20).map(|index| index.to_string()).collect::<Vec<_>>()
     );
@@ -651,9 +781,12 @@ async fn discovery_skips_invalid_rows_and_preserves_failed_lobbies() -> anyhow::
         }
     })
     .await?;
-    let client = KleiClient::new(server.config())?;
+    let client = KleiClient::new_with(server.config())?;
     let result = client.discover_rooms().await?;
     assert_eq!(result.lobbies.len(), 20);
+    assert!(
+        matches!(&result.lobbies[0].result, Outcome::Success { value } if value.invalid == 3 && value.rows.len() == 1)
+    );
     assert_eq!(
         result
             .lobbies
@@ -689,17 +822,14 @@ async fn cancelling_a_batch_stops_consuming_its_input() -> anyhow::Result<()> {
     .await?;
     let mut config = server.config();
     config.room_concurrency = 3;
-    let client = KleiClient::new(config)?;
+    let client = KleiClient::new_with(config)?;
     let task = tokio::spawn({
         let consumed = consumed.clone();
         async move {
             client
                 .get_rooms((0..200).map(move |index| {
                     consumed.fetch_add(1, Ordering::SeqCst);
-                    RoomQuery {
-                        row_id: index.to_string(),
-                        region: Region::UsEast,
-                    }
+                    RoomQuery::new(index.to_string(), Region::UsEast).unwrap()
                 }))
                 .await
         }
@@ -726,7 +856,7 @@ async fn ambient_proxy_is_ignored_in_an_isolated_process() -> anyhow::Result<()>
         let mut config = KleiConfig::default();
         config.endpoints.builds = endpoint;
         assert_eq!(
-            KleiClient::new(config)?.get_latest_build("release").await?,
+            KleiClient::new_with(config)?.get_latest_build().await?,
             736959
         );
         return Ok(());

@@ -23,7 +23,7 @@ pub struct LobbyFilter {
     pub client_hosted: Option<bool>,
     pub lan_only: Option<bool>,
     pub season: Option<String>,
-    pub version: Option<u64>,
+    pub build: Option<u64>,
     pub mode: Option<String>,
     pub intent: Option<String>,
 }
@@ -49,14 +49,8 @@ enum RoomMatch {
 
 fn validate_terms(fields: &[(&str, &Option<String>)]) -> Result<()> {
     for (field, term) in fields {
-        if term
-            .as_deref()
-            .is_some_and(|s| !valid_text(s) || s.trim().is_empty())
-        {
-            return Err(Error::invalid(
-                field,
-                "expected nonblank text without NUL, up to 4096 bytes",
-            ));
+        if let Some(term) = term {
+            validate_text(field, term)?;
         }
     }
     Ok(())
@@ -90,7 +84,7 @@ impl LobbyFilter {
             || self
                 .tags
                 .iter()
-                .any(|tag| !valid_text(tag) || tag.trim().is_empty() || tag.contains(','))
+                .any(|tag| !valid_text(tag) || tag.contains(','))
         {
             return Err(Error::invalid(
                 "tags",
@@ -126,7 +120,7 @@ impl LobbyFilter {
             && self.client_hosted.is_none_or(|v| v == lobby.clienthosted)
             && self.lan_only.is_none_or(|v| v == lobby.lanonly)
             && (self.season.is_none() || self.season == lobby.season)
-            && self.version.is_none_or(|v| v == lobby.v)
+            && self.build.is_none_or(|v| v == lobby.v)
             && (self.mode.is_none() || self.mode == lobby.mode)
             && self.intent.as_ref().is_none_or(|v| *v == lobby.intent)
             && name.is_none_or(|pattern| pattern.is_match(&lobby.name))
@@ -205,7 +199,7 @@ pub struct SearchSummary {
     pub active: usize,
     pub players: u64,
     pub capacity: u64,
-    /// Malformed rows omitted before filtering.
+    /// Malformed rows, excluding those known to belong to a different requested host.
     pub invalid_lobbies: usize,
     /// A request failed, a row was invalid, a room disappeared, or a filter could not be checked.
     pub incomplete: bool,
@@ -253,42 +247,45 @@ fn unique<T: Copy + Hash + Eq>(values: &[T]) -> Vec<T> {
 
 impl KleiClient {
     /// Keep the first matching (region, row_id) in the requested region/platform order.
-    pub async fn search_lobbies(
-        &self,
-        regions: &[Region],
-        platforms: &[Platform],
-        filter: &LobbyFilter,
-    ) -> Result<LobbySearch> {
-        Ok(self
-            .matching_lobbies(regions, platforms, &filter.matcher()?)
-            .await)
+    pub async fn search_lobbies(&self) -> Result<LobbySearch> {
+        self.search_lobbies_with(SearchOptions::default()).await
     }
 
-    async fn matching_lobbies(
+    pub async fn search_lobbies_with(
         &self,
-        regions: &[Region],
-        platforms: &[Platform],
+        options: SearchOptions<LobbyFilter>,
+    ) -> Result<LobbySearch> {
+        self.matching_lobbies(
+            &options,
+            options.filter.host.as_deref(),
+            &options.filter.matcher()?,
+        )
+        .await
+    }
+
+    async fn matching_lobbies<F>(
+        &self,
+        options: &SearchOptions<F>,
+        host: Option<&str>,
         matches_lobby: &impl Fn(&Lobby) -> bool,
-    ) -> LobbySearch {
+    ) -> Result<LobbySearch> {
         let mut search = LobbySearch::default();
         let mut seen = HashSet::new();
-        for (query, result) in self
-            .lobby_batches(&unique(regions), &unique(platforms))
-            .await
+        let (regions, platforms) = options.selections(&self.config);
+        for QueryResult { query, result } in self
+            .lobby_batches(&unique(regions), &unique(platforms), host, options.batch())
+            .await?
         {
             let batch = match result {
-                Ok(batch) => batch,
-                Err(error) => {
+                Outcome::Success { value } => value,
+                Outcome::Failure { error } => {
                     search.lobby_errors.push(QueryFailure { query, error });
                     continue;
                 }
             };
             search.summary.invalid_lobbies += batch.invalid;
-            for lobby in batch.rows {
-                if !valid_text(&lobby.row_id) {
-                    search.summary.invalid_lobbies += 1;
-                } else if matches_lobby(&lobby) && seen.insert((lobby.region, lobby.row_id.clone()))
-                {
+            for lobby in batch.rows.into_iter().filter(matches_lobby) {
+                if seen.insert((lobby.region, lobby.row_id.clone())) {
                     search.summary.add(&lobby);
                     search.lobbies.push(lobby);
                 }
@@ -296,23 +293,26 @@ impl KleiClient {
         }
         search.summary.incomplete =
             !search.lobby_errors.is_empty() || search.summary.invalid_lobbies > 0;
-        search
+        Ok(search)
     }
 
     /// Fetch details only for matching lobby rows, then recheck the latest data.
-    pub async fn search_rooms(
+    pub async fn search_rooms(&self) -> Result<RoomSearch> {
+        self.search_rooms_with(SearchOptions::default()).await
+    }
+
+    pub async fn search_rooms_with(
         &self,
-        regions: &[Region],
-        platforms: &[Platform],
-        filter: &RoomFilter,
+        options: SearchOptions<RoomFilter>,
     ) -> Result<RoomSearch> {
         self.require_token()?;
+        let filter = &options.filter;
         filter.validate_details()?;
         let player_name = name_pattern("player_name_contains", &filter.player_name_contains)?;
         let matches_lobby = filter.lobby.matcher()?;
         let candidates = self
-            .matching_lobbies(regions, platforms, &matches_lobby)
-            .await;
+            .matching_lobbies(&options, filter.lobby.host.as_deref(), &matches_lobby)
+            .await?;
         let queries = candidates.lobbies.into_iter().map(|lobby| RoomQuery {
             row_id: lobby.row_id,
             region: lobby.region,
@@ -322,7 +322,7 @@ impl KleiClient {
             ..Default::default()
         };
         search.summary.invalid_lobbies = candidates.summary.invalid_lobbies;
-        for QueryResult { query, result } in self.get_rooms(queries).await? {
+        for QueryResult { query, result } in self.get_rooms_with(queries, options.batch()).await? {
             match result {
                 Outcome::Failure { error } => {
                     search.room_errors.push(QueryFailure { query, error })

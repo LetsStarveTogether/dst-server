@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, net::Ipv4Addr, str::FromStr, sync::LazyLock, ti
 
 use chrono::NaiveDate;
 use regex::Regex;
-use reqwest::{Client, RequestBuilder, Url, redirect::Policy};
+use reqwest::{Client, RequestBuilder, redirect::Policy};
 use scraper::{Html, Selector};
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -104,12 +104,13 @@ pub struct Secondary {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Lobby {
-    #[serde(rename = "__rowId")]
+    #[serde(rename = "__rowId", deserialize_with = "deserialize_id")]
     pub row_id: String,
     pub name: String,
     #[serde(rename = "__addr")]
     pub addr: Ipv4Addr,
     pub port: u16,
+    #[serde(deserialize_with = "deserialize_id")]
     pub host: String,
     pub connected: u32,
     pub maxconnections: u32,
@@ -245,7 +246,8 @@ pub fn parse_versions(html: &str) -> Result<Vec<Version>> {
     static NUMBER: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)$").unwrap());
     static DATE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(?:Released\s+)?([0-9]{1,2})/([0-9]{1,2})/(?:20)?([0-9]{2})$").unwrap()
+        Regex::new(r"^(?:Released\s+)?([0-9]{1,2})/([0-9]{1,2})/(?:20)?([0-9]{2})(?:\.{3})?$")
+            .unwrap()
     });
     let parse_number = |text: &str| {
         let text = text.trim();
@@ -313,7 +315,8 @@ pub fn parse_versions(html: &str) -> Result<Vec<Version>> {
     Ok(versions)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct KleiEndpoints {
     pub builds: String,
     pub versions: String,
@@ -340,7 +343,10 @@ impl Default for KleiEndpoints {
 pub struct KleiConfig {
     pub access_token: Option<String>,
     pub endpoints: KleiEndpoints,
-    pub request_timeout: Duration,
+    pub branch: String,
+    pub regions: Vec<Region>,
+    pub platforms: Vec<Platform>,
+    pub timeout: Duration,
     pub connect_timeout: Duration,
     pub max_response_bytes: usize,
     pub lobby_concurrency: usize,
@@ -352,11 +358,59 @@ impl Default for KleiConfig {
         Self {
             access_token: None,
             endpoints: KleiEndpoints::default(),
-            request_timeout: Duration::from_secs(30),
+            branch: "release".into(),
+            regions: Region::ALL.into(),
+            platforms: Platform::ALL.into(),
+            timeout: Duration::from_secs(30),
             connect_timeout: Duration::from_secs(10),
             max_response_bytes: 32 * 1024 * 1024,
             lobby_concurrency: 8,
             room_concurrency: 24,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RequestOptions {
+    pub timeout: Option<Duration>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VersionOptions {
+    pub branch: Option<String>,
+    pub timeout: Option<Duration>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BatchOptions {
+    pub timeout: Option<Duration>,
+    pub concurrency: Option<usize>,
+}
+
+/// Omitted selections inherit the client's defaults. Empty selections issue no requests.
+#[derive(Debug, Clone, Default)]
+pub struct SearchOptions<F = ()> {
+    pub filter: F,
+    pub regions: Option<Vec<Region>>,
+    pub platforms: Option<Vec<Platform>>,
+    /// Per HTTP request, including each room detail lookup.
+    pub timeout: Option<Duration>,
+    /// Overrides both lobby and room concurrency for this operation.
+    pub concurrency: Option<usize>,
+}
+
+impl<F> SearchOptions<F> {
+    fn selections<'a>(&'a self, defaults: &'a KleiConfig) -> (&'a [Region], &'a [Platform]) {
+        (
+            self.regions.as_deref().unwrap_or(&defaults.regions),
+            self.platforms.as_deref().unwrap_or(&defaults.platforms),
+        )
+    }
+
+    fn batch(&self) -> BatchOptions {
+        BatchOptions {
+            timeout: self.timeout,
+            concurrency: self.concurrency,
         }
     }
 }
@@ -370,8 +424,38 @@ pub struct LobbyQuery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoomQuery {
-    pub row_id: String,
+    #[serde(deserialize_with = "deserialize_id")]
+    row_id: String,
     pub region: Region,
+}
+
+impl RoomQuery {
+    /// Validate the target before it enters a lazily consumed batch.
+    pub fn new(row_id: impl Into<String>, region: Region) -> Result<Self> {
+        let row_id = row_id.into();
+        validate_text("row_id", &row_id)?;
+        Ok(Self { row_id, region })
+    }
+
+    pub fn row_id(&self) -> &str {
+        &self.row_id
+    }
+}
+
+fn validate_text(field: &str, text: &str) -> Result<()> {
+    if !valid_text(text) {
+        return Err(Error::invalid(
+            field,
+            "expected nonblank text without NUL, up to 4096 bytes",
+        ));
+    }
+    Ok(())
+}
+
+fn deserialize_id<'de, D: Deserializer<'de>>(input: D) -> std::result::Result<String, D::Error> {
+    let id = String::deserialize(input)?;
+    validate_text("id", &id).map_err(serde::de::Error::custom)?;
+    Ok(id)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -383,17 +467,39 @@ pub struct QueryResult<Q, T> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoomDiscovery {
     /// Retained so an unavailable lobby cannot silently hide undiscovered rooms.
-    pub lobbies: Vec<QueryResult<LobbyQuery, Vec<Lobby>>>,
+    pub lobbies: Vec<QueryResult<LobbyQuery, LobbyRows>>,
     pub rooms: Vec<QueryResult<RoomQuery, Option<Room>>>,
 }
 
-struct LobbyRows {
-    rows: Vec<Lobby>,
-    invalid: usize,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LobbyRows {
+    pub rows: Vec<Lobby>,
+    /// Number of malformed rows omitted from this response.
+    pub invalid: usize,
 }
 
 fn valid_text(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 4096 && !value.contains('\0')
+    value.len() <= 4096 && !value.trim().is_empty() && !value.contains('\0')
+}
+
+fn checked_timeout(field: &str, timeout: Duration) -> Result<Duration> {
+    if timeout.is_zero() || std::time::Instant::now().checked_add(timeout).is_none() {
+        return Err(Error::invalid(
+            field,
+            "HTTP timeout is outside the supported range",
+        ));
+    }
+    Ok(timeout)
+}
+
+fn checked_concurrency(value: usize) -> Result<usize> {
+    if value == 0 {
+        return Err(Error::invalid(
+            "concurrency",
+            "concurrency must be positive",
+        ));
+    }
+    Ok(value)
 }
 
 pub struct KleiClient {
@@ -402,28 +508,20 @@ pub struct KleiClient {
 }
 
 impl KleiClient {
-    pub fn new(config: KleiConfig) -> Result<Self> {
-        if config.lobby_concurrency == 0
-            || config.room_concurrency == 0
-            || config.max_response_bytes == 0
-        {
+    pub fn new() -> Result<Self> {
+        Self::new_with(KleiConfig::default())
+    }
+
+    pub fn new_with(config: KleiConfig) -> Result<Self> {
+        validate_text("branch", &config.branch)?;
+        checked_concurrency(config.lobby_concurrency)?;
+        checked_concurrency(config.room_concurrency)?;
+        checked_timeout("timeout", config.timeout)?;
+        checked_timeout("connect_timeout", config.connect_timeout)?;
+        if config.max_response_bytes == 0 {
             return Err(Error::invalid(
-                "klei",
-                "concurrency and body limits must be positive",
-            ));
-        }
-        if config.request_timeout.is_zero()
-            || config.connect_timeout.is_zero()
-            || std::time::Instant::now()
-                .checked_add(config.request_timeout)
-                .is_none()
-            || std::time::Instant::now()
-                .checked_add(config.connect_timeout)
-                .is_none()
-        {
-            return Err(Error::invalid(
-                "klei",
-                "HTTP timeouts are outside the supported range",
+                "max_response_bytes",
+                "response byte limit must be positive",
             ));
         }
         if config
@@ -443,7 +541,7 @@ impl KleiClient {
             &config.endpoints.lobby,
             &config.endpoints.room,
         ] {
-            endpoint_url(
+            crate::http_endpoint(
                 &endpoint
                     .replace("{region}", Region::UsEast.as_str())
                     .replace("{platform}", Platform::Steam.lobby_name()),
@@ -453,7 +551,6 @@ impl KleiClient {
             .no_proxy()
             .redirect(Policy::none())
             .retry(reqwest::retry::never())
-            .timeout(config.request_timeout)
             .connect_timeout(config.connect_timeout)
             .user_agent(concat!("dst-server/", env!("CARGO_PKG_VERSION")))
             .build()
@@ -461,16 +558,30 @@ impl KleiClient {
         Ok(Self { client, config })
     }
 
-    pub async fn get_latest_build(&self, version_type: &str) -> Result<u64> {
-        let bytes = self
-            .read(
-                self.client
-                    .get(endpoint_url(&self.config.endpoints.builds)?),
-            )
-            .await?;
+    fn timeout(&self, timeout: Option<Duration>) -> Result<Duration> {
+        checked_timeout("timeout", timeout.unwrap_or(self.config.timeout))
+    }
+
+    fn version_options(&self, options: VersionOptions) -> Result<(String, Duration)> {
+        let branch = options.branch.unwrap_or_else(|| self.config.branch.clone());
+        validate_text("branch", &branch)?;
+        Ok((branch, self.timeout(options.timeout)?))
+    }
+
+    pub async fn get_latest_build(&self) -> Result<u64> {
+        self.get_latest_build_with(VersionOptions::default()).await
+    }
+
+    pub async fn get_latest_build_with(&self, options: VersionOptions) -> Result<u64> {
+        let (branch, timeout) = self.version_options(options)?;
+        self.latest_build(&branch, timeout).await
+    }
+
+    async fn latest_build(&self, branch: &str, timeout: Duration) -> Result<u64> {
+        let bytes = self.get(&self.config.endpoints.builds, timeout).await?;
         let builds: Map<String, Value> = decode(&bytes, "builds")?;
         let versions = builds
-            .get(version_type)
+            .get(branch)
             .and_then(Value::as_array)
             .ok_or_else(|| {
                 Error::new(
@@ -499,18 +610,22 @@ impl KleiClient {
     }
 
     pub async fn get_versions(&self) -> Result<Vec<Version>> {
-        let bytes = self
-            .read(
-                self.client
-                    .get(endpoint_url(&self.config.endpoints.versions)?),
-            )
-            .await?;
+        self.get_versions_with(RequestOptions::default()).await
+    }
+
+    pub async fn get_versions_with(&self, options: RequestOptions) -> Result<Vec<Version>> {
+        let timeout = self.timeout(options.timeout)?;
+        let bytes = self.get(&self.config.endpoints.versions, timeout).await?;
         let html = std::str::from_utf8(&bytes)
             .map_err(|_| Error::new(ErrorCode::Protocol, "Klei version page is not UTF-8"))?;
         parse_versions(html)
     }
 
     pub async fn get_regions(&self) -> Result<Vec<String>> {
+        self.get_regions_with(RequestOptions::default()).await
+    }
+
+    pub async fn get_regions_with(&self, options: RequestOptions) -> Result<Vec<String>> {
         // Flattened metadata allows extra keys while requiring named JSON objects.
         #[derive(Deserialize)]
         struct Capabilities {
@@ -526,12 +641,8 @@ impl KleiClient {
             #[serde(flatten)]
             _metadata: IgnoredAny,
         }
-        let bytes = self
-            .read(
-                self.client
-                    .get(endpoint_url(&self.config.endpoints.regions)?),
-            )
-            .await?;
+        let timeout = self.timeout(options.timeout)?;
+        let bytes = self.get(&self.config.endpoints.regions, timeout).await?;
         Ok(decode::<Capabilities>(&bytes, "regions")?
             .regions
             .into_iter()
@@ -539,36 +650,89 @@ impl KleiClient {
             .collect())
     }
 
-    /// Omits individual lobby entries that fail validation for the requested region.
-    pub async fn lobby(&self, region: Region, platform: Platform) -> Result<Vec<Lobby>> {
-        Ok(self.lobby_rows(region, platform).await?.rows)
+    /// Omit the platform only when the client has a single configured platform.
+    pub async fn get_lobby(
+        &self,
+        region: Region,
+        platform: impl Into<Option<Platform>>,
+    ) -> Result<LobbyRows> {
+        self.get_lobby_with(region, platform, RequestOptions::default())
+            .await
     }
 
-    async fn lobby_rows(&self, region: Region, platform: Platform) -> Result<LobbyRows> {
+    pub async fn get_lobby_with(
+        &self,
+        region: Region,
+        platform: impl Into<Option<Platform>>,
+        options: RequestOptions,
+    ) -> Result<LobbyRows> {
+        let platform = match (platform.into(), self.config.platforms.as_slice()) {
+            (Some(platform), _) => platform,
+            (None, [platform]) => *platform,
+            _ => return Err(Error::invalid("platform", "select one Klei platform")),
+        };
+        self.lobby_rows(region, platform, None, self.timeout(options.timeout)?)
+            .await
+    }
+
+    async fn lobby_rows(
+        &self,
+        region: Region,
+        platform: Platform,
+        host: Option<&str>,
+        timeout: Duration,
+    ) -> Result<LobbyRows> {
         let endpoint = self
             .config
             .endpoints
             .lobby
             .replace("{region}", region.as_str())
             .replace("{platform}", platform.lobby_name());
-        let bytes = self.read(self.client.get(endpoint_url(&endpoint)?)).await?;
-        let rows = decode_rows(&bytes, region)?;
+        let bytes = self.get(&endpoint, timeout).await?;
+        let mut rows = decode_rows(&bytes)?;
+        if let Some(host) = host {
+            // An unreadable host cannot rule out a match.
+            rows.retain(|row| {
+                row["host"]
+                    .as_str()
+                    .is_none_or(|owner| !valid_text(owner) || owner == host)
+            });
+        }
         let total = rows.len();
-        let rows: Vec<_> = rows.filter_map(Result::ok).collect();
+        let rows: Vec<_> = rows
+            .into_iter()
+            .filter_map(|row| decode_row::<Lobby>(row, region).ok())
+            .collect();
         Ok(LobbyRows {
             invalid: total - rows.len(),
             rows,
         })
     }
 
-    pub async fn room(&self, row_id: &str, region: Region) -> Result<Option<Room>> {
+    pub async fn get_room(&self, row_id: &str, region: Region) -> Result<Option<Room>> {
+        self.get_room_with(row_id, region, RequestOptions::default())
+            .await
+    }
+
+    pub async fn get_room_with(
+        &self,
+        row_id: &str,
+        region: Region,
+        options: RequestOptions,
+    ) -> Result<Option<Room>> {
         let token = self.require_token()?;
-        if !valid_text(row_id) {
-            return Err(Error::invalid(
-                "row_id",
-                "Klei row identifier is empty or exceeds the permitted bounds",
-            ));
-        }
+        validate_text("row_id", row_id)?;
+        self.read_room(token, row_id, region, self.timeout(options.timeout)?)
+            .await
+    }
+
+    async fn read_room(
+        &self,
+        token: &str,
+        row_id: &str,
+        region: Region,
+        timeout: Duration,
+    ) -> Result<Option<Room>> {
         let endpoint = self
             .config
             .endpoints
@@ -576,57 +740,69 @@ impl KleiClient {
             .replace("{region}", region.as_str());
         let payload = json!({"__gameId": "DontStarveTogether", "__token": token, "query": {"__rowId": row_id}});
         let bytes = self
-            .read(self.client.post(endpoint_url(&endpoint)?).json(&payload))
+            .read(
+                self.client
+                    .post(crate::http_endpoint(&endpoint)?)
+                    .json(&payload),
+                timeout,
+            )
             .await?;
-        let mut rooms = decode_rows::<Room>(&bytes, region)?.collect::<Result<Vec<_>>>()?;
-        let room = rooms.pop();
-        if !rooms.is_empty()
-            || room
-                .as_ref()
-                .is_some_and(|room| room.lobby.row_id != row_id)
-        {
-            return Err(Error::new(
+        let mut rows = decode_rows(&bytes)?;
+        match rows.pop() {
+            None => Ok(None),
+            Some(row) if rows.is_empty() && row["__rowId"].as_str() == Some(row_id) => {
+                decode_row(row, region).map(Some)
+            }
+            Some(_) => Err(Error::new(
                 ErrorCode::Protocol,
                 "Klei room response does not match the requested row",
-            ));
+            )),
         }
-        Ok(room)
     }
 
     /// Each region/platform result remains visible, including a failed request.
-    pub async fn get_lobbies(
+    pub async fn get_lobbies(&self) -> Result<Vec<QueryResult<LobbyQuery, LobbyRows>>> {
+        self.get_lobbies_with(SearchOptions::default()).await
+    }
+
+    pub async fn get_lobbies_with(
         &self,
-        regions: &[Region],
-        platforms: &[Platform],
-    ) -> Vec<QueryResult<LobbyQuery, Vec<Lobby>>> {
-        self.lobby_batches(regions, platforms)
+        options: SearchOptions,
+    ) -> Result<Vec<QueryResult<LobbyQuery, LobbyRows>>> {
+        let (regions, platforms) = options.selections(&self.config);
+        self.lobby_batches(regions, platforms, None, options.batch())
             .await
-            .into_iter()
-            .map(|(query, result)| QueryResult {
-                query,
-                result: result.map(|rows| rows.rows).into(),
-            })
-            .collect()
     }
 
     async fn lobby_batches(
         &self,
         regions: &[Region],
         platforms: &[Platform],
-    ) -> Vec<(LobbyQuery, Result<LobbyRows>)> {
+        host: Option<&str>,
+        options: BatchOptions,
+    ) -> Result<Vec<QueryResult<LobbyQuery, LobbyRows>>> {
+        let timeout = self.timeout(options.timeout)?;
+        let concurrency =
+            checked_concurrency(options.concurrency.unwrap_or(self.config.lobby_concurrency))?;
         let queries = regions.iter().copied().flat_map(|region| {
             platforms
                 .iter()
                 .copied()
                 .map(move |platform| LobbyQuery { region, platform })
         });
-        crate::batch::collect(
+        Ok(crate::batch::collect(
             queries.map(|query| async move {
-                (query, self.lobby_rows(query.region, query.platform).await)
+                QueryResult {
+                    query,
+                    result: self
+                        .lobby_rows(query.region, query.platform, host, timeout)
+                        .await
+                        .into(),
+                }
             }),
-            self.config.lobby_concurrency,
+            concurrency,
         )
-        .await
+        .await)
     }
 
     /// Iterators are consumed only as request slots become available. A slow
@@ -635,24 +811,43 @@ impl KleiClient {
         &self,
         rooms: I,
     ) -> Result<Vec<QueryResult<RoomQuery, Option<Room>>>> {
-        self.require_token()?;
+        self.get_rooms_with(rooms, BatchOptions::default()).await
+    }
+
+    pub async fn get_rooms_with<I: IntoIterator<Item = RoomQuery>>(
+        &self,
+        rooms: I,
+        options: BatchOptions,
+    ) -> Result<Vec<QueryResult<RoomQuery, Option<Room>>>> {
+        let token = self.require_token()?;
+        let concurrency =
+            checked_concurrency(options.concurrency.unwrap_or(self.config.room_concurrency))?;
+        let timeout = self.timeout(options.timeout)?;
         Ok(crate::batch::collect(
             rooms.into_iter().map(|query| async move {
-                let result = self.room(&query.row_id, query.region).await.into();
+                let result = self
+                    .read_room(token, &query.row_id, query.region, timeout)
+                    .await
+                    .into();
                 QueryResult { query, result }
             }),
-            self.config.room_concurrency,
+            concurrency,
         )
         .await)
     }
 
     pub async fn discover_rooms(&self) -> Result<RoomDiscovery> {
+        self.discover_rooms_with(SearchOptions::default()).await
+    }
+
+    pub async fn discover_rooms_with(&self, options: SearchOptions) -> Result<RoomDiscovery> {
         self.require_token()?;
-        let lobbies = self.get_lobbies(&Region::ALL, &Platform::ALL).await;
+        let batch = options.batch();
+        let lobbies = self.get_lobbies_with(options).await?;
         let queries: Vec<_> = lobbies
             .iter()
             .flat_map(|result| match &result.result {
-                Outcome::Success { value } => value.as_slice(),
+                Outcome::Success { value } => value.rows.as_slice(),
                 Outcome::Failure { .. } => &[],
             })
             .map(|lobby| RoomQuery {
@@ -660,7 +855,7 @@ impl KleiClient {
                 region: lobby.region,
             })
             .collect();
-        let rooms = self.get_rooms(queries).await?;
+        let rooms = self.get_rooms_with(queries, batch).await?;
         Ok(RoomDiscovery { lobbies, rooms })
     }
 
@@ -673,8 +868,13 @@ impl KleiClient {
         })
     }
 
-    async fn read(&self, request: RequestBuilder) -> Result<Vec<u8>> {
-        let response = request.send().await.map_err(http_error)?;
+    async fn get(&self, endpoint: &str, timeout: Duration) -> Result<Vec<u8>> {
+        self.read(self.client.get(crate::http_endpoint(endpoint)?), timeout)
+            .await
+    }
+
+    async fn read(&self, request: RequestBuilder, timeout: Duration) -> Result<Vec<u8>> {
+        let response = request.timeout(timeout).send().await.map_err(http_error)?;
         if !response.status().is_success() {
             return Err(Error::new(
                 ErrorCode::Transport,
@@ -687,23 +887,6 @@ impl KleiClient {
         })
         .await
     }
-}
-
-fn endpoint_url(endpoint: &str) -> Result<Url> {
-    let url = Url::parse(endpoint)
-        .map_err(|_| Error::invalid("endpoint", "Klei endpoint must be an absolute HTTP URL"))?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(Error::invalid(
-            "endpoint",
-            "Klei endpoint must be an HTTP URL without embedded credentials or fragments",
-        ));
-    }
-    Ok(url)
 }
 
 fn http_error(error: reqwest::Error) -> Error {
@@ -727,10 +910,7 @@ fn decode<T: DeserializeOwned>(bytes: &[u8], kind: &str) -> Result<T> {
     })
 }
 
-fn decode_rows<T: DeserializeOwned>(
-    bytes: &[u8],
-    region: Region,
-) -> Result<impl ExactSizeIterator<Item = Result<T>>> {
+fn decode_rows(bytes: &[u8]) -> Result<Vec<Value>> {
     #[derive(Deserialize)]
     struct Rows {
         #[serde(rename = "GET")]
@@ -738,21 +918,22 @@ fn decode_rows<T: DeserializeOwned>(
         #[serde(flatten)]
         _metadata: IgnoredAny,
     }
-    let rows = decode::<Rows>(bytes, "row")?.rows;
-    Ok(rows.into_iter().map(move |mut value| {
-        let row = value
-            .as_object_mut()
-            .ok_or_else(|| Error::new(ErrorCode::Protocol, "Klei row must be an object"))?;
-        let row_region = row
-            .entry("region")
-            .or_insert_with(|| region.as_str().into());
-        if row_region.as_str() != Some(region.as_str()) {
-            return Err(Error::new(
-                ErrorCode::Protocol,
-                "Klei row is outside the requested region",
-            ));
-        }
-        serde_json::from_value(value)
-            .map_err(|_| Error::new(ErrorCode::Protocol, "Klei row does not match its schema"))
-    }))
+    Ok(decode::<Rows>(bytes, "row")?.rows)
+}
+
+fn decode_row<T: DeserializeOwned>(mut value: Value, region: Region) -> Result<T> {
+    let row = value
+        .as_object_mut()
+        .ok_or_else(|| Error::new(ErrorCode::Protocol, "Klei row must be an object"))?;
+    let row_region = row
+        .entry("region")
+        .or_insert_with(|| region.as_str().into());
+    if row_region.as_str() != Some(region.as_str()) {
+        return Err(Error::new(
+            ErrorCode::Protocol,
+            "Klei row is outside the requested region",
+        ));
+    }
+    serde_json::from_value(value)
+        .map_err(|_| Error::new(ErrorCode::Protocol, "Klei row does not match its schema"))
 }

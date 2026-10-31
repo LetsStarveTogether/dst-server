@@ -132,13 +132,27 @@ pub struct VersionSummary {
 
 impl KleiClient {
     /// Query the official branch and announcements independently, retaining each error.
-    pub async fn get_version_summary(&self, branch: &str) -> VersionSummary {
-        let (build, versions) = tokio::join!(self.get_latest_build(branch), self.get_versions());
-        VersionSummary {
-            branch: branch.to_owned(),
+    pub async fn get_version_summary(&self) -> Result<VersionSummary> {
+        self.get_version_summary_with(VersionOptions::default())
+            .await
+    }
+
+    pub async fn get_version_summary_with(
+        &self,
+        options: VersionOptions,
+    ) -> Result<VersionSummary> {
+        let (branch, timeout) = self.version_options(options)?;
+        let (build, versions) = tokio::join!(
+            self.latest_build(&branch, timeout),
+            self.get_versions_with(RequestOptions {
+                timeout: Some(timeout)
+            }),
+        );
+        Ok(VersionSummary {
+            branch,
             build: build.into(),
             announcements: versions.map(VersionAnnouncements::from).into(),
-        }
+        })
     }
 }
 
