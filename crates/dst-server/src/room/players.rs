@@ -1,6 +1,10 @@
 //! Route player operations using the observed world session and entity identity.
 use super::*;
 
+pub(super) fn matches_user(value: &Value, userid: &str) -> bool {
+    value.is_null() || value["userid"] == userid
+}
+
 #[derive(Deserialize, garde::Validate)]
 #[garde(allow_unvalidated)]
 struct PlayerObservation {
@@ -181,6 +185,10 @@ impl Room {
         }
 
         match request {
+            Request::Inventory { .. } if !matches_user(&result, userid) => Err(Error::new(
+                ErrorCode::Protocol,
+                "inventory belongs to another player",
+            )),
             Request::Inventory { .. } => Ok(RoomReply::Native(result)),
             Request::Give { .. } | Request::Remove { .. } => {
                 native_result(request.method(), result).map(RoomReply::Count)

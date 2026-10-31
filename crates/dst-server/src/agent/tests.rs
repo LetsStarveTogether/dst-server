@@ -11,7 +11,7 @@ fn room_request(request: Request) -> Envelope {
 
 fn configure_request(configuration: &Value) -> Envelope {
     room_request(Request::Configure {
-        configuration: Box::new(ClusterConfig::from_ref(configuration).unwrap()),
+        configuration: Box::new(crate::ClusterConfig::from_value(configuration.clone()).unwrap()),
         replace_permissions: false,
     })
 }

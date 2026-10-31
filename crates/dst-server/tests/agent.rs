@@ -8,12 +8,12 @@ use std::{
 
 use chrono::{Timelike, Utc};
 use dst_server::{
-    files::RoomLock,
-    model::{Envelope, ErrorCode, Phase, Request, Target},
-    policy::Policy,
-    room::RoomReply,
-    rpc::{Client, StreamKind},
-    settings::ClusterConfig,
+    AgentClient,
+    client::StreamKind,
+    runtime::files::RoomLock,
+    runtime::model::{Envelope, ErrorCode, Phase, Request, Target},
+    runtime::policy::Policy,
+    runtime::room::RoomReply,
 };
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
@@ -132,11 +132,11 @@ if not prepared.exists():
         self.child = Self::launch(self.directory.path(), &self.root, &[]);
     }
 
-    async fn client(&mut self) -> Client {
+    async fn client(&mut self) -> AgentClient {
         self.client_in_phase("running").await
     }
 
-    async fn client_in_phase(&mut self, phase: &str) -> Client {
+    async fn client_in_phase(&mut self, phase: &str) -> AgentClient {
         timeout(Duration::from_secs(40), async {
             loop {
                 assert!(
@@ -144,7 +144,7 @@ if not prepared.exists():
                     "Agent exited: {}",
                     self.log()
                 );
-                if let Ok(client) = Client::connect(self.root.join(".dst-agent.sock")).await {
+                if let Ok(client) = AgentClient::connect(self.root.join(".dst-agent.sock")).await {
                     let status = call(&client, Request::Status {}).await;
                     if status["agent"]["ready"] == true && status["phase"] == phase {
                         return client;
@@ -199,7 +199,7 @@ if not prepared.exists():
         }
     }
 
-    async fn stop_cleanly(&mut self, client: Client) {
+    async fn stop_cleanly(&mut self, client: AgentClient) {
         call(&client, Request::Stop { notice: None }).await;
         self.wait(0).await;
         client.close().await.unwrap();
@@ -227,7 +227,7 @@ impl Drop for Agent {
     }
 }
 
-async fn call(client: &Client, request: Request) -> Value {
+async fn call(client: &AgentClient, request: Request) -> Value {
     client
         .call(Envelope::new(Target::Room, request).unwrap())
         .await
@@ -356,14 +356,14 @@ async fn cli_reports_failing_shards_and_lua_errors_with_their_output() {
     agent.wait(0).await;
 }
 
-async fn online_host() -> (Agent, Client, dst_server::host::Host) {
+async fn online_host() -> (Agent, AgentClient, dst_server::runtime::host::Host) {
     use dst_server::{
-        deployment::{ContainerUnit, DeploymentOptions, PortMapping},
-        host::Host,
+        runtime::deployment::{ContainerUnit, DeploymentOptions, PortMapping},
+        runtime::host::Host,
     };
     let mut agent = Agent::spawn(true, false);
     let client = agent.client_in_phase("stopped").await;
-    let configuration = call(&client, Request::ReadConfiguration {}).await;
+    let configuration = client.get_config().await.unwrap().validated().unwrap();
     let units = agent.directory.path().join("units");
     fs::create_dir(&units).unwrap();
     let options = DeploymentOptions {
@@ -376,15 +376,10 @@ async fn online_host() -> (Agent, Client, dst_server::host::Host) {
             .collect(),
         ..Default::default()
     };
-    ContainerUnit::for_cluster(
-        "dst-001",
-        &agent.root,
-        &ClusterConfig::from_value(configuration["cluster"].clone()).unwrap(),
-        options,
-    )
-    .unwrap()
-    .save(&units)
-    .unwrap();
+    ContainerUnit::for_cluster("dst-001", &agent.root, &configuration, options)
+        .unwrap()
+        .save(&units)
+        .unwrap();
     fs::write(agent.directory.path().join("service-state"), "active").unwrap();
     let mut host = Host::new(agent.directory.path(), &units);
     let systemctl = agent.directory.path().join("systemctl");
@@ -406,7 +401,7 @@ async fn online_host_field_edits_preserve_concurrent_changes() {
         if let Err(error) = result {
             assert_eq!(
                 error
-                    .downcast_ref::<dst_server::model::Error>()
+                    .downcast_ref::<dst_server::runtime::model::Error>()
                     .unwrap()
                     .code,
                 ErrorCode::Busy
@@ -433,6 +428,34 @@ async fn online_host_field_edits_preserve_concurrent_changes() {
 }
 
 #[tokio::test]
+async fn online_replace_validates_the_merged_settings_under_the_agent_lock() -> anyhow::Result<()> {
+    let (mut agent, client, host) = online_host().await;
+    host.edit_fields(
+        1,
+        &[("/cluster/settings/max_players".into(), json!(32))],
+        &[],
+    )
+    .await?;
+    let mut sparse = client.get_config().await?;
+    sparse.settings.max_players = None;
+    sparse.settings.whitelist_slots = Some(20);
+    let host = dst_server::LocalHost::from(std::sync::Arc::new(host));
+    let saved = host.replace_config(1, &sparse).await?;
+    assert_eq!(saved.settings.max_players, Some(32));
+    assert_eq!(saved.settings.whitelist_slots, Some(20));
+    sparse.settings.whitelist_slots = Some(21);
+    client.replace_config(&sparse).await?;
+    assert_eq!(host.get_config(1).await?.settings.whitelist_slots, Some(21));
+    let ini = agent.root.join("cluster.ini");
+    let before = fs::read(&ini)?;
+    sparse.settings.max_players = Some(16);
+    assert!(client.replace_config(sparse).await.is_err());
+    assert_eq!(fs::read(ini)?, before);
+    agent.stop_cleanly(client).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn online_room_edit_preserves_secrets_and_redacts_public_output() {
     let (mut agent, client, host) = online_host().await;
     let secrets = [
@@ -442,11 +465,15 @@ async fn online_room_edit_preserves_secrets_and_redacts_public_output() {
             json!("fixture-password"),
         ),
     ];
-    let room = host.edit_fields(1, &secrets, &[]).await.unwrap();
-    let renamed = room
-        .edit("/cluster/settings/cluster_name", json!("renamed"), false)
-        .unwrap();
-    let saved = host.edit(&renamed).await.unwrap();
+    host.edit_fields(1, &secrets, &[]).await.unwrap();
+    host.edit_fields(
+        1,
+        &[("/cluster/settings/cluster_name".into(), json!("renamed"))],
+        &[],
+    )
+    .await
+    .unwrap();
+    let saved = host.load(1).await.unwrap();
     let editable = saved.as_value();
     let public = json!(saved);
     assert_eq!(public["cluster"]["settings"]["cluster_name"], "renamed");
@@ -458,7 +485,7 @@ async fn online_room_edit_preserves_secrets_and_redacts_public_output() {
 }
 
 #[tokio::test]
-async fn online_edit_distinguishes_preflight_from_failed_readback() {
+async fn online_policy_edits_check_mounts_and_skip_native_readback() {
     let (mut agent, client, host) = online_host().await;
     let observed = host.wait_ready(1, Duration::from_secs(2)).await.unwrap();
     assert_eq!(observed.game.as_ref().unwrap().room.phase, Phase::Stopped);
@@ -503,14 +530,7 @@ async fn online_edit_distinguishes_preflight_from_failed_readback() {
     let ini = agent.root.join("cluster.ini");
     let contents = fs::read(&ini).unwrap();
     fs::write(&ini, "[invalid-section]\nsecret=private\n").unwrap();
-    let error = host.edit_fields(1, &append, &[]).await.unwrap_err();
-    let error = error.downcast_ref::<dst_server::model::Error>().unwrap();
-    assert_eq!(error.code, ErrorCode::PartialFailure);
-    assert_eq!(
-        error.details(),
-        json!({"applied":true,"number":1,"stage":"readback"})
-    );
-    assert!(!error.message.contains("private"));
+    host.edit_fields(1, &append, &[]).await.unwrap();
     fs::write(ini, contents).unwrap();
     assert_eq!(host.load(1).await.unwrap().policy.schedule.len(), 2);
     agent.stop_cleanly(client).await;
@@ -729,7 +749,7 @@ async fn initial_mod_download_finishes_before_automatic_game_start() {
         "policy_state": {
             "current_opening": null, "last_opening": "2026-01-01T00:00:00Z",
             "last_closing_notice": {"close": "2026-01-01T04:00:00Z", "minutes": 1},
-            "mods": dst_server::policy::ModMaintenance::default()
+            "mods": dst_server::runtime::policy::ModMaintenance::default()
         },
         "recovery": {"phase": "clear"}
     }));
@@ -853,8 +873,8 @@ async fn policy_changes_open_and_close_games_repeatedly_in_the_same_agent() {
 async fn closed_agent_reports_invalid_mod_setup_and_accepts_its_repair() {
     let mut agent = Agent::spawn(true, false);
     let client = agent.client_in_phase("stopped").await;
-    let mut configuration = call(&client, Request::ReadConfiguration {}).await["cluster"].take();
-    configuration["downloads"] = json!({});
+    let mut configuration = client.get_config().await.unwrap();
+    configuration.downloads = Some(Default::default());
     agent.stop_cleanly(client).await;
 
     let mut control = agent.control();
@@ -889,14 +909,7 @@ async fn closed_agent_reports_invalid_mod_setup_and_accepts_its_repair() {
     );
     agent.assert_no_games();
 
-    call(
-        &client,
-        Request::Configure {
-            configuration: Box::new(ClusterConfig::from_value(configuration).unwrap()),
-            replace_permissions: false,
-        },
-    )
-    .await;
+    client.replace_config(configuration).await.unwrap();
     let repaired = &call(&client, Request::Status {}).await["agent"]["maintenance"];
     assert_eq!(repaired["phase"]["state"], "idle");
     assert!(repaired["error"].is_null());

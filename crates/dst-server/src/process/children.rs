@@ -1,7 +1,7 @@
 //! Synthetic children only: these checks never start a game or touch a room.
 use std::{io, os::unix::process::ExitStatusExt, time::Duration};
 
-use dst_server::process::{
+use super::{
     EventKind, GameProcess, MAX_RPC_REPLY_BYTES, ProcessOutput, ProcessSpec, StreamKind,
     native_message,
 };

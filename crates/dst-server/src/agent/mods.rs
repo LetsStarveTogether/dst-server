@@ -182,7 +182,7 @@ impl Controller {
 
     pub(super) async fn check_mods(
         &self,
-        client: &std::result::Result<crate::steam::Client, crate::steam::Error>,
+        client: &std::result::Result<crate::steam::SteamClient, crate::steam::Error>,
     ) {
         let before = self.room.status();
         let history = self.operations.lock().unwrap().clone();

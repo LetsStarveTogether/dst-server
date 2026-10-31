@@ -71,6 +71,7 @@ impl StopResult {
 }
 
 impl RoomReply {
+    /// The public representation masks configuration secrets.
     pub fn into_value(self) -> Result<Value> {
         match self {
             Self::Native(value) => Ok(value),
@@ -135,10 +136,13 @@ impl RoomReply {
                 Target::Room => matches!(self, Self::Shards(_)),
                 Target::Shard(_) => matches!(self, Self::Native(_)),
             },
-            GetPlayer { userid } => match target {
-                Target::Room => matches!(self, Self::Player(player) if &player.userid == userid),
-                Target::Shard(_) => matches!(self, Self::Native(_)),
-            },
+            GetPlayer { userid } if matches!(target, Target::Room) => matches!(
+                self, Self::Player(player)
+                    if &player.userid == userid && players::matches_user(&player.player, userid)
+            ),
+            GetPlayer { userid } | Inventory { userid } => {
+                matches!(self, Self::Native(value) if players::matches_user(value, userid))
+            }
             Blocklist {} => matches!(self, Self::Users(_)),
             ReadPermissions {} => matches!(self, Self::Permissions(_)),
             Give { .. } | Remove { .. } => matches!(self, Self::Count(_)),
@@ -161,7 +165,6 @@ impl RoomReply {
             | World {}
             | Runtime {}
             | ConnectedShards {}
-            | Inventory { .. }
             | VoteCommands {}
             | GetVote {}
             | StartVote { .. } => matches!(self, Self::Native(_)),

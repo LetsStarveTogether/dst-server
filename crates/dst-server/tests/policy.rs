@@ -2,10 +2,10 @@ use std::{collections::BTreeMap, time::Duration};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use dst_server::{
-    files::RoomLock,
-    model::{Countdown, CountdownParameter},
-    mods::{UpdateTarget, UpdateTargets},
-    policy::{
+    runtime::files::RoomLock,
+    runtime::model::{Countdown, CountdownParameter},
+    runtime::mods::{UpdateTarget, UpdateTargets},
+    runtime::policy::{
         Action, Inputs, ModPhase, Policy, PolicyState, Presence, StopReason, countdown,
         render_countdown, retention,
     },
@@ -775,7 +775,7 @@ fn clean_shutdown_preserves_idle_but_world_changes_and_clock_jumps_reset_it() {
     state
         .resume_after_restart(now + TimeDelta::hours(2))
         .unwrap();
-    state.clock = dst_server::policy::IdleClock::reopen(state.closed_activity.take());
+    state.clock = dst_server::runtime::policy::IdleClock::reopen(state.closed_activity.take());
     for presence in input.presence.values_mut() {
         presence.observation.push_str("-new");
     }

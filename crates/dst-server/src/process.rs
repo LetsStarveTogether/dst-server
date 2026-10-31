@@ -453,6 +453,7 @@ impl GameProcess {
 
     /// Send SIGTERM, escalate after the grace period, reap, then drain output.
     /// A native save-and-exit request should be sent before using this fallback.
+    #[cfg(test)]
     pub async fn shutdown(&self, grace: Duration) -> io::Result<ExitReport> {
         let deadline = Instant::now().checked_add(grace).ok_or_else(|| {
             io::Error::new(
@@ -834,6 +835,9 @@ async fn supervise(
             .map_err(|error| error.to_string()),
     ));
 }
+
+#[cfg(test)]
+mod children;
 
 #[cfg(test)]
 mod tests {

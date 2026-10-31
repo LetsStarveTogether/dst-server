@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use dst_server::telemetry::LogEvent;
+use dst_server::runtime::telemetry::LogEvent;
 use opentelemetry_proto::tonic::{
     common::v1::{KeyValue, any_value::Value as AnyValue},
     resource::v1::Resource,

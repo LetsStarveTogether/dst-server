@@ -1,7 +1,7 @@
 use dst_server::{
-    driver::{DriverEvent, DriverEventKind},
     events,
-    telemetry::LogEvent,
+    runtime::driver::{DriverEvent, DriverEventKind},
+    runtime::telemetry::LogEvent,
 };
 use serde_json::{Value, json};
 
@@ -10,7 +10,7 @@ pub fn records() -> Vec<LogEvent> {
         json!({
             "nonce":"01ARZ3NDEKTSV4RRFFQ69G5FAV","generation":1,
             "session_id":null,"seq":1,"event":name,
-            "tick":dst_server::model::MAX_SAFE_INTEGER,"monotonic_ms":1,"cycle":null,"data":data,
+            "tick":dst_server::runtime::model::MAX_SAFE_INTEGER,"monotonic_ms":1,"cycle":null,"data":data,
         })
     }
 
@@ -110,7 +110,7 @@ fn schema_records() -> Vec<LogEvent> {
 }
 
 pub async fn dense_context() -> (serde_json::Map<String, Value>, String, String) {
-    use dst_server::{driver::DriverOptions, room::Room, rpc::EventHub};
+    use dst_server::{runtime::driver::DriverOptions, runtime::room::Room, runtime::rpc::EventHub};
     let directory = tempfile::tempdir().unwrap();
     let cluster = "c".repeat(255);
     let shard = "s".repeat(255);
@@ -129,7 +129,7 @@ pub async fn dense_context() -> (serde_json::Map<String, Value>, String, String)
             "/unused-game",
             DriverOptions::default(),
             EventHub::default(),
-            dst_server::telemetry::TelemetryConfig {
+            dst_server::runtime::telemetry::TelemetryConfig {
                 resource: resource(count),
                 ..Default::default()
             },
@@ -144,7 +144,7 @@ pub async fn dense_context() -> (serde_json::Map<String, Value>, String, String)
                 low = middle;
             }
             Err(e) => {
-                assert_eq!(e.code, dst_server::model::ErrorCode::Overflow);
+                assert_eq!(e.code, dst_server::runtime::model::ErrorCode::Overflow);
                 high = middle;
             }
         }

@@ -1,10 +1,10 @@
 use std::{fs, sync::Arc};
 
-use dst_server::{driver::DriverOptions, room::Room, rpc::EventHub};
+use dst_server::{runtime::driver::DriverOptions, runtime::room::Room, runtime::rpc::EventHub};
 use tempfile::TempDir;
 
 pub(super) fn open(
-    telemetry: dst_server::telemetry::TelemetryConfig,
+    telemetry: dst_server::runtime::telemetry::TelemetryConfig,
 ) -> anyhow::Result<(TempDir, Arc<Room>)> {
     let directory = tempfile::tempdir()?;
     fs::write(directory.path().join("cluster.ini"), "")?;

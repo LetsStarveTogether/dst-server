@@ -573,7 +573,7 @@ pub async fn run(options: Options) -> Result<u8> {
             .map_err(|_| {
                 crate::steam::Error::Transport(crate::steam::TransportError::Configuration)
             })
-            .and_then(|proxy| crate::steam::Client::with_explicit_proxy(proxy.as_deref()));
+            .and_then(|proxy| crate::steam::SteamClient::with_explicit_proxy(proxy.as_deref()));
         let mut interval = tokio::time::interval(crate::mods::monitor::INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {

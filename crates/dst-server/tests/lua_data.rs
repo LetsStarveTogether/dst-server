@@ -1,4 +1,4 @@
-use dst_server::lua::{MAX_SAFE_INTEGER, parse_literal, render_literal};
+use dst_server::tools::lua::{MAX_SAFE_INTEGER, parse_literal, render_literal};
 use proptest::prelude::*;
 use serde_json::Value;
 
