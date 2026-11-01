@@ -1,8 +1,6 @@
 @0xfd008afdc5dd2cde;
 
 using Room = import "room.capnp";
-using Coverage = import "host_coverage.capnp".Coverage;
-using EventBody = import "host_events.capnp".EventBody;
 using Timestamp = import "host_control.capnp".Timestamp;
 
 struct HistoryQuery {
@@ -84,33 +82,5 @@ enum Rejection {
 
 struct JournalObservation {
   position @0 :JournalPosition;
-  uid @1 :Text;
-  cluster @2 :Text;
-  shard @3 :Text;
-  observedTimestampNs @4 :UInt64;
-  resource @5 :List(Room.Value.Entry);
-  attributes @6 :List(Room.Value.Entry);
-  severityText @7 :Text;
-  trace @8 :LogTrace;
-  nonce @9 :Text;
-  generation @10 :UInt64;
-  union {
-    gameplay @11 :Gameplay;
-    coverage @12 :Coverage;
-  }
-}
-
-struct LogTrace {
-  traceId @0 :Text;
-  spanId @1 :Text;
-  traceFlags @2 :UInt8;
-}
-
-struct Gameplay {
-  body @0 :EventBody;
-  sessionId @1 :Text;
-  seq @2 :UInt64;
-  tick @3 :UInt64;
-  monotonicMs @4 :UInt64;
-  cycle @5 :Room.UInt64Value;
+  record @1 :Room.Value; # Agent log record, including the original attributes and resource.
 }

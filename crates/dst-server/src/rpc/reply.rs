@@ -451,6 +451,14 @@ mod tests {
         let RoomReply::Configuration(restored) = round_trip(&reply)? else {
             bail!("expected room configuration")
         };
+        let public = json!(reply);
+        assert_eq!(public, reply.into_value()?);
+        assert_eq!(public["cluster"]["token"], "**********");
+        assert_eq!(
+            public["cluster"]["settings"]["cluster_password"],
+            "**********"
+        );
+        assert_eq!(public["cluster"]["settings"]["cluster_key"], "**********");
         assert_eq!(restored.cluster.as_value(), cluster);
         assert_eq!(restored.policy, Policy::default());
         assert_eq!(restored.template.as_deref(), Some("pure_survival"));

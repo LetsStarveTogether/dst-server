@@ -331,6 +331,11 @@ mod tests {
             },
         }]);
         assert!(write(message.init_root(), &failed, 1024).is_err());
+        let method = crate::client::Request::ListPlayers {}.metadata();
+        assert_eq!(
+            failed.into_typed_value(method).unwrap_err().code,
+            ErrorCode::Lua
+        );
         Ok(())
     }
 

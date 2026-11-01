@@ -21,12 +21,11 @@ use tokio::sync::{
 use tokio_util::compat::TokioAsyncReadCompatExt;
 use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 
-use crate::model::{Envelope, Error, ErrorCode, Request, Target};
+use crate::model::{Envelope, Error, ErrorCode};
 use crate::room::RoomReply;
 pub use crate::room_capnp::StreamKind;
 use crate::room_capnp::subscription;
 use crate::room_rpc_capnp::{outcome, room};
-use crate::status::GameStatus;
 
 pub(crate) mod codec;
 mod description;
@@ -624,7 +623,11 @@ type CallReply = oneshot::Sender<Result<Result<RoomReply>>>;
 enum ClientMessage {
     Call(codec::EnvelopeMessage, CallReply),
     Describe(oneshot::Sender<Result<Description>>),
-    Subscribe(StreamKind, Client, oneshot::Sender<Result<Subscription>>),
+    Subscribe(
+        StreamKind,
+        AgentClient,
+        oneshot::Sender<Result<Subscription>>,
+    ),
     Close(oneshot::Sender<()>),
 }
 
@@ -711,11 +714,12 @@ async fn handshake<T>(response: oneshot::Receiver<Result<T>>) -> Result<T> {
 
 /// Sendable client; all native Cap'n Proto capabilities live on one shared LocalSet.
 #[derive(Clone)]
-pub struct Client {
+pub struct AgentClient {
     requests: mpsc::Sender<ClientMessage>,
+    pub defaults: crate::client::Defaults,
 }
 
-impl Client {
+impl AgentClient {
     pub async fn connect(path: impl AsRef<Path>) -> Result<Self> {
         Self::connect_socket(Socket::Path(path.as_ref().to_owned())).await
     }
@@ -729,7 +733,21 @@ impl Client {
         on_local(move || connect(socket)).await
     }
 
-    pub async fn call(&self, request: Envelope) -> Result<RoomReply> {
+    /// Share this connection with a different default wait for gameplay requests.
+    /// A timed-out mutation may still complete in the Agent.
+    pub fn with_timeout(&self, timeout: Duration) -> Self {
+        let mut client = self.clone();
+        client.defaults.command_timeout = Some(timeout);
+        client
+    }
+
+    pub async fn call(&self, mut request: Envelope) -> Result<RoomReply> {
+        if request.timeout.is_none() {
+            request.timeout = self
+                .defaults
+                .command_timeout
+                .map(|duration| duration.as_secs_f64());
+        }
         let timeout = request.timeout()?;
         let mutation = request.request.metadata().mutation;
         let encoded = codec::encode_envelope(&request)?;
@@ -762,27 +780,9 @@ impl Client {
             failure
         })??;
         if !reply.matches_agent(&request.request, &request.target) {
-            return Err(Error::new(
-                if mutation {
-                    ErrorCode::Unknown
-                } else {
-                    ErrorCode::Protocol
-                },
-                format!(
-                    "invalid Agent {}: unexpected reply type",
-                    request.request.method()
-                ),
-            ));
+            return Err(request.request.metadata().invalid_reply());
         }
         Ok(reply)
-    }
-
-    pub async fn game_status(&self) -> Result<GameStatus> {
-        let request = Envelope::new(Target::Room, Request::Status {})?;
-        match self.call(request).await? {
-            RoomReply::Game(game) => Ok(*game),
-            _ => unreachable!("Agent status was checked by call"),
-        }
     }
 
     pub async fn describe(&self) -> Result<Description> {
@@ -815,7 +815,7 @@ impl Client {
     }
 }
 
-async fn connect(socket: Socket) -> Result<Client> {
+async fn connect(socket: Socket) -> Result<AgentClient> {
     let path = match socket {
         Socket::Path(path) => path,
         Socket::Pinned(ref file) => format!("/proc/self/fd/{}", file.as_raw_fd()).into(),
@@ -902,7 +902,10 @@ async fn connect(socket: Socket) -> Result<Client> {
             let _ = reply.send(());
         }
     });
-    Ok(Client { requests })
+    Ok(AgentClient {
+        requests,
+        defaults: Default::default(),
+    })
 }
 
 async fn reply_or_cancel<T>(
@@ -963,7 +966,7 @@ impl Subscription {
     }
 }
 
-fn subscription_client(endpoint: subscription::Client, connection: Client) -> Subscription {
+fn subscription_client(endpoint: subscription::Client, connection: AgentClient) -> Subscription {
     let (requests, mut incoming) = mpsc::channel(1);
     tokio::task::spawn_local(async move {
         // A returned capability keeps its connection until this subscription closes.
@@ -1031,6 +1034,7 @@ async fn close_subscription(endpoint: &subscription::Client) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{Request, Target};
     use serde_json::json;
     use std::time::Duration;
     use tokio::sync::Notify;
@@ -1038,8 +1042,11 @@ mod tests {
     #[tokio::test]
     async fn game_status_rejects_incomplete_agent_replies() {
         let (requests, mut incoming) = mpsc::channel(1);
-        let client = Client { requests };
-        let call = tokio::spawn(async move { client.game_status().await });
+        let client = AgentClient {
+            requests,
+            defaults: Default::default(),
+        };
+        let call = tokio::spawn(async move { client.get_status().await });
         let ClientMessage::Call(encoded, reply) = incoming.recv().await.unwrap() else {
             panic!("expected a room call")
         };
@@ -1285,7 +1292,7 @@ mod tests {
                     let endpoint: room::Client = capnp_rpc::new_client(SilentRoom(accepted));
                     system(peer, MAX_MESSAGE, Some(endpoint.client)).await
                 });
-                let client = Client::connect(&path).await.unwrap();
+                let client = AgentClient::connect(&path).await.unwrap();
                 let stream = client.subscribe(StreamKind::Events).await.unwrap();
                 let reader = stream.clone();
                 let pending = tokio::spawn(async move { reader.next(1).await });
