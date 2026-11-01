@@ -4,7 +4,6 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
-    time::Duration,
 };
 
 use anyhow::{Result, ensure};
@@ -15,8 +14,9 @@ use tokio::{
 
 use super::{Command, Response, ServerResponse};
 use crate::{
+    history::CheckpointMismatch,
     host::{Host, HostOperation},
-    logs::{JournalCursorError, history::CheckpointMismatch},
+    logs::JournalCursorError,
     model::{self, Error, ErrorCode, PublicError, Request},
     rooms::{Catalog, MAX_ROOM_SLOT},
 };
@@ -100,6 +100,10 @@ fn denied() -> Error {
         ErrorCode::Unsupported,
         "room or operation not allowed on this node",
     )
+    .with_public(PublicError {
+        submitted: Some(false),
+        ..Default::default()
+    })
 }
 
 fn check_wait(operation: &HostOperation) -> model::Result<()> {
@@ -132,8 +136,8 @@ fn check_wait(operation: &HostOperation) -> model::Result<()> {
 // Host errors can include paths and subprocess output, even after a successful write.
 const HOST_FAILURE: &str = "host operation failed";
 
-fn host_error(error: anyhow::Error) -> Error {
-    match error.downcast::<Error>() {
+fn host_error(error: impl Into<anyhow::Error>) -> Error {
+    match error.into().downcast::<Error>() {
         Ok(mut error) => {
             error.message = HOST_FAILURE.into();
             error
@@ -181,10 +185,7 @@ impl Service {
         let mut queues = BTreeMap::new();
         for number in rooms.unwrap_or_else(|| (0..=MAX_ROOM_SLOT).collect()) {
             host.rooms.path(number)?;
-            ensure!(
-                queues.insert(number, Mutex::new(())).is_none(),
-                "duplicate room number {number}"
-            );
+            queues.entry(number).or_insert_with(|| Mutex::new(()));
         }
         Ok(Self {
             host,
@@ -207,7 +208,7 @@ impl Service {
     }
 
     async fn lock(&self, number: u16) -> model::Result<MutexGuard<'_, ()>> {
-        timeout(Duration::from_secs(30), self.room(number)?.lock())
+        timeout(super::QUEUE_TIMEOUT, self.room(number)?.lock())
             .await
             .map_err(|_| {
                 Error::new(ErrorCode::Busy, "room queue timed out before submission").with_public(
@@ -258,7 +259,11 @@ impl Service {
                 let deployment = self.deployment.as_ref().ok_or_else(denied)?;
                 let room = deployment
                     .catalog
-                    .fleet_room(number, &deployment.token, deployment.cluster_key.as_deref())
+                    .fleet_room(
+                        number,
+                        Some(&deployment.token),
+                        deployment.cluster_key.as_deref(),
+                    )
                     .map_err(host_error)?;
                 let room = self.host.create(&room).await.map_err(host_error)?;
                 Response::Deployed(room.public_info(None).map_err(host_error)?)
@@ -472,17 +477,21 @@ mod tests {
         let mut host = Host::new("rooms", "units");
         host.journals.executable = "/bin/true".into();
         let service = Service::new(Arc::new(host), Some(vec![1]), vec!["history".into()], None)?;
-        for (cursor, checkpoint, expected) in [
-            (Some("expired"), None, ErrorCode::StaleReference),
-            (
-                None,
-                Some(json!({"scope":"other-reader"})),
-                ErrorCode::Invalid,
-            ),
+        let selection =
+            json!({"rooms":[1], "since":"2026-01-01T00:00:00Z", "until":"2026-01-02T00:00:00Z"});
+        let first = service
+            .host
+            .history_page(serde_json::from_value(json!({
+                "selection": selection, "page_size": 1
+            }))?)
+            .await?;
+        for (scope, expected) in [
+            (first.checkpoint.scope.as_str(), ErrorCode::StaleReference),
+            ("other-reader", ErrorCode::Invalid),
         ] {
             let query = serde_json::from_value(json!({
-                "selection":{"rooms":[1], "since":"2026-01-01T00:00:00Z", "until":"2026-01-02T00:00:00Z"},
-                "cursor": cursor, "checkpoint": checkpoint, "page_size": 1
+                "selection": selection, "page_size": 1,
+                "checkpoint": {"scope": scope, "cursor": "expired"},
             }))?;
             let error = rejection(service.dispatch(Command::History { query }).await);
             assert_eq!(error, Error::new(expected, HOST_FAILURE));
@@ -588,7 +597,10 @@ mod tests {
         let Response::List(rows) = service.dispatch(Command::List).await? else {
             panic!()
         };
-        assert!(matches!(&rows[0].result, Err(error) if error.message == "host operation failed"));
+        assert!(rows.iter().map(|row| row.number).eq([1, 2]));
+        assert!(rows.iter().all(|row| matches!(
+            &row.result, Err(error) if error.code == ErrorCode::Transport && error.message == HOST_FAILURE
+        )));
         Ok(())
     }
 }

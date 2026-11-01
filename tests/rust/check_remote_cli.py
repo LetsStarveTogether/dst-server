@@ -1,9 +1,11 @@
 """Exercise the native host service and installed SDK over loopback mutual TLS."""
 
 import asyncio
+import errno
 import json
 import os
 import resource
+import socket
 import sys
 from collections.abc import AsyncGenerator, Awaitable
 from contextlib import asynccontextmanager
@@ -23,16 +25,19 @@ from _check_helpers import (
 )
 from check_catalog_cli import DEFINITION
 from check_history import CHAT, END, START, entry, journal_host, uid
-from check_host import SYSTEMCTL, definition
+from check_host import SYSTEMCTL, spec
 from dst_server import (
     DstError,
-    HistorySelection,
-    Host,
+    LocalHost,
     Manager,
     RemoteHost,
     RoomId,
+    RoomSpec,
 )
 from dst_server.archive import import_cluster
+from dst_server.history import HistorySelection
+from dst_server.management import GetPublicInfo, GetStatus, Submission
+from dst_server.rooms import Catalog
 
 TOKEN = token_hex()
 DELAY_STOP = """
@@ -127,35 +132,33 @@ async def check_access(directory: Path, connect: partial[RemoteHost]) -> RemoteH
     assert not room.exists()
 
     remote: RemoteHost = connect()
-    assert await remote.list() == []
-    await expect_error(remote.status(8))
+    assert await remote.list_rooms() == []
+    await expect_error(remote.get_status(8))
     await expect_error(remote.export(8, stopped=True))
-    await expect_error(remote.history_page(HistorySelection((7, 8), START, END)))
+    await expect_error(remote.read_history(HistorySelection((7, 8), START, END)))
     assert not (directory / "journal.args").exists()
     assert trace.read_bytes() == before
 
     deployed = await remote.deploy(7)
     assert (room / "cluster_token.txt").read_text().strip() == TOKEN
-    assert deployed == await remote.public_info(7)
-    assert deployed["template"] == "demo"
-    assert deployed["schedule"] == [DEFINITION["schedules"][0]["window"]]
-    assert deployed["shards"]["forest"]["connect_code"] is None
-    info = await remote.public_info(7, "play.example.org")
-    master = info["shards"]["forest"]
-    assert master["game_port"] is not None
-    assert (
-        master["connect_code"]
-        == f"c_connect('play.example.org', {master['game_port']})"
-    )
-    (listed,) = await remote.list()
-    assert listed["number"] == 7
-    assert listed["result"]["ok"]
-    assert listed["result"]["value"]["active"] == "inactive"
+    assert deployed == await remote.get_public_info(7)
+    assert deployed.template == "demo"
+    assert deployed.to_dict()["schedule"] == [DEFINITION["schedules"][0]["window"]]
+    assert deployed.shards["forest"].connect_code is None
+    info = await remote.get_public_info(7, "play.example.org")
+    master = info.shards["forest"]
+    assert master.game_port is not None
+    assert master.connect_code == f"c_connect('play.example.org', {master.game_port})"
+    (listed,) = await remote.list_rooms()
+    assert listed.number == 7
+    assert listed.state == "done"
+    assert listed.value is not None
+    assert listed.value.active == "inactive"
     assert TOKEN not in repr((deployed, info, listed))
     stopped = await remote.gentleman_shutdown(7)
-    assert stopped["active"] == "inactive"
+    assert stopped.active == "inactive"
     custom = await remote.gentleman_shutdown(7, "Maintenance in {remaining}s")
-    assert custom["active"] == "inactive"
+    assert custom.active == "inactive"
     assert "--no-block stop" not in trace.read_text()
 
     before = trace.read_bytes()
@@ -170,20 +173,22 @@ async def check_access(directory: Path, connect: partial[RemoteHost]) -> RemoteH
     )
     assert trace.read_bytes() == before
 
-    error = await expect_error(connect(timeout=1).stop(7, wait=False), "unknown")
+    error = await expect_error(
+        connect(command_timeout=1).stop(7, wait=False), "unknown"
+    )
     assert "submitted" not in (error.details or {})
-    status = await remote.status(7, game=False)
-    assert status["active"] == "inactive"
+    status = await remote.get_status(7, game=False)
+    assert status.active == "inactive"
     assert trace.read_text().count("--no-block stop -- dst-007.service") == 1
     return remote
 
 
 async def check_history_and_export(remote: RemoteHost, directory: Path) -> None:
     selection = HistorySelection((7,), START, END)
-    first = await remote.history_page(selection, page_size=1)
+    first = await remote.read_history(selection, page_size=1)
     assert first.has_more
     assert first.records[0].uid == uid(1)
-    last = await remote.history_page(selection, checkpoint=first.checkpoint)
+    last = await remote.read_history(selection, checkpoint=first.checkpoint)
     assert not last.has_more
     (chat,) = last.records
     assert chat.uid == uid(2)
@@ -197,7 +202,7 @@ async def check_history_and_export(remote: RemoteHost, directory: Path) -> None:
         imported = await import_cluster(archive)
         world = "forest/save/session/0123456789ABCDEF/0000000001"
         assert imported.read_file(world) == SAVED_WORLD
-        assert imported.configuration.dump(defaults=True, secrets=True)["token"] == ""
+        assert imported.config().resolve().token == ""
 
 
 async def check_accept_recovery(remote: RemoteHost, directory: Path, pid: int) -> None:
@@ -213,13 +218,13 @@ async def check_accept_recovery(remote: RemoteHost, directory: Path, pid: int) -
         limits = resource.prlimit(pid, resource.RLIMIT_NOFILE)
         resource.prlimit(pid, resource.RLIMIT_NOFILE, (0, limits[1]))
         try:
-            listing = group.create_task(remote.list())
+            listing = group.create_task(remote.list_rooms())
             await asyncio.sleep(0.2)
         finally:
             resource.prlimit(pid, resource.RLIMIT_NOFILE, limits)
     job = stopped.result()
-    assert job == {"number": 7, "action": "stop", "waiting": True}
-    assert listing.result()[0]["number"] == 7
+    assert job == Submission(7, "stop", True)
+    assert listing.result()[0].number == 7
     assert trace.read_text().count(command) == previous + 1
 
 
@@ -227,44 +232,87 @@ async def check_diagnostics(remote: RemoteHost, directory: Path) -> None:
     journal = directory / "journal"
     with journal.open("a") as reader:
         reader.write(f"\nprint({TOKEN!r}, file=sys.stderr)\n")
-    page = await remote.history_page(HistorySelection((7,), START, END))
+    page = await remote.read_history(HistorySelection((7,), START, END))
     assert page.diagnostics
     assert TOKEN not in page.diagnostics
     assert str(directory) not in page.reader.executable
 
     write_executable(directory, "systemctl", f"import sys\nsys.exit({TOKEN!r})")
-    (listed,) = await remote.list()
-    assert not listed["result"]["ok"]
+    (listed,) = await remote.list_rooms()
+    assert listed.state == "failed"
+    assert listed.error is not None
+    assert listed.error.code == "transport"
     assert TOKEN not in repr(listed)
-    await expect_error(remote.status(7), "internal")
+    await expect_error(remote.get_status(7), listed.error.code)
 
 
 async def check_manager(remote: RemoteHost, directory: Path) -> None:
-    local = Host(
-        directory / "west", directory / "west-units", systemctl=directory / "systemctl"
+    local = LocalHost(
+        directory / "west",
+        directory / "west-units",
+        node="west",
+        systemctl=directory / "systemctl",
     )
-    await local.create(definition(7))
+    await local.create(7, spec(7))
     east, west = RoomId("east", 7), RoomId("west", 7)
-    async with Manager({"east": remote, "west": local}) as manager:
+    async with Manager([remote, local]) as manager:
         await expect_error(
             manager.call(east, "set_admin", {"userid": "KU_test", "enabled": True})
         )
-        listed = await manager.list()
+        listed = await manager.list_rooms()
         for room in (east, west):
             group = listed[room.node]
             assert isinstance(group, list), group
             (result,) = group
-            assert result.room == room
-            assert result.status == "done"
+            assert result.room_id == room
+            assert result.state == "done"
             assert result.value is not None
-            assert result.value["active"] == "inactive"
-            status = await manager.operate(room, {"operation": "status", "game": False})
+            assert result.value.active == "inactive"
+            status = await manager.operate(room, GetStatus(game=False))
             assert status == result.value
-        rows = await manager.batch([west, east], {"operation": "public_info"})
-        assert [row.room for row in rows] == [west, east]
+        rows = await manager.batch([west, east], GetPublicInfo())
+        assert [row.room_id for row in rows] == [west, east]
         for row, template in zip(rows, ("pure_survival", "demo"), strict=True):
             assert row.value is not None
-            assert row.value["template"] == template
+            assert row.value.template == template
+
+
+def occupied_ports(source: RoomSpec) -> set[int]:
+    occupied: set[int] = set()
+    for mapping in source.deployment.ports or ():
+        with socket.socket(type=socket.SOCK_DGRAM) as probe:
+            try:
+                probe.bind(("", mapping.host))
+            except OSError as cause:
+                if cause.errno != errno.EADDRINUSE:
+                    raise
+                occupied.add(mapping.host)
+    return occupied
+
+
+async def check_lst(directory: Path, remote: RemoteHost, local: LocalHost) -> None:
+    source = RoomSpec.from_room(Catalog.lst().fleet_room(1, token=TOKEN))
+    occupied = occupied_ports(source)
+    unit = directory / "units/dst-001.container"
+    if not occupied:
+        await remote.deploy(1)
+        assert "OTEL_EXPORTER_OTLP_ENDPOINT" in unit.read_text()
+        return
+
+    # Existing LST services may own these ports. Neither client may publish.
+    trace = directory / "systemctl.trace"
+    reloads = trace.read_text().count("daemon-reload")
+    with assert_raises(DstError) as raised:
+        await local.create(1, source)
+    assert any(
+        f"UDP host port {port} is already in use" in raised.value.message
+        for port in occupied
+    )
+    await expect_error(remote.deploy(1), "internal")
+    assert not unit.exists()
+    assert not (local.rooms.path(1) / "cluster_token.txt").exists()
+    assert not (local.rooms.path(1) / "cluster.ini").exists()
+    assert trace.read_text().count("daemon-reload") == reloads
 
 
 async def check(directory: Path, executable: Path) -> None:
@@ -280,7 +328,8 @@ async def check(directory: Path, executable: Path) -> None:
     )
     systemctl = write_executable(directory, "systemctl", SYSTEMCTL + DELAY_STOP)
     root, units = directory / "rooms", directory / "units"
-    await Host(root, units, systemctl=systemctl).create(definition(8))
+    local = LocalHost(root, units, systemctl=systemctl, port_start=35000)
+    await local.create(8, spec(8))
     command = [
         str(executable),
         "--json",
@@ -318,10 +367,7 @@ async def check(directory: Path, executable: Path) -> None:
         connect,
         _,
     ):
-        await connect().deploy(1)
-        assert (
-            "OTEL_EXPORTER_OTLP_ENDPOINT" in (units / "dst-001.container").read_text()
-        )
+        await check_lst(directory, connect(), local)
     async with serve(directory, *command, "--room=7", credentials, catalog) as (
         connect,
         pid,
@@ -360,7 +406,7 @@ async def serve(
                 cert=directory / "client.pem",
                 key=directory / "client.key",
                 server_name="localhost",
-                timeout=30,
+                command_timeout=30,
             )
             yield connect, service.pid
         service.terminate()

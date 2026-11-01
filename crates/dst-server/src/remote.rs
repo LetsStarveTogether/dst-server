@@ -24,9 +24,7 @@ mod archive;
 mod client;
 mod command;
 mod control;
-mod coverage;
 mod failure;
-mod gameplay;
 mod history;
 mod info;
 mod reply;
@@ -38,8 +36,8 @@ mod tls;
 
 use crate::{
     archive::ClusterArchive,
+    history::{HistoryPage, HistoryQuery},
     host::{HostOperation, HostReply, RoomOutcome},
-    logs::history::{HistoryPage, HistoryQuery},
     model::{self, Error, ErrorCode, PublicError},
     rooms::{MAX_ROOM_SLOT, RoomInfo},
 };
@@ -52,9 +50,10 @@ pub use server::HostServer;
 pub use service::{Deployment, Service};
 pub use tls::Credentials;
 
-const VERSION: u16 = 3;
+const VERSION: u16 = 4;
 const MAX_REPLY: usize = 32 * 1024 * 1024;
-const HANDSHAKE: Duration = Duration::from_secs(10);
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const QUEUE_TIMEOUT: Duration = Duration::from_secs(30);
 const REDACTED: &str = "diagnostics withheld by host";
 
 pub(crate) fn text(input: capnp::Result<capnp::text::Reader<'_>>) -> Result<String> {
@@ -117,7 +116,7 @@ fn transfer_slot() -> model::Result<MutexGuard<'static, ()>> {
     })
 }
 
-fn validate_node(node: &str) -> Result<()> {
+pub(crate) fn validate_node(node: &str) -> Result<()> {
     model::identifier("node", node)?;
     ensure!(node.trim() == node, "node has surrounding whitespace");
     Ok(())
@@ -132,7 +131,13 @@ mod tests {
     async fn active_download_limits_only_exports() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let host = crate::host::Host::new(dir.path(), dir.path().join("units"));
-        let cluster = crate::rooms::build_template("pure_survival", 7, "fixture", None, None)?;
+        let cluster = crate::rooms::Catalog::lst().validated_template(
+            "pure_survival",
+            7,
+            Some("fixture"),
+            None,
+            None,
+        )?;
         host.rooms.save(&crate::rooms::Room::new(7, cluster)?)?;
         let service = Service::new(
             Arc::new(host),

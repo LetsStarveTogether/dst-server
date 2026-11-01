@@ -1,17 +1,15 @@
 """Manage rooms on a remote node over mutually authenticated TLS."""
 
 lazy from os import PathLike
+lazy from typing import Unpack
 
-from .host import _HostOperations
+from .host import _HostDefaults, _HostOperations
 lazy from ._native import RemoteHost as _RemoteHost
-lazy from .identity import validate_node
-lazy from .settings import RoomInfo
+lazy from .rooms import RoomInfo
 
 
 class RemoteHost(_HostOperations["_RemoteHost"]):
     """Connect to one named host using a client certificate and private key."""
-
-    __slots__ = ()
 
     def __init__(
         self,
@@ -23,10 +21,11 @@ class RemoteHost(_HostOperations["_RemoteHost"]):
         cert: str | PathLike[str],
         key: str | PathLike[str],
         server_name: str | None = None,
-        timeout: float = 1300.0,
+        connect_timeout: float | None = None,
+        command_timeout: float | None = None,
+        **defaults: Unpack[_HostDefaults],
     ) -> None:
-        validate_node(node)
-        self._host = _RemoteHost(
+        remote = _RemoteHost(
             node,
             host,
             port,
@@ -34,12 +33,11 @@ class RemoteHost(_HostOperations["_RemoteHost"]):
             cert=cert,
             key=key,
             server_name=server_name,
-            timeout=timeout,
+            connect_timeout=connect_timeout,
+            command_timeout=command_timeout,
         )
-
-    @property
-    def node(self) -> str:
-        return self._host.node
+        super().__init__(remote, remote.node, **defaults)
 
     async def deploy(self, number: int) -> RoomInfo:
-        return await self._host.deploy(number)
+        """Deploy the preset and credentials already configured on this node."""
+        return RoomInfo.from_dict(await self._host.deploy(number))

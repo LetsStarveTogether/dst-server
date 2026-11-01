@@ -198,8 +198,8 @@ fn read_operation(input: wire::operate::Reader<'_>) -> Result<HostOperation> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ClusterConfig;
     use crate::model::{Countdown, ErrorCode, Request};
-    use crate::settings::ClusterConfig;
 
     fn round_trip(number: u16, request: HostOperation) -> Result<HostOperation> {
         let mut message = TypedBuilder::<wire::command::Owned>::new_default();

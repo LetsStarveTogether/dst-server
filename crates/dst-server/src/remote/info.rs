@@ -126,11 +126,13 @@ mod tests {
     use capnp::message::TypedBuilder;
 
     use super::*;
-    use crate::{policy::DailyWindow, rooms::fleet_room};
+    use crate::{policy::DailyWindow, rooms::Catalog};
 
     #[test]
     fn public_info_preserves_optional_values_full_width_ids_and_window_order() -> Result<()> {
-        let mut info = fleet_room(16, "", None)?.public_info(Some("play.example.org"))?;
+        let mut info = Catalog::lst()
+            .fleet_room(16, None, None)?
+            .public_info(Some("play.example.org"))?;
         info.name = None;
         info.template = Some(String::new());
         info.max_players = u64::MAX;
@@ -157,7 +159,9 @@ mod tests {
 
     #[test]
     fn duplicate_workshop_ids_and_shard_directories_are_rejected() -> Result<()> {
-        let info = fleet_room(16, "", None)?.public_info(None)?;
+        let info = Catalog::lst()
+            .fleet_room(16, None, None)?
+            .public_info(None)?;
         let mut message = TypedBuilder::<wire::room_info::Owned>::new_default();
         write_info(message.init_root(), &info)?;
         let mut ids = message.get_root()?.init_workshop_ids(2);
@@ -175,7 +179,9 @@ mod tests {
 
     #[test]
     fn room_zero_is_valid_and_incomplete_info_is_rejected() -> Result<()> {
-        let mut info = fleet_room(16, "", None)?.public_info(None)?;
+        let mut info = Catalog::lst()
+            .fleet_room(16, None, None)?
+            .public_info(None)?;
         info.number = 0;
         let mut message = TypedBuilder::<wire::room_info::Owned>::new_default();
         write_info(message.init_root(), &info)?;
