@@ -85,7 +85,7 @@ impl Default for Systemd {
         Self {
             executable: "systemctl".into(),
             user: false,
-            command_timeout: Duration::from_secs(30),
+            command_timeout: Duration::from_secs_f64(model::COMMAND_TIMEOUT),
         }
     }
 }

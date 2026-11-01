@@ -88,7 +88,7 @@ impl Host {
         } else {
             GameQuery::Skip
         };
-        let status = self.observe(number, query).await?;
+        let status = self.observe(number, query).await.map_err(systemd_error)?;
         Ok(self.report_status(status))
     }
 
@@ -120,7 +120,7 @@ impl Host {
 
     async fn game_status(&self, number: u16) -> Result<GameStatus> {
         let client = self.connect_agent(number).await?;
-        let result = client.game_status().await;
+        let result = client.get_status().await;
         let _ = client.close().await;
         Ok(result?)
     }

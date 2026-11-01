@@ -1,21 +1,26 @@
 //! Shared host operations for the CLI and Python SDK.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::BTreeSet,
+    future::{pending, ready},
+    sync::atomic::AtomicBool,
+    time::Duration,
+};
 
 use anyhow::{Result, ensure};
-use futures::FutureExt;
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser::SerializeStruct};
-use serde_json::{Map, Value, json};
+use serde::{Deserialize, Deserializer, Serialize, de};
+use serde_json::{Map, Value};
+use tokio::{sync::OnceCell, time::Instant};
 
 use super::{
-    DEFAULT_LIFECYCLE_TIMEOUT, Diagnosis, Host, HostStatus, LifecycleAction, ModUpdate,
-    applied_error,
+    BatchOptions, DEFAULT_LIFECYCLE_TIMEOUT, Diagnosis, Host, HostStatus, LifecycleAction,
+    ModUpdate, RoomOutcome, applied_error, batch::Batch,
 };
 use crate::{
-    model::{self, Countdown, ErrorCode, Request, Target, positive_duration},
+    model::{self, Countdown, Envelope, Request, Target, positive_duration},
     policy::Policy,
     room::RoomReply,
-    rooms::{Room, RoomInfo},
+    rooms::{Room, RoomInfo, pointer_within},
 };
 
 fn yes() -> bool {
@@ -40,7 +45,7 @@ pub struct LifecycleOptions {
 // same variants with an external tag so Request and Countdown see the original numbers.
 macro_rules! host_operations {
     ($($variants:tt)*) => {
-        #[derive(Clone, Debug, Serialize)]
+        #[derive(Clone, Serialize)]
         #[serde(tag = "operation", rename_all = "snake_case")]
         pub enum HostOperation { $($variants)* }
 
@@ -84,7 +89,7 @@ host_operations! {
         policy: Policy,
     },
     Edit {
-        #[serde(default)]
+        #[serde(default, serialize_with = "model::serialize_changes")]
         changes: Vec<(String, Value)>,
         #[serde(default)]
         unset: Vec<String>,
@@ -92,6 +97,12 @@ host_operations! {
     Call {
         request: Request,
     },
+}
+
+impl std::fmt::Debug for HostOperation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        serde_json::json!(self).fmt(formatter)
+    }
 }
 
 impl<'de> Deserialize<'de> for HostOperation {
@@ -138,6 +149,50 @@ impl HostOperation {
         }
     }
 
+    pub fn mutating(&self) -> bool {
+        match self {
+            Self::Status { .. }
+            | Self::PublicInfo { .. }
+            | Self::Diagnose
+            | Self::WaitReady { .. } => false,
+            Self::Call { request } => request.mutating(),
+            _ => true,
+        }
+    }
+
+    pub(crate) fn agent_request(&self) -> Option<Request> {
+        match self {
+            Self::GentlemanShutdown {
+                message,
+                interval,
+                delay,
+            } => Some(Request::GentlemanShutdown {
+                message: message.clone(),
+                interval: *interval,
+                delay: *delay,
+            }),
+            Self::UpdateMods { restart, notice } => Some(Request::UpdateMods {
+                restart: *restart,
+                notice: notice.clone(),
+            }),
+            Self::SetPolicy { policy } => Some(Request::SetPolicy {
+                policy: policy.clone(),
+            }),
+            Self::Edit { changes, unset } => {
+                let mut paths = changes.iter().map(|(path, _)| path).chain(unset);
+                let online = paths.all(|path| {
+                    pointer_within(path, "/cluster") || pointer_within(path, "/policy")
+                });
+                online.then(|| Request::EditConfiguration {
+                    changes: changes.clone(),
+                    unset: unset.clone(),
+                })
+            }
+            Self::Call { request } => Some(request.clone()),
+            _ => None,
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::PublicInfo {
@@ -149,24 +204,16 @@ impl HostOperation {
             | Self::WaitReady { timeout } => {
                 positive_duration("timeout", *timeout)?;
             }
-            Self::GentlemanShutdown {
-                message,
-                interval,
-                delay,
-            } => Request::GentlemanShutdown {
-                message: message.clone(),
-                interval: *interval,
-                delay: *delay,
-            }
-            .validate_for(&Target::Room)?,
-            Self::UpdateMods {
-                notice: Some(notice),
-                ..
-            } => notice.validate()?,
-            Self::SetPolicy { policy } => policy.validate()?,
             Self::Edit { changes, unset } => super::validate_edits(changes, unset)?,
-            Self::Call { request } => request.validate_for(&Target::Room)?,
             _ => {}
+        }
+        if let Some(request) = self.agent_request() {
+            // The same request can reach an online Agent on any selected room.
+            crate::rpc::codec::encode_envelope(&Envelope {
+                target: Target::Room,
+                request,
+                timeout: None,
+            })?;
         }
         Ok(())
     }
@@ -188,60 +235,43 @@ pub enum HostReply {
     Mods(ModUpdate),
     Done,
     Call(RoomReply),
-    Edited(Box<Room>),
     Diagnosis(Box<Diagnosis>),
-}
-
-#[derive(Debug, Serialize)]
-pub struct RoomOutcome<T = HostReply> {
-    pub number: u16,
-    #[serde(serialize_with = "serialize_result", bound(serialize = "T: Serialize"))]
-    pub result: model::Result<T>,
-}
-
-impl<T> RoomOutcome<T> {
-    fn new(number: u16, result: Result<T>) -> Self {
-        Self {
-            number,
-            result: result.map_err(|error| {
-                error.downcast::<model::Error>().unwrap_or_else(|error| {
-                    model::Error::new(ErrorCode::Invalid, error.to_string())
-                })
-            }),
-        }
-    }
-}
-
-fn serialize_result<T: Serialize, S: Serializer>(
-    result: &model::Result<T>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    let mut row = serializer.serialize_struct("Result", 2)?;
-    row.serialize_field("ok", &result.is_ok())?;
-    match result {
-        Ok(value) => row.serialize_field("value", value)?,
-        Err(error) if error.code == ErrorCode::Invalid && error.context.is_empty() => {
-            row.serialize_field("error", &json!({"code":error.code,"message":error.message}))?;
-        }
-        Err(error) => row.serialize_field("error", error)?,
-    }
-    row.end()
 }
 
 impl Host {
     pub async fn operate(&self, number: u16, operation: &HostOperation) -> Result<HostReply> {
-        operation.validate()?;
-        self.rooms.path(number)?;
-        self.dispatch(number, operation, self.systemd.reload_for_jobs())
+        self.operate_tracked(number, operation, &OnceCell::new(), &AtomicBool::default())
             .await
     }
 
-    async fn dispatch(
+    pub async fn operate_tracked(
         &self,
         number: u16,
         operation: &HostOperation,
-        reload: impl Future<Output = model::Result<()>>,
+        reload: &OnceCell<model::Result<()>>,
+        submitted: &AtomicBool,
     ) -> Result<HostReply> {
+        operation.validate()?;
+        self.rooms.path(number)?;
+        self.dispatch(number, operation, reload, submitted).await
+    }
+
+    pub(crate) async fn dispatch(
+        &self,
+        number: u16,
+        operation: &HostOperation,
+        reload: &OnceCell<model::Result<()>>,
+        submitted: &AtomicBool,
+    ) -> Result<HostReply> {
+        // A batch reloads once per node, only after a room passes start checks.
+        let reload = async {
+            reload
+                .get_or_init(|| self.systemd.reload_for_jobs())
+                .await
+                .clone()
+        };
+        let transition =
+            |action, options| self.transition(number, action, options, reload, submitted);
         Ok(match operation {
             HostOperation::Status { game } => {
                 HostReply::Status(Box::new(self.status(number, *game).await?))
@@ -250,39 +280,35 @@ impl Host {
                 HostReply::PublicInfo(self.load(number).await?.public_info(address.as_deref())?)
             }
             HostOperation::Diagnose => HostReply::Diagnosis(Box::new(self.diagnose(number).await?)),
-            HostOperation::Start(options) => {
-                self.transition(number, LifecycleAction::Start, *options, reload)
-                    .await?
-            }
-            HostOperation::Stop(options) => {
-                self.transition(number, LifecycleAction::Stop, *options, reload)
-                    .await?
+            HostOperation::Start(options) => transition(LifecycleAction::Start, *options).await?,
+            HostOperation::Stop(options) => transition(LifecycleAction::Stop, *options).await?,
+            HostOperation::Restart(options) => {
+                transition(LifecycleAction::Restart, *options).await?
             }
             HostOperation::GentlemanShutdown {
                 message,
                 interval,
                 delay,
             } => HostReply::Status(Box::new(
-                self.gentleman_shutdown(number, message, *interval, *delay)
+                self.gentleman_shutdown_tracked(number, message, *interval, *delay, submitted)
                     .await?,
             )),
-            HostOperation::Restart(options) => {
-                self.transition(number, LifecycleAction::Restart, *options, reload)
-                    .await?
-            }
             HostOperation::WaitReady { timeout } => HostReply::Status(Box::new(
                 self.wait_ready(number, Duration::from_secs_f64(*timeout))
                     .await?,
             )),
-            HostOperation::UpdateMods { restart, notice } => {
-                HostReply::Mods(self.update_mods(number, *restart, notice.clone()).await?)
-            }
+            HostOperation::UpdateMods { restart, notice } => HostReply::Mods(
+                self.update_mods_tracked(number, *restart, notice.clone(), submitted)
+                    .await?,
+            ),
             HostOperation::SetPolicy { policy } => {
                 self.set_policy(number, policy).await?;
                 HostReply::Done
             }
             HostOperation::Edit { changes, unset } => {
-                HostReply::Edited(Box::new(self.edit_fields(number, changes, unset).await?))
+                self.edit_fields_tracked(number, changes, unset, submitted)
+                    .await?;
+                HostReply::Done
             }
             HostOperation::Call { request } => {
                 HostReply::Call(self.call(number, request.clone()).await?)
@@ -290,19 +316,25 @@ impl Host {
         })
     }
 
-    fn validate_batch(&self, numbers: &[u16]) -> Result<()> {
+    fn validate_batch(&self, numbers: impl ExactSizeIterator<Item = u16>) -> Result<BTreeSet<u16>> {
         ensure!(numbers.len() <= 1024, "at most 1024 rooms are allowed");
         let mut unique = BTreeSet::new();
         for number in numbers {
-            self.rooms.path(*number)?;
-            ensure!(unique.insert(*number), "duplicate room number {number}");
+            self.rooms.path(number)?;
+            ensure!(unique.insert(number), "duplicate room number {number}");
         }
-        Ok(())
+        Ok(unique)
     }
 
     pub async fn list(&self) -> Result<Vec<RoomOutcome>> {
-        self.batch_matching(None, &HostOperation::Status { game: false }, None)
-            .await
+        self.batch_matching(
+            None,
+            &HostOperation::Status { game: false },
+            None,
+            BatchOptions::default(),
+            pending(),
+        )
+        .await
     }
 
     pub async fn batch(
@@ -310,7 +342,18 @@ impl Host {
         numbers: &[u16],
         operation: &HostOperation,
     ) -> Result<Vec<RoomOutcome>> {
-        self.batch_matching(Some(numbers), operation, None).await
+        self.batch_with(numbers, operation, BatchOptions::default())
+            .await
+    }
+
+    pub async fn batch_with(
+        &self,
+        numbers: &[u16],
+        operation: &HostOperation,
+        options: BatchOptions,
+    ) -> Result<Vec<RoomOutcome>> {
+        self.batch_matching(Some(numbers), operation, None, options, pending())
+            .await
     }
 
     pub(crate) async fn batch_matching(
@@ -318,7 +361,10 @@ impl Host {
         numbers: Option<&[u16]>,
         operation: &HostOperation,
         template: Option<&str>,
+        options: BatchOptions,
+        cancel: impl Future<Output = ()>,
     ) -> Result<Vec<RoomOutcome>> {
+        let batch = Batch::new(Instant::now(), options, operation.mutating())?;
         operation.validate()?;
         let managed;
         let numbers = match numbers {
@@ -328,84 +374,110 @@ impl Host {
                 &managed
             }
         };
-        self.validate_batch(numbers)?;
-        // Only rooms that pass their own start checks poll this shared reload.
-        let reload = self.systemd.reload_for_jobs().shared();
-        Ok(crate::batch::collect(
-            numbers.iter().copied().map(|number| {
-                let reload = reload.clone();
-                async move {
-                    if let Some(template) = template {
-                        match self.rooms.template(number) {
-                            Ok(saved) if saved.as_deref() != Some(template) => return None,
-                            Err(error) => return Some(RoomOutcome::new(number, Err(error))),
-                            Ok(_) => {}
-                        }
-                    }
-                    Some(RoomOutcome::new(
-                        number,
-                        self.dispatch(number, operation, reload).await,
-                    ))
+        self.validate_batch(numbers.iter().copied())?;
+        let selected = numbers.iter().copied().filter_map(|number| {
+            if let Some(template) = template {
+                match self.rooms.template(number) {
+                    Ok(saved) if saved.as_deref() != Some(template) => return None,
+                    Err(error) => return Some((number, ready(Err(error)))),
+                    Ok(_) => {}
                 }
-            }),
-            8,
-        )
-        .await
-        .into_iter()
-        .flatten()
-        .collect())
+            }
+            Some((number, ready(Ok(number))))
+        });
+        let reload = &OnceCell::new();
+        Ok(batch
+            .run(
+                selected,
+                cancel,
+                matches!(operation, HostOperation::Edit { .. }),
+                |target, submitted| async move {
+                    Ok(self
+                        .dispatch(target?, operation, reload, &submitted)
+                        .await?)
+                },
+            )
+            .await)
     }
 
     pub async fn provision(&self, definitions: &[Room]) -> Result<Vec<RoomOutcome<Room>>> {
-        self.validate_batch(
-            &definitions
-                .iter()
-                .map(|room| room.number)
-                .collect::<Vec<_>>(),
-        )?;
-        let mut batch_ports = BTreeSet::new();
-        let validated: Vec<Result<&Room>> = definitions
-            .iter()
-            .map(|definition| {
-                definition.validate()?;
-                batch_ports.extend(definition.deployment.ports.iter().map(|port| port.host));
-                Ok(definition)
-            })
-            .collect();
-        let results = crate::batch::collect(
-            validated
-                .into_iter()
-                .map(|definition| async { self.create_files(definition?, &batch_ports).await }),
-            8,
-        )
-        .await;
-        let reload = if results.iter().any(Result::is_ok) {
+        self.provision_with(definitions, BatchOptions::default())
+            .await
+    }
+
+    pub async fn provision_with(
+        &self,
+        definitions: &[Room],
+        options: BatchOptions,
+    ) -> Result<Vec<RoomOutcome<Room>>> {
+        self.provision_cancellable(definitions, options, pending())
+            .await
+    }
+
+    pub async fn provision_cancellable(
+        &self,
+        definitions: &[Room],
+        options: BatchOptions,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<Vec<RoomOutcome<Room>>> {
+        let batch = Batch::new(Instant::now(), options, true)?;
+        let (_, ports) = self.validate_provision(definitions)?;
+        Ok(self
+            .provision_validated(definitions, &ports, batch, cancel)
+            .await)
+    }
+
+    pub(crate) fn validate_provision(
+        &self,
+        definitions: &[Room],
+    ) -> Result<(BTreeSet<u16>, BTreeSet<u16>)> {
+        let numbers = self.validate_batch(definitions.iter().map(|room| room.number))?;
+        let ports = super::PortAllocation::batch_ports(definitions, &self.port_pool)?;
+        Ok((numbers, ports))
+    }
+
+    pub(crate) async fn provision_validated(
+        &self,
+        definitions: &[Room],
+        ports: &BTreeSet<u16>,
+        batch: Batch,
+        cancel: impl Future<Output = ()>,
+    ) -> Vec<RoomOutcome<Room>> {
+        let rows = batch
+            .run(
+                definitions.iter().map(|room| (room.number, ready(room))),
+                cancel,
+                false,
+                |definition, _| async move { Ok(self.create_files(definition, ports).await?) },
+            )
+            .await;
+
+        // Once a Quadlet is published, cancellation must not skip the shared reload.
+        let reload = if rows.iter().any(|row| row.submitted == Some(true)) {
             self.systemd.reload().await
         } else {
             Ok(())
         };
-        Ok(definitions
-            .iter()
-            .zip(results)
-            .map(|(definition, result)| {
-                let number = definition.number;
-                let result = result.and_then(|()| {
+        rows.into_iter()
+            .map(|row| {
+                let number = row.number;
+                row.and_then(|()| {
+                    let saved = self.rooms.load(number);
                     if let Err(error) = &reload {
-                        return Err(applied_error(number, "daemon_reload", error));
+                        return Err(applied_error(number, "daemon_reload", error).into());
                     }
-                    self.rooms
-                        .load(number)
-                        .map_err(|e| applied_error(number, "readback", e))
-                });
-                RoomOutcome::new(number, result)
+                    saved.map_err(|error| applied_error(number, "readback", error).into())
+                })
             })
-            .collect())
+            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::ErrorCode;
+    use serde_json::json;
     use std::fs;
 
     #[test]
@@ -436,6 +508,19 @@ mod tests {
             assert_eq!(serde_json::to_value(operation)?, input);
         }
         Ok(())
+    }
+
+    #[test]
+    fn edits_redact_secrets_without_altering_the_agent_request() {
+        let operation = HostOperation::Edit {
+            changes: vec![("/cluster/token".into(), json!("fixture-token"))],
+            unset: vec![],
+        };
+        assert!(!json!(operation).to_string().contains("fixture-token"));
+        assert!(!format!("{operation:?}").contains("fixture-token"));
+        assert!(matches!(operation.agent_request(),
+            Some(Request::EditConfiguration { changes, .. }) if changes[0].1 == "fixture-token"
+        ));
     }
 
     #[test]
@@ -478,8 +563,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn provisioning_reloads_after_all_writes_and_preserves_per_room_failures() {
-        let temporary = tempfile::tempdir().unwrap();
+    async fn provisioning_reloads_after_all_writes_and_preserves_per_room_failures() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
         let directory = temporary.path();
         let mut host = Host::new(directory.join("rooms"), directory.join("units"));
         host.systemd.executable = directory.join("systemctl");
@@ -489,20 +574,28 @@ mod tests {
         );
         let counts_path = directory.join("systemd-counts.json");
         let empty_counts = r#"{"active":0,"peak":0,"started":0,"finished":0}"#;
-        fs::write(&counts_path, empty_counts).unwrap();
+        fs::write(&counts_path, empty_counts)?;
         let counts =
             || -> Value { serde_json::from_slice(&fs::read(&counts_path).unwrap()).unwrap() };
-        let definition = |number| {
-            Room::new(
-                number,
-                crate::rooms::build_template("pure_survival", number, "fixture-token", None, None)
-                    .unwrap(),
-            )
-            .unwrap()
-        };
-        host.create(&definition(1)).await.unwrap();
+        let cluster = crate::rooms::Catalog::lst().validated_template(
+            "pure_survival",
+            1,
+            Some("fixture-token"),
+            None,
+            None,
+        )?;
+        let definition = |number| Room::new(number, cluster.clone()).unwrap();
+        let default_pool = host.port_pool.clone();
+        host.port_pool = 51400..=51403;
+        let rooms = [definition(7), definition(8)];
+        let error = host.provision(&rooms).await.unwrap_err();
+        assert!(error.to_string().contains("UDP port pool"));
+        assert_eq!(counts()["started"], 0);
+        assert!(!host.rooms.root().exists());
+        host.port_pool = default_pool;
+        host.create(&definition(1)).await?;
         assert_eq!(counts()["reloads"], 1);
-        fs::write(&counts_path, empty_counts).unwrap();
+        fs::write(&counts_path, empty_counts)?;
 
         let mut second = definition(2);
         let mut third = definition(3);
@@ -512,51 +605,57 @@ mod tests {
             &second.cluster,
             &[],
             host.port_pool.clone(),
-        )
-        .unwrap();
+        )?;
         // Each room needs the host port that the other would take automatically.
         second.deployment.ports.push(preview.mappings[0].clone());
         third.deployment.ports.push(preview.mappings[1].clone());
         drop(preview);
         let mut invalid = definition(4);
         invalid.deployment.image.clear();
+        assert!(host.provision(&[second.clone(), invalid]).await.is_err());
+        assert_eq!(counts()["started"], 0);
+        assert!(!host.rooms.path(2)?.exists());
         let results = host
-            .provision(&[second, definition(1), third, invalid])
-            .await
-            .unwrap();
-        assert!(results.iter().map(|row| row.number).eq([2, 1, 3, 4]));
+            .provision_with(
+                &[second, definition(1), third],
+                BatchOptions {
+                    concurrency: Some(2),
+                    stop_on_error: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert!(results.iter().map(|row| row.number).eq([2, 1, 3]));
         assert_eq!(results[0].result.as_ref().unwrap().number, 2);
         assert_eq!(
             results[1].result.as_ref().unwrap_err().code,
             ErrorCode::Invalid
         );
         assert_eq!(results[2].result.as_ref().unwrap().number, 3);
-        assert!(results[3].result.is_err());
         assert_eq!(
             json!(results[1]),
             json!({
-                "number": 1,
-                "result": {"ok": false, "error": {"code":"invalid", "message":"room already exists"}}
+                "number": 1, "state":"failed", "submitted":false,
+                "result": {"ok": false, "error": {
+                    "code":"invalid", "message":"room already exists",
+                    "details":{"number":1, "stage":"prepare", "submitted":false}
+                }}
             })
         );
         assert_eq!(counts()["reloads"], 1);
         assert_eq!(counts()["last_reload_units"], 3);
 
-        assert!(host.provision(&[]).await.unwrap().is_empty());
+        assert!(host.provision(&[]).await?.is_empty());
         assert!(
             host.provision(&[definition(1), definition(2)])
-                .await
-                .unwrap()
+                .await?
                 .iter()
                 .all(|row| row.result.is_err())
         );
         assert_eq!(counts()["reloads"], 1);
 
-        fs::write(directory.join("fail-reload"), "").unwrap();
-        let results = host
-            .provision(&[definition(4), definition(1)])
-            .await
-            .unwrap();
+        fs::write(directory.join("fail-reload"), "")?;
+        let results = host.provision(&[definition(4), definition(1)]).await?;
         let error = results[0].result.as_ref().unwrap_err();
         assert_eq!(error.code, ErrorCode::PartialFailure);
         assert_eq!(
@@ -569,29 +668,45 @@ mod tests {
             results[1].result.as_ref().unwrap_err().message,
             "room already exists"
         );
-        assert_eq!(host.rooms.load(4).unwrap().number, 4);
+        assert_eq!(host.rooms.load(4)?.number, 4);
         assert_eq!(counts()["reloads"], 2);
         assert_eq!(counts()["last_reload_units"], 4);
         assert_eq!(counts()["active"], 0);
 
+        fs::remove_file(directory.join("fail-reload"))?;
+        let host = std::sync::Arc::new(host);
+        let local = crate::LocalHost::from(host.clone());
+        let restart = crate::management::RestartOptions {
+            wait: false,
+            ..Default::default()
+        };
+        let rows = local.batch(&[1, 2, 3], restart).await?;
+        assert!(rows.iter().all(|row| row.result.is_ok()));
+        assert_eq!(counts()["reloads"], 3);
+
         let root = host.rooms.root();
-        std::os::unix::fs::symlink("001", root.join("latest")).unwrap();
+        std::os::unix::fs::symlink("001", root.join("latest"))?;
         fs::write(
             root.join("001/.dst-server.json"),
             r#"{"template":"chosen"}"#,
-        )
-        .unwrap();
-        fs::write(root.join("002/cluster.ini"), "broken INI").unwrap();
-        fs::write(root.join("003/.dst-server.json"), "invalid state").unwrap();
+        )?;
+        fs::write(root.join("002/cluster.ini"), "broken INI")?;
+        fs::write(root.join("003/.dst-server.json"), "invalid state")?;
         let results = host
-            .batch_matching(None, &HostOperation::Status { game: false }, Some("chosen"))
-            .await
-            .unwrap();
+            .batch_matching(
+                None,
+                &HostOperation::Status { game: false },
+                Some("chosen"),
+                BatchOptions::default(),
+                pending(),
+            )
+            .await?;
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].number, 1);
         assert!(matches!(results[0].result, Ok(HostReply::Status(_))));
         assert_eq!(results[1].number, 3);
         assert!(results[1].result.is_err());
+        Ok(())
     }
 
     #[tokio::test]

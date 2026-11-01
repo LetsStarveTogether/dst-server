@@ -102,7 +102,54 @@ pub fn validate_port_pool(pool: &std::ops::RangeInclusive<u16>) -> Result<()> {
     Ok(())
 }
 
+fn explicit_ports(
+    requested: &[PortMapping],
+    container_ports: &BTreeSet<u16>,
+    reserved: &mut BTreeSet<u16>,
+) -> Result<BTreeMap<u16, u16>> {
+    let mut preferred = BTreeMap::new();
+    for mapping in requested {
+        mapping.validate()?;
+        ensure!(
+            container_ports.contains(&mapping.container),
+            "explicit mapping must refer to a shard game or query port"
+        );
+        ensure!(
+            preferred.insert(mapping.container, mapping.host).is_none(),
+            "duplicate explicit container port"
+        );
+        ensure!(
+            reserved.insert(mapping.host),
+            "duplicate explicit host port {}",
+            mapping.host
+        );
+    }
+    Ok(preferred)
+}
+
 impl PortAllocation {
+    /// Reserve explicit mappings across the batch, leaving room for every automatic port.
+    pub(crate) fn batch_ports(
+        definitions: &[crate::rooms::Room],
+        pool: &std::ops::RangeInclusive<u16>,
+    ) -> Result<BTreeSet<u16>> {
+        validate_port_pool(pool)?;
+        let mut reserved = BTreeSet::new();
+        let mut automatic = 0;
+        for room in definitions {
+            room.validate_creation()?;
+            let shards = configured_ports(&room.cluster)?;
+            let ports = shards.values().flatten().copied().collect();
+            let explicit = explicit_ports(&room.deployment.ports, &ports, &mut reserved)?;
+            automatic += ports.len() - explicit.len();
+        }
+        ensure!(
+            automatic + reserved.range(pool.clone()).count() <= pool.clone().count(),
+            "UDP port pool is too small for the batch"
+        );
+        Ok(reserved)
+    }
+
     pub fn reserve(
         quadlets: impl AsRef<Path>,
         room: u16,
@@ -199,23 +246,8 @@ impl PortAllocation {
         }
         let shards = configured_ports(configuration)?;
         let container_ports: BTreeSet<_> = shards.values().flatten().copied().collect();
-        let mut preferred = BTreeMap::new();
         let mut reserved = BTreeSet::new();
-        for mapping in requested {
-            mapping.validate()?;
-            ensure!(
-                container_ports.contains(&mapping.container),
-                "explicit mapping must refer to a shard game or query port"
-            );
-            ensure!(
-                preferred.insert(mapping.container, mapping.host).is_none(),
-                "duplicate explicit container port"
-            );
-            ensure!(
-                reserved.insert(mapping.host),
-                "duplicate explicit host port"
-            );
-        }
+        let mut preferred = explicit_ports(requested, &container_ports, &mut reserved)?;
         let owned: BTreeSet<_> = old.values().copied().collect();
         for (container, host) in old {
             if container_ports.contains(&container)

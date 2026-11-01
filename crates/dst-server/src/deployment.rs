@@ -42,10 +42,11 @@ pub(crate) enum ServiceCheck {
 }
 
 crate::validation::object! {
-    #[derive(Clone, Debug, PartialEq, Serialize)]
+    #[derive(Clone, PartialEq, Serialize)]
     #[serde(default)]
     pub struct DeploymentOptions {
         pub image: String,
+        #[serde(skip_serializing)]
         pub environment: BTreeMap<String, String>,
         pub volume_idmap: Option<String>,
         pub userns: Option<String>,
@@ -67,8 +68,26 @@ impl Default for DeploymentOptions {
     }
 }
 
+impl std::fmt::Debug for DeploymentOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        serde_json::json!(self).fmt(f)
+    }
+}
+
 impl DeploymentOptions {
-    pub fn validate(&self) -> Result<()> {
+    /// Editable configuration, including all environment variables.
+    pub fn as_value(&self) -> serde_json::Value {
+        let mut value = serde_json::json!(self);
+        value["environment"] = serde_json::json!(self.environment);
+        value
+    }
+
+    pub fn validate(&self) -> crate::Result<()> {
+        self.check()
+            .map_err(|e| crate::Error::invalid("deployment", e.to_string()))
+    }
+
+    fn check(&self) -> Result<()> {
         token(&self.image)?;
         ensure!(
             !self.image.ends_with(".image"),

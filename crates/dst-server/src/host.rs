@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -9,30 +10,33 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use crate::{
+    AgentClient,
     archive::{self, ClusterArchive, ExportOptions},
     deployment::{ContainerUnit, PortAllocation, ServiceCheck},
     files::{self, PermissionFiles, RoomLock, RoomReader},
+    history::{HistoryPage, HistoryQuery},
     logs::{JournalLogs, JournalQuery, JournalResult, JournalStream, JournalUnits},
     model::{self, Envelope, ErrorCode, PublicError, Request, Target},
     permissions::OfflinePermission,
     policy::{ModMaintenance, ModPhase, Policy},
     room::RoomReply,
-    rooms::{Room, RoomStore, edit_parts, pointer_within},
-    rpc::Client,
+    rooms::{Room, RoomEdit, RoomStore, edit_parts, pointer_within},
     settings::ClusterConfig,
 };
 
+pub(crate) mod batch;
 mod ops;
 mod status;
 mod systemd;
 
-pub use ops::{HostOperation, HostReply, LifecycleOptions, RoomOutcome, Submission};
+pub use batch::{BatchOptions, OutcomeState, RoomOutcome};
+pub use ops::{HostOperation, HostReply, LifecycleOptions, Submission};
 use status::GameQuery;
 pub use status::{Diagnosis, HostStatus, ModUpdate};
 use systemd::systemd_error;
 pub use systemd::{LifecycleAction, Systemd, UnitStatus};
 
-pub const DEFAULT_LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(900);
+pub const DEFAULT_LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(model::START_TIMEOUT as u64);
 
 fn validate_edits(changes: &[(String, Value)], unset: &[String]) -> Result<()> {
     ensure!(
@@ -71,15 +75,35 @@ enum JobStage {
 
 impl JobStage {
     fn classify(self, number: u16, action: &str, error: anyhow::Error) -> anyhow::Error {
-        if let Some(cause) = error.downcast_ref::<model::Error>()
-            && matches!(
-                cause.code,
-                ErrorCode::Timeout | ErrorCode::Transport | ErrorCode::Protocol
-            )
-        {
-            return self.unconfirmed(number, action, cause).into();
+        if matches!(self, Self::Preparing) && !error.is::<model::Error>() {
+            // Keep typed local validation failures available to callers repairing the room.
+            return error;
         }
+        let error = model::Error::from(error);
+        if matches!(
+            error.code,
+            ErrorCode::Timeout | ErrorCode::Transport | ErrorCode::Protocol
+        ) {
+            return self.unconfirmed(number, action, &error).into();
+        }
+        if !error.context.is_empty() || error.code == ErrorCode::Unknown {
+            return error.into();
+        }
+        // A rejected job and a job that subsequently failed have distinct receipts.
+        let (stage, submitted) = match self {
+            Self::Preparing => ("prepare", false),
+            Self::Submitting => ("submit", false),
+            Self::Submitted => ("wait", true),
+        };
         error
+            .with_public(PublicError {
+                number: Some(number),
+                action: Some(action.into()),
+                stage: Some(stage.into()),
+                submitted: Some(submitted),
+                ..Default::default()
+            })
+            .into()
     }
 
     fn unconfirmed(self, number: u16, action: &str, cause: &model::Error) -> model::Error {
@@ -110,6 +134,12 @@ impl JobStage {
             ..Default::default()
         })
     }
+}
+
+enum ConfigWrite {
+    Create,
+    Replace,
+    EditFields,
 }
 
 struct InactiveRoom {
@@ -192,23 +222,24 @@ impl Host {
     pub fn units(&self, number: u16) -> Result<Vec<String>> {
         self.units_for(&[number])
     }
-    pub async fn connect(&self, number: u16) -> Result<Client> {
+    pub async fn connect(&self, number: u16) -> Result<AgentClient> {
         self.check_service(number, ServiceCheck::Binding)?;
         self.connect_agent(number).await
     }
-    async fn connect_agent(&self, number: u16) -> Result<Client> {
+    async fn connect_agent(&self, number: u16) -> Result<AgentClient> {
         let room = RoomReader::open(self.rooms.path(number)?).map_err(crate::rpc::transport)?;
-        Ok(Client::connect_room(&room).await?)
+        Ok(AgentClient::connect_room(&room).await?)
     }
     pub async fn call(&self, number: u16, request: Request) -> Result<RoomReply> {
         let envelope = Envelope::new(Target::Room, request)?;
+        let directory = self.rooms.path(number)?;
         let request = &envelope.request;
         if let Some(permission) = OfflinePermission::from_request(request)
             && !self.systemd.status(&Self::unit(number)).await?.running()
         {
             return match permission {
                 OfflinePermission::Read(query) => {
-                    let reader = RoomReader::open(self.rooms.path(number)?)?;
+                    let reader = RoomReader::open(directory)?;
                     query.read(&reader)
                 }
                 OfflinePermission::Edit(edit) => {
@@ -236,9 +267,10 @@ impl Host {
         Ok(result?)
     }
     pub async fn load(&self, number: u16) -> Result<Room> {
+        let path = self.rooms.path(number)?;
         let state = self.systemd.status(&Self::unit(number)).await?;
         if !state.running() {
-            return self.rooms.load(number);
+            return self.rooms.load_from(number, &RoomReader::open(path)?);
         }
         self.load_online(number, &self.managed_unit(number)?).await
     }
@@ -329,27 +361,37 @@ impl Host {
         JournalUnits::for_manager(self.systemd.user, Some(units))
     }
     pub async fn journal(&self, numbers: &[u16], query: &JournalQuery) -> Result<JournalResult> {
+        self.journal_with(numbers, query, self.journals.timeout)
+            .await
+    }
+    pub async fn journal_with(
+        &self,
+        numbers: &[u16],
+        query: &JournalQuery,
+        timeout: Duration,
+    ) -> Result<JournalResult> {
         let units = self.units_for(numbers)?;
         self.journals
-            .query(
+            .query_cancellable(
                 Some(self.journal_scope(&units)),
                 query,
-                Duration::from_secs(30),
+                timeout,
+                std::future::pending(),
             )
             .await
     }
+    pub async fn history_page(&self, query: HistoryQuery) -> Result<HistoryPage> {
+        self.history_page_with(query, self.journals.timeout).await
+    }
     /// The service owner determines which journal to read, including on remote calls.
-    pub async fn history_page(
+    pub async fn history_page_with(
         &self,
-        mut query: crate::logs::history::HistoryQuery,
-    ) -> Result<crate::logs::history::HistoryPage> {
+        mut query: HistoryQuery,
+        timeout: Duration,
+    ) -> Result<HistoryPage> {
         query.selection.user = self.systemd.user;
         query
-            .read(
-                &self.journals,
-                Duration::from_secs(30),
-                std::future::pending(),
-            )
+            .read_cancellable(&self.journals, timeout, std::future::pending())
             .await
     }
     pub async fn follow_journal(
@@ -361,6 +403,7 @@ impl Host {
         self.journals
             .follow(Some(self.journal_scope(&units)), query)
             .await
+            .map_err(Into::into)
     }
     pub async fn diagnose(&self, number: u16) -> Result<Diagnosis> {
         let status = self.status(number, true).await?;
@@ -375,7 +418,7 @@ impl Host {
         Ok(Diagnosis { status, logs })
     }
     pub async fn create(&self, definition: &Room) -> Result<Room> {
-        definition.validate()?;
+        definition.validate_creation()?;
         self.create_files(definition, &BTreeSet::new()).await?;
         self.reload_after_write(definition.number).await?;
         self.rooms
@@ -388,141 +431,146 @@ impl Host {
         files::create_directory(&self.quadlet_dir)?;
         files::create_directory(&directory)?;
         let mut lock = RoomLock::try_acquire(&directory)?;
+        let existing = |message| {
+            model::Error::new(ErrorCode::Invalid, message).with_public(PublicError {
+                number: Some(definition.number),
+                stage: Some("prepare".into()),
+                submitted: Some(false),
+                ..Default::default()
+            })
+        };
         ensure!(
             std::fs::read_dir(&directory)?
                 .all(|entry| entry.is_ok_and(|entry| entry.file_name() == files::ROOM_LOCK_FILE)),
-            "room already exists"
+            existing("room already exists")
         );
         ensure!(
             !self
                 .quadlet_dir
                 .join(format!("dst-{:03}.container", definition.number))
                 .try_exists()?,
-            "deployment already exists"
+            existing("deployment already exists")
         );
         self.require_inactive(definition.number).await?;
-        self.save_locked(
-            definition,
-            &mut lock,
-            PermissionFiles::ReplaceOffline,
-            batch_ports,
-        )
+        self.save_locked(definition, &mut lock, ConfigWrite::Create, batch_ports)
     }
-    pub async fn edit(&self, definition: &Room) -> Result<Room> {
-        definition.validate()?;
-        let number = definition.number;
-        let state = self.systemd.status(&Self::unit(number)).await?;
-        if state.running() {
+    pub(crate) async fn replace_config(
+        &self,
+        number: u16,
+        configuration: crate::config::ClusterConfig,
+    ) -> Result<ClusterConfig> {
+        self.rooms.path(number)?;
+        let saved = if self.systemd.status(&Self::unit(number)).await?.running() {
             let unit = self.managed_unit(number)?;
-            let current = self.load_online(number, &unit).await?;
+            let request = Request::Configure {
+                configuration: Box::new(configuration),
+                replace_permissions: false,
+            };
+            self.call_agent(number, Envelope::new(Target::Room, request)?)
+                .await?;
+            self.load_online(number, &unit).await
+        } else {
+            let mut room = self.lock_inactive(number).await?;
+            let unit = room.deployment()?;
             ensure!(
-                current.deployment == definition.deployment,
-                "deployment changes require an inactive room service"
+                room.lock.has_file(std::path::Path::new("cluster.ini"))?,
+                "room does not exist"
             );
-            ensure!(
-                current.template == definition.template,
-                "template changes require an inactive room service"
-            );
-            let mut changes = Vec::new();
-            let cluster = crate::rooms::without_permissions(definition.cluster.as_value());
-            if crate::rooms::without_permissions(current.cluster.as_value()) != cluster {
-                changes.push(("/cluster".into(), cluster));
-            }
-            if current.policy != definition.policy {
-                changes.push(("/policy".into(), serde_json::to_value(&definition.policy)?));
-            }
-            if changes.is_empty() {
-                return Ok(current);
-            }
-            return self.edit_online(number, &unit, changes, Vec::new()).await;
-        }
-        let room = self.lock_inactive(number).await?;
-        let unit = room.deployment()?;
-        ensure!(
-            room.lock.read_optional_text("cluster.ini")?.is_some(),
-            "room does not exist"
-        );
-        self.finish_offline_edit(definition.clone(), room.lock, &unit, false)
-            .await
+            let cluster = configuration.inherited(&room.lock)?;
+            let mut definition = Room::read(number, &room.lock, unit.options.clone(), cluster)?;
+            definition.deployment.ports = unit.retained_ports(&definition.cluster)?;
+            self.save_locked(
+                &definition,
+                &mut room.lock,
+                ConfigWrite::Replace,
+                &BTreeSet::new(),
+            )?;
+            self.reload_after_write(number).await?;
+            self.rooms.load_from(number, &room.lock)
+        };
+        Ok(saved
+            .map_err(|e| applied_error(number, "readback", e))?
+            .cluster)
     }
+
+    pub(crate) async fn patch_settings(
+        &self,
+        number: u16,
+        settings: &crate::config::ClusterSettings,
+    ) -> Result<()> {
+        let Some(Request::EditConfiguration { changes, unset }) =
+            crate::client::config_patch(settings)?
+        else {
+            return Ok(());
+        };
+        self.edit_fields(number, &changes, &unset).await
+    }
+
     pub async fn edit_fields(
         &self,
         number: u16,
         changes: &[(String, Value)],
         unset: &[String],
-    ) -> Result<Room> {
+    ) -> Result<()> {
         validate_edits(changes, unset)?;
         self.rooms.path(number)?;
-        if self.systemd.status(&Self::unit(number)).await?.running() {
-            return self
-                .edit_online(
-                    number,
-                    &self.managed_unit(number)?,
-                    changes.to_vec(),
-                    unset.to_vec(),
-                )
-                .await;
-        }
-        let mut room = self.lock_inactive(number).await?;
-        let unit = room.deployment()?;
-        let definition =
-            Room::read(number, &room.lock, unit.options.clone())?.edit_many(changes, unset)?;
-        let mut paths = changes.iter().map(|(path, _)| path).chain(unset);
-        if paths
-            .clone()
-            .all(|path| path == "/template" || pointer_within(path, "/policy"))
-        {
-            unit.check_ports(crate::deployment::configured_ports(&definition.cluster)?)?;
-            crate::rooms::save_definition_fields(&mut room.lock, &definition)?;
-            return Ok(definition);
-        }
-        let explicit_ports =
-            paths.any(|path| path == "/deployment" || pointer_within(path, "/deployment/ports"));
-        self.finish_offline_edit(definition, room.lock, &unit, explicit_ports)
+        self.edit_fields_tracked(number, changes, unset, &AtomicBool::default())
             .await
     }
 
-    async fn edit_online(
+    async fn edit_fields_tracked(
         &self,
         number: u16,
-        unit: &ContainerUnit,
-        changes: Vec<(String, Value)>,
-        unset: Vec<String>,
-    ) -> Result<Room> {
-        let request = Request::EditConfiguration { changes, unset };
-        self.call_agent(number, Envelope::new(Target::Room, request)?)
-            .await?;
-        self.load_online(number, unit)
-            .await
-            .map_err(|e| applied_error(number, "readback", e))
-    }
+        changes: &[(String, Value)],
+        unset: &[String],
+        submitted: &AtomicBool,
+    ) -> Result<()> {
+        if self.systemd.status(&Self::unit(number)).await?.running() {
+            let request = Request::EditConfiguration {
+                changes: changes.to_vec(),
+                unset: unset.to_vec(),
+            };
+            self.call(number, request).await?;
+            submitted.store(true, Ordering::Release);
+            return Ok(());
+        }
 
-    async fn finish_offline_edit(
-        &self,
-        mut definition: Room,
-        mut lock: RoomLock,
-        unit: &ContainerUnit,
-        explicit_ports: bool,
-    ) -> Result<Room> {
-        if !explicit_ports
-            && (definition.deployment.ports.is_empty()
-                || definition.deployment.ports == unit.options.ports)
-        {
+        let mut room = self.lock_inactive(number).await?;
+        if crate::rooms::settings_only(changes, unset) {
+            room.check_binding()?;
+            ClusterConfig::edit_settings(&mut room.lock.while_stopped(), changes, unset)?;
+            submitted.store(true, Ordering::Release);
+            return Ok(());
+        }
+
+        let unit = room.deployment()?;
+        let edit = RoomEdit::read(&room.lock, Some(&unit.options), changes, unset)?;
+        let Some(cluster) = edit.cluster else {
+            unit.check_native_ports()?;
+            crate::rooms::save_definition_fields(&mut room.lock, &edit.template, &edit.policy)?;
+            submitted.store(true, Ordering::Release);
+            return Ok(());
+        };
+
+        let mut definition = Room {
+            number,
+            cluster,
+            policy: edit.policy,
+            template: edit.template,
+            deployment: edit.deployment,
+        };
+        let mut paths = changes.iter().map(|(path, _)| path).chain(unset);
+        if !paths.any(|path| path == "/deployment" || pointer_within(path, "/deployment/ports")) {
             definition.deployment.ports = unit.retained_ports(&definition.cluster)?;
         }
-        self.save_locked(
-            &definition,
-            &mut lock,
-            PermissionFiles::Preserve,
-            &BTreeSet::new(),
-        )?;
-        let saved = self
-            .rooms
-            .load_from(definition.number, &lock)
-            .map_err(|e| applied_error(definition.number, "readback", e));
-        drop(lock);
-        self.reload_after_write(definition.number).await?;
-        saved
+        let write = if edit.replace {
+            ConfigWrite::Replace
+        } else {
+            ConfigWrite::EditFields
+        };
+        self.save_locked(&definition, &mut room.lock, write, &BTreeSet::new())?;
+        submitted.store(true, Ordering::Release);
+        self.reload_after_write(number).await
     }
 
     async fn reload_after_write(&self, number: u16) -> Result<()> {
@@ -536,7 +584,7 @@ impl Host {
         &self,
         definition: &Room,
         lock: &mut RoomLock,
-        permissions: PermissionFiles,
+        write: ConfigWrite,
         batch_ports: &BTreeSet<u16>,
     ) -> Result<()> {
         let allocation = PortAllocation::reserve_for_batch(
@@ -557,10 +605,14 @@ impl Host {
         )?;
         let prepared = unit.prepare_save(&self.quadlet_dir)?;
         lock.read_state()?;
-        definition
-            .cluster
-            .save(&mut lock.while_stopped(), permissions)?;
-        crate::rooms::save_definition_fields(lock, definition)?;
+        let cluster = &definition.cluster;
+        let mut stopped = lock.while_stopped();
+        match write {
+            ConfigWrite::Create => cluster.save(&mut stopped, PermissionFiles::ReplaceOffline),
+            ConfigWrite::Replace => cluster.save_editable(&mut stopped, PermissionFiles::Preserve),
+            ConfigWrite::EditFields => cluster.save(&mut stopped, PermissionFiles::Preserve),
+        }?;
+        crate::rooms::save_definition_fields(lock, &definition.template, &definition.policy)?;
         prepared.publish().map_err(|error| {
             applied_error(
                 definition.number,
@@ -595,6 +647,7 @@ impl Host {
         action: LifecycleAction,
         options: LifecycleOptions,
         reload: impl Future<Output = model::Result<()>>,
+        submitted: &AtomicBool,
     ) -> Result<HostReply> {
         let duration = Duration::from_secs_f64(options.timeout);
         let deadline = Instant::now()
@@ -623,6 +676,7 @@ impl Host {
             }
             stage = JobStage::Submitting;
             self.systemd.submit(action, &unit).await?;
+            submitted.store(true, Ordering::Release);
             stage = JobStage::Submitted;
             if !options.wait {
                 return Ok(HostReply::Submitted(Submission {
@@ -658,6 +712,17 @@ impl Host {
         interval: f64,
         delay: f64,
     ) -> Result<HostStatus> {
+        self.gentleman_shutdown_tracked(number, message, interval, delay, &AtomicBool::default())
+            .await
+    }
+    async fn gentleman_shutdown_tracked(
+        &self,
+        number: u16,
+        message: &str,
+        interval: f64,
+        delay: f64,
+        submitted: &AtomicBool,
+    ) -> Result<HostStatus> {
         let envelope = Envelope::new(
             Target::Room,
             Request::GentlemanShutdown {
@@ -678,11 +743,12 @@ impl Host {
                 &model::Error::new(ErrorCode::Busy, "room service is changing state"),
             )
         );
-        let initial = if state.running() {
+        let (initial, stage) = if state.running() {
             self.call_agent(number, envelope).await?;
-            None
+            submitted.store(true, Ordering::Release);
+            (None, JobStage::Submitted)
         } else {
-            Some(state)
+            (Some(state), JobStage::Preparing)
         };
         let status = timeout(
             DEFAULT_LIFECYCLE_TIMEOUT,
@@ -701,7 +767,7 @@ impl Host {
         .unwrap_or_else(|_| {
             Err(model::Error::new(ErrorCode::Timeout, "room service did not exit").into())
         })
-        .map_err(|error| JobStage::Submitted.classify(number, action, error))?;
+        .map_err(|error| stage.classify(number, action, error))?;
         Ok(self.report_status(status))
     }
 
@@ -757,6 +823,16 @@ impl Host {
         restart: bool,
         notice: Option<crate::model::Countdown>,
     ) -> Result<ModUpdate> {
+        self.update_mods_tracked(number, restart, notice, &AtomicBool::default())
+            .await
+    }
+    async fn update_mods_tracked(
+        &self,
+        number: u16,
+        restart: bool,
+        notice: Option<crate::model::Countdown>,
+        submitted: &AtomicBool,
+    ) -> Result<ModUpdate> {
         self.rooms.path(number)?;
         let request = Request::UpdateMods { restart, notice };
         request.validate()?;
@@ -769,6 +845,7 @@ impl Host {
                 state.require_startable()?;
                 stage = JobStage::Submitting;
                 self.call(number, request).await?;
+                submitted.store(true, Ordering::Release);
                 stage = JobStage::Submitted;
             } else {
                 {
@@ -777,6 +854,7 @@ impl Host {
                     room.deployment()?.check_native_ports()?;
                     ModMaintenance::queue_offline(&mut room.lock, restart)?;
                 }
+                submitted.store(true, Ordering::Release);
                 stage = JobStage::Submitted;
                 self.reload_after_write(number).await?;
                 self.systemd
@@ -801,6 +879,7 @@ impl Host {
     }
     pub async fn set_policy(&self, number: u16, policy: &Policy) -> Result<()> {
         policy.validate()?;
+        self.rooms.path(number)?;
         if self.systemd.status(&Self::unit(number)).await?.running() {
             self.call(
                 number,

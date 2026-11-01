@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result};
+use anyhow::Context;
 use serde::Serialize;
 
 use super::Room;
@@ -40,7 +40,7 @@ pub struct ShardInfo {
 
 impl Room {
     /// Join codes use only the supplied host and published game ports.
-    pub fn public_info(&self, address: Option<&str>) -> Result<RoomInfo> {
+    pub fn public_info(&self, address: Option<&str>) -> crate::Result<RoomInfo> {
         self.validate()?;
         if let Some(address) = address {
             validate_host(address).context("invalid connection address")?;
@@ -116,7 +116,7 @@ impl Room {
 mod tests {
     use serde_json::json;
 
-    use crate::rooms::{Room, RoomStore, fleet_room};
+    use crate::rooms::{Catalog, Room, RoomStore};
 
     #[test]
     fn world_kind_survives_native_round_trip() -> anyhow::Result<()> {
@@ -219,7 +219,7 @@ mod tests {
 
     #[test]
     fn connect_codes_require_an_explicit_safe_host() {
-        let room = fleet_room(16, "", None).unwrap();
+        let room = Catalog::lst().fleet_room(16, None, None).unwrap();
         let info = room.public_info(None).unwrap();
         assert_eq!(info.shards["forest"].game_port, Some(30160));
         assert_eq!(info.shards["cave"].game_port, Some(30162));

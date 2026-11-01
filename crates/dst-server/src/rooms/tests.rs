@@ -6,15 +6,17 @@ use crate::settings::types::ClusterSettings;
 fn ordinary() -> Room {
     Room::new(
         299,
-        build_template("pure_survival", 299, "test-token", None, None).unwrap(),
+        Catalog::lst()
+            .validated_template("pure_survival", 299, Some("test-token"), None, None)
+            .unwrap(),
     )
     .unwrap()
 }
 
 #[test]
 fn room_definition_defaults_only_omitted_sections() -> Result<()> {
-    let room = ordinary();
-    let minimal = json!({"number":room.number,"cluster":room.cluster.as_value()});
+    let room = Room::new(7, crate::ClusterConfig::default())?;
+    let minimal = json!({"number":room.number,"cluster":{}});
     let decoded = Room::from_value(minimal.clone())?;
     assert_eq!(decoded.cluster, room.cluster);
     assert_eq!(decoded.policy, Policy::default());
@@ -34,7 +36,7 @@ fn native_presets_are_available_without_templates_or_room_assignments() {
     let native = Catalog::native();
     assert!(native.room_numbers().is_empty());
     assert!(native.template_names().is_empty());
-    let world = native.preset("FOREST_CAVES").unwrap().resolved();
+    let world = native.preset("FOREST_CAVES").unwrap().to_value();
     assert!(world["shards"]["forest"].is_object());
     assert!(world["shards"]["cave"].is_object());
     assert!(native.preset("unknown").is_err());
@@ -42,34 +44,57 @@ fn native_presets_are_available_without_templates_or_room_assignments() {
 
 #[test]
 fn fleet_slots_apply_schedules_and_room_overrides() {
-    let evening = fleet_room(20, "test-token", Some("shared-key")).unwrap();
+    let evening = Catalog::lst()
+        .fleet_room(20, Some("test-token"), Some("shared-key"))
+        .unwrap();
     let settings = evening.cluster.resolved();
-    assert_eq!(settings["settings"]["cluster_name"], room_name(20).unwrap());
+    assert_eq!(
+        settings["settings"]["cluster_name"],
+        Catalog::lst().room_name(20).unwrap()
+    );
     assert_eq!(settings["settings"]["cluster_key"], "shared-key");
     assert!(evening.policy.idle_regeneration);
-    assert_eq!(room_schedule(20).unwrap(), Some(("晚宴", 18, 0)));
+    let (label, window) = Catalog::lst().room_schedule(20).unwrap().unwrap();
+    assert_eq!(label, "晚宴");
+    assert_eq!(window, &evening.policy.schedule[0]);
     assert_eq!(
         json!(evening.policy.schedule),
         json!([{"start":"18:00","end":"00:00"}])
     );
-    let beta = fleet_room(100, "", None).unwrap();
+    let beta = Catalog::lst().fleet_room(100, None, None).unwrap();
     assert_eq!(beta.deployment.image, crate::deployment::BETA_IMAGE);
     assert!(beta.policy.schedule.is_empty());
-    assert!(!fleet_room(200, "", None).unwrap().policy.idle_regeneration);
-    assert!(fleet_room(101, "", None).is_err());
+    assert!(
+        !Catalog::lst()
+            .fleet_room(200, None, None)
+            .unwrap()
+            .policy
+            .idle_regeneration
+    );
+    assert!(Catalog::lst().fleet_room(101, None, None).is_err());
 }
 
 #[test]
 fn template_overrides_preserve_unrelated_defaults() {
-    assert!(build_template("pure_survival", 300, "", None, None).is_err());
-    assert!(build_template("unknown", 0, "", None, None).is_err());
+    assert!(
+        Catalog::lst()
+            .validated_template("pure_survival", 300, None, None, None)
+            .is_err()
+    );
+    assert!(
+        Catalog::lst()
+            .validated_template("unknown", 0, None, None, None)
+            .is_err()
+    );
     let settings = ClusterSettings {
         cluster_name: Some(Some("Custom".into())),
         max_players: Some(7),
         steam_group_only: Some(true),
         ..Default::default()
     };
-    let customized = build_template("afk", 250, "test-token", None, Some(settings)).unwrap();
+    let customized = Catalog::lst()
+        .validated_template("afk", 250, Some("test-token"), None, Some(settings))
+        .unwrap();
     let settings = customized.data().settings();
     assert_eq!(settings.cluster_name().as_deref(), Some("Custom"));
     assert_eq!(settings.max_players(), 7);
@@ -83,7 +108,7 @@ fn custom_rooms_do_not_inherit_community_defaults() {
         "templates":[{"name":"forest","parts":["FOREST"],"rooms":[[100,100]]}]
     }))
     .unwrap();
-    let room = catalog.fleet_room(100, "token", None).unwrap();
+    let room = catalog.fleet_room(100, Some("token"), None).unwrap();
     assert_eq!(room.deployment, DeploymentOptions::default());
     assert_eq!(room.policy, Policy::default());
     assert_eq!(
@@ -96,14 +121,18 @@ fn custom_rooms_do_not_inherit_community_defaults() {
     );
     assert_eq!(room.cluster.resolved()["settings"]["steam_group_id"], 0);
     assert_eq!(catalog.room(100).unwrap(), ("forest", "forest", 16));
-    assert!(catalog.build(99, "", None).is_err());
-    assert!(catalog.build_template("forest", 99, "", None, None).is_ok());
+    assert!(catalog.fleet_room(99, None, None).is_err());
+    assert!(
+        catalog
+            .validated_template("forest", 99, None, None, None)
+            .is_ok()
+    );
     let patch = ClusterSettings {
         cluster_name: Some(None),
         ..Default::default()
     };
     let unnamed = catalog
-        .build_template("forest", 99, "", None, Some(patch))
+        .validated_template("forest", 99, None, None, Some(patch))
         .unwrap();
     assert_eq!(unnamed.data().settings().cluster_name, Some(None));
 }
@@ -136,7 +165,7 @@ fn custom_catalog_composes_mods_assigns_three_shards_and_opens_across_midnight()
     assert!(catalog.preset("small").is_err());
     assert_eq!(catalog.room_numbers(), [7, 8]);
     assert_eq!(catalog.room(7).unwrap(), ("trio", "World", 8));
-    let room = catalog.fleet_room(7, "token", Some("key")).unwrap();
+    let room = catalog.fleet_room(7, Some("token"), Some("key")).unwrap();
     let cluster = room.cluster.resolved();
     assert_eq!(
         cluster["settings"]["cluster_name"],
@@ -182,7 +211,7 @@ fn custom_catalog_composes_mods_assigns_three_shards_and_opens_across_midnight()
         let instant = format!("2026-01-01T{time}:00Z").parse().unwrap();
         assert_eq!(room.policy.schedule_at(instant).unwrap().open, open);
     }
-    let other = catalog.fleet_room(8, "", None).unwrap();
+    let other = catalog.fleet_room(8, None, None).unwrap();
     assert_eq!(other.deployment.image, "example:stable");
     assert!(other.policy.idle_regeneration);
     assert!(other.policy.schedule.is_empty());
@@ -400,12 +429,29 @@ fn edits_validate_once_preserve_secrets_and_handle_defaults_arrays_and_escapes()
 }
 
 #[test]
+fn saving_an_unset_ini_field_restores_the_native_default() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = RoomStore::new(directory.path());
+    let field = "/cluster/settings/max_snapshots";
+    store.save(&ordinary().edit(field, json!(8), false)?)?;
+    let loaded = store.load(299)?;
+    assert_eq!(loaded.get(field)?, 8);
+    store.save(&loaded.edit(field, Value::Null, true)?)?;
+    let saved = store.load(299)?;
+    assert!(saved.as_value().pointer(field).is_none());
+    assert_eq!(saved.get(field)?, 6);
+    Ok(())
+}
+
+#[test]
 fn store_round_trip_keeps_live_lists_saves_control_state_and_existing_keys() {
     let directory = tempfile::tempdir().unwrap();
     let store = RoomStore::new(directory.path().join("rooms"));
     assert!(store.numbers().unwrap().is_empty());
     assert!(!store.root().exists());
-    let mut room = fleet_room(16, "test-token", None).unwrap();
+    let mut room = Catalog::lst()
+        .fleet_room(16, Some("test-token"), None)
+        .unwrap();
     assert!(store.save(&room).is_err());
     room.deployment = DeploymentOptions::default();
     let written = store.save(&room).unwrap();
@@ -430,7 +476,8 @@ fn store_round_trip_keeps_live_lists_saves_control_state_and_existing_keys() {
             Ok(())
         })
         .unwrap();
-    assert!(store.save(&room).is_err());
+    let locked = store.save(&room).unwrap_err();
+    assert_eq!(locked.code, crate::ErrorCode::Busy);
     assert_eq!(store.numbers().unwrap(), [16]);
     drop(guard);
     let previous = store.load(16).unwrap();
