@@ -1,8 +1,7 @@
 //! Local log readers and their shared bounded subprocess runner.
 
-pub mod history;
 mod journal;
-mod netdata;
+pub(crate) mod netdata;
 
 pub use journal::{
     Direction, JournalCursorError, JournalDiagnostics, JournalLogs, JournalQuery, JournalRecord,
@@ -27,9 +26,13 @@ use tokio::{
     time::timeout,
 };
 
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+pub const NETDATA_LIMIT: usize = 200;
+pub const NETDATA_CONCURRENCY: usize = 1;
+
 /// Default byte limit for one journal or Netdata record.
 pub const RECORD_BYTES: usize = 4 * 1024 * 1024;
-const OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+pub const OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 const DIAGNOSTIC_BYTES: usize = 64 * 1024;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 

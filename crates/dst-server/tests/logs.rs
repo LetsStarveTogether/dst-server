@@ -5,8 +5,7 @@ mod script;
 
 use anyhow::Result;
 use dst_server::logs::{
-    Direction, JournalCursorError, JournalLogs, JournalQuery, JournalUnits, LogProcessError,
-    NetdataLogQuery, NetdataLogs,
+    Direction, JournalLogs, JournalQuery, JournalUnits, NetdataLogQuery, NetdataLogs,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -59,7 +58,12 @@ def checkpoint():
             ..JournalLogs::default()
         }
     }
-    fn netdata(&self, concurrency: usize, record: usize, output: usize) -> Result<NetdataLogs> {
+    fn netdata(
+        &self,
+        concurrency: usize,
+        record: usize,
+        output: usize,
+    ) -> dst_server::Result<NetdataLogs> {
         NetdataLogs::new(
             self.executable.clone(),
             self.directory.path().join("stock.yaml"),
@@ -131,7 +135,7 @@ for record in records: print(json.dumps(record))
             loop {
                 let result = script
                     .journal()
-                    .query(Some(JournalUnits::System(&units)), &request, DEADLINE)
+                    .query_with(Some(JournalUnits::System(&units)), &request, DEADLINE)
                     .await?;
                 assert_eq!(
                     result.next_cursor.as_deref(),
@@ -173,7 +177,7 @@ for record in records: print(json.dumps(record))
     }
     let result = script
         .journal()
-        .query(None, &JournalQuery::default(), DEADLINE)
+        .query(None, &JournalQuery::default())
         .await?;
     assert_eq!(result.records.len(), 7);
     assert_eq!(result.records[0].cursor(), "6");
@@ -202,7 +206,7 @@ time.sleep(60)
     reader.max_record_bytes = 100;
     reader.max_output_bytes = 200;
     let result = reader
-        .query(
+        .query_with(
             None,
             &JournalQuery {
                 direction: Some(Direction::Forward),
@@ -258,7 +262,7 @@ fn follow_cursor_and_time_select_the_backlog_across_boots() -> Result<()> {
 
 #[test]
 fn user_room_attribution_requires_the_invoking_uid() {
-    use dst_server::logs::history::room_writer;
+    use dst_server::history::room_writer;
 
     // SAFETY: getuid takes no arguments and always returns the real user ID.
     let uid = unsafe { libc::getuid() };
@@ -279,13 +283,10 @@ async fn journal_history_rejects_a_leap_second_at_either_boundary() -> Result<()
         ("2016-12-31T23:59:60.25Z", "2017-01-01T00:00:01Z"),
         ("2016-12-31T23:59:59Z", "2016-12-31T23:59:60.25Z"),
     ] {
-        let query: dst_server::logs::history::HistoryQuery = serde_json::from_value(json!({
+        let query: dst_server::history::HistoryQuery = serde_json::from_value(json!({
             "selection":{"rooms":[1], "since":since, "until":until}, "page_size":1
         }))?;
-        let error = query
-            .read(&reader, DEADLINE, std::future::pending())
-            .await
-            .unwrap_err();
+        let error = query.read_with(&reader, DEADLINE).await.unwrap_err();
         assert!(error.to_string().contains("leap-second"));
     }
     Ok(())
@@ -293,7 +294,7 @@ async fn journal_history_rejects_a_leap_second_at_either_boundary() -> Result<()
 
 #[tokio::test]
 async fn history_preserves_utf8_and_rejects_binary_or_repeated_messages_by_cursor() -> Result<()> {
-    use dst_server::logs::history::HistoryQuery;
+    use dst_server::history::HistoryQuery;
 
     let _isolation = SCRIPT_TESTS.lock().await;
     let script = Script::new(
@@ -330,12 +331,10 @@ for cursor, message in records:
             "selection":{"rooms":[1], "user":user, "since":"1970-01-01T00:00:00Z", "until":"1970-01-01T00:00:02Z"},
             "page_size":4
         }))?;
-        let first = query
-            .read(&reader, DEADLINE, std::future::pending())
-            .await?;
+        let first = query.read_with(&reader, DEADLINE).await?;
         assert!(first.has_more);
         assert!(first.rejections.is_empty());
-        assert_eq!(first.next_cursor.as_deref(), Some("bytes"));
+        assert_eq!(first.checkpoint.cursor.as_deref(), Some("bytes"));
         let observations = serde_json::to_value(first.observations)?;
         let observations = observations.as_array().unwrap();
         assert_eq!(observations.len(), 2);
@@ -346,13 +345,12 @@ for cursor, message in records:
         let next = HistoryQuery {
             selection: first.selection,
             checkpoint: Some(first.checkpoint),
-            cursor: None,
             page_size: 4,
         };
-        let last = next.read(&reader, DEADLINE, std::future::pending()).await?;
+        let last = next.read_with(&reader, DEADLINE).await?;
         assert!(!last.has_more);
         assert!(last.observations.is_empty());
-        assert_eq!(last.next_cursor.as_deref(), Some("nested"));
+        assert_eq!(last.checkpoint.cursor.as_deref(), Some("nested"));
         let rejections = serde_json::to_value(last.rejections)?;
         let rejections = rejections.as_array().unwrap();
         assert_eq!(rejections.len(), 3);
@@ -363,7 +361,7 @@ for cursor, message in records:
     }
     let raw = script
         .journal()
-        .query(None, &JournalQuery::default(), DEADLINE)
+        .query_with(None, &JournalQuery::default(), DEADLINE)
         .await?;
     assert_eq!(raw.records[0].fields["EXTRA"], "x".repeat(8192));
     Ok(())
@@ -380,7 +378,7 @@ sys.stderr.write('x' * 100000 + ' partial journal access')
     )?;
     let result = script
         .journal()
-        .query(None, &JournalQuery::default(), DEADLINE)
+        .query_with(None, &JournalQuery::default(), DEADLINE)
         .await?;
     let record = &result.records[0];
     assert_eq!(record.timestamp_us(), 1_000_001);
@@ -412,7 +410,7 @@ async fn journal_rejects_invalid_scope_records_and_cursor() -> Result<()> {
         assert!(
             script
                 .journal()
-                .query(
+                .query_with(
                     Some(JournalUnits::System(&units)),
                     &JournalQuery::default(),
                     DEADLINE
@@ -448,7 +446,7 @@ async fn journal_rejects_invalid_scope_records_and_cursor() -> Result<()> {
         assert!(
             script
                 .journal()
-                .query(None, &request, DEADLINE)
+                .query_with(None, &request, DEADLINE)
                 .await
                 .is_err()
         );
@@ -468,7 +466,7 @@ async fn journal_rejects_invalid_scope_records_and_cursor() -> Result<()> {
     );
     let error = script
         .journal()
-        .query(None, &JournalQuery::default(), DEADLINE)
+        .query_with(None, &JournalQuery::default(), DEADLINE)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("invalid journalctl JSON record"));
@@ -485,14 +483,15 @@ for cursor in '{cursors}':
     print(json.dumps(dict(__CURSOR=cursor, __REALTIME_TIMESTAMP='1')))
 "#,
         ))?;
-        let result = script.journal().query(None, &request, DEADLINE).await;
+        let result = script.journal().query_with(None, &request, DEADLINE).await;
         if cursors == "A" {
             let page = result?;
             assert!(page.records.is_empty() && !page.has_more);
             assert_eq!(page.next_cursor, None);
         } else {
-            let error = result.unwrap_err().downcast::<JournalCursorError>()?;
-            assert_eq!(error.cursor, "A");
+            let error = result.unwrap_err();
+            assert_eq!(error.code, dst_server::ErrorCode::StaleReference);
+            assert_eq!(error.details()["cursor"], "A");
         }
         assert!(reaped(script.pid()?));
     }
@@ -511,7 +510,7 @@ async fn journal_grep_empty_results_preserve_actual_process_errors() -> Result<(
             let script = Script::new(&format!("sys.stderr.write({stderr})\nsys.exit(1)"))?;
             let result = script
                 .journal()
-                .query(
+                .query_with(
                     None,
                     &JournalQuery {
                         grep: grep.clone(),
@@ -523,10 +522,10 @@ async fn journal_grep_empty_results_preserve_actual_process_errors() -> Result<(
             if grep.is_some() && diagnostics.is_empty() && !truncated {
                 assert!(result?.records.is_empty());
             } else {
-                let process = result.unwrap_err().downcast::<LogProcessError>()?;
-                assert_eq!(process.returncode, 1);
-                assert_eq!(process.diagnostics, diagnostics);
-                assert_eq!(process.diagnostics_truncated, truncated);
+                let error = result.unwrap_err();
+                assert_eq!(error.details()["returncode"], 1);
+                assert_eq!(error.details()["diagnostics"], diagnostics);
+                assert_eq!(error.details()["diagnostics_truncated"], truncated);
             }
             assert!(reaped(script.pid()?));
         }
@@ -551,16 +550,16 @@ sys.exit(1)
     let record = timeout(DEADLINE, stream.next_record()).await??.unwrap();
     assert_eq!(record.cursor(), "A");
     let error = timeout(DEADLINE, stream.next_record()).await?.unwrap_err();
-    assert_eq!(error.downcast::<LogProcessError>()?.returncode, 1);
+    assert_eq!(error.details()["returncode"], 1);
     assert!(reaped(script.pid()?));
     for cursor in [None, Some("A".into())] {
         request.cursor = cursor;
         let error = script
             .journal()
-            .query(None, &request, DEADLINE)
+            .query_with(None, &request, DEADLINE)
             .await
             .unwrap_err();
-        assert_eq!(error.downcast::<LogProcessError>()?.returncode, 1);
+        assert_eq!(error.details()["returncode"], 1);
         assert!(reaped(script.pid()?));
     }
     Ok(())
@@ -731,10 +730,7 @@ os._exit(7)
                     wait_reaped(stream.pid() as i32).await?;
                     timeout(DEADLINE, stream.close()).await?.unwrap_err()
                 };
-                assert_eq!(
-                    error.downcast_ref::<LogProcessError>().unwrap().returncode,
-                    7
-                );
+                assert_eq!(error.details()["returncode"], 7);
             } else {
                 timeout(DEADLINE, stream.close()).await??;
             }
@@ -775,7 +771,7 @@ async fn journal_budgets_timeout_and_task_abort_reap_children() -> Result<()> {
         reader.max_record_bytes = record;
         reader.max_output_bytes = output;
         let error = reader
-            .query(None, &JournalQuery::default(), DEADLINE)
+            .query_with(None, &JournalQuery::default(), DEADLINE)
             .await
             .unwrap_err();
         assert!(error.to_string().contains(expected));
@@ -785,7 +781,7 @@ async fn journal_budgets_timeout_and_task_abort_reap_children() -> Result<()> {
         Script::new("sys.stderr.write('waiting '*20000);sys.stderr.flush()\ntime.sleep(60)")?;
     let error = script
         .journal()
-        .query(None, &JournalQuery::default(), Duration::from_millis(100))
+        .query_with(None, &JournalQuery::default(), Duration::from_millis(100))
         .await
         .unwrap_err();
     assert!(error.to_string().contains("timed out"));
@@ -794,8 +790,11 @@ async fn journal_budgets_timeout_and_task_abort_reap_children() -> Result<()> {
         fs::remove_file(script.executable.with_extension("pid"))?;
     }
     let reader = script.journal();
-    let query =
-        tokio::spawn(async move { reader.query(None, &JournalQuery::default(), DEADLINE).await });
+    let query = tokio::spawn(async move {
+        reader
+            .query_with(None, &JournalQuery::default(), DEADLINE)
+            .await
+    });
     timeout(DEADLINE, async {
         while !script.executable.with_extension("pid").exists() {
             sleep(Duration::from_millis(5)).await;
@@ -829,13 +828,22 @@ signal.pause()
         let error = if journal {
             script
                 .journal()
-                .query(None, &JournalQuery::default(), DEADLINE)
+                .query_cancellable(
+                    None,
+                    &JournalQuery::default(),
+                    DEADLINE,
+                    std::future::pending(),
+                )
                 .await
                 .unwrap_err()
         } else {
             script
                 .netdata(1, 4096, 65536)?
-                .query(&netdata_request("invalid"), DEADLINE)
+                .query_cancellable(
+                    &netdata_request("invalid"),
+                    DEADLINE,
+                    std::future::pending(),
+                )
                 .await
                 .unwrap_err()
         };
@@ -1010,7 +1018,7 @@ async fn netdata_arguments_window_duplicates_and_reported_counts() -> Result<()>
         limit: 20,
         ..netdata_request("玩家 | --limit 999")
     };
-    let result = reader.query(&request, DEADLINE).await?;
+    let result = reader.query_with(&request, DEADLINE).await?;
     assert_eq!(result.records[0].values("tag"), vec!["a", "b"]);
     assert!(result.records[0].timestamp_ns > result.records[1].timestamp_ns);
     assert_eq!((result.since, result.until), (1_000_000, 1_000_300));
@@ -1037,7 +1045,7 @@ async fn netdata_arguments_window_duplicates_and_reported_counts() -> Result<()>
         ("diagnostics", Some(2), Some(false)),
         ("lost-summary", None, None),
     ] {
-        let result = reader.query(&netdata_request(query), DEADLINE).await?;
+        let result = reader.query_with(&netdata_request(query), DEADLINE).await?;
         assert_eq!(result.records.len(), 2);
         assert_eq!(result.matched, matched);
         assert_eq!(result.truncated, truncated);
@@ -1049,7 +1057,7 @@ async fn netdata_arguments_window_duplicates_and_reported_counts() -> Result<()>
         assert!(reaped(script.pid()?));
     }
     for (query, status) in [("empty", "no_files"), ("empty-warning", "diagnostics")] {
-        let result = reader.query(&netdata_request(query), DEADLINE).await?;
+        let result = reader.query_with(&netdata_request(query), DEADLINE).await?;
         assert!(result.records.is_empty());
         assert_eq!(result.matched, Some(0));
         assert_eq!(result.truncated, Some(false));
@@ -1061,9 +1069,7 @@ async fn netdata_arguments_window_duplicates_and_reported_counts() -> Result<()>
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs()
         + 1;
-    let result = reader
-        .query(&NetdataLogQuery::new(1_000_000), DEADLINE)
-        .await?;
+    let result = reader.query(&NetdataLogQuery::new(1_000_000)).await?;
     let after = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs()
@@ -1087,20 +1093,17 @@ async fn netdata_invalid_protocol_and_query_validation() -> Result<()> {
         ("excess", "more records"),
     ] {
         let error = reader
-            .query(&netdata_request(query), DEADLINE)
+            .query_with(&netdata_request(query), DEADLINE)
             .await
             .unwrap_err();
         assert!(error.to_string().contains(expected), "{error:#}");
         assert!(reaped(script.pid()?));
     }
     let error = reader
-        .query(&netdata_request("fail"), DEADLINE)
+        .query_with(&netdata_request("fail"), DEADLINE)
         .await
         .unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<LogProcessError>().unwrap().returncode,
-        7
-    );
+    assert_eq!(error.details()["returncode"], 7);
     for patch in [
         json!({"limit":0}),
         json!({"until":1_000_000}),
@@ -1141,13 +1144,14 @@ async fn netdata_timeout_includes_slot_wait_and_reaps_cancelled_process() -> Res
     let script = Script::new(PLUGIN)?;
     let reader = std::sync::Arc::new(script.netdata(1, 4096, 65536)?);
     let error = reader
-        .query(&netdata_request("valid"), Duration::MAX)
+        .query_with(&netdata_request("valid"), Duration::MAX)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("timeout"));
     assert!(!script.executable.with_extension("pid").exists());
     let running = reader.clone();
-    let task = tokio::spawn(async move { running.query(&netdata_request("hang"), DEADLINE).await });
+    let task =
+        tokio::spawn(async move { running.query_with(&netdata_request("hang"), DEADLINE).await });
     timeout(DEADLINE, async {
         while !script.executable.with_extension("pid").exists() {
             sleep(Duration::from_millis(5)).await;
@@ -1165,7 +1169,7 @@ async fn netdata_timeout_includes_slot_wait_and_reaps_cancelled_process() -> Res
     );
     assert_eq!(script.pid()?, pid);
     let error = reader
-        .query(&netdata_request("valid"), Duration::from_millis(20))
+        .query_with(&netdata_request("valid"), Duration::from_millis(20))
         .await
         .unwrap_err();
     assert!(error.to_string().contains("timed out"));
@@ -1175,7 +1179,7 @@ async fn netdata_timeout_includes_slot_wait_and_reaps_cancelled_process() -> Res
     wait_reaped(pid).await?;
     assert_eq!(
         reader
-            .query(&netdata_request("valid"), DEADLINE)
+            .query_with(&netdata_request("valid"), DEADLINE)
             .await?
             .matched,
         Some(2)

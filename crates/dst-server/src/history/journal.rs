@@ -27,7 +27,7 @@ pub struct HistorySelection {
     pub namespace: Option<String>,
     #[serde(default)]
     pub coverage_only: bool,
-    #[serde(default, rename = "where")]
+    #[serde(default)]
     pub filter: EventFilter,
 }
 
@@ -78,7 +78,8 @@ pub struct HistoryPage {
     pub rejections: Vec<RejectedEntry>,
     pub visible_units: BTreeSet<String>,
     pub candidates_read: usize,
-    pub next_cursor: Option<String>,
+    /// Cursor supplied to this read, scoped by the returned checkpoint.
+    pub after: Option<String>,
     pub checkpoint: HistoryCheckpoint,
     pub has_more: bool,
     pub diagnostics: String,
@@ -89,9 +90,20 @@ pub struct HistoryPage {
 #[serde(deny_unknown_fields)]
 pub struct HistoryQuery {
     pub selection: HistorySelection,
-    pub cursor: Option<String>,
     pub checkpoint: Option<HistoryCheckpoint>,
+    #[serde(default = "default_page_size")]
     pub page_size: usize,
+}
+
+fn default_page_size() -> usize {
+    super::DEFAULT_PAGE_SIZE
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HistoryOptions {
+    pub checkpoint: Option<HistoryCheckpoint>,
+    pub page_size: Option<usize>,
+    pub timeout: Option<Duration>,
 }
 
 fn has_frame_prefix(field: &Value) -> bool {
@@ -187,6 +199,22 @@ fn reader_scope(
 }
 
 impl HistorySelection {
+    pub fn new(
+        rooms: impl IntoIterator<Item = u16>,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            rooms: rooms.into_iter().collect(),
+            since,
+            until,
+            user: false,
+            namespace: None,
+            coverage_only: false,
+            filter: EventFilter::default(),
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             !self.rooms.is_empty() && self.rooms.iter().all(|r| *r <= MAX_ROOM_SLOT),
@@ -207,7 +235,8 @@ impl HistorySelection {
                 "history requires one journal namespace"
             );
         }
-        self.filter.validate(self.coverage_only)
+        self.filter.validate(self.coverage_only)?;
+        Ok(())
     }
 }
 
@@ -216,7 +245,29 @@ impl HistorySelection {
 pub(crate) struct CheckpointMismatch;
 
 impl HistoryQuery {
-    pub async fn read(
+    pub fn new(selection: HistorySelection) -> Self {
+        Self {
+            selection,
+            checkpoint: None,
+            page_size: super::DEFAULT_PAGE_SIZE,
+        }
+    }
+
+    pub async fn read(self, reader: &JournalLogs) -> crate::Result<HistoryPage> {
+        self.read_with(reader, reader.timeout).await
+    }
+
+    pub async fn read_with(
+        self,
+        reader: &JournalLogs,
+        timeout: Duration,
+    ) -> crate::Result<HistoryPage> {
+        Ok(self
+            .read_cancellable(reader, timeout, std::future::pending())
+            .await?)
+    }
+
+    pub async fn read_cancellable(
         self,
         reader: &JournalLogs,
         timeout: Duration,
@@ -227,13 +278,10 @@ impl HistoryQuery {
         ensure!(self.page_size > 0, "history requires a positive page size");
         let (source, scope) = reader_scope(&selection, &reader.executable)?;
         let cursor = if let Some(saved) = self.checkpoint {
-            ensure!(
-                self.cursor.is_none() && saved.scope == scope,
-                CheckpointMismatch
-            );
+            ensure!(saved.scope == scope, CheckpointMismatch);
             saved.cursor
         } else {
-            self.cursor
+            None
         };
         let until = selection
             .until
@@ -247,7 +295,7 @@ impl HistoryQuery {
             since: cursor.is_none().then(|| stamp(selection.since)),
             until: Some(stamp(until)),
             grep: Some(candidate_pattern(selection.coverage_only).to_owned()),
-            cursor: cursor.clone(),
+            cursor,
         };
         let units: Vec<_> = selection.rooms.iter().copied().map(Host::unit).collect();
         let raw = reader
@@ -260,7 +308,7 @@ impl HistoryQuery {
                 cancelled,
             )
             .await?;
-        let next_cursor = raw.next_cursor.or(cursor);
+        let after = request.cursor;
         let mut page = HistoryPage {
             reader: source,
             candidates_read: raw.records.len(),
@@ -269,9 +317,9 @@ impl HistoryQuery {
             diagnostics_truncated: raw.diagnostics_truncated,
             checkpoint: HistoryCheckpoint {
                 scope,
-                cursor: next_cursor.clone(),
+                cursor: raw.next_cursor.or_else(|| after.clone()),
             },
-            next_cursor,
+            after,
             observations: Vec::new(),
             rejections: Vec::new(),
             visible_units: BTreeSet::new(),

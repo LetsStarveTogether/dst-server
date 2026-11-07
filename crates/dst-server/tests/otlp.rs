@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use dst_server::telemetry::{
+use dst_server::runtime::telemetry::{
     ExportConfig, LogEvent, LogExporter, Submission, any_value, export_request,
 };
 use opentelemetry_proto::tonic::{
@@ -232,9 +232,9 @@ async fn legal_maximum_game_frames_survive_exporter_and_collector() -> anyhow::R
 #[tokio::test]
 async fn admin_operations_export_targets_results_and_failures_while_games_are_stopped()
 -> anyhow::Result<()> {
-    use dst_server::model::{Envelope, Request, Target};
+    use dst_server::runtime::model::{Envelope, Request, Target};
     let mut collector = Collector::start(vec![], None).await?;
-    let (_directory, room) = stopped_room::open(dst_server::telemetry::TelemetryConfig {
+    let (_directory, room) = stopped_room::open(dst_server::runtime::telemetry::TelemetryConfig {
         logs: Some(collector.config()),
         ..Default::default()
     })?;

@@ -2,8 +2,10 @@ use std::{collections::BTreeMap, fs, path::Path, process::Command, sync::Arc, ti
 
 use anyhow::{Context, Result, ensure};
 use dst_server::{
-    observability::Observability,
-    telemetry::{ExportConfig, LogEvent, LogExporter, Submission, TelemetryConfig, export_request},
+    runtime::observability::Observability,
+    runtime::telemetry::{
+        ExportConfig, LogEvent, LogExporter, Submission, TelemetryConfig, export_request,
+    },
 };
 use opentelemetry_proto::tonic::collector::{
     logs::v1::{

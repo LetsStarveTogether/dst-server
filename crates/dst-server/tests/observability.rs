@@ -8,12 +8,12 @@ use std::{
 };
 
 use dst_server::{
-    driver::DriverState,
     events::RejectionReason,
-    model::{Error, ErrorCode, SessionIdentity},
-    observability::Observability,
-    policy::Presence,
-    telemetry::{ExportConfig, TelemetryConfig},
+    runtime::driver::DriverState,
+    runtime::model::{Error, ErrorCode, SessionIdentity},
+    runtime::observability::Observability,
+    runtime::policy::Presence,
+    runtime::telemetry::{ExportConfig, TelemetryConfig},
 };
 use opentelemetry_proto::tonic::{
     collector::{
@@ -506,7 +506,7 @@ mod log_collector;
 mod stopped_room;
 
 async fn final_log_metrics(cancel_wait: bool) -> anyhow::Result<()> {
-    use dst_server::model::{Envelope, Request, Target};
+    use dst_server::runtime::model::{Envelope, Request, Target};
 
     let collector = Collector::start().await?;
     let mut logs =
@@ -617,7 +617,7 @@ async fn room_close_exports_settled_log_delivery_metrics() -> anyhow::Result<()>
 
 #[tokio::test]
 async fn room_exports_metrics_when_another_exporter_cannot_start() -> anyhow::Result<()> {
-    use dst_server::model::{Envelope, Request, Target};
+    use dst_server::runtime::model::{Envelope, Request, Target};
 
     let collector = Collector::start().await?;
     let mut config = collector.config()?;
@@ -646,7 +646,7 @@ async fn cancelled_room_close_exports_settled_log_delivery_metrics() -> anyhow::
 #[tokio::test]
 async fn sdk_partial_success_preserves_call_semantics_and_logs_link_to_real_spans()
 -> anyhow::Result<()> {
-    use dst_server::model::{Envelope, Request as Operation, Target};
+    use dst_server::runtime::model::{Envelope, Request as Operation, Target};
     let collector = Collector::start().await?;
     let mut logs = log_collector::Collector::start(vec![], None).await?;
     let mut config = collector.config()?;

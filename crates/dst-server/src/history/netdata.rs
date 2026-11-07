@@ -17,6 +17,8 @@ use crate::{
 };
 
 const NAME: &str = "event_name";
+const SERVICE: &str = "resource.attributes.service.name";
+const NAMESPACE: &str = "resource.attributes.service.namespace";
 const INSTANCE: &str = "resource.attributes.service.instance.id";
 const CLUSTER: &str = "resource.attributes.dst.cluster.name";
 const SHARD: &str = "attributes.dst.shard.name";
@@ -25,12 +27,42 @@ const UID: &str = "attributes.log.record.uid";
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoomStream {
-    pub room: u16,
+    pub number: u16,
     pub service_name: String,
     pub service_namespace: String,
     pub cluster: String,
     pub instance_id: String,
     pub tenant: Option<String>,
+}
+
+impl RoomStream {
+    /// Attribute one Agent instance using the emitting journal unit and producer resource.
+    pub fn from_journal(entry: &super::JournalObservation) -> crate::Result<Self> {
+        let row = &entry.observation;
+        let invalid =
+            || crate::Error::invalid("source", "journal entry does not establish a room stream");
+        let text = |key: &str| row.resource.get(key)?.as_str();
+        if text("dst.cluster.name") != Some(&row.cluster) {
+            return Err(invalid());
+        }
+        let namespace = match row.resource.get("service.namespace") {
+            Some(value) => value.as_str().ok_or_else(invalid)?,
+            None => "",
+        };
+        Ok(Self {
+            number: super::room_number(&entry.position.unit).ok_or_else(invalid)?,
+            service_name: text("service.name")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(invalid)?
+                .into(),
+            service_namespace: namespace.into(),
+            cluster: row.cluster.clone(),
+            instance_id: super::coverage_instance(&row.resource)
+                .ok_or_else(invalid)?
+                .into(),
+            tenant: None,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -39,14 +71,15 @@ pub struct TelemetrySearch {
     pub source: RoomStream,
     pub since: DateTime<Utc>,
     pub until: DateTime<Utc>,
-    #[serde(default, rename = "where")]
+    #[serde(default)]
     pub filter: EventFilter,
     #[serde(default)]
     pub fields: Vec<String>,
+    #[serde(default = "crate::logs::netdata::netdata_limit")]
     pub limit: usize,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct TelemetryHit {
     pub uid: String,
     pub event_name: String,
@@ -98,12 +131,27 @@ fn push_exact(filters: &mut Vec<(String, String)>, key: &str, values: &[&str]) {
 }
 
 impl TelemetrySearch {
-    pub async fn read(
+    pub fn new(source: RoomStream, since: DateTime<Utc>, until: DateTime<Utc>) -> Self {
+        Self {
+            source,
+            since,
+            until,
+            filter: EventFilter::default(),
+            fields: Vec::new(),
+            limit: crate::logs::NETDATA_LIMIT,
+        }
+    }
+
+    pub async fn read(self, reader: &NetdataLogs) -> crate::Result<TelemetrySearchResult> {
+        self.read_with(reader, reader.timeout).await
+    }
+
+    pub async fn read_with(
         self,
         reader: &NetdataLogs,
         timeout: Duration,
-    ) -> Result<TelemetrySearchResult> {
-        self.read_cancellable(reader, timeout, pending()).await
+    ) -> crate::Result<TelemetrySearchResult> {
+        Ok(self.read_cancellable(reader, timeout, pending()).await?)
     }
 
     pub async fn read_cancellable(
@@ -113,7 +161,11 @@ impl TelemetrySearch {
         cancelled: impl Future<Output = ()>,
     ) -> Result<TelemetrySearchResult> {
         ensure!(
-            self.source.room <= MAX_ROOM_SLOT
+            !timeout.is_zero(),
+            "log completion timeout must be positive"
+        );
+        ensure!(
+            self.source.number <= MAX_ROOM_SLOT
                 && !self.source.instance_id.trim().is_empty()
                 && !self.source.cluster.is_empty(),
             "structured Netdata search requires a room and its known cluster and Agent instance"
@@ -177,9 +229,9 @@ impl TelemetrySearch {
             }
         }
         if !self.fields.is_empty() {
-            query
-                .fields
-                .extend([INSTANCE, CLUSTER, NAME, SHARD, UID].map(str::to_owned));
+            query.fields.extend(
+                [SERVICE, NAMESPACE, INSTANCE, CLUSTER, NAME, SHARD, UID].map(str::to_owned),
+            );
             query.fields.sort_unstable();
             query.fields.dedup();
         }
@@ -263,7 +315,13 @@ impl TelemetrySearch {
                 unverified += 1;
                 continue;
             };
-            if !valid_uid(uid) {
+            if !valid_uid(uid)
+                || record.fields.iter().any(|(key, value)| match key.as_str() {
+                    SERVICE => value != &self.source.service_name,
+                    NAMESPACE => value != &self.source.service_namespace,
+                    _ => false,
+                })
+            {
                 unverified += 1;
                 continue;
             }

@@ -2,18 +2,23 @@
 
 mod journal;
 mod netdata;
+mod timeline;
+pub use timeline::{
+    Occurrence, Page, PlayerActivity, ShardRun, Timeline, TimelineEntry, TimelineSummary,
+    merge_history, records_conflict,
+};
 #[cfg(test)]
 mod tests;
-pub(crate) use journal::{CheckpointMismatch, JournalObservation, JournalPosition, RejectedEntry};
+pub(crate) use journal::CheckpointMismatch;
 pub use journal::{
-    HistoryCheckpoint, HistoryPage, HistoryQuery, HistoryReader, HistorySelection,
-    decode_journal_field,
+    HistoryCheckpoint, HistoryOptions, HistoryPage, HistoryQuery, HistoryReader, HistorySelection,
+    JournalObservation, JournalPosition, RejectedEntry, decode_journal_field,
 };
-pub use netdata::{RoomStream, TelemetrySearch, TelemetrySearchResult};
+pub use netdata::{RoomStream, SearchPage, TelemetryHit, TelemetrySearch, TelemetrySearchResult};
 
 use std::{collections::BTreeSet, sync::LazyLock};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -22,9 +27,10 @@ use crate::{
     events::{self, GameEvent, coverage::CoverageBody},
     host::Host,
     rooms::MAX_ROOM_SLOT,
-    telemetry, validation,
+    telemetry,
 };
 
+pub const DEFAULT_PAGE_SIZE: usize = 500;
 pub const COVERAGE: &str = "dst.telemetry.coverage";
 pub const PREFIX: &str = "DST_RECORD|";
 const LEGACY_CHAT: &str = "dst.player.chat";
@@ -38,16 +44,20 @@ pub struct EventFilter {
 }
 
 impl EventFilter {
-    pub fn validate(&self, coverage_only: bool) -> Result<()> {
-        ensure!(
-            !coverage_only || (self.events.is_empty() && self.userid.is_none()),
-            "coverage-only accepts shard selection but cannot filter events or players"
-        );
+    pub fn validate(&self, coverage_only: bool) -> crate::Result<()> {
+        if coverage_only && (!self.events.is_empty() || self.userid.is_some()) {
+            return Err(crate::Error::invalid(
+                "filter",
+                "coverage-only accepts shard selection but cannot filter events or players",
+            ));
+        }
         for event in &self.events {
-            ensure!(
-                events::EVENT_NAMES.contains(&event.as_str()),
-                "unknown gameplay event {event}"
-            );
+            if !events::EVENT_NAMES.contains(&event.as_str()) {
+                return Err(crate::Error::invalid(
+                    "events",
+                    format!("unknown gameplay event {event}"),
+                ));
+            }
         }
         for shard in &self.shards {
             crate::configuration::validate_shard_name(shard)?;
@@ -183,60 +193,22 @@ fn validate_headers(severity: Option<&str>, trace: Option<&telemetry::LogTrace>)
 }
 
 impl Observation {
-    /// Wire records carry both the producer's attributes and their typed projections.
-    pub(crate) fn validate(&self, filter: &EventFilter, coverage_only: bool) -> Result<()> {
-        validate_headers(self.severity_text.as_deref(), self.trace.as_ref())?;
-        let attrs = &self.attributes;
-        let id = identity(attrs).context("invalid history observation identity")?;
-        let (nonce, generation) = match &self.body {
-            ObservationBody::Gameplay { event } => {
-                validation::check(event.as_ref())?;
-                event.check_size()?;
-                let session = match attrs.get("dst.session.id") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(v.as_str().context("invalid history session ID")?),
-                };
-                let cycle = match attrs.get("dst.world.cycle") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(v.as_u64().context("invalid history world cycle")?),
-                };
-                let counter = |key: &str| attrs.get(key).and_then(Value::as_u64);
-                ensure!(
-                    session == event.session_id.as_ref().map(|id| id.0.as_str())
-                        && cycle == event.cycle.as_ref().map(|cycle| cycle.0)
-                        && counter("dst.event.sequence") == Some(event.seq.0)
-                        && counter("dst.tick") == Some(event.tick.0)
-                        && counter("dst.monotonic_ms") == Some(event.monotonic_ms.0),
-                    "inconsistent history gameplay metadata"
-                );
-                (event.nonce.as_str(), event.generation.0)
-            }
-            ObservationBody::Coverage {
-                nonce,
-                generation,
-                agent_instance_id,
-                ..
-            } => {
-                ensure!(
-                    coverage_instance(&self.resource) == Some(agent_instance_id.as_str()),
-                    "inconsistent coverage instance"
-                );
-                (nonce.as_str(), *generation)
-            }
+    /// Restore the producer's record from the original attributes, including explicit nulls.
+    pub(crate) fn into_record(self) -> Value {
+        let (name, body) = match self.body {
+            ObservationBody::Gameplay { event } => (event.body.name(), event.body.into_data()),
+            ObservationBody::Coverage { data, .. } => (COVERAGE, json!(data)),
         };
-        ensure!(
-            id.uid == self.uid
-                && id.cluster == self.cluster
-                && id.shard == self.shard
-                && id.nonce == nonce
-                && id.generation == generation,
-            "inconsistent history observation identity"
-        );
-        ensure!(
-            filter.matches(&self.shard, &self.body, coverage_only),
-            "observation outside history selection"
-        );
-        Ok(())
+        let mut log = self.trace.map_or_else(|| json!({}), |trace| json!(trace));
+        log["event_name"] = name.into();
+        log["body"] = body;
+        log["observed_timestamp_ns"] = self.observed_timestamp_ns.into();
+        log["attributes"] = Value::Object(self.attributes);
+        log["resource"] = Value::Object(self.resource);
+        if let Some(severity) = self.severity_text {
+            log["severity_text"] = severity.into();
+        }
+        log
     }
 }
 
@@ -310,48 +282,68 @@ pub fn live_auxiliary(log: &Value, lifecycle: bool) -> Result<bool, Rejection> {
     Ok(true)
 }
 
-// Recognize the former item and actor shapes solely to classify a rejection.
-fn legacy_meal(mut event: Value) -> Option<()> {
-    use events::types::{Identifier, Position, PositiveCounter};
+#[derive(Debug, Serialize)]
+pub struct LiveRejection {
+    pub index: usize,
+    pub reason: Rejection,
+}
 
-    let data = event["data"].as_object_mut()?;
-    for role in ["player", "feeder"] {
-        let actor = data.get_mut(role)?;
-        if role == "feeder" && actor.is_null() {
-            continue;
-        }
-        let position = actor.as_object_mut()?.remove("position")?;
-        if !position.is_null() {
-            position.as_object()?;
-            validation::decode::<Position>(&position).ok()?;
-        }
-    }
-    let food = data.get_mut("food")?.as_object_mut()?;
-    for key in ["guid", "stack_size"] {
-        validation::decode::<PositiveCounter>(&food.remove(key)?).ok()?;
-    }
-    let skin = food.remove("skin")?;
-    if !skin.is_null() {
-        validation::decode::<Identifier>(&skin).ok()?;
-    }
-    if let Some(condition) = food.remove("condition") {
-        for (name, value) in condition.as_object()? {
-            if !matches!(
-                name.as_str(),
-                "uses_percent" | "fuel_percent" | "freshness_percent" | "armor_percent"
-            ) {
-                return None;
+#[derive(Debug, Default, Serialize)]
+pub struct LiveHistoryBatch {
+    pub dropped: u64,
+    pub closed: bool,
+    pub observations: Vec<Observation>,
+    pub observation_indices: Vec<usize>,
+    pub rejections: Vec<LiveRejection>,
+    pub auxiliary: Vec<Value>,
+    pub auxiliary_indices: Vec<usize>,
+}
+
+impl LiveHistoryBatch {
+    /// Decode all records, including those delivered with a final close notification.
+    pub fn decode(
+        batch: crate::client::SubscriptionBatch,
+        stream: crate::client::StreamKind,
+        filter: &EventFilter,
+    ) -> crate::Result<Self> {
+        use crate::client::StreamKind;
+        filter.validate(false)?;
+        let lifecycle = match stream {
+            StreamKind::Lifecycle => true,
+            StreamKind::Events => false,
+            StreamKind::Logs => {
+                return Err(crate::Error::invalid(
+                    "stream",
+                    "history requires events or lifecycle",
+                ));
             }
-            validation::decode::<validation::FiniteNumber>(value).ok()?;
+        };
+        let mut result = Self {
+            dropped: batch.dropped,
+            closed: batch.closed,
+            ..Default::default()
+        };
+        for (index, log) in batch.records.into_iter().enumerate() {
+            let decoded = match live_auxiliary(&log, lifecycle) {
+                Ok(true) => {
+                    result.auxiliary.push(log);
+                    result.auxiliary_indices.push(index);
+                    continue;
+                }
+                Ok(false) => decode_record(log, filter, false),
+                Err(reason) => Err(reason),
+            };
+            match decoded {
+                Ok(Some(obs)) => {
+                    result.observations.push(obs);
+                    result.observation_indices.push(index);
+                }
+                Ok(None) => (),
+                Err(reason) => result.rejections.push(LiveRejection { index, reason }),
+            }
         }
+        Ok(result)
     }
-    let prefab = food.remove("prefab")?;
-    if !food.is_empty() {
-        return None;
-    }
-    data.insert("food".into(), prefab);
-    events::validate(&event).ok()?;
-    Some(())
 }
 
 pub fn decode_message(
@@ -432,7 +424,7 @@ pub fn decode_record(
             "cycle":attrs.get("dst.world.cycle"), "data":data,
         });
         let event = events::validate(&event).map_err(|_| {
-            if name == "dst.player.ate" && legacy_meal(event).is_some() {
+            if name == "dst.player.ate" && data["food"]["prefab"].is_string() {
                 Rejection::UnsupportedSchema
             } else {
                 Rejection::InvalidGameplay
