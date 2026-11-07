@@ -1,130 +1,171 @@
-"""Route room operations to local and remote hosts in one event loop."""
+# ruff: file-ignore[async-function-with-timeout, private-member-access]
+"""Route operations to named hosts and serialize work on each room."""
 
 import asyncio
-import builtins
-import math
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping
 from contextlib import AsyncExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import replace
 from functools import partial
 from itertools import islice
 from types import MappingProxyType
-from typing import Any, Literal, Self, TypedDict, Unpack, overload
+from typing import Any, Self
 
 from ._cleanup import finish
-from ._native import _OperationSnapshot, _snapshot
+from ._operations import _Operations
+from ._records import Failure, error
 from .identity import RoomId, validate_node
-from .remote import RemoteHost
-lazy from .archive import ClusterArchive
-lazy from .host import Host, _call, _gentleman_shutdown
-lazy from .management import (
-    DiagnoseOperation,
+lazy from ._native import DstError, _OperationSnapshot
+lazy from ._operations import (
+    Diagnose,
     Diagnosis,
-    EditOperation,
-    HostError,
-    HostRequest,
     HostStatus,
-    LifecycleOperation,
-    ModUpdate,
-    PublicInfoOperation,
-    RoomDefinition,
-    RoomError,
-    SetPolicyOperation,
-    StatusRequest,
-    Submission,
-    SubmitOperation,
-    UpdateModsOperation,
+    Operation,
+    RoomOutcome,
+    _Prepared,
+    outcomes,
 )
-lazy from .settings import Room, RoomInfo
+lazy from .archive import ClusterArchive
+lazy from .config import ClusterConfig, ClusterSettings, ConfigSource, _cluster
+lazy from .history import HistoryCheckpoint, HistoryPage, HistorySelection
+lazy from .host import LocalHost, RoomSource, definition
+lazy from .remote import RemoteHost
+lazy from .rooms import RoomInfo, RoomSpec
 
 _MAX_BATCH = 1024
 
 
-class _BatchOptions(TypedDict, total=False, closed=True):
-    ordered: bool
-    timeout: float | None
+def _first[T](*values: T | None) -> T | None:
+    return next((value for value in values if value is not None), None)
 
 
-@dataclass(frozen=True, slots=True)
-class RoomResult[T = Any]:
-    """A snapshot. On interruption, submitted records dispatch to the host API."""
-
-    room: RoomId
-    status: Literal["done", "failed", "unknown", "not_started"]
-    value: T | None = None
-    error: RoomError | None = None
-
-
-def _failure(room: RoomId, error: Exception | HostError) -> RoomResult:
-    if isinstance(error, Exception):
-        if isinstance(error, (TimeoutError, ConnectionError)):
-            fallback = "unknown"
-        elif isinstance(error, (ValueError, TypeError, OverflowError)):
-            fallback = "invalid"
-        else:
-            fallback = "internal"
-        error = {
-            "code": getattr(error, "code", None) or fallback,
-            "message": str(error),
-            "details": getattr(error, "details", None),
-        }
-    status = "unknown" if error["code"] == "unknown" else "failed"
-    return RoomResult(room, status, error={"details": None, **error})
+def _failure(
+    room_id: RoomId, cause: Exception, *, accepted: bool = False
+) -> RoomOutcome[Any]:
+    submitted = None
+    if isinstance(cause, DstError):
+        code = getattr(cause, "code", "internal")
+        submitted = getattr(cause, "submitted", None)
+    elif isinstance(cause, (TimeoutError, ConnectionError)):
+        code = "unknown"
+    elif isinstance(cause, (TypeError, ValueError, OverflowError)):
+        code = "invalid"
+    else:
+        code = "internal"
+    return RoomOutcome(
+        room_id,
+        "unknown" if code == "unknown" else "failed",
+        True if accepted else submitted,
+        error=Failure(code, str(cause), getattr(cause, "details", None)),
+    )
 
 
-def _interrupted[T](row: RoomResult[T], reason: str) -> RoomResult[T]:
-    if row.status == "done" or row.error is not None:
+def _interrupted[T](
+    row: RoomOutcome[T], reason: str, *, accepted: bool = False
+) -> RoomOutcome[T]:
+    if row.state == "done" or row.error is not None:
         return row
-    return RoomResult(
-        row.room,
-        row.status,
-        error={
-            "code": reason,
-            "message": f"batch {reason}",
-            "details": {"submitted": row.status == "unknown"},
-        },
+    submitted = True if accepted else row.submitted
+    return replace(
+        row,
+        submitted=submitted,
+        error=Failure(reason, f"batch {reason}", {"submitted": submitted}),
     )
 
 
 class BatchCancelled(asyncio.CancelledError):
-    """Cancellation with the confirmed results and pending states in input order."""
+    """Cancellation with the results and pending states in input order."""
 
-    def __init__(self, results: list[RoomResult], *args: object) -> None:
+    def __init__(self, results: list[RoomOutcome[Any]], *args: object) -> None:
         super().__init__(*args)
         self.results = results
 
 
-class Manager:
-    """Serialize calls per RoomId, with one concurrency limit across nodes."""
+class Manager(_Operations[RoomId]):
+    """Serialize calls per RoomId. In-flight jobs retain their locks on cancellation."""
 
     def __init__(
         self,
-        nodes: Mapping[str, Host | RemoteHost],
+        nodes: Iterable[LocalHost | RemoteHost],
         *,
-        concurrency: int = 8,
-        deployments: Mapping[str, Callable[[int], Room]] | None = None,
+        concurrency: int | None = None,
+        stop_on_error: bool | None = None,
+        batch_timeout: float | None = None,
+        lifecycle_timeout: float | None = None,
     ) -> None:
-        if type(concurrency) is not int or concurrency < 1:
-            message = "concurrency must be a positive integer"
-            raise ValueError(message)
-        self.nodes = MappingProxyType(dict(nodes))
-        if len({id(host) for host in self.nodes.values()}) != len(self.nodes):
-            message = "each host must have a single node name"
-            raise ValueError(message)
-        self._deployments = dict(deployments or {})
-        for name, host in self.nodes.items():
-            validate_node(name)
-            if isinstance(host, RemoteHost) and host.node != name:
-                message = f"remote host does not match node {name!r}"
-                raise ValueError(message)
-        for name in self._deployments:
-            if name not in self.nodes or isinstance(self.nodes[name], RemoteHost):
-                message = f"deployment requires a registered local node: {name!r}"
-                raise ValueError(message)
-        self._slots = asyncio.Semaphore(concurrency)
+        registered: dict[str, LocalHost | RemoteHost] = {}
+        for host in nodes:
+            validate_node(host.node)
+            if host.node in registered:
+                raise error(code="invalid", message=f"duplicate node {host.node!r}")
+            registered[host.node] = host
+        self.nodes = MappingProxyType(registered)
+        self._concurrency = concurrency
+        self._stop_on_error = stop_on_error
+        self._batch_timeout = batch_timeout
+        self._lifecycle_timeout = lifecycle_timeout
+        only = next(iter(registered.values())) if len(registered) == 1 else None
+        limit, _, _ = self._options(False, only)
+        self._slots = asyncio.Semaphore(limit)
         self._locks: dict[tuple[str, int], asyncio.Lock] = defaultdict(asyncio.Lock)
         self._jobs: set[asyncio.Future[Any]] = set()
+
+    def _options(
+        self,
+        mutating: bool,
+        host: LocalHost | RemoteHost | None,
+        concurrency: int | None = None,
+        stop_on_error: bool | None = None,
+        timeout: float | None = None,
+    ) -> tuple[int, bool, float | None]:
+        concurrency = _first(
+            concurrency,
+            self._concurrency,
+            host.concurrency if host is not None else None,
+        )
+        stop_on_error = _first(
+            stop_on_error,
+            self._stop_on_error,
+            host.stop_on_error if host is not None else None,
+        )
+        timeout = _first(
+            timeout,
+            self._batch_timeout,
+            host.batch_timeout if host is not None else None,
+        )
+        if concurrency is not None and type(concurrency) is not int:
+            raise error(code="invalid", message="concurrency must be an integer")
+        if stop_on_error is not None and type(stop_on_error) is not bool:
+            raise error(code="invalid", message="stop_on_error must be a boolean")
+        if timeout is not None and type(timeout) not in {int, float}:
+            raise error(code="invalid", message="timeout must be a number")
+        try:
+            limit, stop = _OperationSnapshot.batch_options(
+                mutating, concurrency, stop_on_error, timeout
+            )
+        except OverflowError as cause:
+            raise error(code="invalid", message=str(cause)) from cause
+        return limit, stop, timeout
+
+    def _node(self, name: str) -> LocalHost | RemoteHost:
+        if name not in self.nodes:
+            raise error(code="invalid", message=f"node {name!r} is not registered")
+        return self.nodes[name]
+
+    def _local(self, name: str) -> LocalHost:
+        host = self._node(name)
+        if isinstance(host, RemoteHost):
+            raise error(
+                code="unsupported", message="this operation requires a local host"
+            )
+        return host
+
+    def _prepare[T](self, node: str, request: Operation[T]) -> _Prepared[T]:
+        host = self._node(node)
+        return request.prepare(
+            remote=isinstance(host, RemoteHost),
+            lifecycle_timeout=_first(self._lifecycle_timeout, host.lifecycle_timeout),
+        )
 
     @contextmanager
     def _pending(self) -> Generator[None]:
@@ -137,16 +178,17 @@ class Manager:
             self._jobs.remove(done)
             done.set_result(None)
 
-    def _finished(self, job: asyncio.Future[Any]) -> None:
-        self._jobs.discard(job)
-        if not job.cancelled():
-            job.exception()  # The caller may already have left.
+    async def _lock(self, stack: AsyncExitStack, rooms: Iterable[RoomId]) -> None:
+        # Overlapping multi-room requests acquire locks in the same order.
+        for key in sorted({(room.node, room.number) for room in rooms}):
+            await stack.enter_async_context(self._locks[key])
 
     async def _run[T](
         self,
-        room: RoomId | None,
+        rooms: RoomId | Iterable[RoomId],
         operation: Callable[[], Awaitable[T]],
         *,
+        batch: bool = False,
         discard: Callable[[T], None] | None = None,
     ) -> T:
         async def run(held: AsyncExitStack) -> T:
@@ -155,26 +197,22 @@ class Manager:
 
         async with AsyncExitStack() as waiting:
             waiting.enter_context(self._pending())
-            if room is not None:
-                await waiting.enter_async_context(self._locks[room.node, room.number])
-            await waiting.enter_async_context(self._slots)
+            await self._lock(waiting, (rooms,) if isinstance(rooms, RoomId) else rooms)
+            if not batch:
+                await waiting.enter_async_context(self._slots)
             # Only the submitted job owns the locks once its caller can leave.
             job = asyncio.create_task(run(waiting.pop_all()), eager_start=True)
             self._jobs.add(job)
-            job.add_done_callback(self._finished)
+            job.add_done_callback(self._jobs.discard)
         try:
             return await asyncio.shield(job)
         except asyncio.CancelledError:
-            if discard is not None:
 
-                def cleanup(done: asyncio.Future[T]) -> None:
-                    if not done.cancelled() and done.exception() is None:
-                        discard(done.result())
+            def cleanup(done: asyncio.Future[T]) -> None:
+                if not done.cancelled() and done.exception() is None and discard:
+                    discard(done.result())
 
-                if job.done():
-                    cleanup(job)
-                else:
-                    job.add_done_callback(cleanup)
+            job.add_done_callback(cleanup)
             raise
 
     async def wait(self) -> None:
@@ -188,82 +226,55 @@ class Manager:
     async def __aexit__(self, exc_type: object, *_: object) -> None:
         await finish(self.wait(), propagating=exc_type is not None)
 
-    @overload
-    async def operate(self, room: RoomId, request: StatusRequest) -> HostStatus: ...
+    async def operate[T](self, room_id: RoomId, request: Operation[T]) -> T:
+        prepared = self._prepare(room_id.node, request)
+        host = self.nodes[room_id.node]
+        return await self._run(room_id, lambda: host.operate(room_id.number, prepared))
 
-    @overload
-    async def operate(self, room: RoomId, request: SubmitOperation) -> Submission: ...
+    async def diagnose(self, room_id: RoomId) -> Diagnosis:
+        return await self.operate(room_id, Diagnose())
 
-    @overload
-    async def operate(
-        self, room: RoomId, request: LifecycleOperation
-    ) -> HostStatus | Submission: ...
+    async def deploy(self, room_id: RoomId) -> RoomInfo:
+        host = self._node(room_id.node)
+        return await self._run(room_id, lambda: host.deploy(room_id.number))
 
-    @overload
-    async def operate(self, room: RoomId, request: PublicInfoOperation) -> RoomInfo: ...
+    async def create(self, room_id: RoomId, source: RoomSource) -> RoomSpec:
+        host = self._local(room_id.node)._host
+        room = await definition(room_id.number, source)
+        return RoomSpec.from_room(await self._run(room_id, lambda: host.create(room)))
 
-    @overload
-    async def operate(self, room: RoomId, request: DiagnoseOperation) -> Diagnosis: ...
+    async def get_config(self, room_id: RoomId) -> ClusterConfig:
+        host = self._local(room_id.node)
+        return await self._run(room_id, lambda: host.get_config(room_id.number))
 
-    @overload
-    async def operate(
-        self, room: RoomId, request: UpdateModsOperation
-    ) -> ModUpdate: ...
-
-    @overload
-    async def operate(self, room: RoomId, request: SetPolicyOperation) -> None: ...
-
-    @overload
-    async def operate(self, room: RoomId, request: EditOperation) -> RoomDefinition: ...
-
-    @overload
-    async def operate(self, room: RoomId, request: HostRequest) -> Any: ...
-
-    async def operate(self, room: RoomId, request: HostRequest) -> Any:
-        host = self.nodes[room.node]
-        snapshot = _snapshot(request, remote=isinstance(host, RemoteHost))
-        return await self._run(room, lambda: host.operate(room.number, snapshot))
-
-    async def call(
-        self, room: RoomId, method: str, arguments: Mapping[str, object] | None = None
-    ) -> Any:
-        return await self.operate(room, _call(method, arguments))
-
-    async def status(self, room: RoomId, *, game: bool = True) -> HostStatus:
-        return await self.operate(room, {"operation": "status", "game": game})
-
-    async def gentleman_shutdown(
-        self,
-        rooms: Iterable[RoomId],
-        message: str | None = None,
-        *,
-        interval: float = 10.0,
-        delay: float = 120.0,
-    ) -> builtins.list[RoomResult[HostStatus]]:
-        """Shut down rooms independently and return outcomes in input order."""
-        return await self.batch(
-            rooms, _gentleman_shutdown(message, interval, delay), ordered=False
+    async def replace_config(
+        self, room_id: RoomId, source: ConfigSource
+    ) -> ClusterConfig:
+        host = self._local(room_id.node)._host
+        config = (await _cluster(source))._native
+        return await self._run(
+            room_id, lambda: host.replace_config(room_id.number, config)
         )
 
-    async def public_info(self, room: RoomId, address: str | None = None) -> RoomInfo:
-        return await self.operate(
-            room, {"operation": "public_info", "address": address}
-        )
+    async def patch_config(self, room_id: RoomId, settings: ClusterSettings) -> None:
+        host = self._local(room_id.node)._host
+        patch = settings._native
+        await self._run(room_id, lambda: host.patch_config(room_id.number, patch))
 
     async def export(
         self,
-        room: RoomId,
+        room_id: RoomId,
         *,
         stopped: bool = False,
         client_compatible: bool = False,
-        compression_level: int = 9,
+        compression_level: int | None = None,
     ) -> ClusterArchive:
         """Capture under the room lock. The caller owns the returned archive."""
-        host = self.nodes[room.node]
+        host = self._node(room_id.node)
         return await self._run(
-            room,
+            room_id,
             lambda: host.export(
-                room.number,
+                room_id.number,
                 stopped=stopped,
                 client_compatible=client_compatible,
                 compression_level=compression_level,
@@ -271,251 +282,245 @@ class Manager:
             discard=lambda archive: archive.close(),
         )
 
-    async def deploy(self, room: RoomId) -> RoomInfo:
-        """Create from the node's configured definition and return public info."""
-        host = self.nodes[room.node]
-
-        async def create() -> RoomInfo:
-            if isinstance(host, RemoteHost):
-                return await host.deploy(room.number)
-            factory = self._deployments.get(room.node)
-            if factory is None:
-                message = f"no deployment configured for node {room.node!r}"
-                raise ValueError(message)
-            definition = factory(room.number)
-            if definition.number != room.number:
-                message = "deployment definition has the wrong room number"
-                raise ValueError(message)
-            return (await host.create(definition)).public_info()
-
-        return await self._run(room, create)
-
-    def _targets(self, rooms: Iterable[RoomId]) -> tuple[RoomId, ...]:
-        targets = tuple(islice(rooms, _MAX_BATCH + 1))
-        if len(targets) > _MAX_BATCH:
-            message = f"at most {_MAX_BATCH} rooms are allowed"
-            raise ValueError(message)
-        for room in targets:
-            if not isinstance(room, RoomId) or room.node not in self.nodes:
-                message = "batch requires RoomId values on registered nodes"
-                raise ValueError(message)
-        if len({(room.node, room.number) for room in targets}) != len(targets):
-            message = "duplicate RoomId in batch"
-            raise ValueError(message)
-        return targets
-
-    @overload
-    async def batch(
+    async def read_history(
         self,
-        rooms: Iterable[RoomId],
-        request: StatusRequest,
-        **options: Unpack[_BatchOptions],
-    ) -> builtins.list[RoomResult[HostStatus]]: ...
-
-    @overload
-    async def batch(
-        self,
-        rooms: Iterable[RoomId],
-        request: SubmitOperation,
-        **options: Unpack[_BatchOptions],
-    ) -> builtins.list[RoomResult[Submission]]: ...
-
-    @overload
-    async def batch(
-        self,
-        rooms: Iterable[RoomId],
-        request: LifecycleOperation,
-        **options: Unpack[_BatchOptions],
-    ) -> builtins.list[RoomResult[HostStatus | Submission]]: ...
-
-    @overload
-    async def batch(
-        self,
-        rooms: Iterable[RoomId],
-        request: PublicInfoOperation,
-        **options: Unpack[_BatchOptions],
-    ) -> builtins.list[RoomResult[RoomInfo]]: ...
-
-    @overload
-    async def batch(
-        self,
-        rooms: Iterable[RoomId],
-        request: DiagnoseOperation,
-        **options: Unpack[_BatchOptions],
-    ) -> builtins.list[RoomResult[Diagnosis]]: ...
-
-    @overload
-    async def batch(
-        self,
-        rooms: Iterable[RoomId],
-        request: UpdateModsOperation,
-        **options: Unpack[_BatchOptions],
-    ) -> builtins.list[RoomResult[ModUpdate]]: ...
-
-    @overload
-    async def batch(
-        self,
-        rooms: Iterable[RoomId],
-        request: SetPolicyOperation,
-        **options: Unpack[_BatchOptions],
-    ) -> builtins.list[RoomResult[None]]: ...
-
-    @overload
-    async def batch(
-        self,
-        rooms: Iterable[RoomId],
-        request: EditOperation,
-        **options: Unpack[_BatchOptions],
-    ) -> builtins.list[RoomResult[RoomDefinition]]: ...
-
-    @overload
-    async def batch(
-        self,
-        rooms: Iterable[RoomId],
-        request: HostRequest,
-        **options: Unpack[_BatchOptions],
-    ) -> builtins.list[RoomResult]: ...
-
-    async def batch(
-        self,
-        rooms: Iterable[RoomId],
-        request: HostRequest,
+        node: str,
+        selection: HistorySelection,
         *,
-        ordered: bool = True,
-        timeout: float | None = None,  # ruff: ignore[async-function-with-timeout]
-    ) -> builtins.list[RoomResult]:
-        """Count queue time in the deadline. Ordered batches stop at the first error.
-
-        Remote targets trigger checks for support, wait limits and encoded size.
-        A DstError during these checks leaves every room untouched.
-
-        Returns:
-            One outcome per input, in input order, even when the deadline expires.
-
-        Raises:
-            ValueError: Invalid options, duplicate rooms or unregistered nodes.
-            BatchCancelled: Caller cancellation, with a snapshot in results.
-        """
-        if type(ordered) is not bool:
-            message = "ordered must be a boolean"
-            raise ValueError(message)
-        if timeout is not None and (
-            type(timeout) not in {int, float}
-            or timeout < 0
-            or not math.isfinite(timeout)
-        ):
-            message = "timeout must be finite and nonnegative"
-            raise ValueError(message)
-        deadline = (
-            None if timeout is None else asyncio.get_running_loop().time() + timeout
-        )
-        targets = self._targets(rooms)
-        snapshot = _snapshot(
-            request,
-            remote=any(
-                isinstance(self.nodes[room.node], RemoteHost) for room in targets
+        page_size: int | None = None,
+        checkpoint: HistoryCheckpoint | None = None,
+        timeout: float | None = None,
+    ) -> HistoryPage:
+        host = self._node(node)
+        return await self._run(
+            (RoomId(node, number) for number in selection.rooms),
+            lambda: host.read_history(
+                selection, page_size=page_size, checkpoint=checkpoint, timeout=timeout
             ),
         )
-        results = [RoomResult(room, "not_started") for room in targets]
+
+    def _targets(self, room_ids: Iterable[RoomId]) -> tuple[RoomId, ...]:
+        targets = tuple(islice(room_ids, _MAX_BATCH + 1))
+        if len(targets) > _MAX_BATCH:
+            raise error(
+                code="invalid", message=f"at most {_MAX_BATCH} rooms are allowed"
+            )
+        for room_id in targets:
+            if not isinstance(room_id, RoomId) or room_id.node not in self.nodes:
+                raise error(
+                    code="invalid",
+                    message="batch requires RoomId values on registered nodes",
+                )
+        if len({(room.node, room.number) for room in targets}) != len(targets):
+            raise error(code="invalid", message="duplicate RoomId in batch")
+        return targets
+
+    async def batch[T](
+        self,
+        room_ids: Iterable[RoomId],
+        request: Operation[T],
+        *,
+        concurrency: int | None = None,
+        stop_on_error: bool | None = None,
+        timeout: float | None = None,
+    ) -> list[RoomOutcome[T]]:
+        """Preflight the whole batch, then return one outcome per input in order."""
+        start = asyncio.get_running_loop().time()
+        targets = self._targets(room_ids)
+        by_node = {
+            node: self._prepare(node, request)
+            for node in dict.fromkeys(room.node for room in targets)
+        }
+        first = (
+            next(iter(by_node.values()))
+            if by_node
+            else request.prepare(
+                remote=False,
+                lifecycle_timeout=self._lifecycle_timeout,
+            )
+        )
+        only = self.nodes[targets[0].node] if len(by_node) == 1 else None
+        limit, stop, duration = self._options(
+            first.snapshot.mutating, only, concurrency, stop_on_error, timeout
+        )
+        deadline = None if duration is None else start + duration
+        prepared = [by_node[room.node].tracked() for room in targets]
+        results: list[RoomOutcome[T]] = [
+            RoomOutcome(room, "not_started", False) for room in targets
+        ]
+
+        def interrupted(reason: str) -> list[RoomOutcome[T]]:
+            return [
+                _interrupted(row, reason, accepted=op.snapshot.submitted)
+                for row, op in zip(results, prepared, strict=True)
+            ]
+
+        if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+            return interrupted("timeout")
         try:
             with self._pending():
                 async with asyncio.timeout_at(deadline):
-                    await self._dispatch(results, snapshot, ordered, deadline)
+                    await self._dispatch(results, prepared, limit, stop, deadline)
         except TimeoutError:
-            return [_interrupted(row, "timeout") for row in results]
-        except asyncio.CancelledError as error:
-            cancelled = [_interrupted(row, "cancelled") for row in results]
-            raise BatchCancelled(cancelled, *error.args) from error
-        return results
+            return interrupted("timeout")
+        except asyncio.CancelledError as cause:
+            raise BatchCancelled(interrupted("cancelled"), *cause.args) from cause
+        return [
+            replace(
+                row,
+                error=Failure("not_ready", "batch stopped after an earlier failure"),
+            )
+            if row.state == "not_started" and row.error is None
+            else row
+            for row in results
+        ]
 
-    async def _dispatch(
+    async def _execute[T](self, room: RoomId, request: _Prepared[T]) -> RoomOutcome[T]:
+        try:
+            value = await self.nodes[room.node].operate(room.number, request)
+        except Exception as cause:
+            return _failure(room, cause, accepted=request.snapshot.submitted)
+        return RoomOutcome(room, "done", True, value)
+
+    async def _dispatch[T](
         self,
-        results: builtins.list[RoomResult],
-        request: _OperationSnapshot,
-        ordered: bool,
+        results: list[RoomOutcome[T]],
+        prepared: list[_Prepared[T]],
+        limit: int,
+        stop_on_error: bool,
         deadline: float | None,
     ) -> None:
-        if deadline is not None and asyncio.get_running_loop().time() >= deadline:
-            raise TimeoutError
         owner = asyncio.current_task()
         cancellations = owner.cancelling() if owner else 0
+        targets = deque(enumerate(results))
+        waiting: dict[int, asyncio.Task[Any]] = {}
 
         async def submit(index: int, room: RoomId) -> None:
+            waiting.pop(index, None)
             # A waiter can wake before TaskGroup propagates parent cancellation.
             if owner and owner.cancelling() > cancellations:
                 return
             if deadline is not None and asyncio.get_running_loop().time() >= deadline:
                 results[index] = _interrupted(results[index], "timeout")
                 return
-            results[index] = RoomResult(room, "unknown")
-            try:
-                value = await self.nodes[room.node].operate(room.number, request)
-            except Exception as error:
-                results[index] = _failure(room, error)
-            else:
-                results[index] = RoomResult(room, "done", value)
+            results[index] = RoomOutcome(room, "unknown", None)
+            results[index] = await self._execute(room, prepared[index])
+            if stop_on_error and results[index].state != "done":
+                targets.clear()
+                for task in waiting.values():
+                    task.cancel()
+
+        async def worker() -> None:
+            task = asyncio.current_task()
+            while targets:
+                index, row = targets.popleft()
+                if task is not None:
+                    waiting[index] = task
+                await self._run(
+                    row.room_id, partial(submit, index, row.room_id), batch=True
+                )
 
         async with asyncio.TaskGroup() as group:
-            for index in range(len(results)):
-                room = results[index].room
-                run = self._run(room, partial(submit, index, room))
-                if not ordered:
-                    group.create_task(run, eager_start=True)
-                else:
-                    await run
-                    if results[index].status != "done":
-                        break
+            for _ in range(min(limit, len(results))):
+                group.create_task(worker(), eager_start=True)
+
+    async def provision(
+        self,
+        node: str,
+        sources: Mapping[int, RoomSource],
+        *,
+        concurrency: int | None = None,
+        stop_on_error: bool | None = None,
+        timeout: float | None = None,
+    ) -> list[RoomOutcome[RoomSpec]]:
+        """Create rooms in input order, then reload and read back all written rooms."""
+        start = asyncio.get_running_loop().time()
+        host = self._local(node)
+        targets = self._targets(RoomId(node, n) for n in sources)
+        limit, stop, duration = self._options(
+            True, host, concurrency, stop_on_error, timeout
+        )
+        deadline = None if duration is None else start + duration
+
+        def pending(reason: str) -> list[RoomOutcome[RoomSpec]]:
+            return [
+                _interrupted(RoomOutcome(room, "not_started", False), reason)
+                for room in targets
+            ]
+
+        async with AsyncExitStack() as stack:
+            stack.enter_context(self._pending())
+            try:
+                async with asyncio.timeout_at(deadline):
+                    rooms = [
+                        await definition(t.number, sources[t.number]) for t in targets
+                    ]
+                    await self._lock(stack, targets)
+            except TimeoutError:
+                return pending("timeout")
+            except asyncio.CancelledError as cause:
+                raise BatchCancelled(pending("cancelled"), *cause.args) from cause
+            remaining = (
+                None
+                if deadline is None
+                else max(0, deadline - asyncio.get_running_loop().time())
+            )
+            job, cancel = host._host.provision(rooms, limit, stop, remaining)
+            try:
+                raw = await asyncio.shield(job)
+            except asyncio.CancelledError as cause:
+                cancel()
+                raw = await finish(job, propagating=True)
+                raise BatchCancelled(
+                    outcomes(node, raw, RoomSpec.from_room), *cause.args
+                ) from cause
+            return outcomes(node, raw, RoomSpec.from_room)
 
     async def _match_template(
-        self, row: RoomResult[HostStatus], template: str
-    ) -> RoomResult[HostStatus] | None:
-        if row.status != "done":
+        self, row: RoomOutcome[HostStatus], template: str
+    ) -> RoomOutcome[HostStatus] | None:
+        if row.state != "done":
             return row
         try:
-            info = await self.public_info(row.room)
-            return row if info["template"] == template else None
-        except Exception as error:
-            return _failure(row.room, error)
+            info = await self.get_public_info(row.room_id)
+        except Exception as cause:
+            return _failure(row.room_id, cause)
+        return row if info.template == template else None
 
-    async def list(
+    async def list_rooms(
         self,
         *,
         nodes: Iterable[str] | None = None,
         numbers: Iterable[int] | None = None,
         template: str | None = None,
         active: str | None = None,
-    ) -> dict[str, builtins.list[RoomResult[HostStatus]] | Exception]:
-        """Keep node and room failures. Only template selection reads public info."""
+    ) -> dict[str, list[RoomOutcome[HostStatus]] | DstError]:
+        """Keep node and room errors. Only template filters read public info."""
         names = tuple(self.nodes if nodes is None else dict.fromkeys(nodes))
         selected = None if numbers is None else tuple(numbers)
+        for name in names:
+            self._node(name)
+            if selected is not None:
+                self._targets(RoomId(name, n) for n in selected)
 
-        async def fetch(node: str) -> builtins.list[RoomResult[HostStatus]]:
-            wanted = None if selected is None else {RoomId(node, n) for n in selected}
-            rows = await self._run(None, self.nodes[node].list)
-            results: list[RoomResult[HostStatus]] = []
-            for row in rows:
-                room = RoomId(node, row["number"])
-                if wanted is not None and room not in wanted:
-                    continue
-                outcome = row["result"]
-                if not outcome["ok"]:
-                    results.append(_failure(room, outcome["error"]))
-                elif active is None or outcome["value"]["active"] == active:
-                    results.append(RoomResult(room, "done", outcome["value"]))
+        async def collect(node: str) -> list[RoomOutcome[HostStatus]] | DstError:
+            try:
+                known = (RoomId(n, k) for n, k in self._locks if n == node)
+                rows = await self._run(known, self.nodes[node].list_rooms)
+            except DstError as cause:
+                return cause
+            results = [
+                row
+                for row in rows
+                if (selected is None or row.number in selected)
+                and (row.value is None or active is None or row.value.active == active)
+            ]
             if template is None:
                 return results
             matches = await asyncio.gather(
                 *(self._match_template(row, template) for row in results)
             )
             return [row for row in matches if row is not None]
-
-        async def collect(
-            node: str,
-        ) -> builtins.list[RoomResult[HostStatus]] | Exception:
-            try:
-                return await fetch(node)
-            except Exception as error:
-                return error
 
         with self._pending():
             values = await asyncio.gather(*(collect(name) for name in names))
