@@ -11,7 +11,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections import Counter
 from collections.abc import Generator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -21,21 +20,23 @@ from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _check_helpers import assert_raises
-from dst_server import NetdataLogs, RoomStream, subscribe_history
+from dst_server import DstError, LocalHost, RoomId
 from dst_server.history import (
     CoverageBody,
     CoverageChange,
     EventFilter,
+    HistoryCheckpoint,
     HistoryPage,
     HistoryRecord,
+    HistorySelection,
     LogTrace,
-    count_by,
+    RoomStream,
+    merge_history,
     observation_from_journal,
     read_history,
-    replay_by_run,
+    subscribe_history,
 )
-from dst_server.host import Host
-from dst_server.logs import JournalRecord
+from dst_server.logs import JournalRecord, NetdataLogs
 
 START = datetime(2026, 11, 20, tzinfo=UTC)
 END = START + timedelta(days=1)
@@ -175,7 +176,9 @@ if rows and rows[0]['__CURSOR'] != '1':
 """
 
 
-def journal_host(directory: Path, rows: tuple | list, *, user: bool = False) -> Host:
+def journal_host(
+    directory: Path, rows: tuple | list, *, user: bool = False
+) -> LocalHost:
     reader = directory / "journal"
     reader.write_text(f"#!{sys.executable}\n{JOURNAL}")
     reader.chmod(0o755)
@@ -193,7 +196,7 @@ def journal_host(directory: Path, rows: tuple | list, *, user: bool = False) -> 
             for i, row in enumerate(rows)
         ])
     )
-    return Host(directory, directory, journalctl=reader, user=user)
+    return LocalHost(directory, directory, journalctl=reader, user=user)
 
 
 def history_rows(body: dict) -> tuple[tuple, tuple, int]:
@@ -297,44 +300,49 @@ def check_arguments(directory: Path, candidates: tuple, cursor: str | None) -> N
 async def check_filters(coverage: CoverageChange) -> None:
     source = RoomStream.from_journal(coverage, tenant="test")
     assert source == RoomStream(7, "dst-server", "test", "cluster", "agent-1", "test")
-    host = AsyncMock(spec=Host)
+    host = AsyncMock(spec=LocalHost)
     logs = NetdataLogs()
     logs._reader = AsyncMock()
-    for where in (False, True, {}, {"userid": "KU_a"}):
-        with assert_raises(TypeError, match="where"):
-            await anext(read_history(host, [7], since=START, until=END, where=where))  # ty: ignore[invalid-argument-type]
-        with assert_raises(TypeError, match="where"):
-            await logs.search(source, since=START, until=END, where=where)  # ty: ignore[invalid-argument-type]
-        with assert_raises(TypeError, match="where"):
-            async with subscribe_history(host, 7, where=where):  # ty: ignore[invalid-argument-type]
+    for predicate in (False, True, {}, {"userid": "KU_a"}):
+        with assert_raises(DstError, match="filter"):
+            HistorySelection((7,), START, END, filter=predicate)  # ty: ignore[invalid-argument-type]
+        with assert_raises(DstError, match="filter"):
+            await anext(
+                read_history(host, [7], since=START, until=END, filter=predicate)  # ty: ignore[invalid-argument-type]
+            )
+        with assert_raises(DstError, match="filter"):
+            await logs.search(source, since=START, until=END, filter=predicate)  # ty: ignore[invalid-argument-type]
+        with assert_raises(DstError, match="filter"):
+            async with subscribe_history(host, 7, filter=predicate):  # ty: ignore[invalid-argument-type]
                 pass
-    host.history_page.assert_not_called()
+    host.read_history.assert_not_called()
     logs._reader.search.assert_not_called()
     host.connect.assert_not_called()
 
 
-def check_interrupted_count(record: HistoryRecord) -> None:
-    def interrupted() -> Generator[HistoryRecord]:
-        yield record
+def check_interrupted_merge(page: HistoryPage) -> None:
+    def interrupted() -> Generator[tuple[str, HistoryPage]]:
+        yield "local", page
         raise OSError
 
-    seen = {uid(2)}
     with assert_raises(OSError):
-        count_by(interrupted(), field="generation", seen=seen)
-    assert seen == {uid(2)}
-    assert count_by([record], field="generation", seen=seen) == [(1, 1)]
-    assert seen == {uid(2), record.uid}
+        merge_history(interrupted(), since_ns=0, until_ns=2**63)
+    retried = merge_history([("local", page)], since_ns=0, until_ns=2**63)
+    assert retried.count_by(field="generation") == [(1, 1)]
 
 
-async def check_page_decoding(host: Host, first: HistoryPage) -> None:
+async def check_page_decoding(host: LocalHost, first: HistoryPage) -> None:
     raw = await host._host.history_page({
         "selection": first.selection.to_native(),
         "page_size": first.candidates_read,
         "checkpoint": None,
-        "cursor": None,
     })
     decoded = HistoryPage.from_native(raw)
     assert HistoryPage.from_native(raw) == decoded == first
+    data = json.loads(json.dumps(first.to_dict()))
+    assert HistoryPage.from_dict(data) == first
+    assert HistoryCheckpoint.from_dict(data["checkpoint"]) == first.checkpoint
+    assert HistorySelection.from_dict(data["selection"]) == first.selection
     assert {r.reason for r in first.rejections} == {
         "invalid_identity",
         "invalid_coverage",
@@ -345,32 +353,49 @@ async def check_page_decoding(host: Host, first: HistoryPage) -> None:
 
 
 async def check_progress(first: HistoryPage) -> None:
-    host = AsyncMock(spec=Host)
+    host = AsyncMock(spec=LocalHost)
     read = partial(read_history, host, [7], since=START, until=END)
     filtered = replace(first, observations=(), rejections=(), visible_units=())
     second = replace(filtered, checkpoint=replace(first.checkpoint, cursor="next"))
-    host.history_page.side_effect = [filtered, second, filtered]
+    host.read_history.side_effect = [filtered, second, filtered]
     pages = read()
     assert await anext(pages) is filtered
     assert await anext(pages) is second
-    with assert_raises(ValueError, match="cursor"):
+    with assert_raises(DstError, match="cursor"):
         await anext(pages)
 
-    host.history_page.side_effect = None
+    host.read_history.side_effect = None
     empty = replace(filtered, candidates_read=0)
     for invalid in (
         empty,
         replace(first, checkpoint=replace(first.checkpoint, cursor=None)),
         replace(first, has_more=False),
     ):
-        host.history_page.return_value = invalid
-        with assert_raises(ValueError, match="cursor"):
-            await anext(read(cursor=first.next_cursor))
-    host.history_page.return_value = replace(empty, has_more=False)
-    with assert_raises(ValueError, match="cursor"):
+        host.read_history.return_value = invalid
+        with assert_raises(DstError, match="cursor"):
+            await anext(read(checkpoint=first.checkpoint))
+    host.read_history.return_value = replace(empty, has_more=False)
+    with assert_raises(DstError, match="cursor"):
         await anext(read())
     last = await anext(read(checkpoint=first.checkpoint))
     assert last.checkpoint == first.checkpoint
+
+
+def check_replay(pages: list[HistoryPage]) -> None:
+    first = pages[0]
+    last = pages[-1].records[-1]
+    timeline = merge_history((("local", p) for p in pages), since_ns=0, until_ns=2**63)
+    runs = timeline.replay_by_run()
+    room_id = RoomId("local", 7)
+    assert [record.uid for record in runs[room_id, first.coverage[0].run]] == [
+        uid(3),
+        uid(1),
+    ]
+    assert runs[room_id, last.run] == [last]
+    assert timeline.count_by(
+        event="dst.server.presence", field="data.players[].userid"
+    ) == [("KU_a", 1)]
+    assert timeline.count_by(field="data.players[].loaded") == [(True, 1), (None, 1)]
 
 
 async def check_history(body: dict, directory: Path) -> None:
@@ -385,7 +410,7 @@ async def check_history(body: dict, directory: Path) -> None:
         )
     ]
     first, *remaining = pages
-    check_arguments(directory, initial, first.next_cursor)
+    check_arguments(directory, initial, first.checkpoint.cursor)
     await check_page_decoding(host, first)
     await check_progress(first)
     assert first.reader.effective_uid == os.geteuid()
@@ -415,14 +440,12 @@ async def check_history(body: dict, directory: Path) -> None:
     capture = first.coverage[0].capture_for("dst.player.ate")
     assert capture.capabilities == {"players": body["capabilities"]["players"]}
     assert tail_records[1].event["data"]["message"] == "public text"
-    runs = replay_by_run((*first.records, *tail_records))
-    assert [record.uid for record in runs[first.coverage[0].run]] == [uid(3), uid(1)]
-    assert runs[tail_records[-1].run] == [tail_records[-1]]
+    check_replay(pages)
     assert sum(page.rejected for page in remaining) == invalid_events
     assert any(
         r.reason == "unsupported_schema" for page in remaining for r in page.rejections
     )
-    assert remaining[-1].next_cursor == str(len(initial) + len(tail))
+    assert remaining[-1].checkpoint.cursor == str(len(initial) + len(tail))
     assert remaining[-1].diagnostics == "warning"
     selected = [
         p
@@ -432,7 +455,7 @@ async def check_history(body: dict, directory: Path) -> None:
             since=START,
             until=END,
             page_size=1,
-            where=EventFilter(events=("dst.player.public_chat",), userid="KU_a"),
+            filter=EventFilter(events=("dst.player.public_chat",), userid="KU_a"),
         )
     ]
     assert [r.uid for p in selected for r in p.records] == [uid(3)]
@@ -440,13 +463,41 @@ async def check_history(body: dict, directory: Path) -> None:
     assert sum(p.rejected for p in selected) == invalid_events + len(bad_coverage)
     assert any(not p.observations and p.has_more for p in selected)
     assert not remaining[-1].has_more
-    assert count_by(
-        [fact, fact], event="dst.server.presence", field="data.players[].userid"
-    ) == [("KU_a", 1)]
-    assert count_by([fact], field="data.players[].loaded") == [(True, 1), (None, 1)]
-    check_interrupted_count(fact)
+    check_interrupted_merge(first)
     await check_user_history(directory, body, coverage, public, bad_coverage)
     await check_resumed_counts(directory)
+    await check_cross_page_conflict(directory)
+
+
+async def check_cross_page_conflict(directory: Path) -> None:
+    event = "dst.client.authenticated"
+    original = entry(1, event, {"userid": "KU_a"})
+    changed = entry(2, event, {"userid": "KU_b"}, record_uid=uid(1))
+    host = journal_host(directory, [original, changed])
+    host.history_page_size = 1
+    selection = HistorySelection((7,), START, END)
+    first = await host.read_history(selection)
+    assert first.has_more
+    last = await host.read_history(selection, checkpoint=first.checkpoint)
+    assert not last.has_more
+    for pages in ((first, last), (last, first)):
+        result = merge_history(
+            [(host.node, page) for page in pages], since_ns=0, until_ns=2**63
+        )
+        (conflict,) = result.entries
+        assert result.incomplete
+        assert conflict.conflict
+        cursors = {
+            item.row.cursor
+            for item in conflict.occurrences
+            if isinstance(item.row, HistoryRecord)
+        }
+        assert cursors == {"1", "2"}
+        assert not result.count_by(field="data.userid")
+        assert not result.replay_by_run()
+    single = await host.read_history(selection, page_size=2)
+    assert not single.has_more
+    assert single.candidates_read == 2
 
 
 async def check_resumed_counts(directory: Path) -> None:
@@ -464,21 +515,29 @@ async def check_resumed_counts(directory: Path) -> None:
     empty = journal_host(directory, ())
     [prior] = [p async for p in read_history(empty, [7], since=START, until=END)]
     assert prior.visible_units == ()
-    assert prior.next_cursor is None
+    assert prior.checkpoint.cursor is None
     assert not prior.has_more
     host = journal_host(directory, rows)
     read = partial(read_history, host, [7], since=START, until=END)
     for size in (1, 2, len(rows)):
         pages = [page async for page in read(page_size=size)]
         assert [r.uid for p in pages for r in p.records] == list(map(uid, uids))
+        if size == 1:
+            clean = [(host.node, replace(p, diagnostics="")) for p in pages]
+            merge = partial(merge_history, since_ns=0, until_ns=2**63)
+            assert merge(clean[:1] + clean[2:]).incomplete
+            assert not merge(reversed(clean)).incomplete
+            assert not merge(clean[1:] * 2).incomplete
         first = pages[0]
-        assert first.next_cursor == str(size)
-        count = partial(count_by, field="data.userid", seen=set())
-        totals = Counter(dict(count(first.records)))
+        assert first.checkpoint.cursor == str(size)
+        resumed = [("local", first)]
         for _ in range(2):
-            async for page in read(page_size=size, checkpoint=first.checkpoint):
-                totals.update(dict(count(page.records)))
-        assert totals == {"KU_a": 1, "KU_b": 2}
+            resumed.extend([
+                ("local", page)
+                async for page in read(page_size=size, checkpoint=first.checkpoint)
+            ])
+        timeline = merge_history(resumed, since_ns=0, until_ns=2**63)
+        assert dict(timeline.count_by(field="data.userid")) == {"KU_a": 1, "KU_b": 2}
         failure = None
         try:
             await anext(
@@ -486,7 +545,7 @@ async def check_resumed_counts(directory: Path) -> None:
                     host, [7, 200], since=START, until=END, checkpoint=first.checkpoint
                 )
             )
-        except ValueError as error:
+        except DstError as error:
             failure = str(error)
         assert failure
         assert "different history selection" in failure
@@ -530,7 +589,7 @@ async def check_user_history(
         (uid(2), "agent-1")
     ]
     assert prior.rejected == len(invalid)
-    assert prior.next_cursor == str(len(rows) - 1)
+    assert prior.checkpoint.cursor == str(len(rows) - 1)
     assert prior.records == ()
     direct = observation_from_journal(
         replace(coverage, fields=user_fields | {"MESSAGE": coverage.message}),
@@ -561,7 +620,7 @@ async def check_user_history(
         failure = None
         try:
             HistoryRecord.from_journal(bad, user=True)
-        except ValueError as error:
+        except DstError as error:
             failure = str(error)
         assert failure
         assert "InvalidEnvelope" in failure

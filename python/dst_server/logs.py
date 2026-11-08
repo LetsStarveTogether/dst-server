@@ -1,6 +1,8 @@
+# Native timeouts include subprocess cleanup and slot acquisition.
+# ruff: file-ignore[async-function-with-timeout]
 """Typed local log queries backed by the native journal and Netdata readers."""
 
-from collections.abc import AsyncGenerator, Iterable, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -8,9 +10,15 @@ from math import ceil, floor
 from os import PathLike
 from typing import Any, Literal, Self
 
-lazy import dst_server
-
-lazy from . import _native
+from ._native import (
+    DEFAULT_LOG_TIMEOUT,
+    LOG_OUTPUT_BYTES,
+    LOG_RECORD_BYTES,
+    NETDATA_CONCURRENCY,
+    NETDATA_LIMIT,
+)
+from ._records import Record, error
+lazy from . import _native, history
 lazy from ._native import JournalCursorError, LogProcessError
 
 __all__ = [
@@ -31,12 +39,12 @@ __all__ = [
 def _utc(value: datetime) -> datetime:
     if value.utcoffset() is None:
         message = "log query datetimes must include a timezone"
-        raise ValueError(message)
+        raise error(code="invalid", message=message)
     return value.astimezone(UTC)
 
 
 @dataclass(frozen=True, slots=True)
-class JournalQuery:
+class JournalQuery(Record):
     """Queries default to 100 recent records. Following starts at the live tail."""
 
     limit: int | None = None
@@ -55,7 +63,7 @@ class JournalQuery:
             and _utc(self.until) < _utc(self.since)
         ):
             message = "journal query until must not precede since"
-            raise ValueError(message)
+            raise error(code="invalid", message=message)
         for name in ("since", "until"):
             if isinstance(value[name], datetime):
                 value[name] = _utc(value[name]).strftime("%Y-%m-%d %H:%M:%S.%f UTC")
@@ -63,7 +71,7 @@ class JournalQuery:
 
 
 @dataclass(frozen=True, slots=True)
-class JournalRecord:
+class JournalRecord(Record):
     fields: dict[str, Any]
     cursor: str
     timestamp: datetime
@@ -80,10 +88,6 @@ def _from_us(microseconds: int) -> datetime:
     return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=microseconds)
 
 
-def _pairs(rows: Iterable[Sequence[str]]) -> tuple[tuple[str, str], ...]:
-    return tuple((row[0], row[1]) for row in rows)
-
-
 def _query_native(request: JournalQuery | None) -> dict[str, Any]:
     return (request or JournalQuery()).to_native()
 
@@ -94,7 +98,7 @@ def _journal_record(value: dict[str, Any]) -> JournalRecord:
 
 
 @dataclass(frozen=True, slots=True)
-class JournalResult:
+class JournalResult(Record):
     records: tuple[JournalRecord, ...]
     next_cursor: str | None
     has_more: bool
@@ -156,16 +160,18 @@ class JournalLogs:
     Omitting units selects the system journal or the current user's journal.
     """
 
-    __slots__ = ("_reader",)
+    __slots__ = ("_reader", "timeout")
 
     def __init__(
         self,
         executable: str | PathLike[str] = "journalctl",
         *,
         user: bool = False,
-        max_record_bytes: int = 4 * 1024 * 1024,
-        max_output_bytes: int = 64 * 1024 * 1024,
+        max_record_bytes: int = LOG_RECORD_BYTES,
+        max_output_bytes: int = LOG_OUTPUT_BYTES,
+        timeout: float = DEFAULT_LOG_TIMEOUT,
     ) -> None:
+        self.timeout = timeout
         self._reader = _native.JournalLogs(
             executable, max_record_bytes, max_output_bytes, user
         )
@@ -175,10 +181,10 @@ class JournalLogs:
         units: Sequence[str] | None,
         request: JournalQuery | None = None,
         *,
-        completion_timeout: float = 120.0,
+        timeout: float | None = None,
     ) -> JournalResult:
         result = await self._reader.query(
-            units, _query_native(request), completion_timeout
+            units, _query_native(request), self.timeout if timeout is None else timeout
         )
         return _journal_result(result)
 
@@ -193,7 +199,7 @@ class JournalLogs:
 
 
 @dataclass(frozen=True, slots=True)
-class NetdataLogQuery:
+class NetdataLogQuery(Record):
     """Query whole seconds, rounding fractional datetime bounds outwards."""
 
     since: datetime | int
@@ -204,7 +210,7 @@ class NetdataLogQuery:
     query: str | None = None
     userid: str | None = None
     fields: tuple[str, ...] = ()
-    limit: int = 200
+    limit: int = NETDATA_LIMIT
     tenant: str | None = None
 
     def to_native(self) -> dict[str, Any]:
@@ -218,12 +224,12 @@ class NetdataLogQuery:
             value["until"] = ceil(until)
         if until is not None and until <= since:
             message = "Netdata query until must be later than since"
-            raise ValueError(message)
+            raise error(code="invalid", message=message)
         return value
 
 
 @dataclass(frozen=True, slots=True)
-class NetdataLogRecord:
+class NetdataLogRecord(Record):
     timestamp_ns: int
     fields: tuple[tuple[str, str], ...]
 
@@ -232,7 +238,7 @@ class NetdataLogRecord:
 
 
 @dataclass(frozen=True, slots=True)
-class NetdataLogResult:
+class NetdataLogResult(Record):
     records: tuple[NetdataLogRecord, ...]
     matched: int | None
     since: datetime
@@ -244,7 +250,7 @@ class NetdataLogResult:
 
 
 class NetdataLogs:
-    __slots__ = ("_reader",)
+    __slots__ = ("_reader", "timeout")
 
     def __init__(
         self,
@@ -252,55 +258,52 @@ class NetdataLogs:
         *,
         stock_config: str | PathLike[str] = "/usr/lib/netdata/conf.d/otel.yaml",
         config: str | PathLike[str] = "/etc/netdata/otel.yaml",
-        max_concurrency: int = 1,
-        max_record_bytes: int = 4 * 1024 * 1024,
-        max_output_bytes: int = 64 * 1024 * 1024,
+        concurrency: int = NETDATA_CONCURRENCY,
+        max_record_bytes: int = LOG_RECORD_BYTES,
+        max_output_bytes: int = LOG_OUTPUT_BYTES,
+        timeout: float = DEFAULT_LOG_TIMEOUT,
     ) -> None:
+        self.timeout = timeout
         self._reader = _native.NetdataLogs(
             executable,
             stock_config,
             config,
-            max_concurrency,
+            concurrency,
             max_record_bytes,
             max_output_bytes,
         )
 
     async def search(
         self,
-        source: dst_server.RoomStream,
+        source: history.RoomStream,
         *,
         since: datetime,
         until: datetime,
-        where: dst_server.EventFilter | None = None,
+        filter: history.EventFilter | None = None,
         fields: Sequence[str] = (),
-        limit: int = 200,
-        completion_timeout: float = 120.0,
-    ) -> dst_server.TelemetryHistory:
+        limit: int = NETDATA_LIMIT,
+        timeout: float | None = None,
+    ) -> history.TelemetryHistory:
         """Read gameplay and coverage for a known room instance."""
         raw = await self._reader.search(
             {
                 "source": asdict(source),
                 "since": _utc(since).isoformat(),
                 "until": _utc(until).isoformat(),
-                "where": asdict(dst_server.EventFilter.resolve(where)),
+                "filter": asdict(history.EventFilter.resolve(filter)),
                 "fields": list(fields),
                 "limit": limit,
             },
-            completion_timeout=completion_timeout,
+            timeout=self.timeout if timeout is None else timeout,
         )
-        return dst_server.TelemetryHistory.from_native(raw)
+        return history.TelemetryHistory.from_native(raw)
 
     async def query(
-        self, request: NetdataLogQuery, *, completion_timeout: float = 120.0
+        self, request: NetdataLogQuery, *, timeout: float | None = None
     ) -> NetdataLogResult:
-        result = await self._reader.query(request.to_native(), completion_timeout)
-        result["records"] = tuple(
-            NetdataLogRecord(
-                timestamp_ns=record["timestamp_ns"],
-                fields=_pairs(record["fields"]),
-            )
-            for record in result["records"]
+        result = await self._reader.query(
+            request.to_native(), self.timeout if timeout is None else timeout
         )
         result["since"] = datetime.fromtimestamp(result["since"], UTC)
         result["until"] = datetime.fromtimestamp(result["until"], UTC)
-        return NetdataLogResult(**result)
+        return NetdataLogResult.from_dict(result)

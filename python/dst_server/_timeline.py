@@ -5,26 +5,37 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
 from itertools import chain
-from typing import Literal, get_args
+from math import isfinite
+from typing import Any, Literal, get_args
 
-from ._native import event_userid_fields
-from .events import event_names
-from .history import (
+from ._history import (
     CoverageChange,
     EventFilter,
     HistoryPage,
     HistoryRecord,
     HistorySelection,
     HistorySource,
+    Scalar,
     ShardRun,
+    _failure,
     _values,
     read_history,
 )
+from ._live_history import LiveHistoryBatch
+from ._native import (
+    DEFAULT_HISTORY_PAGE_SIZE,
+    NETDATA_LIMIT,
+    event_userid_fields,
+    reconcile_history,
+    validate_coverage,
+    validate_event,
+)
+from ._records import Record, error
+from ._telemetry_history import RoomStream, TelemetryHistory, TelemetryHit
+from .events import event_names
 from .identity import RoomId, validate_node
-from .live_history import LiveHistoryBatch
 from .logs import NetdataLogs, _utc
-from .remote import RemoteHost
-from .telemetry_history import RoomStream, TelemetryHistory, TelemetryHit
+lazy from .management import LocalHost, RemoteHost
 
 type Page = HistoryPage | TelemetryHistory | LiveHistoryBatch
 type _Record = HistoryRecord | CoverageChange
@@ -37,7 +48,7 @@ _EVENTS = frozenset(event_names())
 
 
 @dataclass(frozen=True, slots=True)
-class Occurrence:
+class Occurrence(Record):
     """One delivery, with its original page, receipt or stream and diagnostics."""
 
     page: Page = field(repr=False)
@@ -55,12 +66,16 @@ class Occurrence:
             return self.row.timestamp_ns
         return self.row.observed_timestamp_ns
 
+    def to_dict(self) -> dict[str, Any]:
+        """The timeline serializes each source page once, independently of its rows."""
+        return {"source": self.source, "row": self.row.to_dict()}
+
 
 @dataclass(frozen=True, slots=True)
-class TimelineEntry:
+class TimelineEntry(Record):
     """Prefer a journal receipt for matching copies. Conflicts have no chosen record."""
 
-    room: RoomId
+    room_id: RoomId
     uid: str
     observed_timestamp_ns: int
     occurrences: tuple[Occurrence, ...]
@@ -73,16 +88,19 @@ class TimelineEntry:
 
 
 @dataclass(frozen=True, slots=True)
-class HistoryFailure:
+class HistoryFailure(Record):
     """A source call that raised. Returned pages retain their own read errors."""
 
     node: str
     source: HistorySelection | RoomStream
     error: Exception
 
+    def to_dict(self) -> dict[str, Any]:
+        return Record.to_dict(self) | {"error": _failure(self.error)}
+
 
 @dataclass(slots=True)
-class PlayerActivity:
+class PlayerActivity(Record):
     """Observed participation, including roster entries and passive roles."""
 
     first_observed_ns: int
@@ -90,9 +108,16 @@ class PlayerActivity:
     events: Counter[str] = field(default_factory=Counter)
     roles: Counter[tuple[str, str]] = field(default_factory=Counter)
 
+    def to_dict(self) -> dict[str, Any]:
+        roles = [
+            {"event": event, "role": role, "count": count}
+            for (event, role), count in self.roles.items()
+        ]
+        return Record.to_dict(self) | {"roles": roles}
+
 
 @dataclass(frozen=True, slots=True)
-class Timeline:
+class Timeline(Record):
     """Entries use [since_ns, until_ns). Source pages retain their original bounds."""
 
     since_ns: int
@@ -100,6 +125,9 @@ class Timeline:
     entries: tuple[TimelineEntry, ...]
     pages: tuple[tuple[str, Page], ...] = field(repr=False)
     failures: tuple[HistoryFailure, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return Record.to_dict(self) | {"incomplete": self.incomplete}
 
     @property
     def incomplete(self) -> bool:
@@ -110,10 +138,14 @@ class Timeline:
             or any(item.conflict for item in self.entries)
         ):
             return True
-        pending = {}
+        pending = set()
+        resumed = set()
         for node, page in self.pages:
             if isinstance(page, HistoryPage):
-                pending[node, page.checkpoint.scope] = page.has_more
+                scope = page.checkpoint.scope
+                resumed.add((node, scope, page.after))
+                if page.has_more:
+                    pending.add((node, scope, page.checkpoint.cursor))
                 if page.rejections or page.diagnostics or page.diagnostics_truncated:
                     return True
             elif isinstance(page, TelemetryHistory):
@@ -128,20 +160,59 @@ class Timeline:
                     return True
             elif page.dropped != 0 or page.rejections or page.error is not None:
                 return True
-        return any(pending.values())
+        return not pending <= resumed
 
     def gameplay(self) -> Iterator[tuple[RoomId, HistoryRecord]]:
         """Yield one unambiguous full gameplay observation per room and UID."""
         for item in self.entries:
             if isinstance(item.record, HistoryRecord):
-                yield item.room, item.record
+                yield item.room_id, item.record
+
+    @property
+    def projected_only(self) -> tuple[TimelineEntry, ...]:
+        return tuple(
+            item for item in self.entries if item.record is None and not item.conflict
+        )
+
+    def replay_by_run(self) -> dict[tuple[RoomId, ShardRun], list[HistoryRecord]]:
+        """Order complete events by game clocks within the same room and shard run."""
+        runs: dict[tuple[RoomId, ShardRun], list[HistoryRecord]] = {}
+        for room, row in self.gameplay():
+            runs.setdefault((room, row.run), []).append(row)
+        for records in runs.values():
+            records.sort(
+                key=lambda row: (
+                    row.event["tick"],
+                    row.event["monotonic_ms"],
+                    row.event["seq"],
+                )
+            )
+        return runs
+
+    def count_by(
+        self, *, field: str, event: str | None = None
+    ) -> list[tuple[Scalar, int]]:
+        """Count each scalar once per event, keeping False and zero distinct."""
+        path = field.split(".")
+        if not all(key.removesuffix("[]").isidentifier() for key in path):
+            raise error(
+                code="invalid",
+                message="use a dotted GameEvent field with [] for array elements",
+            )
+        counts: Counter[tuple[type, Scalar]] = Counter()
+        for _, row in self.gameplay():
+            if event is not None and row.event["event"] != event:
+                continue
+            groups = ((type(value), value) for value in _values(row.event, path))
+            counts.update(dict.fromkeys(groups, 1))
+        return [(value, count) for (_, value), count in counts.items()]
 
     def counts(self, *by: Dimension) -> Counter[tuple[_GroupValue, ...]]:
         """Group full gameplay by event by default. A run includes its RoomId."""
         by = by or ("event",)
         if not set(by).issubset(get_args(Dimension)):
             message = f"expected timeline dimensions from {get_args(Dimension)}"
-            raise ValueError(message)
+            raise error(code="invalid", message=message)
         counts = Counter()
         for room, row in self.gameplay():
             values = {
@@ -180,9 +251,7 @@ class Timeline:
         return {
             "gameplay": sum(isinstance(e.record, HistoryRecord) for e in self.entries),
             "coverage": sum(isinstance(e.record, CoverageChange) for e in self.entries),
-            "projected_only": sum(
-                e.record is None and not e.conflict for e in self.entries
-            ),
+            "projected_only": len(self.projected_only),
             "conflicts": sum(e.conflict for e in self.entries),
             "incomplete": self.incomplete,
         }
@@ -191,121 +260,40 @@ class Timeline:
 def _occurrences(node: str, page: Page) -> Iterator[tuple[RoomId, Occurrence]]:
     validate_node(node)
     if isinstance(page, TelemetryHistory):
-        room = RoomId(node, page.source.room)
+        room = RoomId(node, page.source.number)
         for hit in chain(page.gameplay.hits, page.coverage.hits):
             yield room, Occurrence(page, hit)
         return
-    rooms = page.selection.rooms if isinstance(page, HistoryPage) else (page.room,)
+    rooms = page.selection.rooms if isinstance(page, HistoryPage) else (page.number,)
     units = {f"dst-{number:03}.service": RoomId(node, number) for number in rooms}
     for row in page.observations:
         if row.unit not in units:
             message = "observation unit does not belong to its selected rooms"
-            raise ValueError(message)
+            raise error(code="invalid", message=message)
         yield units[row.unit], Occurrence(page, row)
 
 
-def _hit_identity(source: RoomStream, hit: TelemetryHit) -> dict[str, str]:
-    return {
-        "event_name": hit.event_name,
-        "attributes.dst.shard.name": hit.shard,
-        "attributes.log.record.uid": hit.uid,
-        "resource.attributes.dst.cluster.name": source.cluster,
-        "resource.attributes.service.instance.id": source.instance_id,
-        "resource.attributes.service.name": source.service_name,
-        "resource.attributes.service.namespace": source.service_namespace,
-    }
-
-
-def _same_scalar(value: object, text: str) -> bool:
-    if isinstance(value, bool):
-        return text == ("true" if value else "false")
-    if isinstance(value, float):
-        try:
-            # Both copies encode the same OTLP double, so no tolerance applies.
-            return float(text) == value  # ruff: ignore[float-equality-comparison]
-        except ValueError:
-            return False
-    return not isinstance(value, (str, int)) or text == str(value)
-
-
-def _agrees(record: _Record, fields: dict[str, list[str]]) -> bool:
-    """Compare projected fields against known scalar types in the full record."""
-    headers = {
-        **{f"attributes.{k}": v for k, v in record.attributes.items()},
-        **{f"resource.attributes.{k}": v for k, v in record.resource.items()},
-        "event_name": record.event["event"]
-        if isinstance(record, HistoryRecord)
-        else _COVERAGE,
-        "attributes.dst.shard.name": record.shard,
-        "resource.attributes.dst.cluster.name": record.cluster,
-    }
-    body = record.event["data"] if isinstance(record, HistoryRecord) else record.data
-    for key, texts in fields.items():
-        if key.startswith("body."):
-            expected = list(_values(body, key.removeprefix("body.").split(".")))
-            if not expected:
-                continue
-        elif key in headers:
-            expected = [headers[key]]
-        else:
-            continue
-        # Netdata may omit nulls, including those between repeated values.
-        expected = [value for value in expected if value is not None]
-        if len(expected) != len(texts) or not all(
-            map(_same_scalar, expected, texts, strict=True)
-        ):
-            return False
-    return True
-
-
-def _projection(source: RoomStream, hit: TelemetryHit) -> dict[str, list[str]]:
-    fields: dict[str, list[str]] = defaultdict(list)
-    for key, value in hit.fields:
-        fields[key].append(value)
-    for key, value in _hit_identity(source, hit).items():
-        fields[key] = [value]
-    return fields
-
-
-def _same_value(left: object, right: object) -> bool:
-    """Preserve OTLP boolean, integer and double types at every depth."""
-    if isinstance(left, dict) and isinstance(right, dict):
-        return left.keys() == right.keys() and all(
-            _same_value(value, right[key]) for key, value in left.items()
-        )
-    if isinstance(left, list) and isinstance(right, list):
-        return len(left) == len(right) and all(
-            map(_same_value, left, right, strict=True)
-        )
-    return type(left) is type(right) and left == right
-
-
-def _same_record(left: _Record, right: _Record) -> bool:
-    return type(left) is type(right) and all(
-        _same_value(getattr(left, f.name), getattr(right, f.name))
-        for f in fields(left)
-        if f.name not in {"cursor", "receipt_time"}
-    )
-
-
-def _entry(room: RoomId, uid: str, copies: list[Occurrence]) -> TimelineEntry:
-    when = min(item.observed_timestamp_ns for item in copies)
+def _entry(
+    room: RoomId, uid: str, when: int, copies: list[Occurrence]
+) -> TimelineEntry:
     full = None
-    conflict = False
-    known: dict[str, list[str]] = {}
+    records = []
+    projections = []
     for item in copies:
         row = item.row
-        conflict |= item.observed_timestamp_ns != when
-        if not isinstance(row, TelemetryHit):
-            if full is not None and not _same_record(row, full):
-                conflict = True
-            if full is None or (full.cursor is None and row.cursor is not None):
-                full = row
-        elif len(copies) > 1 and isinstance(item.page, TelemetryHistory):
-            for key, values in _projection(item.page.source, row).items():
-                conflict |= known.setdefault(key, values) != values
-    if full is not None and known:
-        conflict |= not _agrees(full, known)
+        if isinstance(row, TelemetryHit):
+            if len(copies) > 1 and isinstance(item.page, TelemetryHistory):
+                projections.append((item.page.source.to_dict(), row.to_dict()))
+            continue
+        if full is None or (full.cursor is None and row.cursor is not None):
+            full = row
+        if len(copies) > 1:
+            records.append({
+                f.name: getattr(row, f.name)
+                for f in fields(row)
+                if f.name not in {"cursor", "receipt_time", "unit"}
+            })
+    conflict = len(copies) > 1 and reconcile_history(records, projections)
     return TimelineEntry(
         room, uid, when, tuple(copies), conflict, None if conflict else full
     )
@@ -318,32 +306,26 @@ def merge_history(
     until_ns: int,
     failures: Iterable[HistoryFailure] = (),
 ) -> Timeline:
-    """Merge a finite selection of (node, page) pairs in source scan order.
-
-    Journal receipt and game clocks remain on each original record.
-    Netdata's timestamp_ns carries the current producer's observation timestamp.
-
-    Returns:
-        One entry for each observed room and UID, in observation order.
-
-    Raises:
-        ValueError: Invalid observation window, node or room attribution.
-    """
+    """Merge (node, page) pairs by room and UID in Agent observation order."""
     if (
         type(since_ns) is not int
         or type(until_ns) is not int
         or not 0 <= since_ns < until_ns
     ):
         message = "require a positive observation window in integer Unix nanoseconds"
-        raise ValueError(message)
+        raise error(code="invalid", message=message)
     pages = tuple(pages)
     groups: dict[tuple[RoomId, str], list[Occurrence]] = defaultdict(list)
     for node, page in pages:
         for room, item in _occurrences(node, page):
-            if since_ns <= item.observed_timestamp_ns < until_ns:
-                groups[room, item.row.uid].append(item)
-    entries = [_entry(*key, copies) for key, copies in groups.items()]
-    entries.sort(key=lambda e: (e.observed_timestamp_ns, e.room, e.uid))
+            groups[room, item.row.uid].append(item)
+    entries = []
+    for (room, uid), copies in groups.items():
+        times = (item.observed_timestamp_ns for item in copies)
+        when = min((t for t in times if since_ns <= t < until_ns), default=None)
+        if when is not None:
+            entries.append(_entry(room, uid, when, copies))
+    entries.sort(key=lambda e: (e.observed_timestamp_ns, e.room_id, e.uid))
     return Timeline(since_ns, until_ns, tuple(entries), pages, tuple(failures))
 
 
@@ -361,68 +343,64 @@ def _selected_rooms(
 ) -> tuple[int, ...]:
     if isinstance(host, RemoteHost) and host.node != node:
         message = "remote host does not match the requested node"
-        raise ValueError(message)
+        raise error(code="invalid", message=message)
     rooms = tuple(RoomId(node, number).number for number in numbers)
-    if not rooms or any(RoomId(node, s.room).number not in rooms for s in streams):
+    if not rooms or any(RoomId(node, s.number).number not in rooms for s in streams):
         message = "select rooms including every requested Netdata stream"
-        raise ValueError(message)
+        raise error(code="invalid", message=message)
     if bool(streams) != (netdata is not None):
         message = "supply both netdata and its known room streams"
-        raise ValueError(message)
+        raise error(code="invalid", message=message)
     return rooms
 
 
-def _valid_row(row: _Record | TelemetryHit) -> bool:
-    """Check the fields used to merge and group rows from external readers."""
-    if not isinstance(row.uid, str) or not row.uid or not isinstance(row.shard, str):
-        return False
-    if isinstance(row, TelemetryHit):
-        return type(row.timestamp_ns) is int
-    if (
-        type(row.observed_timestamp_ns) is not int
-        or row.observed_timestamp_ns < 0
-        or not isinstance(row.attributes, dict)
-        or not isinstance(row.resource, dict)
-        or not isinstance(row.cluster, str)
-    ):
-        return False
-    if isinstance(row, CoverageChange):
-        return True
+def _valid_row(row: _Record) -> bool:
+    if isinstance(row, HistoryRecord):
+        validate_event(row.event)
+    else:
+        validate_coverage(row.data)
     return (
-        isinstance(row.event.get("data"), dict)
-        and isinstance(row.event["nonce"], str)
-        and type(row.event["generation"]) is int
-        and isinstance(row.event["session_id"], str | None)
+        isinstance(row.uid, str)
+        and bool(row.uid)
+        and isinstance(row.shard, str)
+        and type(row.observed_timestamp_ns) is int
+        and row.observed_timestamp_ns >= 0
+        and isinstance(row.attributes, dict)
+        and isinstance(row.resource, dict)
+        and isinstance(row.cluster, str)
     )
 
 
-def _matches(row: _Record | TelemetryHit, where: EventFilter) -> bool:
-    if where.shards and row.shard not in where.shards:
+def _matches(row: _Record | TelemetryHit, filter: EventFilter) -> bool:
+    if filter.shards and row.shard not in filter.shards:
         return False
     if isinstance(row, CoverageChange):
         return True
     name = row.event_name if isinstance(row, TelemetryHit) else row.event["event"]
     if name == _COVERAGE:
         return isinstance(row, TelemetryHit)
-    if name not in (where.events or _EVENTS):
+    if name not in (filter.events or _EVENTS):
         return False
-    if where.userid is None:
+    if filter.userid is None:
         return True
     if isinstance(row, HistoryRecord):
-        return any(user == where.userid for _, user in row.participants())
+        return any(user == filter.userid for _, user in row.participants())
     for role in event_userid_fields(name):
         ids = row.values(f"body.{role}")
-        if where.userid in ids and ("[]" in role or len(set(ids)) == 1):
+        if filter.userid in ids and ("[]" in role or len(set(ids)) == 1):
             return True
     return False
 
 
 def _check_journal(
+    host: HistorySource,
     page: HistoryPage,
     expected: HistorySelection,
     page_size: int,
     previous: HistoryPage | None,
 ) -> None:
+    if type(host) in {LocalHost, RemoteHost}:
+        return
     actual = page.selection
     rows = len(page.observations) + len(page.rejections)
     if (
@@ -433,14 +411,14 @@ def _check_journal(
         or not rows <= page.candidates_read <= page_size
     ):
         message = "journal page does not match the requested selection or limit"
-        raise ValueError(message)
+        raise error(code="invalid", message=message)
     if previous is not None and (
         page.reader != previous.reader
         or page.user != previous.user
         or page.checkpoint.scope != previous.checkpoint.scope
     ):
         message = "journal source changed during pagination"
-        raise ValueError(message)
+        raise error(code="invalid", message=message)
     units = {f"dst-{number:03}.service" for number in expected.rooms}
     visible = set(page.visible_units)
     if (
@@ -454,31 +432,31 @@ def _check_journal(
             for row in chain(page.observations, page.rejections)
         )
         or any(
-            not _valid_row(row) or not _matches(row, expected.where)
+            not _valid_row(row) or not _matches(row, expected.filter)
             for row in page.observations
         )
     ):
         message = "invalid journal row or row outside the requested selection"
-        raise ValueError(message)
+        raise error(code="invalid", message=message)
 
 
 def _check_telemetry(
     result: TelemetryHistory,
     source: RoomStream,
-    where: EventFilter,
+    filter: EventFilter,
     start: int,
     end: int,
     limit: int,
 ) -> None:
     if (
-        type(result.source.room) is not int
+        type(result.source.number) is not int
         or result.source != source
-        or result.where != where
+        or result.filter != filter
         or result.fields
         or result.limit != limit
     ):
         message = "Netdata result does not match the requested stream, filter or limit"
-        raise ValueError(message)
+        raise error(code="invalid", message=message)
     second = 10**9
     if (
         _unix_ns(result.since) != start
@@ -487,27 +465,40 @@ def _check_telemetry(
         or _unix_ns(result.native_until) != (end + second - 1) // second * second
     ):
         message = "Netdata search returned a different time window"
-        raise ValueError(message)
+        raise error(code="invalid", message=message)
     for page, coverage in ((result.gameplay, False), (result.coverage, True)):
         if not len(page.hits) <= page.returned_candidates <= limit:
             message = "Netdata page exceeds its candidate budget"
-            raise ValueError(message)
+            raise error(code="invalid", message=message)
         for hit in page.hits:
-            identity = _hit_identity(source, hit)
             if (
-                not _valid_row(hit)
+                not hit.uid
+                or reconcile_history([], [(source.to_dict(), hit.to_dict())])
                 or (hit.event_name == _COVERAGE) != coverage
                 or not start <= hit.timestamp_ns < end
-                or not _matches(hit, where)
-                or any(
-                    not isinstance(k, str)
-                    or not isinstance(v, str)
-                    or identity.get(k, v) != v
-                    for k, v in hit.fields
-                )
+                or not _matches(hit, filter)
             ):
                 message = "Netdata row does not match the requested stream or selection"
-                raise ValueError(message)
+                raise error(code="invalid", message=message)
+
+
+def _page_size(host: HistorySource, page_size: int | None) -> int:
+    if page_size is None:
+        page_size = getattr(host, "history_page_size", None)
+    return DEFAULT_HISTORY_PAGE_SIZE if page_size is None else page_size
+
+
+def _validate_limits(
+    page_size: int, max_pages: int, limit: int, timeout: float | None
+) -> None:
+    if any(type(n) is not int or n < 1 for n in (page_size, max_pages, limit)):
+        message = "page_size, max_pages and limit must be positive integers"
+        raise error(code="invalid", message=message)
+    if timeout is not None and (
+        type(timeout) not in {float, int} or timeout <= 0 or not isfinite(timeout)
+    ):
+        message = "timeout must be positive and finite"
+        raise error(code="invalid", message=message)
 
 
 async def read_timeline(
@@ -517,43 +508,32 @@ async def read_timeline(
     *,
     since: datetime,
     until: datetime,
-    where: EventFilter | None = None,
+    filter: EventFilter | None = None,
     receipt_since: datetime | None = None,
     receipt_until: datetime | None = None,
     namespace: str | None = None,
-    page_size: int = 500,
+    page_size: int | None = None,
     max_pages: int = 10,
+    timeout: float | None = None,  # ruff: ignore[async-function-with-timeout]
     netdata: NetdataLogs | None = None,
     streams: Sequence[RoomStream] = (),
-    limit: int = 200,
+    limit: int = NETDATA_LIMIT,
 ) -> Timeline:
-    """Read a bounded observation window from one node and its known Agent streams.
-
-    Journal receipts default to the same window. Extend receipt_until for delayed
-    delivery. Each Netdata stream has separate gameplay and coverage limits.
-    A page outside its requested scope is discarded and reported in failures.
-
-    Returns:
-        A timeline retaining successful pages and any source failures.
-
-    Raises:
-        ValueError: Invalid bounds, room selection or budget.
-    """
-    where = EventFilter.resolve(where)
+    """Read a bounded window, applying timeout to each journal page or stream query."""
+    selected = EventFilter.resolve(filter)
     streams = tuple(streams)
     rooms = _selected_rooms(host, node, numbers, netdata, streams)
-    if any(type(n) is not int or n < 1 for n in (page_size, max_pages, limit)):
-        message = "page_size, max_pages and limit must be positive integers"
-        raise ValueError(message)
+    page_size = _page_size(host, page_size)
+    _validate_limits(page_size, max_pages, limit, timeout)
     start, end = _unix_ns(since), _unix_ns(until)
     lower = _utc(since if receipt_since is None else receipt_since)
     upper = _utc(until if receipt_until is None else receipt_until)
     if not 0 <= start < end or not 0 <= _unix_ns(lower) < _unix_ns(upper):
         message = "require positive observation and receipt windows"
-        raise ValueError(message)
+        raise error(code="invalid", message=message)
     pages: list[tuple[str, Page]] = []
     failures = []
-    selection = HistorySelection(rooms, lower, upper, namespace, where=where)
+    selection = HistorySelection(rooms, lower, upper, namespace, filter=selected)
     previous = None
     try:
         async for page in read_history(
@@ -562,26 +542,33 @@ async def read_timeline(
             since=lower,
             until=upper,
             namespace=namespace,
-            where=where,
+            filter=selected,
             page_size=page_size,
+            timeout=timeout,
         ):
-            _check_journal(page, selection, page_size, previous)
+            _check_journal(host, page, selection, page_size, previous)
             pages.append((node, page))
             previous = page
             if len(pages) >= max_pages:
                 break
-    except Exception as error:
-        failures.append(HistoryFailure(node, selection, error.with_traceback(None)))
+    except Exception as failure:
+        failures.append(HistoryFailure(node, selection, failure.with_traceback(None)))
     if netdata is not None:
         for source in dict.fromkeys(streams):
             try:
                 result = await netdata.search(
-                    source, since=since, until=until, where=where, limit=limit
+                    source,
+                    since=since,
+                    until=until,
+                    filter=selected,
+                    limit=limit,
+                    timeout=timeout,
                 )
-                _check_telemetry(result, source, where, start, end, limit)
-            except Exception as error:
+                if type(netdata) is not NetdataLogs:
+                    _check_telemetry(result, source, selected, start, end, limit)
+            except Exception as failure:
                 failures.append(
-                    HistoryFailure(node, source, error.with_traceback(None))
+                    HistoryFailure(node, source, failure.with_traceback(None))
                 )
             else:
                 pages.append((node, result))

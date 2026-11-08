@@ -4,24 +4,26 @@ import asyncio
 import json
 import sys
 import tempfile
-from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_history import capture_body, coverage_rows, journal_host
-from dst_server import (
-    Client,
+from dst_server import AgentClient, DstError, LocalHost
+from dst_server._native import decode_room_message
+from dst_server.history import (
     EventFilter,
-    Host,
-    NetdataLogs,
+    HistoryRecord,
+    LiveHistory,
+    LiveHistoryBatch,
     RoomStream,
+    merge_history,
     read_timeline,
     subscribe_history,
 )
-from dst_server._native import decode_room_message
-from dst_server.history import HistoryRecord
+from dst_server.logs import JournalRecord, NetdataLogs
 
 START = datetime(2026, 11, 22, tzinfo=UTC)
 UID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
@@ -44,8 +46,13 @@ fields = [
     ('resource.attributes.service.instance.id', 'agent-1'),
     ('body.feeder.userid', 'KU_a.b'), ('body.food','pie'),
 ]
-conflict = fields + [('attributes.dst.shard.name','other')]
-rows = [fields] if is_coverage else [fields, fields, conflict]
+rows = [fields] if is_coverage else [fields, fields] + [
+    fields + [(key, 'other')] for key in (
+        'attributes.dst.shard.name',
+        'resource.attributes.service.name',
+        'resource.attributes.service.namespace',
+    )
+]
 for row in rows:
     print(json.dumps({'timestamp_ns': since*10**9+2000, 'fields': row}))
 matched = len(rows) + int(not is_coverage)
@@ -60,7 +67,7 @@ async def check_search(directory: Path) -> None:
     plugin.chmod(0o755)
     reader = NetdataLogs(plugin)
     host = journal_host(directory, [])
-    where = EventFilter(
+    predicate = EventFilter(
         events=("dst.player.ate",), shards=("Caves,East",), userid="KU_a.b"
     )
     for service in ("dst-server", "broken"):
@@ -69,15 +76,16 @@ async def check_search(directory: Path) -> None:
             source,
             since=START + timedelta(microseconds=1),
             until=START + timedelta(microseconds=3),
-            where=where,
+            filter=predicate,
             fields=("body.food",),
-            limit=3,
+            limit=5,
         )
         page = result.gameplay
         assert [row.uid for row in page.hits] == [UID, UID]
         assert [row.fields for row in page.hits] == [(("body.food", "pie"),)] * 2
-        assert page.distinct_uids == page.unverified == 1
-        assert page.matched_candidates == 4
+        assert page.distinct_uids == 1
+        assert page.unverified == 3
+        assert page.matched_candidates == 6
         assert page.truncated
         assert result.native_since == START
         assert result.native_until == START + timedelta(seconds=1)
@@ -93,10 +101,10 @@ async def check_search(directory: Path) -> None:
             [1],
             since=result.since,
             until=result.until,
-            where=where,
+            filter=predicate,
             netdata=reader,
             streams=[source],
-            limit=3,
+            limit=5,
         )
         assert not timeline.failures
         assert timeline.incomplete
@@ -126,20 +134,11 @@ def event(player: str) -> dict:
 
 
 def live_host(stream: AsyncMock, lifecycle: AsyncMock) -> AsyncMock:
-    from collections.abc import AsyncGenerator
-
-    host = AsyncMock(spec=Host)
-
-    @asynccontextmanager
-    async def connect(room: int) -> AsyncGenerator[AsyncMock]:
-        assert room == 1
-        client = AsyncMock()
-        client.subscribe.side_effect = [stream, lifecycle]
-        stream.__aenter__.return_value._subscription = stream
-        lifecycle.__aenter__.return_value._subscription = lifecycle
-        yield client
-
-    host.connect = connect
+    host = AsyncMock(spec=LocalHost)
+    client = host.connect.return_value.__aenter__.return_value
+    client.subscribe.side_effect = [stream, lifecycle]
+    stream.__aenter__.return_value._subscription = stream
+    lifecycle.__aenter__.return_value._subscription = lifecycle
     return host
 
 
@@ -181,7 +180,7 @@ async def check_live() -> None:
         "dropped": 2,
     }
     async with subscribe_history(
-        host, 1, where=EventFilter(userid="KU_a"), buffer_batches=1
+        host, 1, filter=EventFilter(userid="KU_a"), buffer_batches=1
     ) as live:
         batches = [batch async for batch in live]
     game = [b for b in batches if b.stream == "events"]
@@ -209,10 +208,10 @@ async def check_live() -> None:
 
 
 async def check_live_arguments() -> None:
-    host = AsyncMock(spec=Host)
+    host = AsyncMock(spec=LocalHost)
     for key, value in [
-        ("where", {}),
-        ("where", {"userid": "fixture"}),
+        ("filter", {}),
+        ("filter", {"userid": "fixture"}),
         ("buffer_batches", float("nan")),
         ("buffer_batches", True),
         ("buffer_batches", 0),
@@ -223,26 +222,22 @@ async def check_live_arguments() -> None:
         try:
             async with subscribe_history(host, 1, **{key: value}):  # ty: ignore[invalid-argument-type]
                 raise AssertionError(key)
-        except (TypeError, ValueError) as exc:
+        except DstError as exc:
             reason = str(exc)
         assert key in reason
     host.connect.assert_not_called()
 
 
 async def check_live_socket(socket: str) -> None:
-    from types import SimpleNamespace
-
-    from dst_server import HistorySelection
-
     journal, _ = coverage_rows(capture_body())
     coverage = json.loads(journal.message.removeprefix("DST_RECORD|"))
     status = {"event": "room_status", "status": {}}
-    host = AsyncMock(spec=Host)
-    client = await Client.connect(socket)
+    host = AsyncMock(spec=LocalHost)
+    client = await AgentClient.connect(socket)
     host.connect.return_value = client
     async with (
         asyncio.timeout(5),
-        subscribe_history(host, 1, where=EventFilter(userid="KU_a")) as live,
+        subscribe_history(host, 1, filter=EventFilter(userid="KU_a")) as live,
     ):
 
         async def publish(**streams: list) -> None:
@@ -267,36 +262,50 @@ async def check_live_socket(socket: str) -> None:
         assert (first.observation_indices, first.auxiliary_indices) == ((0,), (1,))
         assert (last.observation_indices, last.auxiliary_indices) == ((1,), (0,))
 
-        registration = live.registered_at
-        receipt = registration + timedelta(seconds=1)
-        delayed_uid = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+        await check_delayed_receipts(host, live, batch, journal)
 
-        def read_receipts(selection: HistorySelection, **_: object) -> SimpleNamespace:
-            # Both writes arrive after registration. Only one also reached RPC.
-            uids = (
-                (UID, delayed_uid)
-                if selection.since <= receipt < selection.until
-                else ()
-            )
-            records = tuple(SimpleNamespace(uid=uid) for uid in uids)
-            return SimpleNamespace(
-                records=records,
-                has_more=False,
-                candidates_read=len(records),
-                next_cursor=str(len(records)) if records else None,
-            )
 
-        host.history_page.side_effect = read_receipts
-        seen = {record.uid}
+async def check_delayed_receipts(
+    host: AsyncMock, live: LiveHistory, batch: LiveHistoryBatch, journal: JournalRecord
+) -> None:
+    registration = live.registered_at
+    receipt = registration + timedelta(seconds=1)
+    delayed_uid = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+
+    # Both writes arrive after registration. Only one also reached RPC.
+    receipts = []
+    for uid in (UID, delayed_uid):
+        row = event("KU_a")
+        row["attributes"]["log.record.uid"] = uid
+        receipts.append(
+            replace(
+                journal,
+                fields={"_SYSTEMD_UNIT": "dst-001.service"},
+                timestamp=receipt,
+                message="DST_RECORD|" + json.dumps(row),
+            )
+        )
+    with tempfile.TemporaryDirectory() as directory:
+        host.read_history.side_effect = journal_host(
+            Path(directory), receipts
+        ).read_history
         async for page in live.backfill(
             registration - timedelta(days=1), until=registration
         ):
             assert not page.records
-        async for page in live.backfill(
-            registration, until=receipt + timedelta(seconds=1)
-        ):
-            seen.update(row.uid for row in page.records)
-        assert seen == {UID, delayed_uid}
+        [backfill] = [
+            page
+            async for page in live.backfill(
+                registration, until=receipt + timedelta(seconds=1)
+            )
+        ]
+    result = merge_history(
+        [("local", batch), ("local", backfill)], since_ns=0, until_ns=101
+    )
+    assert [item.uid for item in result.entries] == [UID, delayed_uid]
+    assert result.entries[0].sources == {"journal", "live"}
+    assert result.count_by(field="data.userid") == [("KU_a", 2)]
+    assert result.incomplete  # The malformed live record remains visible.
 
 
 async def check_live_disconnect() -> None:
@@ -310,6 +319,8 @@ async def check_live_disconnect() -> None:
     ):
         batches = {batch.stream: batch async for batch in live}
         assert batches["events"].error is error
+        data = json.loads(json.dumps(batches["events"].to_dict()))
+        assert data["error"]["message"] == "fixture disconnected"
         assert batches["events"].dropped is None
         assert not batches["events"].closed
         assert batches["lifecycle"].closed

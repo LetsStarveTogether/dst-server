@@ -186,12 +186,16 @@ for n, player in enumerate(('other', 'KU_a.b'), start=1):
 
     first = page()
     assert first["has_more"]
-    assert first["next_cursor"] == "1"
+    assert first["checkpoint"]["cursor"] == "1"
+    unbound = subprocess.run(
+        [*args, "--cursor", "1"], capture_output=True, check=False, timeout=10
+    )
+    assert unbound.returncode != 0
     assert first["observations"] == []
     assert first["candidates_read"] == 1
     last = page("--checkpoint", json.dumps(first["checkpoint"]))
     assert not last["has_more"]
-    assert last["next_cursor"] == "2"
+    assert last["checkpoint"]["cursor"] == "2"
     (event,) = last["observations"]
     assert event["unit"] == "dst-007.service"
     assert event["uid"] == str(2).zfill(26)
@@ -233,7 +237,7 @@ print('matched=5 returned=1 window=1..2', file=sys.stderr)
             str(directory / "stock.yaml"),
             "--config",
             str(directory / "otel.yaml"),
-            "--max-concurrency",
+            "--concurrency",
             "2",
         ),
         capture_output=True,
@@ -328,7 +332,7 @@ print('matched=5 returned=4 window=1..2', file=sys.stderr)
     )
     request = {
         "source": {
-            "room": 1,
+            "number": 1,
             "service_name": "dst",
             "service_namespace": "",
             "cluster": "one",
@@ -338,7 +342,7 @@ print('matched=5 returned=4 window=1..2', file=sys.stderr)
         "until": "1970-01-01T00:00:02Z",
         "limit": 4,
         "fields": ["body.players[].userid"],
-        "where": {"userid": "KU_1"},
+        "filter": {"userid": "KU_1"},
     }
 
     def search(status: int = 0, *extra: str) -> dict:
@@ -377,13 +381,13 @@ print('matched=5 returned=4 window=1..2', file=sys.stderr)
     assert report["coverage"]["file_status"] == "diagnostics"
 
     request["source"]["service_name"] = "literal"
-    request["where"] = {"events": ["dst.player.ate"], "userid": "KU\t\0.1"}
+    request["filter"] = {"events": ["dst.player.ate"], "userid": "KU\t\0.1"}
     assert len(search()["gameplay"]["hits"]) == 1
 
     for mode in ("bad-output", "stalled"):
         request["source"]["service_name"] = mode
         report = search(
-            1, "--max-concurrency", "2", "--max-record-bytes", "500", "--timeout", "2"
+            1, "--concurrency", "2", "--max-record-bytes", "500", "--timeout", "2"
         )
         for kind in ("gameplay", "coverage"):
             page = report[kind]
@@ -456,7 +460,7 @@ def check_cancelled_queries(directory: Path) -> None:
 def check_structured_cancellation(directory: Path) -> None:
     query = {
         "source": {
-            "room": 1,
+            "number": 1,
             "service_name": "dst",
             "service_namespace": "",
             "cluster": "one",
@@ -491,7 +495,7 @@ def check_structured_cancellation(directory: Path) -> None:
                 json.dumps(query),
                 "--executable",
                 str(reader),
-                "--max-concurrency",
+                "--concurrency",
                 str(slots),
             ),
             stdout=subprocess.PIPE,

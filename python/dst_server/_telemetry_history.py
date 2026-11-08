@@ -4,15 +4,17 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, Self
 
-from .history import CoverageChange, EventFilter, HistoryRecord
-from .logs import NetdataLogRecord, _pairs
+from ._history import CoverageChange, EventFilter, HistoryRecord
+from ._native import MAX_ROOM_SLOT
+from ._records import Record, error
+from .logs import NetdataLogRecord
 
 
 @dataclass(frozen=True, slots=True)
-class RoomStream:
+class RoomStream(Record):
     """One historical Agent instance attributed to a room."""
 
-    room: int
+    number: int
     service_name: str
     service_namespace: str
     cluster: str
@@ -32,7 +34,15 @@ class RoomStream:
             message = (
                 "room attribution requires a journal record with its cluster resource"
             )
-            raise ValueError(message)
+            raise error(code="invalid", message=message)
+        digits = record.unit[4:7]
+        number = int(digits) if digits.isdecimal() else -1
+        if (
+            not 0 <= number <= MAX_ROOM_SLOT
+            or record.unit != f"dst-{number:03}.service"
+        ):
+            message = "journal entry requires an emitting room unit"
+            raise error(code="invalid", message=message)
         if (
             not isinstance(instance, str)
             or not instance.strip()
@@ -41,10 +51,8 @@ class RoomStream:
             or not isinstance(namespace, str)
         ):
             message = "journal entry does not establish a room stream"
-            raise ValueError(message)
-        return cls(
-            int(record.unit[4:7]), service, namespace, record.cluster, instance, tenant
-        )
+            raise error(code="invalid", message=message)
+        return cls(number, service, namespace, record.cluster, instance, tenant)
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,7 +63,7 @@ class TelemetryHit(NetdataLogRecord):
 
 
 @dataclass(frozen=True, slots=True)
-class TelemetryPage:
+class TelemetryPage(Record):
     hits: tuple[TelemetryHit, ...]
     matched_candidates: int | None
     returned_candidates: int
@@ -71,9 +79,9 @@ class TelemetryPage:
 
 
 @dataclass(frozen=True, slots=True)
-class TelemetryHistory:
+class TelemetryHistory(Record):
     source: RoomStream
-    where: EventFilter
+    filter: EventFilter
     since: datetime
     until: datetime
     native_since: datetime
@@ -85,24 +93,12 @@ class TelemetryHistory:
 
     @classmethod
     def from_native(cls, raw: dict[str, Any]) -> Self:
-        def page(rows: dict[str, Any]) -> TelemetryPage:
-            hits = rows.pop("hits")
-            for hit in hits:
-                hit["fields"] = _pairs(hit["fields"])
-            return TelemetryPage(
-                hits=tuple(TelemetryHit(**hit) for hit in hits), **rows
-            )
-
-        selected = raw["selection"]
-        return cls(
-            RoomStream(**selected["source"]),
-            EventFilter(**selected["where"]),
-            datetime.fromisoformat(selected["since"]),
-            datetime.fromisoformat(selected["until"]),
-            datetime.fromtimestamp(raw["since"], UTC),
-            datetime.fromtimestamp(raw["until"], UTC),
-            tuple(selected["fields"]),
-            selected["limit"],
-            page(raw["gameplay"]),
-            page(raw["coverage"]),
+        return cls.from_dict(
+            raw["selection"]
+            | {
+                "native_since": datetime.fromtimestamp(raw["since"], UTC),
+                "native_until": datetime.fromtimestamp(raw["until"], UTC),
+                "gameplay": raw["gameplay"],
+                "coverage": raw["coverage"],
+            }
         )

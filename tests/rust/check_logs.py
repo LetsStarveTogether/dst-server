@@ -16,8 +16,9 @@ from _check_helpers import (
     assert_raises,
     write_executable,
 )
-from dst_server import _native
+from dst_server import DstError, _native
 from dst_server.logs import (
+    JournalCursorError,
     JournalLogs,
     JournalQuery,
     LogProcessError,
@@ -69,7 +70,8 @@ if '--follow' in sys.argv:
     time.sleep(60)
 if '--reverse' in sys.argv: records.reverse()
 if '--cursor' in args:
-    index = next(i for i, r in enumerate(records) if r['__CURSOR'] == args['--cursor'])
+    matching = (i for i, r in enumerate(records) if r['__CURSOR'] == args['--cursor'])
+    index = next(matching, 0)
     records = records[index:]
 if '--lines' in args: records = records[:int(args['--lines'])]
 for record in records: print(json.dumps(record))
@@ -99,7 +101,12 @@ async def check_journal(directory: Path) -> None:
         grep="--help",
     )
     units = ("dst-007-*.service",)
+    assert logs.timeout == 120
+    with assert_raises(DstError) as timeout:
+        await logs.query(units, request, timeout=0)
+    assert timeout.value.code == "invalid"
     page = await logs.query(units, request)
+    assert page.to_dict()["records"][0]["cursor"] == "0"
     assert [record.cursor for record in page.records] == ["0", "1"]
     assert page.has_more
     assert page.next_cursor == "1"
@@ -118,8 +125,13 @@ async def check_journal(directory: Path) -> None:
     )
     assert [record.cursor for record in resumed.records] == ["2", "3"]
     await reaped(int(journal.with_suffix(".pid").read_text()))
+    with assert_raises(JournalCursorError) as stale:
+        await logs.query(units, JournalQuery(cursor="expired"))
+    assert isinstance(stale.value, DstError)
+    assert stale.value.code == "stale_reference"
+    assert stale.value.details["cursor"] == stale.value.cursor == "expired"
     with assert_raises(
-        ValueError,
+        DstError,
         message="a zero-sized journal page cannot advance its cursor",
     ) as raised:
         await logs.query(None, JournalQuery(limit=0))
@@ -128,7 +140,10 @@ async def check_journal(directory: Path) -> None:
         LogProcessError, message="reader error lost its status"
     ) as raised:
         await logs.query(None, JournalQuery(grep="failure"))
-    assert raised.value.returncode == 7
+    assert isinstance(raised.value, DstError)
+    assert raised.value.code == "internal"
+    assert raised.value.details["returncode"] == raised.value.returncode == 7
+    assert raised.value.message == str(raised.value)
     assert raised.value.diagnostics == "permission denied"
     assert not raised.value.diagnostics_truncated
     assert raised.value.command[0] == str(journal)
@@ -192,8 +207,11 @@ async def check_streams(directory: Path) -> None:
     await reaped(int(pid_file.read_text()))
 
     hanging = executable(directory, "hanging", "time.sleep(60)\n")
-    with assert_raises(TimeoutError, message="native query timeout was not exposed"):
-        await JournalLogs(hanging).query(None, completion_timeout=0.2)
+    with assert_raises(
+        DstError, message="native query timeout was not exposed"
+    ) as raised:
+        await JournalLogs(hanging, timeout=0.2).query(None)
+    assert raised.value.code == "timeout"
     if hanging.with_suffix(".pid").exists():
         await reaped(int(hanging.with_suffix(".pid").read_text()))
 
@@ -246,21 +264,19 @@ async def check_netdata(directory: Path) -> None:
     assert short.since == result.since
     assert short.until == result.since + timedelta(seconds=1)
     for end in (since, since - timedelta(microseconds=1)):
-        with assert_raises(ValueError, message="nonpositive subsecond window accepted"):
+        with assert_raises(DstError, message="nonpositive subsecond window accepted"):
             NetdataLogQuery(since=since, until=end).to_native()
 
 
 async def check_validation() -> None:
     reader = NetdataLogs()
     for invalid in (True, 0, -1, 1.5, "1"):
-        with assert_raises(ValueError, message="invalid byte limit accepted"):
-            JournalLogs(max_record_bytes=invalid)
+        with assert_raises(DstError, message="invalid byte limit accepted"):
+            JournalLogs(max_record_bytes=invalid)  # ty: ignore[invalid-argument-type]
     for invalid in (True, 0, -1, float("inf"), float("nan"), "1"):
-        with assert_raises(ValueError, message="invalid query deadline accepted"):
-            await reader.query(
-                NetdataLogQuery(since=1, until=2), completion_timeout=invalid
-            )
-    with assert_raises(ValueError, message="naive datetime accepted"):
+        with assert_raises(DstError, message="invalid query deadline accepted"):
+            await reader.query(NetdataLogQuery(since=1, until=2), timeout=invalid)  # ty: ignore[invalid-argument-type]
+    with assert_raises(DstError, message="naive datetime accepted"):
         await reader.query(
             NetdataLogQuery(since=datetime(2026, 9, 1, tzinfo=UTC).replace(tzinfo=None))
         )
