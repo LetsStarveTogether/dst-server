@@ -7,6 +7,7 @@ sync:
 
 fmt:
     cargo fmt --all
+    cargo fmt --manifest-path tests/consumer/Cargo.toml
     uv run --locked ruff format .
     uv run --locked rumdl fmt .
 
@@ -16,6 +17,7 @@ lint: fmt
 
 tc: lint
     cargo clippy --locked --workspace --all-targets -- -D warnings
+    sh tests/consumer/check.sh
     uv run --locked ty check python
 
 _test-core: tc
@@ -28,8 +30,14 @@ test: _test-core
     uv run --locked --no-sync sh tests/rust/run_sdk_checks.sh python "$PWD/target/debug/examples/rpc_fixture" "$PWD/target/debug/dst-server"
 
 build: _test-core
+    #!/bin/sh
+    set -eu
     uv build --clear --out-dir dist --no-create-gitignore --no-sources -C 'maturin.build-args=--compatibility pypi'
-    uv run --isolated --no-project --no-config --with dist/dst_server-*.whl -- sh tests/rust/run_sdk_checks.sh python "$PWD/target/debug/examples/rpc_fixture" "$PWD/target/debug/dst-server"
+    venv=$(mktemp -d)
+    trap 'rm -rf "$venv"' EXIT
+    uv venv "$venv"
+    uv pip install --python "$venv/bin/python" --no-deps dist/dst_server-*.whl
+    sh tests/rust/run_sdk_checks.sh "$venv/bin/python" "$PWD/target/debug/examples/rpc_fixture" "$PWD/target/debug/dst-server"
 
 # Verify the packaged wheel and repository hooks.
 verify: build
@@ -39,6 +47,7 @@ check:
     uv lock --check
     cargo fmt --all -- --check
     cargo clippy --locked --workspace --all-targets -- -D warnings
+    sh tests/consumer/check.sh
     uv run --locked ruff format --check .
     uv run --locked ruff check --no-fix .
     uv run --locked ty check python

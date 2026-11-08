@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 
 import psutil
-from dst_server import Client, DstError
+from dst_server import AgentClient, DstError
 from native_common import (
     assert_clean_stop,
     digest,
@@ -117,7 +117,9 @@ class Fixture:
         async with asyncio.timeout(180):
             while self.client is None:
                 try:
-                    self.client = await Client.connect(self.cluster / ".dst-agent.sock")
+                    self.client = await AgentClient.connect(
+                        self.cluster / ".dst-agent.sock"
+                    )
                 except DstError as error:
                     if error.code != "transport":
                         raise

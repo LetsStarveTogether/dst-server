@@ -1,0 +1,9 @@
+[workspace]
+
+[package]
+name = "sdk-consumer"
+edition = "2024"
+publish = false
+
+[dependencies]
+dst-server = { path = "../../crates/dst-server" }

@@ -18,6 +18,7 @@ from typing import Any
 
 from native_agent import call, check_profile_log, exercise_profile, ready, stop
 from native_common import digest, podman_run_command
+from native_parity import BUILD, execute, run_matrix, unverified
 from native_portals import check_portals
 from prepare_probe import prepare
 
@@ -134,91 +135,6 @@ def check_world_lifecycle(
     return previous
 
 
-def generated_files(
-    root: Path, seeds: dict[str, int], report: dict
-) -> tuple[str, dict[str, Path]]:
-    assert report["shards"].keys() == seeds.keys()
-    builds = set()
-    files = {}
-    for name, expected in seeds.items():
-        origin = report["shards"][name]["map"]["origin"]
-        assert origin["build_version"]
-        builds.add(origin["build_version"])
-        assert origin["stage"] == "at_generation"
-        assert origin["seed"] in {expected, str(expected)}
-        assert origin["shard"] == name
-        assert origin["session"]
-        assert origin["snapshot_id"] >= 1
-        session = root / name / "save/session" / origin["session"]
-        files[name] = session / f"{origin['snapshot_id']:010}"
-        assert files[name].is_file(), files[name]
-    assert len(builds) == 1, (root, builds)
-    return builds.pop(), files
-
-
-def check_generated(
-    binary: Path, cluster: Path, seeds: dict[str, int], game: dict, rust: dict
-) -> dict:
-    game_build, native = generated_files(cluster / "game", seeds, game)
-    rust_build, generated = generated_files(cluster / "rust", seeds, rust)
-    status = "matched"
-    shards = {}
-    for name in seeds:
-        assert generated[name].name == "0000000002", generated[name]
-        result = subprocess.run(
-            [binary, "map", "compare-generated", native[name], generated[name]],
-            check=True,
-            capture_output=True,
-            timeout=30,
-        )
-        diff = json.loads(result.stdout)
-        assert all(isinstance(diff[key], list) for key in ("sections", "prefabs")), diff
-        attempts = game["shards"][name]["attempts"]
-        attempt = rust["shards"][name]["attempt"]
-        attempts_match = attempts == {
-            "generate_new_calls": 1,
-            "finished_attempts": attempt,
-            "retries": attempt - 1,
-            "exhausted_calls": 0,
-            "outer_restarts": 0,
-        }
-        meta_matches = (
-            native[name].with_suffix(".meta").read_bytes()
-            == generated[name].with_suffix(".meta").read_bytes()
-        )
-        shards[name] = {
-            "game_attempts": attempts,
-            "rust_attempt": attempt,
-            "attempts_match": attempts_match,
-            "meta_matches": meta_matches,
-            "differences": diff,
-        }
-        if (
-            not attempts_match
-            or not meta_matches
-            or diff != {"sections": [], "prefabs": []}
-        ):
-            status = "mismatch"
-    if game_build != rust_build:
-        status = "cross_build"
-        print(
-            f"::warning::Game {game_build} differs from Rust target {rust_build}. "
-            "Generation parity cannot be verified across builds.",
-            flush=True,
-        )
-    report = {
-        "status": status,
-        "game_build": game_build,
-        "rust_build": rust_build,
-        "shards": shards,
-    }
-    (cluster.parent / "map-comparison.json").write_text(
-        json.dumps(report, indent=2) + "\n"
-    )
-    assert status != "mismatch", report
-    return report
-
-
 def check_playable(cluster: Path) -> None:
     playable = cluster / "playable"
     assert (playable / "mods").is_dir()
@@ -228,6 +144,34 @@ def check_playable(cluster: Path) -> None:
 
 def container_name(room: str) -> str:
     return f"dst-native-{os.getpid()}-{room}"
+
+
+def check_image(root: Path, image: str) -> None:
+    if os.getuid() != 0:
+        unverified(root, "run as root with rootful Podman")
+    try:
+        version = subprocess.run(
+            [
+                "podman",
+                "run",
+                "--rm",
+                "--pull=never",
+                "--network",
+                "none",
+                "--entrypoint",
+                "/bin/cat",
+                image,
+                "/install/version.txt",
+            ],
+            check=True,
+            capture_output=True,
+            timeout=45,
+            text=True,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        unverified(root, f"Cannot read the dedicated server build. {error}")
+    if version != BUILD:
+        unverified(root, f"Game build {version!r} differs from {BUILD}")
 
 
 def main() -> None:  # ruff: ignore[too-many-locals, too-many-statements]
@@ -240,6 +184,7 @@ def main() -> None:  # ruff: ignore[too-many-locals, too-many-statements]
     root = args.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
     binary = args.binary.resolve()
+    check_image(root, args.image)
     bundle = root / "scripts.zip"
     subprocess.run(
         [
@@ -252,9 +197,6 @@ def main() -> None:  # ruff: ignore[too-many-locals, too-many-statements]
         ],
         check=True,
     )
-    # These native tests use rootful Podman with idmapped mounts for image UID 1000.
-    if os.getuid() != 0:
-        parser.error("run as root with rootful Podman (for example: sudo -E python3)")
 
     def container(room: str, profile: str = "play") -> list[str]:
         return podman_run_command(
@@ -281,81 +223,36 @@ def main() -> None:  # ruff: ignore[too-many-locals, too-many-statements]
             timeout=45,
         )
 
-    def invoke(
-        room: str, label: str, arguments: list[str], *, success: bool = True
-    ) -> dict[str, Any] | None:
-        fixture = root / room
+    def launch(room: str, label: str, arguments: list[str]) -> int:
         try:
-            with (
-                (fixture / f"{label}.json").open("w") as report,
-                (fixture / f"{label}.log").open("w") as log,
-            ):
-                result = subprocess.run(
-                    [*container(room), *arguments],
-                    stdout=report,
-                    stderr=log,
-                    timeout=240,
-                    check=False,
-                )
-            assert (result.returncode == 0) == success, (room, label, result.returncode)
-            print(room, label, "passed", flush=True)
-            return (
-                json.loads((fixture / f"{label}.json").read_text()) if success else None
-            )
+            return execute(root / room, label, [*container(room), *arguments])
         finally:
             remove(room)
 
     def run(
         room: str, label: str, command: str, *arguments: str, success: bool = True
     ) -> dict[str, Any] | None:
-        return invoke(
+        code = launch(
             room,
             label,
             [command, "--cluster", "/p0/cluster", "--timeout", "180", *arguments],
-            success=success,
+        )
+        assert (code == 0) == success, (room, label, code)
+        print(room, label, "passed", flush=True)
+        return (
+            json.loads((root / room / f"{label}.json").read_text()) if success else None
         )
 
+    generation = run_matrix(
+        binary, root, launch, Path("/install"), mount=Path("/p0/cluster")
+    )
+    rust = json.loads((root / "two/map-rust.json").read_text())
+    check_playable(root / "two/cluster")
     for room, count in (("one", 1), ("two", 2), ("five", 5)):
-        prepare(root / room, count)
+        if room != "two":
+            prepare(root / room, count)
         report = run(room, "normal", "probe", "--rounds", "2")
         assert report["passed"]
-    seeds = {"surface": 12346, "world-2": 12347}
-    generate = [
-        "map",
-        "generate",
-        "/p0/cluster",
-        "--stage",
-        "at-generation",
-        "--seeds",
-        json.dumps(seeds),
-        "--snapshots",
-    ]
-    game = invoke(
-        "two",
-        "map-generate",
-        [
-            *generate,
-            "/p0/cluster/game",
-            "--install",
-            "/install",
-            "--timeout",
-            "180",
-        ],
-    )
-    rust = invoke(
-        "two",
-        "map-rust",
-        [
-            *generate,
-            "/p0/cluster/rust",
-            "--engine",
-            "rust",
-            "--playable",
-            "/p0/cluster/playable",
-        ],
-    )
-    generation = check_generated(binary, root / "two/cluster", seeds, game, rust)
-    check_playable(root / "two/cluster")
     # Use known portal pairs here. Random forests can omit an entrance.
     fixture = root / "agent"
     fixture.mkdir()
@@ -455,6 +352,17 @@ def main() -> None:  # ruff: ignore[too-many-locals, too-many-statements]
     assert "probe: spawned" not in failure
     assert save_hashes(root / "five/cluster") == before
     run("five", "post-recovery", "probe", "--rounds", "2")
+    # Start without a shard index so no earlier explicit account setting can leak in.
+    default = prepare(root / "default-player", 1)
+    server = default / "surface/server.ini"
+    server.write_text(server.read_text().replace("encode_user_path = true\n", ""))
+    assert "encode_user_path" not in server.read_text()
+    player = run("default-player", "player", "probe-player", "--health", "63")
+    observed = player["synthetic_player"]
+    assert observed["encoded"] is True, observed
+    assert Path(observed["file"]).parent.name == "A7G443218OFV", observed
+    assert (default / "surface/save" / observed["file"]).is_file(), observed
+
     players = []
     for encoded in (True, False):
         label = "player" if encoded else "raw-player"
@@ -519,6 +427,7 @@ def main() -> None:  # ruff: ignore[too-many-locals, too-many-statements]
         "recovery_fixed_targets": targets,
         "recovery_repeat_changed": False,
         "invalid_session_unchanged_files": len(before),
+        "default_encode_user_path": observed["encoded"],
         "players": players,
         "actual_connected_players": 0,
     }

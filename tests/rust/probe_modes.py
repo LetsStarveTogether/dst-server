@@ -17,8 +17,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from dst_server import Client, DstError
-from dst_server.settings import ClusterSettings, build_template, template_names
+from dst_server import AgentClient, DstError
+from dst_server.config import ClusterSettings
+from dst_server.rooms import Catalog
 from native_common import (
     IDMAP,
     assert_clean_stop,
@@ -164,12 +165,12 @@ def verify_lifecycle(method: str, value: Any, expected: set[str]) -> None:
 
 async def connect_ready(
     arguments: argparse.Namespace, root: Path, report: dict
-) -> tuple[Client, dict]:
+) -> tuple[AgentClient, dict]:
     client = None
     async with asyncio.timeout(arguments.start_timeout):
         while client is None:
             try:
-                client = await Client.connect(root / "cluster/.dst-agent.sock")
+                client = await AgentClient.connect(root / "cluster/.dst-agent.sock")
             except DstError, OSError:
                 await asyncio.sleep(0.2)
         while True:
@@ -197,6 +198,7 @@ async def exercise(
     async def call(
         method: str, value: dict | None = None, shard: str | None = None
     ) -> Any:
+        assert client is not None
         then = time.monotonic()
         report["pending_operation"] = {
             "method": method,
@@ -304,7 +306,7 @@ async def exercise(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("template", choices=template_names())
+    parser.add_argument("template", choices=Catalog.lst().template_names())
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--scripts", type=Path, required=True)
     parser.add_argument("--image", required=True)
@@ -321,11 +323,12 @@ def main() -> None:
         lan_only_cluster=True,
         pause_when_empty=False,
     )
-    configuration = build_template(args.template, number=299, settings=settings)
-    config = configuration.dump(secrets=True)
     if args.template == "pure_survival":
-        config["settings"]["max_players"] = 64
-        configuration = type(configuration)("ClusterConfig", config)
+        settings.max_players = 64
+    configuration = Catalog.lst().build_template(
+        args.template, number=299, settings=settings
+    )
+    effective = configuration.resolve().settings
     cluster = root / "cluster"
     configuration.save(cluster)
     (cluster / ".dst-rust-probe").touch()
@@ -336,10 +339,12 @@ def main() -> None:
     mods = {
         name: sorted(
             mod
-            for mod, value in shard.get("mods", {}).get("entries", {}).items()
-            if value.get("enabled", True)
+            for mod, value in (shard.mods.entries or {}).items()
+            if value.enabled is True
         )
-        for name, shard in config["shards"].items()
+        if shard.mods
+        else []
+        for name, shard in configuration.shards.items()
     }
     report = {
         "passed": False,
@@ -347,8 +352,8 @@ def main() -> None:
         "image": args.image,
         "native_build": args.game_version,
         "actual_connected_players": 0,
-        "max_players": configuration.dump(defaults=True)["settings"]["max_players"],
-        "game_mode": configuration.dump(defaults=True)["settings"]["game_mode"],
+        "max_players": effective.max_players,
+        "game_mode": effective.game_mode,
         "expected_mods": sorted({mod for values in mods.values() for mod in values}),
         "mods_by_shard": mods,
         "binary_sha256": digest(args.binary),
