@@ -1,4 +1,4 @@
-"""Check native presets, custom catalogs and LST defaults in the wheel and CLI."""
+"""Check native presets, custom catalogs and explicit LST selection."""
 
 import asyncio
 import json
@@ -9,8 +9,9 @@ from tempfile import TemporaryDirectory
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _check_helpers import assert_raises, run_cli, write_executable
 from check_host import SYSTEMCTL
-from dst_server import Host, RoomId
-from dst_server.settings import Catalog, Room, build_template, fleet_room, room_numbers
+from dst_server import ClusterConfig, DstError, LocalHost, RoomId
+from dst_server.config import ClusterSettings
+from dst_server.rooms import Catalog, Room, RoomStore
 
 TEST_TOKEN = "test-catalog-token"  # ruff: ignore[hardcoded-password-string]
 DEFINITION = {
@@ -31,47 +32,76 @@ def check_catalog() -> None:
     native = Catalog()
     assert not native.room_numbers()
     assert not native.template_names()
-    with assert_raises(ValueError):
+    with assert_raises(DstError):
         native.fleet_room(7)
     cluster = native.preset("FOREST_CAVES").build(
-        token=TEST_TOKEN, settings={"cluster_name": "Forest 299"}
+        token=TEST_TOKEN, settings=ClusterSettings(cluster_name="Forest 299")
     )
     standalone = Room(number=299, cluster=cluster)
     info = standalone.public_info()
-    assert info["name"] == "Forest 299"
-    assert info["template"] is None
-    assert set(info["shards"]) == {"forest", "cave"}
+    assert info.name == "Forest 299"
+    assert info.template is None
+    assert set(info.shards) == {"forest", "cave"}
 
     catalog = Catalog(DEFINITION)
     assert catalog.room_numbers() == [7]
-    assert catalog.room_schedule(7) == {
+    schedule = catalog.room_schedule(7)
+    assert schedule is not None
+    assert schedule.to_dict() == {
         "label": "night",
         "start": "22:45",
         "end": "06:10",
     }
     room = catalog.fleet_room(7)
     info = room.public_info("play.example.org")
-    assert info["name"] == catalog.room_name(7)
-    assert info["shards"]["forest"]["connect_code"] is None
+    assert info.name == catalog.room_name(7)
+    assert info.shards["forest"].connect_code is None
     for independent in (standalone, room):
-        settings = independent.cluster.dump(defaults=True)["settings"]
-        assert settings["steam_group_id"] == 0
-        assert settings["cluster_description"] == ""
+        settings = independent.cluster.resolve().settings
+        assert settings.steam_group_id == 0
+        assert settings.cluster_description == ""
         assert independent.get("/deployment/environment") == {}
 
     lst = Catalog.lst()
-    assert lst.room_numbers() == room_numbers()
-    community = build_template("pure_endless", number=299).dump()
-    assert community == lst.build_template("pure_endless", number=299).dump()
-    assert community["settings"]["steam_group_id"] > 0
-    assigned = fleet_room(7)
-    assert assigned.dump() == lst.fleet_room(7).dump()
+    assert 7 in lst.room_numbers()
+    community = lst.build_template("pure_endless", number=299)
+    assert (community.settings.steam_group_id or 0) > 0
+    assigned = lst.fleet_room(7)
     assert "OTEL_EXPORTER_OTLP_ENDPOINT" in assigned.get("/deployment/environment")
 
     assert RoomId("east", 7) != RoomId("west", 7)
     for number in (-1, 300, True, 7.0, "007"):
-        with assert_raises(ValueError):
+        with assert_raises(DstError):
             RoomId("east", number)  # ty: ignore[invalid-argument-type]
+
+
+def check_config_files(base: list[str]) -> None:
+    for data in ({}, {"token": ""}, {"token": TEST_TOKEN}):
+        result = run_cli([*base, "config", "files", json.dumps(data)], check=True)
+        expected = ClusterConfig.from_dict(data).to_files()
+        assert json.loads(result.stdout) == {
+            path: contents.decode() for path, contents in expected.items()
+        }
+
+
+def check_templates(base: list[str], options: list[str], token: Path) -> None:
+    defaults = run_cli([*base, "template", "list"], check=True)
+    assert json.loads(defaults.stdout) == Catalog().template_names() == []
+    lst = run_cli([*base, "template", "list", "--lst"], check=True)
+    assert json.loads(lst.stdout) == Catalog.lst().template_names()
+    implicit = run_cli([*base, "template", "build", "pure_endless"])
+    assert implicit.returncode != 0
+    built = run_cli([*base, "template", "build", "demo", *options], check=True)
+    assert (
+        json.loads(built.stdout) == Catalog(DEFINITION).build_template("demo").to_dict()
+    )
+    names = run_cli([*base, "template", "list", *options], check=True)
+    assert json.loads(names.stdout) == ["demo"]
+    built = run_cli(
+        [*base, "template", "build", "demo", *options, "--token-file", str(token)],
+        check=True,
+    )
+    assert "steam_group_id" not in json.loads(built.stdout)["settings"]
 
 
 def check_cli(directory: Path, executable: str) -> None:
@@ -81,15 +111,8 @@ def check_cli(directory: Path, executable: str) -> None:
     token.write_text(TEST_TOKEN)
     base = [executable, "--json"]
     options = ["--catalog", str(path)]
-    defaults = run_cli([*base, "template", "list"], check=True)
-    assert json.loads(defaults.stdout) == Catalog.lst().template_names()
-    names = run_cli([*base, "template", "list", *options], check=True)
-    assert json.loads(names.stdout) == ["demo"]
-    built = run_cli(
-        [*base, "template", "build", "demo", *options, "--token-file", str(token)],
-        check=True,
-    )
-    assert "steam_group_id" not in json.loads(built.stdout)["settings"]
+    check_config_files(base)
+    check_templates(base, options, token)
     systemctl = write_executable(directory, "systemctl", SYSTEMCTL)
     root, units = directory / "rooms", directory / "units"
     command = [
@@ -109,17 +132,17 @@ def check_cli(directory: Path, executable: str) -> None:
     ]
     deployed = run_cli(command, check=True)
     assert TEST_TOKEN not in deployed.stdout
-    host = Host(root, units, systemctl=systemctl)
-    assert host.rooms.numbers() == [7]
-    assert host.rooms.load(7).get("/deployment/environment") == {}
-    info = asyncio.run(host.public_info(7, "play.example.org"))
-    master = info["shards"]["forest"]
-    assert info["schedule"] == [DEFINITION["schedules"][0]["window"]]
-    assert master["game_port"] is not None
-    assert (
-        master["connect_code"]
-        == f"c_connect('play.example.org', {master['game_port']})"
-    )
+    store = RoomStore(root, quadlet_dir=units)
+    assert store.numbers() == [7]
+    assert store.load(7).get("/deployment/environment") == {}
+    host = LocalHost(root, units, systemctl=systemctl)
+    info = asyncio.run(host.get_public_info(7, "play.example.org"))
+    master = info.shards["forest"]
+    assert [window.to_dict() for window in info.schedule] == [
+        {"start": "22:45", "end": "06:10"}
+    ]
+    assert master.game_port is not None
+    assert master.connect_code == f"c_connect('play.example.org', {master.game_port})"
     assert TEST_TOKEN not in repr(info)
 
 

@@ -26,32 +26,41 @@ from _check_helpers import (
     wait_until,
     write_executable,
 )
-from check_host import SYSTEMCTL, definition
+from check_client import check_rpc, check_scopes
+from check_host import SYSTEMCTL, spec
 from check_logs_cli import JOURNAL, executable, reaped
 from check_maps_cli import write_room
 from check_structured_logs import check_live_socket
-from dst_server import Client, DstError, Host, Manager, RoomId, describe
-from dst_server.settings import ClusterConfig, ClusterSettings, Policy
+from consumer import check_consumer
+from dst_server import (
+    AgentClient,
+    ClusterConfig,
+    DstError,
+    LocalHost,
+    Manager,
+    RoomId,
+)
+from dst_server.client import describe
+from dst_server.config import ClusterSettings, Policy
+from dst_server.events import SubscriptionBatch
+from dst_server.management import Call
+from dst_server.saves import Save
 
 
-async def fixture_state(client: Client) -> dict:
+async def fixture_state(client: AgentClient) -> dict:
     return await client.call("runtime", shard="Surface")
 
 
-async def check_subscription(client: Client, socket: str) -> None:
+async def check_subscription(client: AgentClient, socket: str) -> None:
     baseline = len(await asyncio.to_thread(os.listdir, "/proc/self/fd"))
-    stream = await (await Client.connect(socket)).subscribe("events")
+    stream = await (await AgentClient.connect(socket)).subscribe("events")
     observed = await fixture_state(client)
-    assert await stream.next() == {
-        "records": [observed],
-        "dropped": 0,
-        "closed": False,
-    }
+    assert await anext(stream) == SubscriptionBatch([observed], dropped=0, closed=False)
     waiting = asyncio.create_task(stream.next())
     await asyncio.sleep(0)
     await stream.close()
     try:
-        assert (await waiting)["closed"]
+        assert (await waiting).closed
     except DstError as error:
         # Rust may accept close before the new Python task submits its read.
         assert error.code == "transport"
@@ -69,17 +78,17 @@ async def check_subscription(client: Client, socket: str) -> None:
 
 
 async def observed_arguments(
-    client: Client, method: str, arguments: Mapping[str, object], expected: object
+    client: AgentClient, method: str, arguments: Mapping[str, object], expected: object
 ) -> dict:
-    async with await client.subscribe("events") as stream:
+    async with client.subscribe("events") as stream:
         reply = await client.call(method, arguments)
         assert reply == expected
-        [request] = (await stream.next())["records"]
+        [request] = (await stream.next()).events
         assert request["method"] == method
         return request["arguments"]
 
 
-async def check_configuration(client: Client, host: Host) -> None:
+async def check_configuration(client: AgentClient, host: LocalHost) -> None:
     huge = 2**100 + 1
     payload = {
         "integers": [huge, -huge],
@@ -106,58 +115,73 @@ async def check_configuration(client: Client, host: Host) -> None:
         "replace_permissions": True,
     })
     assert await observed_arguments(client, "configure", frozen, configured) == {
-        "configuration": original,
+        "configuration": {**original, "token": "*" * 10},
         "replace_permissions": True,
     }
-    model = {"configuration": ClusterConfig(original)}
+    assert (await client.get_config()).token == original["token"]
+    assert (await client.call("read_configuration"))["cluster"]["token"] == "*" * 10
+    model = {"configuration": ClusterConfig.from_dict(original)}
     received = await observed_arguments(client, "configure", model, configured)
-    assert received["configuration"] == original
+    assert received["configuration"] == model["configuration"].to_dict()
+    async with client.subscribe("events") as stream:
+        assert (
+            await client.replace_config(model["configuration"])
+        ).to_dict() == configured
+        assert (await stream.next()).events == [
+            {"method": "configure", "arguments": received}
+        ]
+    saved = ClusterConfig(token=token_hex(), max_players=13)
+    await client.replace_config(Save.from_files(saved.to_files()))
+    assert (await client.get_config()).token == saved.token
 
     room = RoomId("local", 1)
-    request = {"method": "edit_configuration", "arguments": arguments}
     async with (
-        Manager({"local": host}) as manager,
-        await client.subscribe("events") as stream,
+        Manager([host]) as manager,
+        client.subscribe("events") as stream,
     ):
         async with asyncio.TaskGroup() as group:
-            group.create_task(manager.status(room, game=False), eager_start=True)
+            group.create_task(manager.get_status(room, game=False), eager_start=True)
             call = group.create_task(
                 manager.call(room, "configure", model), eager_start=True
             )
             batch = group.create_task(
-                manager.batch([room], {"operation": "call", "request": request}),
+                manager.batch([room], Call("edit_configuration", arguments)),
                 eager_start=True,
             )
             model.clear()
             payload.clear()
         assert call.result() == configured
         assert batch.result()[0].value == configured
-        assert (await stream.next(1))["records"] == [
+        assert (await stream.next(1)).events == [
             {"method": "configure", "arguments": received}
         ]
-        assert (await stream.next(1))["records"] == [
+        assert (await stream.next(1)).events == [
             {"method": "edit_configuration", "arguments": edits}
         ]
 
-    with assert_raises(ValueError):
+    with assert_raises(DstError) as invalid:
         await client.call("configure", {"configuration": [original["shards"]]})
-    with assert_raises(ValueError, match="ClusterConfig"):
+    assert invalid.value.code == "invalid"
+    with assert_raises(DstError, match="ClusterConfig"):
         await client.call("configure", {"configuration": Policy()})
-    with assert_raises(ValueError, match="Policy"):
+    with assert_raises(DstError, match="Policy"):
         await client.call("set_policy", {"policy": ClusterSettings()})
-    with assert_raises(ValueError, match="Policy"):
+    with assert_raises(DstError, match="Policy"):
         await client.call(
             "edit_configuration", {"changes": [("/policy", ClusterSettings())]}
         )
 
 
-async def check(socket: str, host: Host) -> None:
+async def check(socket: str, host: LocalHost) -> None:
     async with asyncio.timeout(5):
-        client = await Client.connect(socket)
+        client = await AgentClient.connect(socket)
         assert await client.describe() == {
             "room": describe("room"),
             "shard": describe("shard"),
         }
+        runtime = await client.get_runtime(shard="Surface")
+        assert runtime.session_id == "SESSION"
+        assert runtime.snapshot == 12
         value = await fixture_state(client)
         assert value["exact"] == 9_007_199_254_740_993
         assert value["unsigned"] == 2**64 - 1
@@ -165,12 +189,13 @@ async def check(socket: str, host: Host) -> None:
         assert value["huge"] == 2**100
         assert value["nested"] == [None, False, 0, "", {"float": 0.25}]
         await check_configuration(client, host)
+        await check_rpc(client)
         for require_empty in (None, False, True):
             received = await observed_arguments(
                 client, "regenerate", {"require_empty": require_empty}, None
             )
             assert received["require_empty"] is require_empty
-        operation = asyncio.create_task(client.call("save"))
+        operation = asyncio.create_task(client.save())
         while (state := await fixture_state(client))["accepted"] == value["accepted"]:
             await asyncio.sleep(0.01)
         assert state["accepted"] == value["accepted"] + 1
@@ -180,10 +205,17 @@ async def check(socket: str, host: Host) -> None:
         result = await asyncio.gather(operation, return_exceptions=True)
         assert isinstance(result[0], asyncio.CancelledError)
         await client.close()
-        client = await Client.connect(socket)
+        client = await AgentClient.connect(socket, announcement_interval=15)
         assert (await fixture_state(client))["completed"] == value["completed"]
-        released = await client.call("announce", {"message": "release save"})
-        assert released is True
+        async with client.subscribe("events") as stream:
+            assert await client.announce("release save")
+            announcement = await anext(
+                event
+                async for batch in stream
+                for event in batch.events
+                if event["method"] == "announce"
+            )
+            assert announcement["arguments"]["interval"] == 15
         while (state := await fixture_state(client))["completed"] == value["completed"]:
             await asyncio.sleep(0.01)
         assert state["completed"] == value["completed"] + 1
@@ -191,11 +223,10 @@ async def check(socket: str, host: Host) -> None:
         with assert_raises(
             DstError, message="invalid request reached transport"
         ) as raised:
-            await client.call(
-                "give", {"userid": "KU_test", "item": "goldnugget", "count": 65}
-            )
+            await client.give("KU_test", "goldnugget", count=65)
         assert raised.value.code == "invalid"
         await check_subscription(client, socket)
+        await check_scopes(client)
 
 
 def check_socket_paths(directory: str, program: list[str]) -> None:
@@ -314,7 +345,7 @@ def check_interrupted_output(root: Path, programs: list[list[str]]) -> None:
     source, seeds = root / "source", root / "seeds.jsonl"
     write_room(source)
     seeds.write_text('{"Island":12346}\n')
-    batch = ["map", "generate-many", str(source), str(seeds), "--engine=rust", "--full"]
+    batch = ["map", "generate-many", "--source", str(source), str(seeds), "--full"]
     for program, stop in product(programs, (signal.SIGINT, signal.SIGTERM)):
         check_blocked_output([*program, *journal, '--query={"grep":"large"}'], stop, 0)
         reaped(reader)
@@ -334,12 +365,12 @@ def main() -> None:
     assert any(method["name"] == "save" for method in methods)
     with tempfile.TemporaryDirectory(prefix="dst-python-") as directory:
         root = Path(directory)
-        host = Host(
+        host = LocalHost(
             root / "rooms",
             root / "units",
             systemctl=write_executable(root, "systemctl", SYSTEMCTL),
         )
-        asyncio.run(host.create(definition(1)))
+        asyncio.run(host.create(1, spec(1)))
         socket = str(root / "rooms/001/.dst-agent.sock")
         process = subprocess.Popen([sys.argv[1], socket], start_new_session=True)
         try:
@@ -347,6 +378,7 @@ def main() -> None:
                 lambda: Path(socket).exists(),
                 on_tick=lambda: _require_running(process),
             )
+            asyncio.run(check_consumer(socket, host))
             asyncio.run(check_live_socket(socket))
             asyncio.run(check(socket, host))
             asyncio.run(
@@ -355,8 +387,8 @@ def main() -> None:
             descriptors = Path(f"/proc/{process.pid}/fd")
             baseline = len(list(descriptors.iterdir()))
             code = (
-                "import asyncio; from dst_server import Client; "
-                "asyncio.run(Client.connect(" + repr(socket) + "))"
+                "import asyncio; from dst_server import AgentClient; "
+                "asyncio.run(AgentClient.connect(" + repr(socket) + "))"
             )
             subprocess.run([sys.executable, "-c", code], check=True, timeout=5)
             wait_until(lambda: len(list(descriptors.iterdir())) == baseline)

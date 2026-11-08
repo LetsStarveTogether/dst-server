@@ -12,11 +12,7 @@ use clap_complete::Generator;
 use serde_json::json;
 
 use crate::{
-    driver::TelemetryProfile,
-    model,
-    room::RoomReply,
-    rooms::Catalog,
-    rpc::{self, StreamKind},
+    AgentClient, driver::TelemetryProfile, model, room::RoomReply, rooms::Catalog, rpc::StreamKind,
     settings,
 };
 
@@ -205,27 +201,21 @@ enum Config {
         #[arg(long)]
         secrets: bool,
     },
-    Files {
-        value: String,
-    },
+    /// Render trusted native files, including any explicitly provided credentials.
+    Files { value: String },
 }
 
 #[derive(Subcommand)]
 enum Template {
-    List {
-        /// JSON catalog. Defaults to the bundled LST templates.
-        #[arg(long)]
-        catalog: Option<PathBuf>,
-    },
+    List(TemplateCatalog),
     Build {
         name: String,
-        /// JSON catalog. Defaults to the bundled LST templates with their Steam group.
-        #[arg(long)]
-        catalog: Option<PathBuf>,
-        #[arg(long, default_value_t = 1)]
+        #[command(flatten)]
+        source: TemplateCatalog,
+        #[arg(long, default_value_t = 0)]
         number: u16,
         #[arg(long)]
-        token_file: PathBuf,
+        token_file: Option<PathBuf>,
         #[arg(long)]
         cluster_key: Option<String>,
         #[arg(long)]
@@ -235,9 +225,20 @@ enum Template {
     },
 }
 
-fn catalog(path: Option<&Path>) -> Result<Cow<'static, Catalog>> {
+#[derive(Args)]
+struct TemplateCatalog {
+    /// Load gameplay templates from a JSON catalog.
+    #[arg(long, conflicts_with = "lst")]
+    catalog: Option<PathBuf>,
+    /// Use bundled LST templates, including the LST Steam group.
+    #[arg(long)]
+    lst: bool,
+}
+
+fn catalog(path: Option<&Path>, lst: bool) -> Result<Cow<'static, Catalog>> {
     match path {
-        None => Ok(Cow::Borrowed(Catalog::lst())),
+        None if lst => Ok(Cow::Borrowed(Catalog::lst())),
+        None => Ok(Cow::Borrowed(Catalog::native())),
         Some(path) => {
             let value = read_json(std::fs::File::open(path).context("open template catalog")?)?;
             Ok(Cow::Owned(Catalog::from_value(value)?))
@@ -246,7 +247,16 @@ fn catalog(path: Option<&Path>) -> Result<Cow<'static, Catalog>> {
 }
 
 fn numbers(values: &[String]) -> Result<Vec<u16>> {
-    let mut result = BTreeSet::new();
+    let numbers = expand_numbers(values)?;
+    let mut seen = BTreeSet::new();
+    for &number in &numbers {
+        ensure!(seen.insert(number), "duplicate room number {number}");
+    }
+    Ok(numbers)
+}
+
+fn expand_numbers(values: &[String]) -> Result<Vec<u16>> {
+    let mut result = Vec::new();
     for value in values.iter().flat_map(|value| value.split(',')) {
         let (start, end) = value.split_once('-').unwrap_or((value, value));
         ensure!(
@@ -264,7 +274,7 @@ fn numbers(values: &[String]) -> Result<Vec<u16>> {
         );
         result.extend(start..=end);
     }
-    Ok(result.into_iter().collect())
+    Ok(result)
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(source: impl Read) -> Result<T> {
@@ -371,7 +381,7 @@ async fn until_signal<T>(label: &str, job: impl Future<Output = Result<T>>) -> R
 }
 
 async fn remote(socket: &Path, envelope: model::Envelope) -> model::Result<RoomReply> {
-    let client = rpc::Client::connect(socket).await?;
+    let client = AgentClient::connect(socket).await?;
     let result = client.call(envelope).await;
     let _ = client.close().await;
     result
@@ -400,21 +410,14 @@ pub fn main(arguments: impl IntoIterator<Item = OsString>) -> u8 {
     match runtime.block_on(run(arguments)) {
         Ok(status) => status,
         Err(error) => {
+            let error = model::Error::from(error);
             let line = if compact {
-                let value = error
-                    .downcast_ref::<model::Error>()
-                    .and_then(|error| serde_json::to_value(error).ok())
-                    .unwrap_or_else(|| json!({"code":"invalid","message":format!("{error:#}")}));
-                format!("{}\n", json!({"error":value}))
+                format!("{}\n", json!({"error":error}))
             } else {
-                format!("{error:#}\n")
+                format!("{error}\n")
             };
             runtime.block_on(diagnostic(line));
-            if agent
-                && error
-                    .downcast_ref::<model::Error>()
-                    .is_some_and(model::Error::requires_repair)
-            {
+            if agent && error.requires_repair() {
                 crate::agent::CONFIG_EXIT_STATUS
             } else {
                 1
@@ -493,7 +496,7 @@ async fn run(arguments: Arguments) -> Result<u8> {
                 request,
                 timeout,
             };
-            envelope.validate()?;
+            crate::rpc::codec::encode_envelope(&envelope)?;
             ensure!(
                 socket.len() <= 1024,
                 "at most 1024 target sockets are allowed"
@@ -534,7 +537,7 @@ async fn run(arguments: Arguments) -> Result<u8> {
         Command::Subscribe { kind, socket } => {
             let mut stop = ShutdownSignal::install()?;
             let run = async {
-                let client = rpc::Client::connect(socket).await?;
+                let client = AgentClient::connect(socket).await?;
                 let subscription = client.subscribe(kind).await?;
                 let mut out = Output::stdout()?;
                 loop {
@@ -561,7 +564,7 @@ async fn run(arguments: Arguments) -> Result<u8> {
             file,
         } => {
             let source = source.or(file.map(std::fs::read_to_string).transpose()?);
-            let client = rpc::Client::connect(socket).await?;
+            let client = AgentClient::connect(socket).await?;
             let lines: Box<dyn Iterator<Item = std::io::Result<String>>> =
                 if let Some(source) = source {
                     Box::new(std::iter::once(Ok(source)))
@@ -619,6 +622,13 @@ async fn run(arguments: Arguments) -> Result<u8> {
                     } else {
                         room.as_value()
                     }
+                } else if model == "ClusterConfig" {
+                    let cluster = crate::ClusterConfig::from_value(value)?.validated()?;
+                    if resolved {
+                        cluster.resolved()
+                    } else {
+                        cluster.as_value()
+                    }
                 } else if resolved {
                     settings::resolved(&model, &value)?
                 } else {
@@ -635,38 +645,44 @@ async fn run(arguments: Arguments) -> Result<u8> {
                 )?;
             }
             Config::Files { value } => emit(
-                &settings::ClusterConfig::from_value(input(&value)?)?.files()?,
+                &input::<crate::ClusterConfig>(&value)?
+                    .validated()?
+                    .editable_files()?,
                 compact,
             )?,
         },
         Command::Template(command) => match command {
-            Template::List { catalog: path } => {
-                emit(&catalog(path.as_deref())?.template_names(), compact)?
-            }
+            Template::List(source) => emit(
+                &catalog(source.catalog.as_deref(), source.lst)?.template_names(),
+                compact,
+            )?,
             Template::Build {
                 name,
-                catalog: path,
+                source,
                 number,
                 token_file,
                 cluster_key,
                 settings,
                 secrets,
             } => {
-                let token = std::fs::read_to_string(token_file)?;
+                let token = token_file.map(std::fs::read_to_string).transpose()?;
                 let cluster_key = cluster_key.as_deref();
                 let settings = settings
                     .as_deref()
                     .map(|source| settings::RoomPreset::settings_patch(input(source)?, cluster_key))
                     .transpose()?;
-                let configuration = catalog(path.as_deref())?.build_template(
-                    &name,
-                    number,
-                    token.trim(),
-                    cluster_key,
-                    settings,
-                )?;
+                let configuration = catalog(source.catalog.as_deref(), source.lst)?
+                    .build_template_with(
+                        &name,
+                        crate::rooms::TemplateOptions {
+                            number,
+                            token: token.as_deref().map(str::trim),
+                            cluster_key,
+                            settings,
+                        },
+                    )?;
                 if secrets {
-                    emit(&configuration.as_value(), compact)?;
+                    emit(&configuration.to_value(), compact)?;
                 } else {
                     emit(&configuration, compact)?;
                 }
@@ -761,11 +777,13 @@ mod tests {
     }
 
     #[test]
-    fn selections_are_bounded_and_deduplicated() {
+    fn explicit_selections_keep_order_and_reject_repeats() {
         assert_eq!(
-            numbers(&["002-004,003".into(), "001,000,299".into()]).unwrap(),
-            [0, 1, 2, 3, 4, 299]
+            numbers(&["9,7,12-14".into(), "000,299".into()]).unwrap(),
+            [9, 7, 12, 13, 14, 0, 299]
         );
+        assert!(numbers(&["7".into(), "007".into()]).is_err());
+        assert!(numbers(&["2-4,4-6".into()]).is_err());
         for input in [
             "", "-1", "1-", "4-2", "1-300", "1-2-3", "1,a", "0001", "1,", "+1",
         ] {
