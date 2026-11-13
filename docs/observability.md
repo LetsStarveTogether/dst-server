@@ -32,9 +32,23 @@ A journal query defaults to the most recent 100 entries in reverse order.
 Following starts at the live tail and sends matching entries forward.
 A named system service matches across every journal file the reader can access, including files owned by the game's UID.
 Omitting all units queries the system journal.
-For user services, add `--user` to the journal command or use `JournalLogs(user=True)` in Python.
+For user services, add `--user` to the journal command or use `dst_server.logs.JournalLogs(user=True)` in Python.
 RPC offers `events` for gameplay, `lifecycle` for coverage and operations, and `logs` for game output.
-Read each batch's `records`, including the final batch with `closed=true`, and check `dropped` for subscriber loss.
+Read the records in every batch, including the final batch with `closed=true`.
+The Python subscription exposes these records as `batch.events`.
+
+```python
+from dst_server import LocalHost
+
+host = LocalHost("/srv/dst")
+async with await host.connect(299) as game:
+    async for batch in game.subscribe("events"):
+        for event in batch.events:
+            print(event)
+        if batch.dropped:
+            print("Dropped records", batch.dropped)
+```
+
 Agent status reports rejected frames by shard under `agent.telemetry.receivers`.
 
 ## OTLP and Netdata
@@ -75,47 +89,52 @@ Use `subscribe_history` to drain both live streams while reconciling overlapping
 
 ## Count Observed Events
 
-`read_history` selects journal entries by receipt time.
+`dst_server.history.read_history` selects journal entries by receipt time.
 A delayed event can cross midnight.
 Use `record.observed_timestamp_ns` for the Agent's observation time.
-For game order, pass records from the selected pages to `dst_server.history.replay_by_run`.
-It orders events within each shard process and world generation by game tick, monotonic time, then send sequence.
+For game order, use `timeline.replay_by_run()`.
+It orders events within each room and shard run by game tick, monotonic time, then send sequence.
 
-This example counts observed meals by food for yesterday in UTC, using one set of UIDs for the full report.
+This example counts meals observed yesterday in UTC and allows for journal delivery up to the time of the query.
+It reconciles copies across pages before counting, so a later conflicting event can invalidate an earlier one.
 
 ```python
 import asyncio
-from collections import Counter
 from datetime import UTC, datetime, timedelta
 
-from dst_server import Host
-from dst_server.history import count_by, read_history
+from dst_server import LocalHost
+from dst_server.history import EventFilter, read_timeline
 
 
 async def main():
-    host = Host("/srv/dst", "/etc/containers/systemd")
-    until = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
-    totals = Counter()
-    seen: set[str] = set()
-    async for page in read_history(
-        host, [299], since=until - timedelta(days=1), until=until
-    ):
-        counts = count_by(
-            page.records, field="data.food", event="dst.player.ate", seen=seen
-        )
-        totals.update(dict(counts))
-    print(totals)
+    host = LocalHost("/srv/dst")
+    now = datetime.now(UTC)
+    until = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    timeline = await read_timeline(
+        host,
+        host.node,
+        [299],
+        since=until - timedelta(days=1),
+        until=until,
+        receipt_until=now,
+        filter=EventFilter(events=("dst.player.ate",)),
+    )
+    print(timeline.count_by(field="data.food"))
+    print(timeline.public_summary())
 
 
 asyncio.run(main())
 ```
 
 To count meals per player, change the grouping field to `data.player.userid`.
+The timeline excludes conflicting records and partial Netdata projections from gameplay counts.
+Check `timeline.incomplete` and `timeline.failures` before interpreting the totals.
+For large windows, adjust `max_pages` or [read and merge the pages](log-queries.md#merge-observations-across-sources).
 For a trade, `data.giver.userid` identifies the giver.
 `record.participants()` returns each observed role and Client ID.
 An unknown account is null.
 Presence rosters include lobby clients, and `players[].loaded` can be unknown.
-Jobs that resume after a restart can commit unique UIDs, aggregates and the checkpoint together.
+Jobs that resume after a restart can commit the observations, aggregates and checkpoint together.
 Persist `page.checkpoint` and pass it as `checkpoint=` to validate the original selection on resume.
 
 `page.rejections` gives the source positions and reasons for malformed or unsupported entries.

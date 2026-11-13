@@ -56,15 +56,19 @@ For game order, compare tick, monotonic time and sequence within one shard run. 
 
 ## Current Query Interfaces
 
+In Python, import raw readers from `dst_server.logs` and history queries and filters from `dst_server.history`.
+`AgentClient.subscribe` yields `dst_server.events.SubscriptionBatch` instances.
+Run snippets with `await` or `async for` inside an async function.
+
 | Entry point | Selection, progress and result |
 | --- | --- |
 | `logs journal`, Python `JournalLogs.query/follow` | Unit patterns select records. `JournalQuery` supplies namespace, grep, time bounds, direction, cursor and limit. A finite query returns native fields, a cursor, `has_more` and diagnostics. Following starts at the tail by default. |
-| `Host.journal/follow_journal`, `Host.diagnose` | Host converts each room number to an exact service name and chooses its systemd manager. Diagnose uses the same journal reader for the latest 50 entries. |
-| `logs history`, Python `Host.history_page` and `read_history` | A journal grep selects candidates. The decoder checks the emitting unit, rooms, prefix, event header and body. Each page identifies the reader, preserves observation order, locates rejections and supplies a scoped checkpoint. |
+| `LocalHost.journal/follow_journal`, `LocalHost.diagnose` | The host converts each room number to an exact service name and chooses its systemd manager. Diagnose uses the same journal reader for the latest 50 entries. |
+| `logs history`, Python `host.read_history` and `read_history` | A journal grep selects candidates. The decoder checks the emitting unit, rooms, prefix, event header and body. Each page identifies the reader, preserves observation order, locates rejections and supplies a scoped checkpoint. |
 | `logs telemetry`, Python `NetdataLogs.query` | Service name and namespace select a stream. Field filters, a regex query or the participant `userid` selector narrow records. `fields` selects the output columns. Results preserve repeated field values, the effective whole-second window and the plugin's match and truncation evidence. |
 | `logs telemetry --structured`, Python `NetdataLogs.search` | Search a known Agent instance and UTC interval. Gameplay and coverage each report verified hits, native candidate counts, truncation, file diagnostics and any failure. |
 | Python `subscribe_history` | Subscribe to gameplay and lifecycle. Each batch identifies its stream, drops, closure or transport error. `live.backfill(since, until=end)` reads a specified journal receipt window. |
-| `subscribe`, Python `Client.subscribe` | The room socket selects the Agent. The stream kind selects gameplay and diagnostics (`events`), operations and coverage (`lifecycle`) or process output (`logs`). Each batch reports records, drops and closure. |
+| `subscribe`, Python `AgentClient.subscribe` | The room socket selects the Agent. The stream kind selects gameplay and diagnostics (`events`), operations and coverage (`lifecycle`) or process output (`logs`). Each batch reports records, drops and closure. |
 
 The CLI and Python bindings delegate native arguments, process lifetime and diagnostics to the Rust readers.
 The journal reader validates the cursor anchor and rejects a page that encounters it again.
@@ -72,12 +76,13 @@ Exit 1 from a finite grep means no match only with no records and empty, untrunc
 The Netdata reader verifies the plugin's returned window and counts.
 A truncated diagnostic can leave the total unknown. [Journal reader](../crates/dst-server/src/logs/journal.rs) · [Netdata reader](../crates/dst-server/src/logs/netdata.rs) · [Process runner](../crates/dst-server/src/logs.rs)
 Python's console script runs the CLI in its installed native extension. [Entry point][entry] · [PyO3 readers][pyo3]
-The Python iterator requests native history pages through Host. [Host mapping][host] · [History decoder][history]
+The Python iterator requests history pages through `LocalHost` or `RemoteHost`. [Host mapping][host] · [History decoder][history]
 
 Journal `namespace` selects a journald instance. Netdata `service_namespace` selects an OTLP service stream.
 The CLI flags `--timeout`, `--max-record-bytes` and `--max-output-bytes` bound the read operation.
-The total output bound and completion timeout apply to finite reads.
-Netdata also limits concurrent plugin processes.
+The total output bound and timeout apply to finite reads.
+The default timeout is 120 seconds and Python accepts `timeout=` on a reader or an individual query.
+Use `NetdataLogs(concurrency=2)` or `logs telemetry --concurrency 2` to allow two concurrent plugin processes.
 
 ### Journal Selection
 
@@ -131,7 +136,7 @@ Raw journal records, projected Netdata hits and socket batches keep their native
 | Time | Require absolute, timezone-aware bounds and normalize to UTC. Journal history selects by receipt time in `[since, until)` and processes entries in native scan order. Netdata exposes its effective whole-second window and the timestamp on each hit. |
 | Gameplay | Repeatable `--event` and `--shard`, and one literal `--userid`, map to `EventFilter(events, shards, userid)`. An omitted list is unconstrained. Deduplicate repeats, match alternatives within a list, and require every populated dimension to match. Names and IDs use exact, case-sensitive comparison. |
 | Coverage | `coverage_only=True` or `--coverage-only` accepts the room and shard selection. Reject event and player constraints in this mode. A regular history scan includes coverage for the selected shard runs even when no gameplay matches. |
-| Progress | `--page-size` bounds raw candidates per journal page. `--cursor` takes a cursor returned by the same reader. A page of zero selected gameplay records can still carry progress, coverage or diagnostics. |
+| Progress | `--page-size` bounds raw candidates per journal page and defaults to 500. Resume with `--checkpoint` from the same reader and selection. A page of zero selected gameplay records can still carry progress, coverage or diagnostics. |
 
 Use Rust's existing event registry, schema validator and participant paths for the CLI and PyO3. [Schema][schema] · [Roles][roles]
 Validate event names up front. Preserve literal shard names, including historical names absent from current config.
@@ -146,10 +151,25 @@ dst-server logs history --room 1 --event dst.player.ate --userid KU_example \
 To count meals the player **ate**, check the eater role. The feeder can be a different player. [Meal schema][meals]
 
 ```python
-from dst_server import EventFilter, read_history
+from datetime import datetime
+
+from dst_server import LocalHost
+from dst_server.history import EventFilter, HistorySelection, read_history
+
+host = LocalHost("/srv/dst")
+start = datetime.fromisoformat("2026-11-22T17:15:51+08:00")
+end = datetime.fromisoformat("2026-11-22T17:25:51+08:00")
 
 meals = EventFilter(events=("dst.player.ate",), userid="KU_example")
-async for page in read_history(host, [1], since=start, until=end, where=meals):
+selection = HistorySelection((1,), start, end, filter=meals)
+first_page = await host.read_history(selection)
+print(first_page.candidates_read, first_page.has_more)
+```
+
+To scan the whole window in Python, use the paginated iterator.
+
+```python
+async for page in read_history(host, [1], since=start, until=end, filter=meals):
     for meal in page.records:
         if meal.event["data"]["player"].get("userid") == "KU_example":
             print(meal.uid)
@@ -178,19 +198,20 @@ Unsupported schemas retain a rejection and a raw journal position. [History fixt
 2. Apply coverage changes in candidate order **before** splitting a page into gameplay and coverage lists.
    Retain receipt time and source cursor for observations returned to callers.
    Keep journal iteration order when receipt timestamps tie. Each live stream has its own order.
-   The history CLI emits one page with the scan's `next_cursor` and `has_more`.
+   The history CLI emits one page with the scan's `checkpoint` and `has_more`.
    Consume empty intermediate pages. Python iterator exhaustion signals completion, including an empty final page.
    Python tracks the cursor of each page and rejects a repeated cursor when a page has read new candidates.
-3. Commit the processed results, UID deduplication state and the raw page cursor together.
+3. Commit the processed results, records needed to reconcile UID conflicts and the page checkpoint together.
    Bind a persisted checkpoint to host, effective UID/groups, manager, namespace, rooms, absolute window, direction,
    coverage mode, normalized predicates and the reader's file and unit selection rules.
    Version this context when file selection or decoding changes which records can be returned.
    `page.reader` identifies the host by its machine ID or fallback boot ID.
    It includes the effective UID and GID, supplementary groups and configured journal executable.
    Python accepts `checkpoint=page.checkpoint`. The CLI accepts the same JSON object via `--checkpoint @file`.
-   The reader verifies the checkpoint scope before invoking journalctl. A bare cursor contains no query selection.
+   The reader verifies the checkpoint scope before invoking journalctl.
+   Only raw journal queries accept a bare `cursor`.
    Page size may change.
-   A cursor from room 001 can remain valid after adding room 200 and skip that room's earlier records.
+   A bare cursor from room 001 could skip earlier records from room 200.
    A changed selection starts a new scan.
 4. Round-trip SDK cursors verbatim. The current reader checks the first entry's cursor string against the supplied anchor.
    systemd allows multiple spellings for the same entry and can seek to a neighbour if an entry is unavailable.
@@ -218,18 +239,20 @@ Pass a `RoomStream` for each historically attributed instance to `NetdataLogs.se
 An unresolved room has no binding to query. Both readers default to the `default` tenant.
 
 ```python
-from dst_server import NetdataLogs, RoomStream
+from dst_server.history import RoomStream
+from dst_server.logs import NetdataLogs
 
 source = RoomStream.from_journal(room_record)
 result = await NetdataLogs().search(
-    source, since=start, until=end, where=meals, fields=("body.food",), limit=500
+    source, since=start, until=end, filter=meals, fields=("body.food",), limit=500
 )
 for hit in result.gameplay.hits:
     print(hit.uid, hit.values("body.food"))
 ```
 
 The CLI accepts the same selection as JSON using `logs telemetry --structured @file`.
-Its input has `source`, `since`, `until`, `where`, `fields` and `limit`.
+Its input has `source`, `since`, `until`, `filter`, `fields` and `limit`.
+The `source` object uses `number` for the room number.
 
 Netdata 2.12.3 combines alternatives for the same filter field and intersects different fields.
 Its text query matches a regex against whole `key=value` pairs.
@@ -263,7 +286,7 @@ Assessing capture also requires its profile, hook and loss data. [Discovery][net
 
 ### Live Delivery and Capture Evidence
 
-`subscribe_history(host, room, where=...)` opens and drains both socket streams into a bounded queue.
+`subscribe_history(host, number, filter=...)` opens and drains both socket streams into a bounded queue.
 The RPC client waits up to ten seconds for a description or subscription reply.
 After registration, a read can wait indefinitely for the next event.
 Keep diagnostics, lifecycle snapshots, coverage and transport failures distinct from malformed gameplay.
@@ -272,7 +295,7 @@ Each starts at its own live tail. They have independent loss counts and no share
 After registering, read overlapping journal receipt windows while continuing to drain both streams.
 The socket can publish before journald receives stdout.
 A record published before `registered_at` can have a later journal receipt.
-Advance the receipt window on subsequent passes and deduplicate by UID.
+Advance the receipt window on subsequent passes and reconcile by room and UID.
 Backpressure on the queue reaches the native subscription, which reports skipped records in `dropped`.
 A transport failure appears in the affected stream's terminal `batch.error`.
 Its drop count is unknown (`None`) if no native batch arrived.
@@ -320,23 +343,23 @@ Account for receipt versus observation time at both boundaries, and retain the r
 
 ## Merge Observations Across Sources
 
-Use a stable node name for each independent Host and keep the same name for every source attributed to it.
+Use a stable node name for each independent host and keep the same name for every source attributed to it.
 The identifier `RoomId(node, number)` separates matching slot numbers on different machines.
 
 ```python
 from datetime import UTC, datetime, timedelta
-from dst_server import read_timeline
+from dst_server.history import read_timeline
 
 end = datetime.now(UTC)
 timeline = await read_timeline(
-    host, "east", [7, 8], since=end - timedelta(hours=1), until=end
+    host, host.node, [7, 8], since=end - timedelta(hours=1), until=end
 )
 print(timeline.public_summary())
 print(timeline.counts("room", "shard", "event"))
 ```
 
-Pass `where=EventFilter(...)` to narrow the query.
-Journal scans stop after `max_pages` pages.
+Pass `filter=EventFilter(...)` to narrow the query.
+A timeline scans up to `max_pages` journal pages (default 10) and reports incomplete results if pages remain.
 For Netdata, pass `netdata=reader` and the known `streams` for the same node.
 The timeline takes a snapshot of the requested streams and queries each distinct stream once.
 Use `merge_history([(node, page), ...], since_ns=start_ns, until_ns=end_ns)` for already fetched sources.
@@ -344,8 +367,14 @@ It accepts journal pages, structured telemetry searches and live batches.
 The observation window is half-open.
 Extend the journal receipt window with `receipt_until` if records can arrive late.
 
-An entry retains every delivery of a UID in one managed room.
-Conflicting copies and telemetry-only projections are visible separately and excluded from full gameplay counts.
+Merge records by `(RoomId(node, number), uid)` across pages, subscriptions and telemetry.
+Identical copies in one room count once.
+The same UID in another room counts independently.
+If copies conflict, `entry.occurrences` preserves the evidence and `entry.conflict` is true.
+The merged `entry.record` is `None`, the timeline is incomplete and the event stays out of counts and replay.
+The source order does not change these results.
+Python compares the decoded numbers, so decimals that round to the same `float` can compare equal.
+Netdata-only projections appear in `timeline.projected_only` separately from complete gameplay records.
 `player_activity()` reports observed roles and times, including passive roles and appearances in rosters.
 It cannot determine continuous play time.
 `public_summary()` exposes counts and an incomplete flag only.
@@ -358,7 +387,7 @@ To combine two nodes, read the same observation window on each and keep both pag
 ```python
 import asyncio
 
-from dst_server import merge_history, read_timeline
+from dst_server.history import merge_history, read_timeline
 
 start = end - timedelta(hours=1)
 reads = (
@@ -376,13 +405,15 @@ print(combined.counts("room", "event"))
 ```
 
 Use `Timeline.counts` for multiple rooms.
-Call `count_by` separately for each room because it deduplicates by UID alone.
+Use `timeline.count_by(field="data.food", event="dst.player.ate")` for a breakdown by food.
+Call `timeline.replay_by_run()` for game-clock order within each room and shard run.
 
 ## Resuming and Reconciling Bot Results
 
 In the consumer's database, store facts with a unique key on (report, node, room number, event UID).
 Store journal occurrences by node, reader, emitting unit and cursor so retries preserve raw multiplicity.
 Commit the page's occurrences, new facts, aggregate changes and checkpoint in one transaction.
+If a later copy conflicts, remove the previous contribution from aggregates and retain both copies for review.
 A page with no gameplay can still carry rejections, coverage or further pages.
 If the reader's file visibility widens, recompute affected retained windows from their original start.
 This also applies to a window previously marked complete with no cursor.
@@ -394,7 +425,7 @@ Use the same fact key for journal and live arrivals, and schedule fresh receipt 
 ```python
 import asyncio
 
-from dst_server import subscribe_history
+from dst_server.history import subscribe_history
 
 
 async def reconcile(live, store):
@@ -412,7 +443,7 @@ async def reconcile(live, store):
 
 
 async with (
-    subscribe_history(host, 1, where=meals) as live,
+    subscribe_history(host, 1, filter=meals) as live,
     asyncio.TaskGroup() as tasks,
 ):
     backfill = tasks.create_task(reconcile(live, store))

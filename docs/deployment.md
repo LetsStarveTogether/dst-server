@@ -17,12 +17,12 @@ uv sync --locked
 game_version=$(uv run --no-sync python -c '
 import asyncio
 from dst_server import KleiClient
-print(asyncio.run(KleiClient().get_latest_build()))
+print(asyncio.run(KleiClient().get_latest_build(branch="release")))
 ')
 podman build --target game --build-arg GAME_VERSION="${game_version:?}" -t localhost/dst-server:rust .
 ```
 
-Set `deployment.image` to `localhost/dst-server:rust` when creating a room with this image.
+To use this image, pass `DeploymentOptions(image="localhost/dst-server:rust")` as the `RoomSpec` deployment.
 The published release and beta images use `quay.io/wh2099/dst-server:latest` and `quay.io/wh2099/dst-server:beta`.
 Generated units use `Pull=never`, so pull a published tag before starting the service.
 Enable `podman-auto-update.timer` if you want systemd to update these tagged images and restart their rooms.
@@ -59,8 +59,8 @@ Generated Quadlets use `Timezone=local`, `RunInit=true` and `Restart=on-failure`
 The shared `dst-.container.d/30-configuration-exit.conf` applies the restart settings to existing managed units.
 Systemd restarts the room after 30 seconds and admits four starts in a 30 minute interval.
 A configuration failure exits with status 78 and stops the service.
-After fixing the reported path or a repeated failure, run `dst-server host restart --room N`.
-Host rejects new offline Mod updates while systemd reports `failed`.
+After fixing the reported path or a repeated failure, run `dst-server host restart N`.
+The host rejects new offline Mod updates while systemd reports `failed`.
 An explicit restart clears the service failure and lets the Agent resume pending maintenance.
 Use `--no-wait` to return when systemd accepts the job.
 To inspect effective settings for room 048, run the following command.
@@ -92,7 +92,7 @@ Abnormal game exits, forced termination and persistent control faults exit with 
 `call restart` normally waits for replacement games to become ready within the same Agent.
 If the schedule closes during its countdown, the Agent stops the shards and returns `restart: false`.
 `call update_mods` persists the maintenance request and replies with `queued: true`.
-If Host loses contact while waiting for queued maintenance, it reports `unknown` with `stage: wait` and `submitted: true`.
+If the host loses contact while waiting for maintenance, it reports `unknown` with `stage: wait` and `submitted: true`.
 The current Agent runs the updater and then starts games if requested and permitted by the schedule.
 With `restart: false`, it exits after completing maintenance.
 A manual update can take over automatic maintenance queued during a scheduled closure.
@@ -102,20 +102,22 @@ while the socket stays available.
 A full `configure` request with explicit `downloads` can repair the Workshop setup while games are stopped.
 For a dynamic `modsettings.lua` with unknown dependencies, edit the native setup directly
 or supply `mod_settings` and `downloads` together.
-A queued maintenance reply does not confirm game readiness; use Host operations to wait for the result.
+For a queued maintenance request, check `host status` for the outcome and use `host wait` to confirm readiness.
 
 ### Service Stop Notices and Budgets
 
 The first TERM or INT closes admission and gives accepted work a shared 180-second handoff deadline.
 Controller and Room use the same deadline.
-Cached Room and Shard Status remain available during shutdown; an unknown shard still returns `not_found`.
+Cached room and shard status remain available during shutdown.
+An unknown shard still returns `not_found`.
 Other new calls return `not_ready`.
 A healthy running master receives the default shutdown notice even when the room is empty or its player count is unknown.
 Each announcement request has at most five seconds inside the Driver.
 After the first true result, the Agent waits 60 seconds and sends a reminder after 30 seconds.
 The final notice has at most another five seconds.
 True confirms the game call, without confirming that each player saw it.
-False, error or unknown first results continue directly to saving; an unknown command is not resent.
+False, error or unknown first results continue directly to saving.
+The Agent never resends a command with an unknown outcome.
 Existing Stop, Restart, MOD or schedule deadlines are reused if earlier, including an explicit no-notice choice.
 Stop, GentlemanShutdown, Restart and UpdateMods reserve that choice before the Controller records internal acceptance.
 A signal before Room execution preserves the original notice choice.
@@ -126,7 +128,7 @@ Later TERM/INT signals end the remaining notice or cancel handoff waits and cont
 Kill retains its explicit forced-stop behavior.
 
 The common native exit deadline is 370 seconds after the first signal, followed by KILL at 380 seconds if still needed.
-An earlier stop deadline is retained; another caller cannot reset it.
+Another caller cannot reset an earlier stop deadline.
 Independent deadline enforcement still runs while Room ownership is held elsewhere.
 After game output and request workers, the default stage allocation reaches 412 seconds.
 Telemetry then allows 5 seconds for relays, 30 for logs, 30 for the SDK and 5 for local output, reaching 482 seconds.
@@ -146,21 +148,24 @@ Check effective Quadlet and systemd drop-ins before replacing it.
 Podman fixes its stop timeout when it creates the container.
 Systemd applies `TimeoutStopSec` separately to its stopping phases.
 
-Host start/stop/restart default to a 900-second caller wait.
-A slow restart can exceed this wait; pass a larger `timeout` when needed and query status before resending timed-out work.
+The default wait for `host start`, `host stop`, `host restart` and `host wait` is 900 seconds.
+Pass `--timeout` in seconds for a slow restart.
+Remote waits are limited to 1200 seconds.
+Check status before resending timed-out work because the host may already have accepted it.
+The [batch guide](management.md#batch-and-archive-semantics) explains how to distinguish acceptance from completion.
 
 ## Operations, Closure and Recovery
 
 | Operation | Confirmation required |
 | --- | --- |
-| Host start or restart | Every configured shard loaded, control available, expected shard links ready; outside opening hours, an available Agent with stopped games. |
-| Save | The native command accepts the request and returns `true`; persistence can finish later. |
+| Host start or restart | Every configured shard loaded, control available and expected shard links ready. Outside opening hours, an available Agent with stopped games. |
+| Save | The native command accepts the request and returns `true`. Persistence can finish later. |
 | Stop | Every child exited with code zero, was reaped without forced termination, and drained its output without a protocol fault. |
 | Reset or rollback | Requested worlds reloaded and the new runtime generation is ready. |
 | Regenerate | New world identities and complete room readiness. |
-| Player migration | The native command returns its acceptance boolean; use player lookup to observe arrival. |
-| Player modification | Execution result from the identified player; lost confirmation becomes an unknown outcome. |
-| Console | The submitted Lua chunk returned; asynchronous game work needs its own confirmation. |
+| Player migration | The native command returns its acceptance boolean. Use player lookup to observe arrival. |
+| Player modification | Execution result from the identified player. Lost confirmation becomes an unknown outcome. |
+| Console | The submitted Lua chunk returned. Asynchronous game work needs its own confirmation. |
 
 The Agent owns accepted operations independently of client waiters.
 If it submits a world change and then loses confirmation, the caller receives `unknown` with the underlying error and shard.
@@ -175,9 +180,12 @@ Default completion budgets include the notice delay and up to ten seconds for it
 Kill keeps its 150-second budget.
 The [gentleman shutdown](management.md#gentleman-shutdown) request checks occupancy before announcing.
 Its completion budget is 175 seconds plus the requested delay, or 295 seconds by default.
-A custom notice replaces the default delay; zero delay sends at most one immediate notice.
-Omitting notice in a JSON call request keeps the default; explicit null and Rust `None` disable it.
-Host update operations default to no notice, and Python `Host.update_mods()` continues to send null explicitly.
+A custom notice replaces the default delay.
+Zero delay sends at most one immediate notice.
+Omitting `notice` in a JSON call request keeps the default.
+Explicit JSON null and Rust `None` disable it.
+In Python, `AgentClient.stop()` uses the default notice and `AgentClient.stop(notice=None)` skips it.
+Host update operations, including `LocalHost.update_mods()`, default to no notice.
 Stop, Restart and UpdateMods perform their requested stop when the notice fails or returns false or unknown.
 Invalid notice parameters are rejected before admission, and a failed native stop still prevents restart or MOD download.
 Independent Announce calls preserve their result and error semantics.
@@ -189,17 +197,18 @@ Its error details retain each shard's exit status, actual termination flag and o
 They also retain protocol errors and output counters.
 The shared final `exit` summary is absent until process wait and reader cleanup complete.
 Driver `failure` keeps its control error independently of the Process `protocol_error`.
-`force_requested` records operation intent; it does not override actual `forced` evidence.
+`force_requested` records the caller's intent and `forced` records the actual termination.
 Signal termination uses the negative signal number, such as `-6` for SIGABRT.
 Explicit Kill succeeds when every child is reaped and its output drained.
 It reports actual exit results with independent `force_requested` intent.
 Save and stop results do not confirm disk persistence.
-There is one concurrent mutation per room; ordinary conflicts return `busy`.
+Each room allows one mutation at a time and returns `busy` for ordinary conflicts.
 During service shutdown only cached Room and Shard Status remain available to new callers.
 A timed-out or disconnected mutation is never automatically resent.
 The Agent keeps the current operation and last result in memory.
 A required shard failure stops the entire room.
-Scheduled closure keeps the Agent running; explicit stop exits the container with code `0`.
+Scheduled closure keeps the Agent running.
+An explicit stop exits the container with code `0`.
 Ordinary failures exit the Agent and let systemd restart the room with its latest saves.
 Five minutes of continuous control failure in the same shard processes and generations triggers a room shutdown.
 The service journal records the failing shards, command, launch source, error code and available native exit results.
@@ -237,19 +246,22 @@ Certificate roots and timezone data are supplied by the runtime image and linked
 The release manifest identifies the SDK package, Git revision, game build and channel.
 It lists the size and SHA-256 of each downloadable artifact.
 Native and Python artifacts also compile `SOURCE_REVISION` and `SOURCE_DIRTY` into their telemetry resource identity.
-`SOURCE_REVISION` accepts a full 40- or 64-digit hexadecimal Git object ID; `SOURCE_DIRTY` accepts `true`, `false` or `unknown`.
+`SOURCE_REVISION` accepts a full 40- or 64-digit hexadecimal Git object ID.
+`SOURCE_DIRTY` accepts `true`, `false` or `unknown`.
 Absent revision yields no `dst.build.revision` and `dst.build.dirty="unknown"` regardless of the supplied clean flag.
 A dirty build names its source baseline, without claiming the artifact equals that commit.
-Container builds pass these inputs before compilation; CI only claims `false` after checking the selected checkout is clean.
+Container builds pass these inputs before compilation.
+CI only claims `false` after checking the selected checkout is clean.
 For a modified local build, pass the chosen baseline and `SOURCE_DIRTY=true` to both Cargo and maturin.
 No runtime Git lookup or previously installed image manifest supplies these facts.
 `dst.game.version` accepts at most 128 bytes from the canonical executable's `bin64/../version.txt`.
 It accepts ASCII digits with trailing CR/LF, which also counts toward the byte limit.
-The opened source must be a regular file; symbolic links to regular version files remain supported.
+The source must resolve to a regular file, including when accessed through a symbolic link.
 Missing, unreadable, malformed, overlong or nonregular sources yield `unknown`, as do nonstandard installation layouts.
 Writerless FIFOs are rejected without waiting for a writer, including when OTEL export is disabled.
 Build and game facts are applied after environment resource attributes, so those attributes cannot replace them.
-The `distributions` container target builds native and Python artifacts; the `game` target creates the room runtime image.
+The `distributions` container target builds native and Python artifacts.
+The `game` target creates the room runtime image.
 CI checks Rust format/lints/tests, Lua 5.1 and LuaJIT contracts, and Python wrappers.
 It also checks source distribution/wheel installation and CLI discovery.
 Optional CI jobs run native game probes in disposable containers.
