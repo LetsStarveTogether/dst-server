@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio::{
     signal::unix::{Signal, SignalKind, signal},
     sync::{Notify, Semaphore, mpsc, oneshot, watch},
-    task::{JoinHandle, JoinSet},
+    task::JoinSet,
     time::Instant,
 };
 
@@ -443,97 +443,6 @@ async fn recv_signal(termination: &mut Signal, interrupt: &mut Signal) {
     }
 }
 
-struct ShutdownRun {
-    controller: Arc<Controller>,
-    room: Arc<Room>,
-    monitor_task: JoinHandle<()>,
-    policy_task: Option<JoinHandle<model::Result<()>>>,
-    service: Option<ShutdownDeadlines>,
-    shutdown_context: OperationContext,
-    shutdown_operation: model::OperationStatus,
-    shutdown_observation: Option<crate::observability::OperationObservation>,
-    workers: JoinSet<()>,
-    shutdown: oneshot::Sender<()>,
-    server: JoinHandle<model::Result<()>>,
-    exit: u8,
-    terminal_error: Option<anyhow::Error>,
-}
-
-async fn finish_run(mut state: ShutdownRun) -> Result<u8> {
-    if !state.monitor_task.is_finished() {
-        state.monitor_task.abort();
-        let _ = state.monitor_task.await;
-    }
-    if let Some(task) = state.policy_task {
-        task.abort();
-        let _ = task.await;
-    }
-    let stopped = state
-        .controller
-        .shutdown_game(state.service, &state.shutdown_context)
-        .await;
-    if let Err(error) = stopped {
-        state.exit = 1;
-        state.terminal_error.get_or_insert_with(|| error.into());
-        let _ = state
-            .room
-            .invoke_in_context(
-                Envelope::new(Target::Room, Request::Kill {})?,
-                &state.shutdown_context,
-            )
-            .await;
-    }
-    if state.room.requires_container_restart() && state.exit == 0 {
-        state.exit = 1;
-    }
-    if *state.controller.exit.borrow() == Some(CONFIG_EXIT_STATUS) {
-        state.exit = CONFIG_EXIT_STATUS;
-    }
-    for driver_state in state.room.driver_states().values() {
-        if let Some(error) = state.room.missing_world_file(driver_state) {
-            output::progress(format_args!("{error}"));
-            state.exit = CONFIG_EXIT_STATUS;
-        }
-    }
-    let recorded = if state.exit != 0 {
-        state.room.finish_failure()
-    } else if !state.room.driver_states().is_empty() {
-        state.controller.record_stop()
-    } else {
-        Ok(())
-    };
-    if let Err(error) = recorded {
-        state.terminal_error.get_or_insert_with(|| error.into());
-    }
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-        while state.workers.join_next().await.is_some() {}
-    })
-    .await;
-    let shutdown_error = (state.terminal_error.is_some() || state.exit != 0)
-        .then(|| Error::new(ErrorCode::Internal, "Agent shutdown failed"));
-    state.room.finish_operation(
-        &state.shutdown_operation,
-        &state.shutdown_context,
-        state.shutdown_observation,
-        shutdown_error.as_ref().map_or(Ok("completed"), Err),
-    );
-    if let Err(error) = state.room.close_telemetry().await {
-        output::progress(format_args!("warning: {error}: {}", error.details()));
-    }
-    let _ = state.shutdown.send(());
-    if !state.server.is_finished() {
-        let _ = state.server.await;
-    }
-    state.workers.shutdown().await;
-    if let Some(error) = state.terminal_error {
-        if state.exit != CONFIG_EXIT_STATUS {
-            return Err(error);
-        }
-        output::progress(format_args!("room cleanup: {error:#}"));
-    }
-    Ok(state.exit)
-}
-
 /// Return the supervisor's exit status after reaping every game process.
 /// The outer LocalSet is shared with the Cap'n Proto server.
 pub async fn run(options: Options) -> Result<u8> {
@@ -686,21 +595,76 @@ pub async fn run(options: Options) -> Result<u8> {
         room.set_service_stop_plan(plan, &shutdown_context);
         deadlines
     });
-    let finish = finish_run(ShutdownRun {
-        controller: controller.clone(),
-        room: room.clone(),
-        monitor_task,
-        policy_task,
-        service,
-        shutdown_context: shutdown_context.clone(),
-        shutdown_operation,
-        shutdown_observation,
-        workers,
-        shutdown,
-        server,
-        exit,
-        terminal_error,
-    });
+    let finish = async {
+        if !monitor_task.is_finished() {
+            monitor_task.abort();
+            let _ = monitor_task.await;
+        }
+        if let Some(task) = policy_task {
+            task.abort();
+            let _ = task.await;
+        }
+        let stopped = controller.shutdown_game(service, &shutdown_context).await;
+        if let Err(error) = stopped {
+            exit = 1;
+            terminal_error.get_or_insert_with(|| error.into());
+            let _ = room
+                .invoke_in_context(
+                    Envelope::new(Target::Room, Request::Kill {})?,
+                    &shutdown_context,
+                )
+                .await;
+        }
+        if room.requires_container_restart() && exit == 0 {
+            exit = 1;
+        }
+        if *controller.exit.borrow() == Some(CONFIG_EXIT_STATUS) {
+            exit = CONFIG_EXIT_STATUS;
+        }
+        for driver_state in room.driver_states().values() {
+            if let Some(error) = room.missing_world_file(driver_state) {
+                output::progress(format_args!("{error}"));
+                exit = CONFIG_EXIT_STATUS;
+            }
+        }
+        let recorded = if exit != 0 {
+            room.finish_failure()
+        } else if !room.driver_states().is_empty() {
+            controller.record_stop()
+        } else {
+            Ok(())
+        };
+        if let Err(error) = recorded {
+            terminal_error.get_or_insert_with(|| error.into());
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while workers.join_next().await.is_some() {}
+        })
+        .await;
+        let shutdown_error = (terminal_error.is_some() || exit != 0)
+            .then(|| Error::new(ErrorCode::Internal, "Agent shutdown failed"));
+        room.finish_operation(
+            &shutdown_operation,
+            &shutdown_context,
+            shutdown_observation,
+            shutdown_error.as_ref().map_or(Ok("completed"), Err),
+        );
+        if let Err(error) = room.close_telemetry().await {
+            output::progress(format_args!("warning: {error}: {}", error.details()));
+        }
+        let _ = shutdown.send(());
+        if !server.is_finished() {
+            let _ = server.await;
+        }
+        workers.shutdown().await;
+        if let Some(error) = terminal_error {
+            if exit != CONFIG_EXIT_STATUS {
+                return Err(error);
+            }
+            output::progress(format_args!("room cleanup: {error:#}"));
+        }
+        Ok(exit)
+    };
     tokio::pin!(finish);
     let enforce = async {
         if let Some(deadlines) = service {
@@ -710,16 +674,12 @@ pub async fn run(options: Options) -> Result<u8> {
         std::future::pending::<()>().await;
     };
     tokio::pin!(enforce);
-    let mut expedited = false;
     loop {
         tokio::select! {
             result = &mut finish => return result,
             _ = &mut enforce => unreachable!(),
             _ = recv_signal(&mut termination, &mut interrupt) => {
-                if !expedited {
-                    controller.expedite_shutdown("subsequent_signal", &shutdown_context);
-                    expedited = true;
-                }
+                controller.expedite_shutdown("subsequent_signal", &shutdown_context);
             }
             Some(incoming) = requests.recv() => {
                 let _ = incoming.reply.send(controller.invoke(incoming.request).await);

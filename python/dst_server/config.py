@@ -161,6 +161,9 @@ type _Frequency = Literal["never", "rare", "default", "often", "always"]
 type _WorldgenFrequency = Literal[
     "never", "rare", "uncommon", "default", "often", "mostly", "always", "insane"
 ]
+type _WalrusCampFrequency = Literal[
+    "never", "default", "often", "mostly", "always", "insane"
+]
 type _SeasonLength = Literal[
     "noseason",
     "veryshortseason",
@@ -337,6 +340,7 @@ class _SurvivalOverrides(_CommonOverrides):
     evergreen_regrowth: _RegrowthSpeed | None = None
     flint: _WorldgenFrequency | None = None
     fruitfly: _Frequency | None = None
+    ghosts: _Frequency | None = None
     grass: _WorldgenFrequency | None = None
     grassgekkos: _Frequency | None = None
     liefs: _Frequency | None = None
@@ -351,6 +355,7 @@ class _SurvivalOverrides(_CommonOverrides):
     mutated_spiderqueen: _YesNo | None = None
     pigs_setting: _Frequency | None = None
     prefabswaps_start: _StartingSwaps | None = None
+    rabbits_setting: _Frequency | None = None
     reeds: _WorldgenFrequency | None = None
     reeds_regrowth: _RegrowthSpeed | None = None
     regrowth: _RegrowthSpeed | None = None
@@ -360,6 +365,7 @@ class _SurvivalOverrides(_CommonOverrides):
     spiderqueen: _Frequency | None = None
     spiders: _WorldgenFrequency | None = None
     spiders_setting: _Frequency | None = None
+    tallbirds_setting: _Frequency | None = None
     tentacles: _WorldgenFrequency | None = None
     touchstone: _WorldgenFrequency | None = None
     trees: _WorldgenFrequency | None = None
@@ -383,6 +389,7 @@ class ForestOverrides(_SurvivalOverrides):
     birds: _Frequency | None = None
     butterfly: _Frequency | None = None
     buzzard: _WorldgenFrequency | None = None
+    buzzard_setting: _Frequency | None = None
     cactus: _WorldgenFrequency | None = None
     cactus_regrowth: _RegrowthSpeed | None = None
     carrot: _WorldgenFrequency | None = None
@@ -416,7 +423,9 @@ class ForestOverrides(_SurvivalOverrides):
     lightcrab_portalrate: _Frequency | None = None
     lightning: _Frequency | None = None
     lightninggoat: _WorldgenFrequency | None = None
+    lightninggoat_setting: _Frequency | None = None
     lunarhail_frequency: _Frequency | None = None
+    lunarthrall_plants: _Frequency | None = None
     lureplants: _Frequency | None = None
     malbatross: _Frequency | None = None
     merm: _WorldgenFrequency | None = None
@@ -465,7 +474,6 @@ class ForestOverrides(_SurvivalOverrides):
     portal_spawnrate: _Frequency | None = None
     powder_monkey_portalrate: _Frequency | None = None
     rabbits: _WorldgenFrequency | None = None
-    rabbits_setting: _Frequency | None = None
     rifts_enabled: _AutoDetect | None = None
     rifts_frequency: _Frequency | None = None
     roads: _YesNo | None = None
@@ -481,7 +489,7 @@ class ForestOverrides(_SurvivalOverrides):
     task_set: _ForestTaskSet | None = None
     terrariumchest: _YesNo | None = None
     tumbleweed: _WorldgenFrequency | None = None
-    walrus: _WorldgenFrequency | None = None
+    walrus: _WalrusCampFrequency | None = None
     walrus_setting: _Frequency | None = None
     wanderingtrader_enabled: _EnabledDisabled | None = None
     wasps: _Frequency | None = None
@@ -501,6 +509,7 @@ class CaveOverrides(_SurvivalOverrides):
     bunnymen: _WorldgenFrequency | None = None
     cave_ponds: _WorldgenFrequency | None = None
     cave_spiders: _WorldgenFrequency | None = None
+    cave_vent_mite: _Frequency | None = None
     cavelight: _RegrowthSpeed | None = None
     chest_mimics: _Frequency | None = None
     daywalker: _Frequency | None = None
@@ -510,7 +519,9 @@ class CaveOverrides(_SurvivalOverrides):
     fissure: _WorldgenFrequency | None = None
     flower_cave: _WorldgenFrequency | None = None
     flower_cave_regrowth: _RegrowthSpeed | None = None
+    gelblobs: _Frequency | None = None
     has_ocean: bool | UNSET | None = UNSET
+    ink_blights: _Frequency | None = None
     itemmimics: _Frequency | None = None
     keep_disconnected_tiles: bool | UNSET | None = UNSET
     layout_mode: _LayoutMode | None = None
@@ -532,6 +543,8 @@ class CaveOverrides(_SurvivalOverrides):
     rocky: _WorldgenFrequency | None = None
     rocky_boss: _Frequency | None = None
     rocky_setting: _Frequency | None = None
+    shadowthrall_centipede: _YesNo | None = None
+    shadowthrall_parasites: _Frequency | None = None
     slurper: _WorldgenFrequency | None = None
     slurtles: _WorldgenFrequency | None = None
     slurtles_setting: _Frequency | None = None

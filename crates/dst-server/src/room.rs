@@ -294,18 +294,23 @@ impl Room {
             Target::Shard(shard) => Some(shard.as_str()),
             Target::Room => None,
         };
-        let session = self
-            .drivers()
-            .get(shard.unwrap_or(&self.master()))
-            .and_then(|driver| driver.snapshot().session_id);
-        let observation = self.telemetry.observer.as_ref().map(|observer| {
-            observer.begin_context_operation(
+        let observation = self.telemetry.observer.as_ref().and_then(|observer| {
+            let session = if observer.tracing_enabled() {
+                self.driver(shard.unwrap_or(&self.master()))
+                    .ok()
+                    .and_then(|driver| driver.watch().borrow().session_id.clone())
+            } else if matches!(context.layer, Layer::Room) {
+                None
+            } else {
+                return None;
+            };
+            Some(observer.begin_context_operation(
                 &self.cluster_name,
                 shard,
                 &operation.method,
                 session.as_deref(),
                 context,
-            )
+            ))
         });
         self.record_operation(operation, context, stage, None);
         observation
@@ -565,7 +570,6 @@ impl Room {
             return;
         };
         let error = result.as_ref().err();
-        body["operation_id"] = json!(operation.id);
         body["method"] = json!(operation.method);
         body["target"] = json!(operation.target);
         body["started_at_ns"] = json!(operation.started_at_ns);

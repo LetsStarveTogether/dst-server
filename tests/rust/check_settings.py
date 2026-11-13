@@ -16,6 +16,7 @@ from dst_server.config import (
     UNSET,
     CaveOverrides,
     ClusterSettings,
+    CustomWorldOverrides,
     DailyWindow,
     DeploymentOptions,
     ForestOverrides,
@@ -73,6 +74,28 @@ def mappings() -> None:
     for invalid in (nested, frozendict((str(i), i) for i in range(65_537))):
         with assert_raises(DstError, match="limit"):
             render_lua_literal(invalid)
+
+
+def world_settings() -> None:
+    for overrides in (
+        ForestOverrides(
+            walrus="mostly", walrus_setting="rare", buzzard_setting="often"
+        ),
+        CaveOverrides(rabbits_setting="rare", shadowthrall_centipede="never"),
+    ):
+        world = WorldgenOverride(enabled=True, overrides=overrides)
+        assert WorldgenOverride.parse(world.render()) == world
+    for frequency in ("rare", "uncommon"):
+        with assert_raises(DstError):
+            ForestOverrides.from_dict({"walrus": frequency})
+        world = WorldgenOverride(
+            overrides=CustomWorldOverrides(values={"walrus": frequency})
+        )
+        assert parse_lua_literal(world.render().removeprefix("return "))[
+            "overrides"
+        ] == {"walrus": frequency}
+    with assert_raises(DstError):
+        CaveOverrides.from_dict({"shadowthrall_centipede": "often"})
 
 
 def configuration() -> ClusterConfig:
@@ -463,6 +486,7 @@ def tools(root: Path) -> None:
 
 def main() -> None:
     mappings()
+    world_settings()
     cluster = configuration()
     model_identity(cluster)
     presets()

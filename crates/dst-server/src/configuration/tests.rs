@@ -1,4 +1,5 @@
 use super::*;
+use std::fs;
 use tempfile::TempDir;
 
 fn cluster(count: usize) -> TempDir {
@@ -380,7 +381,13 @@ fn rejects_symlinks_in_root_shard_and_ini_paths() {
     }
     let root = cluster(1);
     let links = tempfile::tempdir().unwrap();
+    assert_eq!(
+        discover(root.path().join("Z主世界/..")).unwrap().directory,
+        root.path()
+    );
     symlink(root.path(), links.path().join("room")).unwrap();
+    symlink(root.path(), root.path().join("Z主世界/link")).unwrap();
+    assert!(discover(root.path().join("Z主世界/link/../..")).is_err());
     assert!(
         discover(links.path().join("room"))
             .unwrap_err()

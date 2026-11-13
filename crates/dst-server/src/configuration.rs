@@ -1,9 +1,8 @@
 //! Read native INI topology without evaluating world or Mod configuration.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
@@ -58,7 +57,17 @@ pub(crate) enum ClusterKey {
 /// Discovery never loads tokens, saves, world overrides or Lua programs.
 /// INI diagnostics identify a file and line without echoing configuration values.
 pub fn discover(directory: impl AsRef<Path>) -> Result<Cluster> {
-    read_topology(&open_cluster(directory.as_ref())?, ClusterKey::Required)
+    let mut path = PathBuf::new();
+    for component in std::path::absolute(directory)?.components() {
+        if component == Component::ParentDir {
+            // Check the prefix before removing it so a symlink cannot hide behind "..".
+            RoomReader::open(&path)?;
+            path.pop();
+        } else {
+            path.push(component);
+        }
+    }
+    read_topology(&RoomReader::open(path)?, ClusterKey::Required)
 }
 
 pub(crate) fn lock_for_launch(directory: &Path) -> crate::model::Result<files::RoomLock> {
@@ -111,19 +120,6 @@ pub(crate) fn launch_error(error: anyhow::Error) -> crate::model::Error {
     }
 }
 
-fn open_cluster(directory: &Path) -> Result<RoomReader> {
-    reject_symlink_components(directory)?;
-    ensure!(
-        directory.is_dir(),
-        "{} must be a cluster directory",
-        directory.display()
-    );
-    let directory = directory
-        .canonicalize()
-        .with_context(|| format!("resolve cluster directory {}", directory.display()))?;
-    RoomReader::open(&directory)
-}
-
 pub(crate) fn read_topology(reader: &RoomReader, key: ClusterKey) -> Result<Cluster> {
     RoomInis::read(reader)?.topology(reader.directory(), key)
 }
@@ -137,16 +133,12 @@ pub(crate) struct RoomInis {
 
 impl RoomInis {
     pub(crate) fn read(reader: &RoomReader) -> Result<Self> {
-        Self::with_cluster(reader, reader.read_ini("cluster.ini")?)
-    }
-
-    pub(crate) fn with_cluster(reader: &RoomReader, cluster: IniDocument) -> Result<Self> {
+        let cluster = reader.read_ini("cluster.ini")?;
         let mut shards = BTreeMap::new();
         for name in reader.shard_directories()? {
             let relative = Path::new(&name).join("server.ini");
-            if let Some(text) = reader.read_optional_text(&relative)? {
-                let path = reader.directory().join(relative);
-                shards.insert(name, Ini::parse(&path, &text, Some(true))?.into_sections());
+            if let Some(ini) = files::optional(reader.read_ini(relative))? {
+                shards.insert(name, ini);
             }
         }
         Ok(Self { cluster, shards })
@@ -259,26 +251,6 @@ pub(crate) fn validate_configured_shard_name(name: &str) -> Result<()> {
     validate_shard_name(name)
 }
 
-fn reject_symlink_components(path: &Path) -> Result<()> {
-    let absolute = if path.is_absolute() {
-        path.to_owned()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    let mut checked = PathBuf::new();
-    for component in absolute.components() {
-        checked.push(component.as_os_str());
-        let metadata = fs::symlink_metadata(&checked)
-            .with_context(|| format!("inspect {}", checked.display()))?;
-        ensure!(
-            !metadata.file_type().is_symlink(),
-            "configuration path cannot contain a symlink at {}",
-            checked.display()
-        );
-    }
-    Ok(())
-}
-
 pub(crate) fn validate_host(host: &str) -> Result<()> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         ensure!(
@@ -308,95 +280,92 @@ pub(crate) fn validate_host(host: &str) -> Result<()> {
     Ok(())
 }
 
-// Raw values may contain credentials; never derive Debug or Serialize.
-pub(crate) struct Ini {
-    values: files::IniDocument,
+pub(crate) fn parse_room_ini(path: &Path, source: &str) -> Result<IniDocument> {
+    parse_ini(
+        path,
+        source,
+        path.file_name().and_then(|name| name.to_str()),
+    )
 }
 
-impl Ini {
-    pub(crate) fn parse(path: &Path, source: &str, shard: Option<bool>) -> Result<Self> {
-        ensure!(
-            source.len() <= files::MAX_FILE_BYTES,
-            "INI configuration exceeds size limit: {}",
-            path.display()
-        );
-        let mut values = BTreeMap::<String, BTreeMap<String, String>>::new();
-        let mut sections = BTreeSet::new();
-        let mut section = String::new();
-        for (index, line) in source.lines().enumerate() {
-            let line = line.trim();
-            let invalid = || {
-                format!(
-                    "invalid DST INI configuration: {} at line {}",
-                    path.display(),
-                    index + 1
-                )
-            };
-            ensure!(!line.contains(['\0', '\r']), "{}", invalid());
-            if line.is_empty() || line.starts_with([';', '#']) {
-                continue;
-            }
-            if line.starts_with('[') {
-                let Some(end) = line.find(']') else {
-                    bail!("{}", invalid());
-                };
-                let rest = line[end + 1..].trim();
-                ensure!(
-                    rest.is_empty() || rest.starts_with([';', '#']),
-                    "{}",
-                    invalid()
-                );
-                section = line[1..end].trim().to_ascii_lowercase();
-                ensure!(
-                    !section.is_empty() && section != "default" && sections.insert(section.clone()),
-                    "{}",
-                    invalid()
-                );
-                if shard == Some(true) {
-                    ensure!(
-                        ShardSettings::SECTIONS
-                            .iter()
-                            .any(|(name, _)| name.eq_ignore_ascii_case(&section)),
-                        "{} (unknown section)",
-                        invalid()
-                    );
-                }
-                continue;
-            }
-            let Some((key, value)) = line.split_once(['=', ':']) else {
+pub(crate) fn parse_ini(path: &Path, source: &str, file: Option<&str>) -> Result<IniDocument> {
+    ensure!(
+        source.len() <= files::MAX_FILE_BYTES,
+        "INI configuration exceeds size limit: {}",
+        path.display()
+    );
+    let mut values = BTreeMap::<String, BTreeMap<String, String>>::new();
+    let mut sections = BTreeSet::new();
+    let mut section = String::new();
+    for (index, line) in source.lines().enumerate() {
+        let line = line.trim();
+        let invalid = || {
+            format!(
+                "invalid DST INI configuration: {} at line {}",
+                path.display(),
+                index + 1
+            )
+        };
+        ensure!(!line.contains(['\0', '\r']), "{}", invalid());
+        if line.is_empty() || line.starts_with([';', '#']) {
+            continue;
+        }
+        if line.starts_with('[') {
+            let Some(end) = line.find(']') else {
                 bail!("{}", invalid());
             };
-            let key = key.trim().to_ascii_lowercase();
-            ensure!(!section.is_empty() && !key.is_empty(), "{}", invalid());
+            let rest = line[end + 1..].trim();
             ensure!(
-                values
-                    .entry(section.clone())
-                    .or_default()
-                    .insert(key.clone(), value.trim().to_owned())
-                    .is_none(),
-                "{} (duplicate option)",
+                rest.is_empty() || rest.starts_with([';', '#']),
+                "{}",
                 invalid()
             );
-            let schema = match shard {
-                Some(true) => ShardSettings::SECTIONS,
-                Some(false) if section == "shard" => ClusterSettings::SECTIONS,
-                _ => continue,
-            };
-            let allowed = schema
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(&section));
+            section = line[1..end].trim().to_ascii_lowercase();
             ensure!(
-                allowed.is_some_and(|(_, fields)| fields.contains(&key.as_str())),
-                "{} (unknown topology option)",
+                !section.is_empty() && section != "default" && sections.insert(section.clone()),
+                "{}",
                 invalid()
             );
+            if file == Some("server.ini") {
+                ensure!(
+                    ShardSettings::SECTIONS
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case(&section)),
+                    "{} (unknown section)",
+                    invalid()
+                );
+            }
+            continue;
         }
-        Ok(Self { values })
+        let Some((key, value)) = line.split_once(['=', ':']) else {
+            bail!("{}", invalid());
+        };
+        let key = key.trim().to_ascii_lowercase();
+        ensure!(!section.is_empty() && !key.is_empty(), "{}", invalid());
+        ensure!(
+            values
+                .entry(section.clone())
+                .or_default()
+                .insert(key.clone(), value.trim().to_owned())
+                .is_none(),
+            "{} (duplicate option)",
+            invalid()
+        );
+        let schema = match file {
+            Some("server.ini") => ShardSettings::SECTIONS,
+            Some("cluster.ini") if section == "shard" => ClusterSettings::SECTIONS,
+            _ => continue,
+        };
+        let allowed = schema
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(&section));
+        ensure!(
+            allowed.is_some_and(|(_, fields)| fields.contains(&key.as_str())),
+            "{} (unknown topology option)",
+            invalid()
+        );
     }
-
-    pub(crate) fn into_sections(self) -> files::IniDocument {
-        self.values
-    }
+    Ok(values)
 }
 
 #[cfg(test)]

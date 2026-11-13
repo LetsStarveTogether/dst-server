@@ -648,7 +648,7 @@ impl NativeFiles {
                 continue;
             }
             if path.extension().is_some_and(|extension| extension == "ini") {
-                let mut ini = configuration::Ini::parse(&path, &contents, None)?.into_sections();
+                let mut ini = configuration::parse_ini(&path, &contents, None)?;
                 sanitize_ini(&mut ini);
                 if path == Path::new("cluster.ini") {
                     ini.entry("shard".into())
