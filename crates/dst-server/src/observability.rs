@@ -232,7 +232,7 @@ impl Observability {
             .as_ref()
             .map(|provider| provider.tracer("dst-server"));
         let shards = Shards::default();
-        outputs::register(&meter, outputs, health, shards.clone());
+        outputs::register(&meter, outputs, shards.clone());
         let presence_gauge = |name, unit, description, value: fn(&PresenceSample) -> u64| {
             let shards = shards.clone();
             meter
@@ -303,6 +303,10 @@ impl Observability {
             shards,
             shutdown: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn tracing_enabled(&self) -> bool {
+        self.tracer.is_some()
     }
 
     pub fn begin_operation(

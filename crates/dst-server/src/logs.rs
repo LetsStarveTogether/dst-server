@@ -9,7 +9,7 @@ pub use journal::{
 };
 pub use netdata::{NetdataLogQuery, NetdataLogRecord, NetdataLogResult, NetdataLogs};
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeSet,
     ffi::OsString,
@@ -21,7 +21,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
     process::{Child, Command},
-    sync::{OwnedSemaphorePermit, mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, mpsc},
     task::JoinHandle,
     time::timeout,
 };
@@ -79,7 +79,6 @@ impl Diagnostics {
 struct LogOutput {
     pid: u32,
     lines: mpsc::Receiver<Vec<u8>>,
-    stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<Result<()>>>,
     diagnostics: Arc<Mutex<Diagnostics>>,
 }
@@ -110,7 +109,6 @@ impl LogOutput {
         let mut stderr = child.stderr.take().expect("stderr is piped");
         // One queued line and one pending send bound memory under backpressure.
         let (sender, lines) = mpsc::channel(1);
-        let (stop, mut stopped) = oneshot::channel();
         let diagnostics = Arc::new(Mutex::new(Diagnostics::default()));
         let captured = diagnostics.clone();
         let task = tokio::spawn(async move {
@@ -118,7 +116,7 @@ impl LogOutput {
             let mut exit_status = None;
             let (outcome, interrupted) = tokio::select! {
                 biased;
-                _ = &mut stopped => (Ok(()), true),
+                _ = sender.closed() => (Ok(()), true),
                 result = async {
                     tokio::try_join!(
                         read_lines(&mut stdout, &sender, max_record, max_output, max_lines),
@@ -158,7 +156,6 @@ impl LogOutput {
         Ok(Self {
             pid,
             lines,
-            stop: Some(stop),
             task: Some(task),
             diagnostics,
         })
@@ -182,9 +179,6 @@ impl LogOutput {
     }
 
     async fn close(&mut self) -> Result<()> {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
         self.lines.close();
         self.finish().await
     }
@@ -200,14 +194,6 @@ impl LogOutput {
             .lock()
             .expect("diagnostics lock poisoned")
             .truncated
-    }
-}
-
-impl Drop for LogOutput {
-    fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
     }
 }
 
@@ -251,10 +237,9 @@ async fn read_lines<R: AsyncRead + Unpin>(
         if line.is_empty() {
             return Ok(());
         }
-        sender
-            .send(line)
-            .await
-            .map_err(|_| anyhow!("log consumer closed"))?;
+        if sender.send(line).await.is_err() {
+            break;
+        }
     }
     Ok(())
 }
@@ -279,30 +264,23 @@ async fn read_diagnostics<R: AsyncRead + Unpin>(
     }
 }
 
-fn signal_group(pid: u32, signal: i32) {
-    // SAFETY: the child is started as leader of its owned process group.
-    unsafe {
-        libc::kill(-(pid as i32), signal);
-    }
-}
-
 async fn reap(child: &mut Child, pid: u32) -> Result<ExitStatus> {
     let status = child.wait().await?;
     // Descendants must not survive the leader or keep its output pipes open.
-    signal_group(pid, libc::SIGKILL);
+    let _ = crate::process::signal_group(pid, libc::SIGKILL);
     Ok(status)
 }
 
 async fn terminate_and_reap(child: &mut Child, pid: u32) -> Result<(ExitStatus, bool)> {
     if let Some(status) = child.try_wait()? {
-        signal_group(pid, libc::SIGKILL);
+        let _ = crate::process::signal_group(pid, libc::SIGKILL);
         return Ok((status, false));
     }
-    signal_group(pid, libc::SIGTERM);
+    let _ = crate::process::signal_group(pid, libc::SIGTERM);
     let status = match timeout(CLOSE_TIMEOUT, reap(child, pid)).await {
         Ok(result) => result?,
         Err(_) => {
-            signal_group(pid, libc::SIGKILL);
+            let _ = crate::process::signal_group(pid, libc::SIGKILL);
             child.wait().await?
         }
     };
@@ -356,7 +334,7 @@ mod tests {
     #[test]
     fn cleanup_failure_preserves_the_read_error_type() {
         let read = std::io::Error::new(std::io::ErrorKind::Interrupted, "query cancelled");
-        let close = Err(anyhow!("journalctl exited with status 7"));
+        let close = Err(anyhow::anyhow!("journalctl exited with status 7"));
         let error = finish_read::<()>(Err(read.into()), close).unwrap_err();
         assert_eq!(
             error.downcast_ref::<std::io::Error>().unwrap().kind(),

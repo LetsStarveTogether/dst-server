@@ -1,11 +1,7 @@
 //! Read existing counters when the SDK collects; no independent sampler is needed.
 
 use super::{Shards, base_attributes};
-use crate::telemetry::{
-    LogExporter,
-    health::{ExporterHealth, HealthKey},
-    local::LocalLog,
-};
+use crate::telemetry::{LogExporter, local::LocalLog};
 use opentelemetry::{KeyValue, metrics::Meter};
 use std::sync::Arc;
 
@@ -19,28 +15,7 @@ fn labels(stage: &'static str, source: &'static str, reason: &'static str) -> [K
     ]
 }
 
-fn health_labels((signal, stage, reason, code, failed): HealthKey) -> Vec<KeyValue> {
-    let mut labels = vec![
-        KeyValue::new("dst.telemetry.signal", signal),
-        KeyValue::new("dst.telemetry.stage", stage),
-        KeyValue::new("dst.telemetry.reason", reason),
-        KeyValue::new(
-            "dst.telemetry.result",
-            if failed { "failure" } else { "success" },
-        ),
-    ];
-    if let Some(code) = code {
-        labels.push(KeyValue::new("rpc.grpc.status_code", i64::from(code)));
-    }
-    labels
-}
-
-pub(super) fn register(
-    meter: &Meter,
-    outputs: Outputs,
-    health: Arc<ExporterHealth>,
-    shards: Shards,
-) {
+pub(super) fn register(meter: &Meter, outputs: Outputs, shards: Shards) {
     let source = outputs.clone();
     meter
         .u64_observable_counter("dst.telemetry.delivery.count")
@@ -145,31 +120,6 @@ pub(super) fn register(
                         } as u64,
                         &labels("otlp", "logs", "pending"),
                     );
-                }
-            })
-            .build();
-    }
-    for (name, unit, transitions) in [
-        ("dst.telemetry.exporter.call.count", "{call}", false),
-        (
-            "dst.telemetry.exporter.transition.count",
-            "{transition}",
-            true,
-        ),
-    ] {
-        let source = outputs.clone();
-        let health = health.clone();
-        meter
-            .u64_observable_counter(name)
-            .with_unit(unit)
-            .with_callback(move |observer| {
-                for (key, count) in health.counters_for(transitions) {
-                    observer.observe(count, &health_labels(key));
-                }
-                if let Some((_, Some(exporter))) = source.as_ref() {
-                    for (key, count) in exporter.health_counters_for(transitions) {
-                        observer.observe(count, &health_labels(key));
-                    }
                 }
             })
             .build();

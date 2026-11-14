@@ -10,8 +10,6 @@ use std::{collections::BTreeMap, sync::Mutex};
 #[path = "../../tests/fixtures/log_collector.rs"]
 mod log_collector;
 
-pub(crate) type HealthKey = (&'static str, &'static str, &'static str, Option<i32>, bool);
-
 #[derive(Clone, Copy)]
 struct Failure {
     reason: &'static str,
@@ -21,16 +19,9 @@ struct Failure {
     first_at_ns: u64,
 }
 
-#[derive(Default)]
-struct State {
-    failures: BTreeMap<(&'static str, &'static str), Failure>,
-    calls: BTreeMap<HealthKey, u64>,
-    transitions: BTreeMap<HealthKey, u64>,
-}
-
 pub(crate) struct ExporterHealth {
     local: Option<LocalLog>,
-    state: Mutex<State>,
+    failures: Mutex<BTreeMap<(&'static str, &'static str), Failure>>,
 }
 
 impl std::fmt::Debug for ExporterHealth {
@@ -45,16 +36,7 @@ impl ExporterHealth {
     pub(crate) fn new(local: Option<LocalLog>) -> Self {
         Self {
             local,
-            state: Mutex::default(),
-        }
-    }
-
-    pub(crate) fn counters_for(&self, transitions: bool) -> BTreeMap<HealthKey, u64> {
-        let state = self.state.lock().unwrap();
-        if transitions {
-            state.transitions.clone()
-        } else {
-            state.calls.clone()
+            failures: Mutex::default(),
         }
     }
 
@@ -67,11 +49,11 @@ impl ExporterHealth {
         failed: bool,
         records: u64,
     ) {
-        let key = (signal, stage, reason, code, failed);
-        let mut state = self.state.lock().unwrap();
-        *state.calls.entry(key).or_default() += 1;
+        let Some(local) = &self.local else { return };
+        let mut failures = self.failures.lock().unwrap();
+        let key = (signal, stage);
         let (failure, previous) = if failed {
-            if let Some(current) = state.failures.get_mut(&(signal, stage))
+            if let Some(current) = failures.get_mut(&key)
                 && current.reason == reason
                 && current.code == code
             {
@@ -86,41 +68,37 @@ impl ExporterHealth {
                 records,
                 first_at_ns: crate::operation::timestamp(),
             };
-            (failure, state.failures.insert((signal, stage), failure))
-        } else if let Some(previous) = state.failures.remove(&(signal, stage)) {
+            (failure, failures.insert(key, failure))
+        } else if let Some(previous) = failures.remove(&key) {
             (previous, Some(previous))
         } else {
             return;
         };
-        *state.transitions.entry(key).or_default() += 1;
-        if let Some(local) = &self.local {
-            let mut body = json!({
-                "result": if failed { "failure" } else { "recovered" },
-                "signal": signal,
-                "stage": stage,
-                "reason": reason,
-                "code": code,
-                "count": failure.count,
-                "records": failure.records,
-                "first_at_ns": failure.first_at_ns,
-                "previous_reason": previous.map(|p| p.reason),
-                "previous_code": previous.and_then(|p| p.code),
-            });
-            if failed {
-                body["previous_count"] = previous.map(|p| p.count).into();
-                body["previous_records"] = previous.map(|p| p.records).into();
-                body["previous_first_at_ns"] = previous.map(|p| p.first_at_ns).into();
-            }
-            local.publish(
-                &LogEvent::new(
-                    "dst.telemetry.exporter_health",
-                    body,
-                    if failed { "WARN" } else { "INFO" },
-                ),
-                StreamKind::Lifecycle,
-            );
+        let mut body = json!({
+            "result": if failed { "failure" } else { "recovered" },
+            "signal": signal,
+            "stage": stage,
+            "reason": reason,
+            "code": code,
+            "count": failure.count,
+            "records": failure.records,
+            "first_at_ns": failure.first_at_ns,
+            "previous_reason": previous.map(|p| p.reason),
+            "previous_code": previous.and_then(|p| p.code),
+        });
+        if failed {
+            body["previous_count"] = previous.map(|p| p.count).into();
+            body["previous_records"] = previous.map(|p| p.records).into();
+            body["previous_first_at_ns"] = previous.map(|p| p.first_at_ns).into();
         }
-        drop(state);
+        local.publish(
+            &LogEvent::new(
+                "dst.telemetry.exporter_health",
+                body,
+                if failed { "WARN" } else { "INFO" },
+            ),
+            StreamKind::Lifecycle,
+        );
     }
 
     pub(crate) fn sdk_result(
@@ -300,17 +278,17 @@ mod tests {
         health.observe("logs", "export", "permanent_error", Some(7), true, 3);
         health.observe("logs", "export", "acknowledged", Some(0), false, 2);
         health.observe("logs", "export", "acknowledged", Some(0), false, 2);
-        assert!(
-            health
-                .state
-                .lock()
-                .unwrap()
-                .failures
-                .contains_key(&("logs", "admission"))
-        );
         health.observe("logs", "admission", "accepted", None, false, 1);
+        let error = OTelSdkError::InternalFailure("private endpoint".into());
+        health
+            .sdk_result("metrics", "export", Err(error))
+            .unwrap_err();
+        health.sdk_result("metrics", "export", Ok(())).unwrap();
         let records = records.drain();
-        assert_eq!(records.len(), 5);
+        assert_eq!(records.len(), 7);
+        assert_eq!(records[5]["body"]["reason"], "internal_failure");
+        assert!(!records[5].to_string().contains("private endpoint"));
+        assert_eq!(records[6]["body"]["result"], "recovered");
         assert_eq!(
             records[1]["body"],
             json!({
@@ -338,10 +316,7 @@ mod tests {
                 "previous_reason": "permanent_error", "previous_code": 7,
             })
         );
-        assert_eq!(health.counters_for(false).values().sum::<u64>(), 9);
-        assert_eq!(health.counters_for(true).values().sum::<u64>(), 5);
         assert_eq!(records[4]["body"]["stage"], "admission");
-        assert!(health.state.lock().unwrap().failures.is_empty());
         assert!(output.close().await);
     }
 }

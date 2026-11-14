@@ -327,13 +327,17 @@ async fn admin_operations_export_targets_results_and_failures_while_games_are_st
             );
         }
         assert_eq!(attribute(&body.values, "result").value, result);
-        assert_ne!(
-            attribute(&body.values, "operation_id"),
-            attribute(&record.attributes, "log.record.uid")
-        );
+        let id = attribute(&record.attributes, "dst.operation.id");
+        assert_ne!(id, attribute(&record.attributes, "log.record.uid"));
         assert_eq!(
-            attribute(&body.values, "operation_id"),
-            attribute(&record.attributes, "dst.operation.id")
+            all_records
+                .iter()
+                .filter(|event| {
+                    event.event_name == "dst.server.operation"
+                        && attribute(&event.attributes, "dst.operation.id") == id
+                })
+                .count(),
+            2
         );
         assert_eq!(
             attribute(&body.values, "error_code").value,
