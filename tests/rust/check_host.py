@@ -15,6 +15,7 @@ from _check_helpers import (
     add_saved_world,
     assert_raises,
     run_cli,
+    wait_until,
     write_executable,
 )
 from dst_server import DstError, LocalHost, Manager, RoomId, RoomSpec
@@ -98,42 +99,38 @@ def spec(number: int) -> RoomSpec:
     return RoomSpec.from_room(definition(number))
 
 
-async def check_offline_failure(host: LocalHost, root: Path) -> None:
-    failure = {
-        "attempt_id": "interrupted-attempt",
-        "cause": "agent_interrupted",
-        "trigger": {
-            "kind": "agent_interrupted",
-            "stage": "unknown",
-            "code": None,
-            "operation_id": None,
-            "observed_at_ms": 100,
-            "force_requested": False,
-        },
-        "shards": {},
-        "complete": False,
-        "classification": {"kind": "retryable"},
-        "catalog_error": None,
-        "decision": {
-            "action": "stay_closed",
-            "reason": "current_retries_exhausted",
-        },
-        "restarts_used": 2,
-        "recovery_attempt_id": "last-retry",
-        "result": "interrupted",
-    }
+async def check_offline_recovery(host: LocalHost, root: Path) -> None:
     control_path = root / "001/.dst-server.json"
     control = json.loads(control_path.read_text())
-    control["recovery"] = {
-        "restarts_used": 2,
-        "closed": "current_retries_exhausted",
-        "last_failure": failure,
+
+    def snapshot(number: int) -> dict:
+        return {
+            "session_id": "SESSION",
+            "snapshot_id": number,
+            "world_file": f"session/SESSION/{number:010}",
+        }
+
+    plan = {
+        "original": snapshot(2),
+        "target": snapshot(1),
+        "before": "ab" * 32,
+        "after": "cd" * 32,
     }
+    target = {"snapshot_id": 1, "shards": {"Master": plan}}
+    control["recovery"] = {"phase": "pinned", "target": target}
+    control_path.write_text(json.dumps(control))
+    pinned = (await host.get_status(1)).recovery
+    assert pinned
+    assert pinned.target
+    assert pinned.target.shards["Master"].original.snapshot_id == 2
+    assert pinned.target.to_dict() == target
+    control["recovery"] = {"phase": "used", "shards": ["Master"]}
     control_path.write_text(json.dumps(control))
     offline = await host.get_status(1)
     assert offline.game is None
     assert offline.recovery is not None
-    assert offline.recovery.last_failure == failure
+    assert offline.recovery.phase == "used"
+    assert offline.recovery.shards == ["Master"]
 
 
 async def check_journal(host: LocalHost, *, user: bool) -> None:
@@ -236,7 +233,7 @@ async def check_lifecycle(host: LocalHost, root: Path, systemctl: Path) -> None:
     statuses = await host.list_rooms()
     assert [entry.number for entry in statuses] == [1, 2]
     assert (await host.get_status(1)).active == "inactive"
-    await check_offline_failure(host, root)
+    await check_offline_recovery(host, root)
 
     trace = systemctl.with_suffix(".trace")
     before = trace.read_bytes()
@@ -294,15 +291,8 @@ async def check_provision(directory: Path) -> None:
         assert not trace.exists()
         assert not blocked.rooms.path(8).exists()
 
-    host = LocalHost(root, units, systemctl=systemctl)
-    custom = definition(9).cluster
-    next(iter(custom.shards.values())).world = WorldgenOverride(
-        enabled=True, settings_preset="CUSTOM_WEST"
-    )
-    with assert_raises(DstError, match="CUSTOM_WEST.wsp"):
-        await host.create(9, custom)
-    assert not host.rooms.path(9).exists()
-    await host.create(8, source_config)
+    host = LocalHost(root, units, systemctl=systemctl, deployment=spec)
+    await check_cancelled_deploy(host, systemctl)
     source = host.rooms.path(8)
     add_saved_world(source)
     trace.unlink()
@@ -321,7 +311,7 @@ async def check_provision(directory: Path) -> None:
     assert not (host.rooms.path(7) / "forest/save").exists()
     assert (await host.get_config(7)).token == "host-fixture-token"
     await host.replace_config(7, await Save.open(source))
-    assert (await host.get_config(7)).token == "host-fixture-token"
+    await check_world_presets(host)
     write_executable(
         directory,
         "systemctl",
@@ -349,6 +339,63 @@ if "daemon-reload" in sys.argv:
     await check_provision_cancelled(host, systemctl)
 
 
+async def check_world_presets(host: LocalHost) -> None:
+    custom = definition(9).cluster
+    world = WorldgenOverride(enabled=True, settings_preset="CUSTOM_WEST")
+    custom.shards["forest"].world = world
+    with assert_raises(DstError, match="CUSTOM_WEST.wsp"):
+        await host.create(9, custom)
+    assert not host.rooms.path(9).exists()
+    before = await host.get_config(7)
+    assert before.token == "host-fixture-token"
+    with assert_raises(DstError, match="CUSTOM_WEST.wsp"):
+        await host.replace_config(7, custom)
+    assert await host.get_config(7) == before
+    world.enabled = False
+    await host.replace_config(7, custom)
+    preset = host.rooms.path(7) / "forest/save/world_presets/CUSTOM_WEST.wsp"
+    preset.parent.mkdir(parents=True, exist_ok=True)
+    preset.write_text(
+        'return {baseid="SURVIVAL_TOGETHER",name="West",desc="",overrides={}}'
+    )
+    world.enabled = True
+    updated = await host.replace_config(7, custom)
+    saved = updated.shards["forest"].world
+    assert isinstance(saved, WorldgenOverride)
+    assert saved.enabled
+    assert saved.settings_preset == "CUSTOM_WEST"
+
+
+async def check_cancelled_deploy(host: LocalHost, systemctl: Path) -> None:
+    write_executable(
+        systemctl.parent,
+        "systemctl",
+        SYSTEMCTL
+        + """
+if "daemon-reload" in sys.argv:
+    import time
+    path.with_suffix(".reloading").touch()
+    while path.with_suffix(".reloading").exists():
+        time.sleep(0.01)
+""",
+    )
+    pending = systemctl.with_suffix(".reloading")
+    task = asyncio.create_task(host.deploy(8))
+    try:
+        await asyncio.to_thread(wait_until, pending.exists)
+        task.cancel()
+        with assert_raises(asyncio.CancelledError):
+            await task
+        with assert_raises(TimeoutError):
+            await asyncio.wait_for(host.wait(), 0.02)
+        (blocked,) = await host.batch([8], GetStatus(), timeout=0.02)
+        assert blocked.state == "not_started"
+    finally:
+        pending.unlink(missing_ok=True)
+        await host.wait()
+        write_executable(systemctl.parent, "systemctl", SYSTEMCTL)
+
+
 async def check_provision_cancelled(host: LocalHost, systemctl: Path) -> None:
     write_executable(
         systemctl.parent,
@@ -365,8 +412,7 @@ if "show" in sys.argv and sys.argv[-1] == "dst-011.service":
     before = trace.read_text().count("daemon-reload")
     async with asyncio.timeout(5):
         batch = asyncio.create_task(host.provision({n: spec(n) for n in (10, 11, 12)}))
-        while not systemctl.with_suffix(".creating").exists():  # ruff: ignore[async-busy-wait]
-            await asyncio.sleep(0.01)
+        await asyncio.to_thread(wait_until, systemctl.with_suffix(".creating").exists)
         batch.cancel()
         with assert_raises(BatchCancelled) as raised:
             await batch
@@ -400,9 +446,7 @@ if "show" in sys.argv and path.with_suffix(".submitted").exists():
     )
     batch = asyncio.create_task(host.batch([1, 2], Stop()))
     try:
-        async with asyncio.timeout(5):
-            while not systemctl.with_suffix(".polling").exists():  # ruff: ignore[async-busy-wait]
-                await asyncio.sleep(0.01)
+        await asyncio.to_thread(wait_until, systemctl.with_suffix(".polling").exists)
         batch.cancel()
         with assert_raises(BatchCancelled) as raised:
             await batch
@@ -536,10 +580,10 @@ def main() -> None:
                 f"drop-in overrides Container.ServiceName: {override}"
             )
             assert "PRIVATE_VALUE" not in result.stdout
-            assert (
-                listed[0]["result"]["value"]["recovery"]["last_failure"]["cause"]
-                == "agent_interrupted"
-            )
+            assert listed[0]["result"]["value"]["recovery"] == {
+                "phase": "used",
+                "shards": ["Master"],
+            }
         assert asyncio.run(host.get_status(2, game=False)) == HostStatus.from_dict(
             damaged_status
         )
