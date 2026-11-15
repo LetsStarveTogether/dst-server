@@ -7,16 +7,19 @@ description = "Read and render Don't Starve Together worlds and generate vanilla
 
 [dependencies]
 anyhow.workspace = true
-base64 = "0.23"
+base64.workspace = true
 boostvoronoi = "0.12.1"
 bytemuck = "1"
 ciborium = "0.2"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-kamadak-exif = "0.6"
-png = "0.18"
-quick-xml = "0.42"
+image.workspace = true
+imageproc = { version = "0.27", default-features = false }
+image-webp.workspace = true
+memchr.workspace = true
+png.workspace = true
+quick-xml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-sha2 = ">=0.11"
+hex.workspace = true
+sha2.workspace = true
