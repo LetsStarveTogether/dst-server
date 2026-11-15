@@ -122,30 +122,26 @@ function player_values.player(client, player)
     return value, loaded
 end
 
+local function percent(component)
+    if component == nil then return json.null end
+    local ok, result = pcall(component.GetPercent, component)
+    return ok and values.is_finite(result) and result or json.null
+end
+
 function player_values.item(item)
-    local condition = values.item_condition(item) or {}
-    local value = {
+    local components = item.components
+    return {
         prefab = item.prefab or "",
         guid = item.GUID,
         skin = item:GetSkinName() or json.null,
-        stack_size = item.components.stackable ~= nil
-            and item.components.stackable:StackSize()
-            or 1,
-        moisture_percent = json.null,
-        uses_percent = condition.uses_percent or json.null,
-        freshness_percent = condition.freshness_percent or json.null,
-        fuel_percent = condition.fuel_percent or json.null,
-        armor_percent = condition.armor_percent or json.null,
-        charge_percent = json.null,
+        stack_size = components.stackable and components.stackable:StackSize() or 1,
+        moisture_percent = components.inventoryitem and components.inventoryitem:GetMoisturePercent() or json.null,
+        uses_percent = percent(components.finiteuses),
+        freshness_percent = percent(components.perishable),
+        fuel_percent = percent(components.fueled),
+        armor_percent = percent(components.armor),
+        charge_percent = percent(components.rechargeable),
     }
-    local components = item.components
-    if components.inventoryitem ~= nil then
-        value.moisture_percent = components.inventoryitem:GetMoisturePercent()
-    end
-    if components.rechargeable ~= nil then
-        value.charge_percent = components.rechargeable:GetPercent()
-    end
-    return value
 end
 
 return player_values

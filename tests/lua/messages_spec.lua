@@ -29,9 +29,7 @@ assert(Networking_Announcement == native)
 local capture = dofile(root .. "/tests/lua/capture_remote.lua")
 local pack = require("dst_server.telemetry").pack
 capture(function(line)
-    local payload = capture.strip(line, "DST_OTEL|")
-    emitted[#emitted + 1] = require("dst_server.wire").decode(payload)
-    io.write(payload, "\n")
+    emitted[#emitted + 1] = capture.decode(line, "DST_OTEL|")
 end)
 local function invoke(callback, ...)
     local before, count = calls, #emitted

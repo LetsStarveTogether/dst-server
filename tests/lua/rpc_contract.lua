@@ -28,6 +28,7 @@ end
 
 local inventory_item = item("twigs", 100)
 local equipped_item = item("axe", 101)
+equipped_item.components.armor = nil
 local active_item = item("torch", 102)
 local overflow_item = item("rocks", 103)
 local inventory = {
@@ -337,13 +338,13 @@ for _, call in ipairs(calls) do
         assert(result[1].steam_id == "76561198000000001" and result[2].steam_id == "76561198000000002")
     elseif call[1] == "get_player" then
         assert(result.userid == "KU_LOADING" and result.steam_id == "76561198000000002")
+    elseif call[1] == "inventory" then
+        assert(result.items[1].item.uses_percent == 0.8)
+        assert(result.equipment[1].item.armor_percent == json.null)
     elseif call[1] == "set_vitals" then
         assert(result and observed.health == 0.5)
     end
-    print(call[1] .. "|" .. wire.encode({
-        ok = true,
-        data = result,
-    }))
+    wire.encode(result)
 end
 
 local original_players, original_lookup = AllPlayers, LookupPlayerInstByUserID

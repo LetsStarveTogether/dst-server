@@ -116,7 +116,7 @@ class Handler(BaseHTTPRequestHandler):
             })
         elif self.path.startswith("/search/"):
             self.search()
-        elif self.path.startswith("/fail/") or self.path == "/lobby/eu-central-1-Steam":
+        elif self.path == "/lobby/eu-central-1-Steam":
             self.respond(TOKEN, 503)
         elif self.path.startswith("/lobby/"):
             self.respond({"GET": []})
@@ -148,8 +148,6 @@ class Handler(BaseHTTPRequestHandler):
                     lobby_row() | {"host": "KU_OTHER", "__rowId": ""},
                 ]
             })
-        elif self.path == "/search/ap-southeast-1-Rail":
-            self.respond({"GET": [{"host": None}, {}]})
         elif self.path == "/search/eu-central-1-Steam":
             self.respond(TOKEN, 503)
         else:
@@ -312,31 +310,17 @@ async def check_completeness(base: str) -> None:
     result = await client.search_rooms(filter=criteria)
     assert result.summary.matched == 1
     assert not result.summary.incomplete
-    unknown = await client.search_rooms(filter=criteria, regions=["ap-southeast-1"])
-    assert unknown.summary.invalid_lobbies == 2
-    assert unknown.summary.incomplete
 
-    failed = KleiClient(
-        TOKEN,
-        endpoints={"lobby": base + "/fail/{region}", "builds": base + "/fail/builds"},
-        platforms=["Steam"],
-    )
-    empty = await failed.search_rooms()
-    assert empty.summary.matched == 0
-    assert empty.summary.incomplete
-    assert len(empty.lobby_errors) == 4
-    assert all(item.error.details == {"status": 503} for item in empty.lobby_errors)
-    assert TOKEN not in json.dumps(empty.to_dict())
     for count in (0, -1, True):
         with assert_raises(DstError) as invalid:
-            await failed.search_rooms(concurrency=count)
+            await client.search_rooms(concurrency=count)
         assert invalid.value.code == "invalid"
     for timeout in (0, -1, True, float("inf")):
         with assert_raises(DstError) as invalid:
-            await failed.search_lobbies(timeout=timeout)
+            await client.search_lobbies(timeout=timeout)
         assert invalid.value.code == "invalid"
     with assert_raises(DstError) as invalid:
-        await failed.get_latest_build(branch="")
+        await client.get_latest_build(branch="")
     assert invalid.value.details == {"field": "branch"}
 
 

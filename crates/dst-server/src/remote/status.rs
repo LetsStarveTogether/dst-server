@@ -23,7 +23,6 @@ use crate::{
     },
     mods::monitor::{Check, Versions},
     room_capnp::target,
-    rpc::codec::{read_error_code, write_error_code},
     status::{AgentStatus, GameStatus},
 };
 
@@ -410,7 +409,7 @@ fn write_operation(mut out: wire::operation_status::Builder<'_>, value: &Operati
         out.reborrow().init_completed_at_ns().set_value(time);
     }
     if let Some(code) = value.error {
-        out.init_error().set_code(write_error_code(code));
+        out.init_error().set_code(code.into());
     }
 }
 
@@ -431,7 +430,7 @@ fn read_operation(reader: wire::operation_status::Reader<'_>) -> Result<Operatio
             .has_completed_at_ns()
             .then_some(reader.get_completed_at_ns()?.get_value()),
         error: if reader.has_error() {
-            Some(read_error_code(reader.get_error()?.get_code()?))
+            Some(reader.get_error()?.get_code()?.into())
         } else {
             None
         },
@@ -717,7 +716,7 @@ mod tests {
         single
             .get_root()?
             .get_error()?
-            .set_code(write_error_code(ErrorCode::Internal));
+            .set_code(ErrorCode::Internal.into());
         assert!(read_local_shard(single.get_root_as_reader()?).is_err());
         Ok(())
     }

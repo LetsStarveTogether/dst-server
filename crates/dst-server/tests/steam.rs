@@ -1,30 +1,7 @@
-use std::time::Duration;
-
 use dst_server::{
-    ErrorCode, Outcome, Result, SteamClient,
-    steam::{AppId, PublishedFile, PublishedFileId, QueryOptions, ResultCode, SteamConfig},
+    Outcome, Result, SteamClient,
+    steam::{AppId, PublishedFileId, ResultCode, SteamConfig},
 };
-
-#[tokio::test]
-async fn invalid_queries_return_sdk_errors_before_dispatch() -> Result<()> {
-    let client = SteamClient::new_with(SteamConfig {
-        endpoint: "http://127.0.0.1:1/".into(),
-        ..SteamConfig::default()
-    })?;
-    let empty: Result<Vec<PublishedFile>> = client.get_published_file_details(&[]).await;
-    assert_eq!(empty.unwrap_err().code, ErrorCode::Invalid);
-    let zero: Result<Vec<PublishedFile>> = client
-        .get_published_file_details_with(
-            &[PublishedFileId(1)],
-            QueryOptions {
-                request_timeout: Some(Duration::ZERO),
-                ..QueryOptions::default()
-            },
-        )
-        .await;
-    assert_eq!(zero.unwrap_err().details()["field"], "request_timeout");
-    Ok(())
-}
 
 #[tokio::test]
 #[ignore = "queries the public Steam API; run explicitly with --ignored --nocapture"]

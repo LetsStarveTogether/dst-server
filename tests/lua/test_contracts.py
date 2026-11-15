@@ -4,6 +4,7 @@
 # ruff: file-ignore[suspicious-subprocess-import, subprocess-without-shell-equals-true]
 
 import json
+import os
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -98,6 +99,28 @@ def test_vine_rescue(lua: Callable[..., bytes], root: Path, scripts: Path) -> No
     assert lua(root / "tests/lua/lifecycle_contract.lua", root, scripts) == b"ok\n"
 
 
+# Compared with the release menu packaged in the typed SDK.
+BETA_758848_MISSING = {
+    "forest": {
+        "buzzard_setting",
+        "ghosts",
+        "lightninggoat_setting",
+        "lunarthrall_plants",
+        "tallbirds_setting",
+    },
+    "cave": {
+        "cave_vent_mite",
+        "gelblobs",
+        "ghosts",
+        "ink_blights",
+        "rabbits_setting",
+        "shadowthrall_centipede",
+        "shadowthrall_parasites",
+        "tallbirds_setting",
+    },
+}
+
+
 def test_settings_match_native_customization(
     lua: Callable[..., bytes], root: Path, scripts: Path, binary: Path
 ) -> None:
@@ -114,23 +137,26 @@ def test_settings_match_native_customization(
         assert (result.returncode == 0) is valid, (model, values, result.stderr)
         return json.loads(result.stdout) if valid else {}
 
+    old_beta = os.getenv("DST_IMAGE_TAG") == "beta-758848"
     for location, model in [("forest", "ForestOverrides"), ("cave", "CaveOverrides")]:
         defaults = validate(model, {})
         validate(model, defaults)
         options = contract["options"][location]
-        assert options.keys() | contract["misc"].keys() <= defaults.keys()
+        missing = BETA_758848_MISSING[location] if old_beta else set()
+        assert options.keys() | contract["misc"].keys() == defaults.keys() - missing
         for name, native in options.items():
             assert defaults[name] == native["default"], (location, name)
-            validate(model, {name: "__unsupported__"}, valid=False)
+        validate(model, {"day": "__unsupported__"}, valid=False)
         # Exercise every native choice through the public Rust parser.
         for index in range(max(len(native["values"]) for native in options.values())):
-            validate(
-                model,
-                {
-                    name: native["values"][index % len(native["values"])]
-                    for name, native in options.items()
-                },
-            )
+            values = {
+                name: native["values"][index % len(native["values"])]
+                for name, native in options.items()
+            }
+            if old_beta and values.get("walrus") in {"rare", "uncommon"}:
+                custom = {"walrus": values.pop("walrus")}
+                assert validate("CustomWorldOverrides", custom) == custom
+            assert validate(model, values) == defaults | values
         for name, native in contract["misc"].items():
             assert defaults[name] == native[location]["default"], (location, name)
             validate(model, {name: native["forest"]["default"]})

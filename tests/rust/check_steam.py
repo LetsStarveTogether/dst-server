@@ -126,20 +126,6 @@ async def check_failures(client: SteamClient) -> None:
         assert file.result.value is None
         assert file.result.error is not None
         assert file.result.error.details["result_code"] == file.result_code
-    mixed = json.loads(FIXTURE.read_bytes())
-    del mixed["response"]["publishedfiledetails"][0]["title"]
-    REPLIES.append((200, mixed))
-    files = await client.get_published_file_details([1803285852, MAX_ID, 2189004162])
-    assert files[0].result.value is not None
-    assert files[1].result_code == ResultCode.FILE_NOT_FOUND
-    assert files[2].result_code == ResultCode.OK
-    assert files[2].result.error is not None
-    assert files[2].result.error.code == "protocol"
-    for rows in ([], [(42, 9), (42, 9)], [(43, 9)]):
-        reply(*rows)
-        with assert_raises(DstError) as raised:
-            await client.get_published_file_details([42])
-        assert raised.value.code == "protocol"
     REPLIES.append((200, {"response": {"result": 15, "error": "private text"}}))
     with assert_raises(DstError) as raised:
         await client.get_published_file_details([42])

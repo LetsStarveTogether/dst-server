@@ -3,20 +3,17 @@ use super::{REDACTED, text};
 use crate::{
     host_error_capnp::failure,
     model::Error,
-    rpc::{
-        codec::{read_error_code, write_error_code},
-        failure::{read_public, write_public},
-    },
+    rpc::failure::{read_public, write_public},
 };
 use anyhow::{Result, ensure};
 
 pub(super) fn write_redacted(mut out: failure::Builder<'_>, error: &Error) {
-    out.set_code(write_error_code(error.code));
+    out.set_code(error.code.into());
     out.set_message(REDACTED);
 }
 
 pub(super) fn write_error(mut out: failure::Builder<'_>, error: &Error) -> Result<()> {
-    out.set_code(write_error_code(error.code));
+    out.set_code(error.code.into());
     out.set_message(error.message.as_str());
     if let Some(details) = error.public() {
         write_public(out.init_details(), details)?;
@@ -26,10 +23,7 @@ pub(super) fn write_error(mut out: failure::Builder<'_>, error: &Error) -> Resul
 
 pub(super) fn read_error(input: failure::Reader<'_>) -> Result<Error> {
     ensure!(input.has_message(), "missing error message");
-    let mut error = Error::new(
-        read_error_code(input.get_code()?),
-        text(input.get_message())?,
-    );
+    let mut error = Error::new(input.get_code()?.into(), text(input.get_message())?);
     if input.has_details() {
         error = error.with_public(read_public(input.get_details()?)?);
     }
