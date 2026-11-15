@@ -15,21 +15,34 @@ lint: fmt
     uv run --locked ruff check --fix .
     uv run --locked rumdl check --fix .
 
-tc: lint
+tc: lint _types
+
+_types:
     cargo clippy --locked --workspace --all-targets -- -D warnings
     sh tests/consumer/check.sh
-    uv run --locked ty check python
+    uv run --locked --only-group dev ty check python
 
-_test-core: tc
-    cargo nextest run --locked -p dst-server -p dst-worldgen --all-targets
+check: _types
+    uv lock --check
+    cargo fmt --all -- --check
+    uv run --locked --only-group dev ruff format --check .
+    uv run --locked --only-group dev ruff check --no-fix .
+    uv run --locked --only-group dev rumdl check .
+
+ci: check (_test-core "ci") _wheel
+
+_test-core profile="default":
+    cargo nextest run --locked -p dst-server -p dst-worldgen --all-targets --profile {{quote(profile)}}
     cargo build --locked -p dst-server --bin dst-server --example rpc_fixture
-    uv run --locked --only-group dev pytest tests/lua
+    uv run --locked --only-group dev pytest
 
-test: _test-core
+test: tc _test-core
     uv sync --locked --all-groups --reinstall-package dst-server
     uv run --locked --no-sync sh tests/rust/run_sdk_checks.sh python "$PWD/target/debug/examples/rpc_fixture" "$PWD/target/debug/dst-server"
 
-build: _test-core
+build: tc _test-core _wheel
+
+_wheel:
     #!/bin/sh
     set -eu
     uv build --clear --out-dir dist --no-create-gitignore --no-sources -C 'maturin.build-args=--compatibility pypi'
@@ -38,20 +51,13 @@ build: _test-core
     uv venv "$venv"
     uv pip install --python "$venv/bin/python" --no-deps dist/dst_server-*.whl
     sh tests/rust/run_sdk_checks.sh "$venv/bin/python" "$PWD/target/debug/examples/rpc_fixture" "$PWD/target/debug/dst-server"
+    uv run --locked --only-group dev python tools/build_manifest.py \
+        --output "$venv/build-manifest.json" \
+        --artifact target/debug/dst-server --artifact dist/*.whl --artifact dist/*.tar.gz
 
 # Verify the packaged wheel and repository hooks.
 verify: build
     uv run --locked prek run --all-files --show-diff-on-failure --skip just-check
-
-check:
-    uv lock --check
-    cargo fmt --all -- --check
-    cargo clippy --locked --workspace --all-targets -- -D warnings
-    sh tests/consumer/check.sh
-    uv run --locked ruff format --check .
-    uv run --locked ruff check --no-fix .
-    uv run --locked ty check python
-    uv run --locked rumdl check .
 
 clean:
     fd -I -t d -F __pycache__ -x rm -rf
