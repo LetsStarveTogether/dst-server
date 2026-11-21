@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub use crate::driver::TelemetryProfile;
+pub use crate::driver::Recording;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,7 +49,7 @@ pub struct LastError {
 /// Project only telemetry fields from the game's health response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureHealth {
-    pub profile: TelemetryProfile,
+    pub recording: Recording,
     pub telemetry_status: TelemetryStatus,
     pub capabilities: BTreeMap<String, Capability>,
     pub faults: BTreeMap<String, Fault>,
@@ -96,7 +96,6 @@ pub struct RoomLoss {
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoverageBody {
-    pub requested_profile: TelemetryProfile,
     #[serde(flatten)]
     pub health: CaptureHealth,
     pub shard_loss: ShardLoss,
@@ -123,7 +122,7 @@ mod tests {
     #[test]
     fn only_game_health_allows_extra_fields_and_history_requires_named_fields() {
         let mut body = json!({
-            "requested_profile": "off", "profile": "off", "telemetry_status": "disabled",
+            "recording":{"statistics":false,"game_logs":false}, "telemetry_status": "disabled",
             "capabilities": {}, "faults": {}, "revision": 0, "errors": 0,
             "play_queue_dropped": 0, "last_error": null,
             "shard_loss": ShardLoss::default(), "room_loss": RoomLoss::default(),

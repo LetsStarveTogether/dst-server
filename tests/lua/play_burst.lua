@@ -112,5 +112,13 @@ return function(entity, advance, frames)
     GetStaticTick = static_tick
     advance()
     assert(guests[1].components.eater:Eat(food) and #frames == before + 9)
-    io.write("ok\n")
+
+    advance()
+    before = #frames
+    for i = 1, 132 do kill(entity("spider", 400 + i)) end
+    assert(#frames == before + 4)
+    GetStaticTick = nil -- The final Lua turn cannot rely on another static tick.
+    Shutdown()
+    assert(#frames == before + 132 and health().play_queue_dropped == 6)
+    for i = 1, 132 do assert(record(before + i).data.victim.guid == 400 + i) end
 end

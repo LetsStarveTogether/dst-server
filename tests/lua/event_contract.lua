@@ -1,5 +1,5 @@
 -- Drive real game listeners and components, then feed their wire frames to the Rust/Python decoders.
-local root, scripts, profile = assert(arg[1]), assert(arg[2]), assert(arg[3])
+local root, scripts, mode = assert(arg[1]), assert(arg[2]), assert(arg[3])
 dofile(root .. "/tests/lua/setup.lua")(root, scripts)
 require("class")
 require("vector3")
@@ -32,6 +32,9 @@ local function latest(name)
     return assert(list[#list], "missing " .. name)
 end
 local frames = {}
+local function write_frames()
+    for _, frame in ipairs(frames) do io.write(frame, "\n") end
+end
 local nonce = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 local capture = dofile(root .. "/tests/lua/capture_remote.lua")
 capture(function(frame)
@@ -45,6 +48,7 @@ capture(function(frame)
 end)
 
 local player = entity("wilson", 2, "KU_PLAYER")
+player.components.health = { IsDead = function() return false end }
 local friend = entity("wendy", 3, "KU_FRIEND")
 local plant = entity("berrybush_juicy", 4)
 local fruit = entity("berries_juicy", 5)
@@ -114,29 +118,37 @@ local walk, attack = ACTIONS.WALKTO.fn, ACTIONS.ATTACK.fn
 local combat = require("components/combat")
 local get_attacked, resolve, do_attack = combat.GetAttacked, combat.GetAttacked_Internal, combat.DoAttack
 local driver = require("dst_server")
-local options = { nonce = nonce, generation = 1, profile = profile }
+local logs = mode == "both" or mode == "logs"
+local enabled = mode ~= "off"
+local options = { nonce = nonce, generation = 1, recording = { statistics = mode == "both" or mode == "statistics", game_logs = logs } }
 local health = driver.install(options)
-assert(health.capabilities.public_chat == (profile == "off" and "disabled" or "active"))
-local optional = profile == "play" and "active" or "disabled"
-assert(health.capabilities.actions == optional and health.capabilities.deployment == optional)
+assert(health.capabilities.public_chat == (logs and "active" or "disabled"))
+local optional = logs and "active" or "disabled"
+assert(health.capabilities.actions == optional and health.capabilities.deployment == (enabled and "active" or "disabled"))
 local connections = require("dst_server.connections")
-local final_activity, quit = nil, false
+local final_activity, shutdown_frames, quit = nil, nil, false
 Shutdown = function() quit = true end
-connections.install(TheWorld, function(presence) final_activity = presence end)
+connections.install(TheWorld, function(presence) final_activity, shutdown_frames = presence, #frames end)
 connections.start(TheWorld)
-if profile ~= "off" then require("dst_server.vote_events").install() end
+if logs then require("dst_server.vote_events").install() end
 assert(not pcall(driver.install, options), "a second install must not stack wrappers")
 assert(BufferedAction.Do == action and ACTIONS.WALKTO.fn == walk and ACTIONS.ATTACK.fn == attack)
 assert(combat.GetAttacked == get_attacked and combat.GetAttacked_Internal == resolve and combat.DoAttack == do_attack)
-assert((ACTIONS.HEAL.fn ~= heal) == (profile == "play") and (deployable.Deploy ~= deploy) == (profile == "play"))
-assert(profile == "play" or (pickable.Pick == pick and stewer.Harvest == harvest))
+assert((ACTIONS.HEAL.fn ~= heal) == (logs) and (deployable.Deploy ~= deploy) == enabled)
+assert(enabled or (pickable.Pick == pick and stewer.Harvest == harvest))
 local listeners = player.event_listeners or {}
 assert(not listeners.newstate)
-assert((listeners.attacked ~= nil) == (profile == "play") and (listeners.onhitother ~= nil) == (profile == "play"))
+assert((listeners.attacked ~= nil) == (logs) and (listeners.onhitother ~= nil) == (logs))
 if arg[4] == "burst" then
     local reads_before = roster_reads
     dofile(root .. "/tests/lua/play_burst.lua")(entity, advance, frames)
-    assert(roster_reads == reads_before and id_lookups == 0, "gameplay must use local player identity")
+    assert(quit and final_activity and shutdown_frames == #frames)
+    assert(roster_reads == reads_before + 1 and id_lookups == 0, "only shutdown should read the roster")
+    quit = false
+    GetPlayerClientTable = function() error("roster unavailable") end
+    Shutdown()
+    assert(quit)
+    io.write("ok\n")
     return
 end
 
@@ -164,7 +176,7 @@ OnSimPaused()
 assert(not pcall(driver.call, "save", {}))
 OnSimUnpaused()
 assert(driver.call("save", {}))
-if profile == "off" then
+if mode == "off" then
     assert(#snapshots == 0 and not player.event_listeners and next(watchers) == nil)
     TheWorld:PushEvent("ms_playerjoined", player)
     player:PushEvent("ms_skilltreeinitialized")
@@ -185,6 +197,29 @@ player._PostActivateHandshakeState_Server = POSTACTIVATEHANDSHAKE.READY
 player:PushEvent("ms_skilltreeinitialized")
 snapshots[1]()
 assert(latest("dst.server.presence").players[1].loaded == true)
+assert(initial.players[1].guid == player.GUID and initial.paused == false)
+if not logs then
+    assert(not player.event_listeners.oneat and player.event_listeners.finishedwork and not next(watchers))
+    player:PushEvent("murdered", {victim = frog, stackmult = 3})
+    assert(latest("dst.player.creature_murdered").count == 3)
+    -- A player can finish the handshake before joining and reroll before the next roster poll.
+    local ready = entity("willow", 97, "KU_READY")
+    ready._PostActivateHandshakeState_Server = POSTACTIVATEHANDSHAKE.READY
+    TheWorld:PushEvent("ms_playerjoined", ready)
+    assert(latest("dst.player.loaded").player.userid == ready.userid)
+    TheWorld:PushEvent("ms_playerdespawnanddelete", ready)
+    assert(latest("dst.player.shard_left").player.userid == ready.userid)
+    TheWorld:PushEvent("ms_playerleft", ready)
+    assert(#records("dst.player.shard_left") == 1)
+    Networking_Say(2, "KU_PLAYER", "Will", "wilson", "hello")
+    player:PushEvent("builditem", {recipe = {name = "rope", numtogive = 3}, item = entity("rope", 11)})
+    assert(latest("dst.player.crafted").products.rope == 3 and #records("dst.player.public_chat") == 0)
+    local rolls = 0
+    local recipe = {name = "special", override_numtogive_fn = function() rolls = rolls + 1 return 4 end}
+    player:PushEvent("builditem", {recipe = recipe, item = entity("special", 12)})
+    assert(recipe.override_numtogive_fn() == 4 and rolls == 1 and latest("dst.player.crafted").products.special == 4)
+    return write_frames()
+end
 player._PostActivateHandshakeState_Server = nil
 snapshots[1]()
 assert(latest("dst.server.presence").players[1].loaded == nil)
@@ -217,8 +252,8 @@ assert(latest("dst.entity.death").victim.userid == "KU_PLAYER")
 local follower = entity("pigman", 9)
 follower.components.follower = {GetLeader = function() return friend end}
 TheWorld:PushEvent("entity_death", {inst = frog, afflicter = follower})
-assert(#records("dst.entity.death") == (profile == "play" and 2 or 1))
-if profile == "play" then
+assert(#records("dst.entity.death") == 2)
+do
     local kill = latest("dst.entity.death")
     assert(kill.afflicter.prefab == "pigman" and kill.attributed_userid == "KU_FRIEND")
     local tornado = entity("tornado", 13)
@@ -248,12 +283,8 @@ do
     for _, attacker in ipairs({catapult, bernie}) do
         local before = #deaths
         kill(frog, attacker)
-        if profile == "play" then
-            assert(#deaths == before + 1 and deaths[#deaths].attributed_userid == friend.userid)
-            assert(deaths[#deaths].afflicter.guid == attacker.GUID and deaths[#deaths].afflicter.userid == nil)
-        else
-            assert(#deaths == before)
-        end
+        assert(#deaths == before + 1 and deaths[#deaths].attributed_userid == friend.userid)
+        assert(deaths[#deaths].afflicter.guid == attacker.GUID and deaths[#deaths].afflicter.userid == nil)
     end
     local projectile = entity("winona_catapult_projectile", 72)
     projectile.components.complexprojectile = {attacker = catapult}
@@ -329,17 +360,20 @@ TheWorld:PushEvent("master_worldvoterupdate", {commandid = 42, starteruserid = "
 TheWorld:PushEvent("master_worldvoterupdate", {commandid = 0})
 commands.FinishVote("kick", {user = "KU_FRIEND", username = "Friend"}, {})
 
-if profile == "play" then
+do
     advance()
     local drops = 0
-    plant.components.lootdropper = {SpawnLootPrefab = function() drops = drops + 1 end}
+    plant.components.lootdropper = {SpawnLootPrefab = function()
+        drops = drops + 1
+        plant:PushEvent("loot_prefab_spawned", {loot = fruit})
+    end}
     local bush = setmetatable({inst = plant, droppicked = true, numtoharvest = 3, product = fruit.prefab,
         canbepicked = true, caninteractwith = true}, {__index = pickable})
     local returns = pack(bush:Pick(player))
     assert(returns.n == 5 and returns[1] and returns[2] == nil and returns[4] == "mod result")
     assert(not bush:Pick(player) and drops == 3)
     local single = latest("dst.player.picked")
-    assert(#records("dst.player.picked") == 1 and single.source == plant.prefab and single.count == 1)
+    assert(#records("dst.player.picked") == 1 and single.source == plant.prefab and single.count == 1 and single.products[fruit.prefab] == 3)
     bush.canbepicked = true
     assert(bush:Pick(TheWorld))
     player:PushEvent("picksomethingfromaoe", {harvestedcount = 4})
@@ -351,12 +385,29 @@ if profile == "play" then
 
     local delivered = 0
     player.components.inventory = {GiveItem = function() delivered = delivered + 1 end}
-    SpawnPrefab = function(prefab) return entity(prefab, 10) end
+    SpawnPrefab = function(prefab)
+        local item = entity(prefab, 10)
+        item.components.inventoryitem = {InheritWorldWetnessAtTarget = noop}
+        return item
+    end
     local pot = setmetatable({inst = plant, done = true, product = "meatballs", chef_id = friend.userid}, {__index = stewer})
     assert(pot:Harvest(player) and not pot:Harvest(player) and delivered == 1)
     assert(#records("dst.player.dish_harvested") == 1)
     local dish = latest("dst.player.dish_harvested")
     assert(dish.chef_userid == friend.userid and dish.player.userid == player.userid and dish.product == "meatballs")
+
+    advance()
+    local cactus = entity("oasis_cactus", 93)
+    cactus.has_flower = true
+    local function pick_flower(inst, picker)
+        if inst.has_flower then picker.components.inventory:GiveItem(SpawnPrefab("cactus_flower")) end
+        inst.has_flower = false
+    end
+    local flowering = setmetatable({inst = cactus, canbepicked = true, caninteractwith = true,
+        product = "cactus_meat", numtoharvest = 1, onpickedfn = pick_flower}, {__index = pickable})
+    assert(flowering:Pick(player) and delivered == 3)
+    local loot = latest("dst.player.picked").products
+    assert(loot.cactus_meat == 1 and loot.cactus_flower == 1)
 
     fruit.components.inventoryitem = {RemoveFromOwner = noop}
     local trader = setmetatable({inst = player, enabled = true, test = function() return false end},
@@ -368,13 +419,40 @@ if profile == "play" then
 
     player:PushEvent("oneat", {food = fruit, feeder = friend})
     player:PushEvent("builditem", {recipe = {name = "axe"}, item = entity("axe", 11)})
+    player:PushEvent("working", {})
     local skeleton = entity("skeleton_player", 74)
     skeleton.userid = friend.userid
     local workable = setmetatable({inst = skeleton, action = ACTIONS.HAMMER, workleft = 1},
         {__index = require("components/workable")})
+    skeleton.components.workable = workable
+    -- Like meatrack2, size the stack only after SpawnLootPrefab returns.
+    MAXUINT = 4294967295
+    skeleton.components.lootdropper = setmetatable({inst = skeleton, FlingItem = noop},
+        {__index = require("components/lootdropper")})
+    local function drop_salt(count)
+        local salt = skeleton.components.lootdropper:SpawnLootPrefab("saltrock")
+        salt.components.stackable:SetStackSize(count)
+        salt.prefab, salt.components = nil, nil -- The entity may be gone by finishedwork.
+    end
+    local spawn = SpawnPrefab
+    SpawnPrefab = function(prefab)
+        local salt = entity(prefab, 79)
+        salt.components.stackable = setmetatable({inst = salt, stacksize = 1}, {__index = require("components/stackable")})
+        return salt
+    end
+    workable.onfinish = function()
+        skeleton:PushEvent("loot_prefab_spawned", {loot = fruit})
+        drop_salt(3)
+    end
+    workable.workleft = 2
+    workable.onwork = function() drop_salt(2) end
     workable:WorkedBy_Internal(player, 1)
-    player:PushEvent("harvestsomething", {object = plant})
-    player:PushEvent("fishcaught", {fish = entity("oceanfish_small_1_inv", 12)})
+    workable.onwork = nil
+    workable:WorkedBy_Internal(player, 1)
+    SpawnPrefab = spawn
+    local harvestable = setmetatable({inst = plant, produce = 3, product = fruit.prefab,
+        CanBeHarvested = function() return true end}, {__index = require("components/harvestable")})
+    assert(harvestable:Harvest(player))
     player:PushEvent("startstarving")
     -- The game and LuaJIT supply the bit library used by Klei's health component.
     if bit then
@@ -396,15 +474,49 @@ if profile == "play" then
     player:PushEvent("murdered", {victim = frog, stackmult = 4, negligent = true})
     while next(TheWorld.pendingtasks or {}) do advance() end
     local work = latest("dst.player.finished_work")
+    assert(latest("dst.player.harvested").products[fruit.prefab] == 3)
+    -- WX-78's scanner returns items through a callback without a fixed product.
+    advance()
+    local harvests = records("dst.player.harvested")
+    local count = #harvests
+    harvestable.product, harvestable.onharvestfn = nil, noop
+    assert(harvestable:Harvest(player))
+    harvestable.can_harvest_fn = function() return false end
+    assert(not harvestable:Harvest(player))
+    assert(#harvests == count + 1 and harvests[#harvests].products == nil)
+    assert(latest("dst.player.work_yield").products.saltrock == 2)
+    assert(work.products.saltrock == 3 and work.products[fruit.prefab] == 1 and dish.products.meatballs == 1)
     assert(work.player.userid == player.userid and work.action_id == "HAMMER")
     assert(work.target.guid == skeleton.GUID and work.target.userid == nil)
     assert(#records("dst.player.recipe_unlocked") == 1)
     advance()
-    dofile(root .. "/tests/lua/gameplay_actions_contract.lua")(entity, player, friend, records, pack)
+    dofile(root .. "/tests/lua/gameplay_actions_contract.lua")(entity, player, friend, records, pack, advance)
     dofile(root .. "/tests/lua/combat_contract.lua")(entity, advance, records)
-else
-    assert(not (player.event_listeners.oneat or player.event_listeners.finishedwork))
-    assert(#records("dst.player.dice_rolled") == 0)
+end
+do
+    while next(TheWorld.pendingtasks or {}) do advance() end
+    advance()
+    ProfileStatsAdd = noop
+    local fire = setmetatable({inst = plant}, {__index = require("components/cooker")})
+    local meat, cooked = entity("meat", 91), entity("cookedmeat", 92)
+    meat.Remove = noop
+    meat.components.cookable = {Cook = function() return cooked end}
+    assert(fire:CookItem(meat, player) == cooked)
+    local roast = latest("dst.player.dish_harvested")
+    assert(roast.chef_userid == player.userid and roast.products.cookedmeat == 1)
+
+    local weight = {__index = require("components/weighable")}
+    local fish = entity("oceanfish_small_1", 93)
+    local source = setmetatable({inst = fish}, weight)
+    fish.fish_def, fish.components.weighable = {}, source
+    player:PushEvent("fishcaught", {fish = fish})
+    local landed = setmetatable({inst = entity("oceanfish_small_1_inv", 94)}, weight)
+    landed:CopyWeighable(source)
+    source:SetPlayerAsOwner(nil)
+    assert(latest("dst.player.fished").products.oceanfish_small_1_inv == 1)
+    player:PushEvent("fishcaught", {fish = fish})
+    source:SetPlayerAsOwner(nil)
+    assert(#records("dst.player.fished") == 2 and not next(latest("dst.player.fished").products))
 end
 -- A departing avatar can have its account cleared during a seamless character swap.
 local snapshot_player = entity("wilson", 14, "KU_OFFLINE")
@@ -412,7 +524,9 @@ snapshot_player.is_snapshot_user_session = true
 TheWorld:PushEvent("ms_playerleft", snapshot_player)
 assert(#records("dst.player.shard_left") == 0)
 player.userid = nil
+TheWorld:PushEvent("ms_playerdespawn", player)
 TheWorld:PushEvent("ms_playerleft", player)
+assert(#records("dst.player.shard_left") == 1)
 assert(latest("dst.player.shard_left").player.userid == "KU_PLAYER")
-assert(id_lookups == 0 and driver.health().errors == (profile == "play" and 1 or 0))
-for _, frame in ipairs(frames) do io.write(frame, "\n") end
+assert(id_lookups == 0 and driver.health().errors == (logs and 1 or 0))
+write_frames()

@@ -3,14 +3,15 @@
 # The Lua programs and scripts directory are trusted repository test fixtures.
 # ruff: file-ignore[suspicious-subprocess-import, subprocess-without-shell-equals-true, print]
 import json
-import shutil
 import subprocess
 import sys
+from itertools import product
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _check_helpers import assert_raises
 from dst_server import DstError
+from dst_server._native import event_capture
 from dst_server.events import event_names, validate_event
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -19,16 +20,14 @@ ROOT = Path(__file__).resolve().parents[2]
 def main() -> None:
     names = set(event_names())
     count = 0
-    for name in ("lua5.1", "luajit"):
-        runtime = shutil.which(name)
-        assert runtime, f"{name} is required to validate live event producers"
+    for runtime, mode in product(("lua5.1", "luajit"), ("both", "statistics")):
         result = subprocess.run(
             [
                 runtime,
                 str(ROOT / "tests/lua/event_contract.lua"),
                 str(ROOT),
                 str(ROOT / "dst-scripts/scripts"),
-                "play",
+                mode,
             ],
             capture_output=True,
             check=True,
@@ -42,7 +41,11 @@ def main() -> None:
             assert validated["data"] is not record["data"]
             emitted.add(record["event"])
             count += 1
-        assert emitted == names, (names - emitted, emitted - names)
+        if mode == "statistics":
+            assert emitted
+            assert all(event_capture(event)[0] for event in emitted)
+        else:
+            assert emitted == names, (names - emitted, emitted - names)
 
     event = {
         "nonce": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
@@ -56,15 +59,8 @@ def main() -> None:
         "data": {"name": "cycles", "value": 2**53 - 1},
     }
     assert validate_event(event) == event
-    projected_chat = {
-        "userid": "KU_PLAYER",
-        "name": None,
-        "prefab": None,
-        "message": "SECRET_TOKEN",
-        "emote": False,
-    }
     for changes in (
-        {"event": "dst.player.chat", "data": projected_chat},
+        {"event": "dst.player.unknown"},
         {"generation": True},
         {"tick": 0.0},
         {"data": {"name": "cycles", "value": 2**53}},

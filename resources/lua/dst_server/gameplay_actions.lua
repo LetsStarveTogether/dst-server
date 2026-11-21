@@ -59,17 +59,17 @@ end
 function gameplay_actions.install()
     local actions = rawget(_G, "ACTIONS")
     if type(actions) ~= "table" then return false end
-    local installed = false
+    local complete = true
     for _, id in ipairs(action_ids) do
         local action = actions[id]
         if type(action) == "table" and type(action.fn) == "function" then
             action.fn = observe(id, action.fn)
-            installed = true
         else
+            complete = false
             telemetry.report("actions." .. id:lower(), "installation_failed")
         end
     end
-    return installed
+    return complete
 end
 
 return gameplay_actions

@@ -1,8 +1,8 @@
-local root, scripts, profile = assert(arg[1]), assert(arg[2]), assert(arg[3])
+local root, scripts = assert(arg[1]), assert(arg[2])
 dofile(root .. "/tests/lua/setup.lua")(root, scripts)
 local state = require("dst_server.state")
 state.nonce, state.generation = "01ARZ3NDEKTSV4RRFFQ69G5FAV", 4
-state.requested_profile, state.telemetry_active = profile, profile ~= "off"
+state.recording.game_logs, state.telemetry_active = true, true
 TheWorld = { meta = { session_identifier = "SESSION" }, state = { cycles = 2 } }
 GetTick = function() return 10 end
 GetTimeReal = function() return 20 end
@@ -20,10 +20,8 @@ local function native(...)
 end
 Networking_Say, Networking_RollAnnouncement, Networking_Announcement = native, native, native
 local messages = require("dst_server.message_events")
-if profile ~= "off" then messages.install_public_chat() end
-if profile == "play" then messages.install_dice() end
-assert((Networking_Say == native) == (profile == "off"))
-assert((Networking_RollAnnouncement == native) == (profile ~= "play"))
+messages.install_public_chat()
+messages.install_dice()
 assert(Networking_Announcement == native)
 
 local capture = dofile(root .. "/tests/lua/capture_remote.lua")
@@ -50,16 +48,15 @@ local fallback = invoke(Networking_Say, 1, "", nil, "", "hello", nil, false, fal
 local unknown = invoke(Networking_Say, 2, nil, nil, "", "hello", nil, false, false)
 local dice = invoke(Networking_RollAnnouncement, "KU_A", "Name", "wilson", nil, { 1, 6 }, 6)
 assert(invoke(Networking_Announcement, "formatted dice") == nil)
-if profile ~= "off" then
-    assert(chat.event == "dst.player.public_chat" and chat.data.userid == "KU_A" and chat.data.message == text and chat.data.emote)
-    assert(chat.data.player == nil and chat.data.whisper == nil)
-    assert(fallback.data.userid == "KU_ENTITY" and fallback.data.prefab == json.null)
-    assert(unknown.data.userid == json.null)
-end
-if profile == "play" then assert(dice.event == "dst.player.dice_rolled" and dice.data.rolls[2] == 6) end
-assert(#emitted == (profile == "off" and 0 or profile == "play" and 4 or 3))
+assert(chat.event == "dst.player.public_chat" and chat.data.userid == "KU_A" and chat.data.message == text and chat.data.emote)
+assert(chat.data.player == nil and chat.data.whisper == nil)
+assert(fallback.data.userid == "KU_ENTITY" and fallback.data.prefab == json.null)
+assert(unknown.data.userid == json.null)
+assert(dice.event == "dst.player.dice_rolled" and dice.data.rolls[2] == 6)
+assert(#emitted == 4)
 local ok, err = pcall(Networking_Say, failure, "KU_A", nil, nil, "native failed")
 assert(not ok and err == failure)
 Ents[1].IsValid = function() error("mod entity is gone") end
 assert(invoke(Networking_Say, 1, "", nil, nil, "unknown sender") == nil)
-assert(state.errors == (profile == "off" and 0 or 1))
+assert(state.errors == 1)
+print("ok")

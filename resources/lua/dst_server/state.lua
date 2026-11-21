@@ -2,7 +2,7 @@ return {
     sim_paused = false,
     installed = false,
     control_ready = false,
-    requested_profile = "off",
+    recording = { statistics = false, game_logs = false },
     last_error = nil,
     telemetry_active = false,
     nonce = nil,

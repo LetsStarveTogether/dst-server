@@ -92,13 +92,14 @@ function connections.install(inst, report_shutdown)
             local userid = type(data) == "table" and values.userid(data.userid)
             if not userid then return end
             identities[userid] = nil
-            if capture then telemetry.emit(event_name, { userid = userid }) end
+            if capture and state.recording.game_logs then telemetry.emit(event_name, { userid = userid }) end
         end, true))
     end
     if report_shutdown and type(Shutdown) == "function" then
         local shutdown = Shutdown
         Shutdown = function(...)
             -- c_shutdown saves asynchronously. This callback is the final Lua turn before TheSim:Quit().
+            pcall(telemetry.flush_play)
             pcall(function()
                 if reliable then report_shutdown(observation()) end
             end)
@@ -137,9 +138,9 @@ local function snapshot()
     local players = {}
     for _, player in ipairs(AllPlayers) do
         local userid = player:IsValid() and values.entity_userid(player)
-        if userid and type(player.prefab) == "string" and player.prefab ~= "" then
+        if userid and not player._despawning and not player.is_snapshot_user_session and type(player.prefab) == "string" and player.prefab ~= "" then
             players[#players + 1] = {
-                userid = userid, prefab = player.prefab, loaded = connections.loaded(player),
+                userid = userid, guid = player.GUID, prefab = player.prefab, loaded = connections.loaded(player),
                 is_ghost = player:HasTag("playerghost"),
             }
         end
@@ -150,6 +151,7 @@ local function snapshot()
     return {
         clients = clients,
         players = players,
+        paused = state.sim_paused,
         world = {
             season = values.text(world.season, 128),
             phase = values.text(world[cave and "cavephase" or "phase"], 128),

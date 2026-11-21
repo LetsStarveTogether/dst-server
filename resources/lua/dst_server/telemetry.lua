@@ -87,7 +87,7 @@ end
 local per_tick, capacity = 4, 128
 local queue, head, size = {}, 1, 0
 local budget_tick, remaining
-local drain
+local drain_tick
 
 local function refresh_budget()
     local ok, tick = pcall(GetStaticTick)
@@ -109,7 +109,7 @@ local function discard_queue()
 end
 
 local function schedule()
-    return TheWorld:DoStaticTaskInTime(0, drain)
+    return TheWorld:DoStaticTaskInTime(0, drain_tick)
 end
 
 local function schedule_drain()
@@ -121,21 +121,31 @@ local function schedule_drain()
     end
 end
 
-drain = function()
-    if not refresh_budget() then return discard_queue() end
-    while size > 0 and remaining > 0 do
+local function drain(count)
+    for _ = 1, count do
         local row = queue[head]
         telemetry.emit(row.event, row.data, row)
         queue[head] = nil
-        head, size, remaining = head % capacity + 1, size - 1, remaining - 1
+        head, size = head % capacity + 1, size - 1
     end
     if size < capacity then telemetry.recover("play.queue") end
+end
+
+drain_tick = function()
+    if not refresh_budget() then return discard_queue() end
+    local count = math.min(size, remaining)
+    remaining = remaining - count
+    drain(count)
     if size > 0 then schedule_drain() end
+end
+
+function telemetry.flush_play()
+    drain(size)
 end
 
 -- Callers snapshot game objects into plain fields before submitting a gameplay result.
 function telemetry.play(event_name, data)
-    if not state.telemetry_active or state.requested_profile ~= "play" then return end
+    if not state.telemetry_active then return end
     if not refresh_budget() then
         drop_play("play.schedule", "schedule_failed", 1)
     elseif size == 0 and remaining > 0 then

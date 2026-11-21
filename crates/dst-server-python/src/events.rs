@@ -4,10 +4,10 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 use crate::{PyJson, from_python, py_error};
 
 #[pyfunction]
-pub(super) fn event_capture(name: &str) -> PyResult<(PyJson, &'static [&'static str])> {
-    let (profile, hooks) = dst_server::events::types::capture_requirements(name)
+pub(super) fn event_capture(name: &str) -> PyResult<(bool, &'static [&'static str])> {
+    let (statistics, hooks) = dst_server::events::types::capture_requirements(name)
         .ok_or_else(|| PyValueError::new_err("unknown gameplay event"))?;
-    Ok((PyJson::serialize(profile)?, hooks))
+    Ok((statistics, hooks))
 }
 
 #[pyfunction]

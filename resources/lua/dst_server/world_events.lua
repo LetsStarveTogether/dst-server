@@ -1,5 +1,4 @@
 local player_events = require("dst_server.player_events")
-local state = require("dst_server.state")
 local telemetry = require("dst_server.telemetry")
 local values = require("dst_server.values")
 local world_events = {}
@@ -23,7 +22,6 @@ end
 local owner_userid = telemetry.guard("death.owner", values.owner_userid)
 
 function world_events.install_world()
-    local play = state.requested_profile == "play"
     listen("serverpauseddirty", function(_, data)
         telemetry.emit("dst.server.pause_changed", {
             domain = "server",
@@ -33,6 +31,8 @@ function world_events.install_world()
             source = data.source or json.null,
         })
     end)
+    listen("ms_playerdespawn", player_events.shard_left)
+    listen("ms_playerdespawnanddelete", player_events.shard_left)
     listen("ms_playerleft", player_events.shard_left)
     listen("ms_playerdespawnandmigrate", function(_, data)
         telemetry.emit("dst.player.migration_started", {
@@ -43,8 +43,8 @@ function world_events.install_world()
         local victim = data.inst
         if victim == nil then return end
         local is_epic = victim:HasTag("epic")
-        local major = is_epic or values.is_player(victim)
-        if not play and not major then return end
+        local is_player = values.is_player(victim)
+        local major = is_epic or is_player
 
         local direct = values.player_userid(data.afflicter)
         local owner
@@ -53,11 +53,14 @@ function world_events.install_world()
         local emit = major and telemetry.emit or telemetry.play
         emit("dst.entity.death", {
             victim = values.entity_ref(victim), afflicter = values.entity_ref(data.afflicter),
-            attributed_userid = owner or json.null, is_epic = is_epic,
+            attributed_userid = owner or json.null, is_epic = is_epic, is_player = is_player,
             age_seconds = values.player_age(victim), cause = values.text(data.cause, 256),
             corpsing = data.corpsing == true, position = values.entity_position(victim),
         })
     end)
+end
+
+function world_events.install_logs()
     if TheWorld.ismastershard then
         listen("master_shardbossdefeated", function(_, data)
             if data.bossprefab == "daywalker" then
@@ -94,15 +97,6 @@ function world_events.install_world()
         watch("moonphase")
         watch("issnowing")
         watch("islunarhailing")
-    end
-    if play then
-        listen("itemplanted", function(_, data)
-            if data.doer and data.doer:HasTag("player") then
-                telemetry.play("dst.player.planted", {
-                    player = values.entity_ref(data.doer), position = values.position(data.pos),
-                })
-            end
-        end)
     end
 end
 

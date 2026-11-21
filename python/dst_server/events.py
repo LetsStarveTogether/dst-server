@@ -1,7 +1,7 @@
 """Game observations and batches delivered by an Agent subscription."""
 
 from dataclasses import dataclass
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 lazy from asyncio import CancelledError, Future, ensure_future
 lazy from collections.abc import Awaitable, Generator
 lazy from typing import Self
@@ -12,13 +12,35 @@ lazy from ._native import Subscription as _Subscription
 lazy from ._native import event_names, validate_coverage, validate_event
 
 __all__ = [
+    "Capability",
+    "Fault",
     "GameEvent",
+    "Recording",
     "Subscription",
     "SubscriptionBatch",
+    "TelemetryStatus",
     "event_names",
     "validate_coverage",
     "validate_event",
 ]
+
+
+type TelemetryStatus = Literal["disabled", "active", "degraded", "failed"]
+type Capability = Literal["disabled", "active", "unsupported", "failed"]
+type Fault = Literal[
+    "callback_failed",
+    "encoding_failed",
+    "event_too_large",
+    "installation_failed",
+    "queue_full",
+    "schedule_failed",
+    "write_failed",
+]
+
+
+class Recording(TypedDict, closed=True):
+    statistics: bool
+    game_logs: bool
 
 
 class _WireBatch(TypedDict, closed=True):
@@ -29,9 +51,9 @@ class _WireBatch(TypedDict, closed=True):
 
 @dataclass(frozen=True, slots=True)
 class SubscriptionBatch(Record):
-    """The final batch can still contain events and report dropped records."""
+    """The final batch can still contain records and report dropped records."""
 
-    events: list[dict[str, Any]]
+    records: list[dict[str, Any]]
     dropped: int
     closed: bool
 
@@ -73,7 +95,7 @@ class Subscription:
             raise
         if batch["closed"]:
             await self.close()
-        return SubscriptionBatch(batch["records"], batch["dropped"], batch["closed"])
+        return SubscriptionBatch(**batch)
 
     async def close(self) -> None:
         registration, self._registration = self._registration, None

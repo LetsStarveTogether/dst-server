@@ -1,4 +1,4 @@
-return function(entity, player, friend, records, pack)
+return function(entity, player, friend, records, pack, advance)
     local kit = entity("healingsalve", 20)
     local heal = {action = ACTIONS.HEAL, doer = player, target = friend, invobject = kit}
     friend.components.health = {IsDead = function() return false end}
@@ -51,5 +51,13 @@ return function(entity, player, friend, records, pack)
     local deployments, plants = records("dst.player.item_deployed"), records("dst.player.planted")
     assert(#deployments == 1 and deployments[1].item == "wall_stone_item")
     assert(deployments[1].player.userid == player.userid and deployments[1].position.z == -3)
-    assert(#plants == 1 and plants[1].player.userid == player.userid)
+    assert(#plants == 1 and plants[1].item == "dug_berrybush" and plants[1].player.userid == player.userid)
+
+    advance()
+    item.prefab = "dug_grass"
+    deployable.ondeploy = function() error(failure) end
+    local ok, err = pcall(deployable.Deploy, deployable, point, player)
+    assert(not ok and err == failure)
+    TheWorld:PushEvent("itemplanted", {doer = player, pos = point})
+    assert(#plants == 2 and plants[2].item == nil)
 end
