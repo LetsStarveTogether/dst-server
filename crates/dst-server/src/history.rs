@@ -33,7 +33,6 @@ use crate::{
 pub const DEFAULT_PAGE_SIZE: usize = 500;
 pub const COVERAGE: &str = "dst.telemetry.coverage";
 pub const PREFIX: &str = "DST_RECORD|";
-const LEGACY_CHAT: &str = "dst.player.chat";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -253,9 +252,6 @@ pub fn live_auxiliary(log: &Value, lifecycle: bool) -> Result<bool, Rejection> {
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or(Rejection::InvalidEnvelope)?;
-    if name == LEGACY_CHAT {
-        return Err(Rejection::UnsupportedSchema);
-    }
     let attrs = log["attributes"]
         .as_object()
         .ok_or(Rejection::InvalidEnvelope)?;
@@ -265,7 +261,7 @@ pub fn live_auxiliary(log: &Value, lifecycle: bool) -> Result<bool, Rejection> {
     {
         return Ok(false);
     }
-    if !lifecycle && name != "dst.runtime.diagnostic" {
+    if name != "dst.runtime.diagnostic" && (!lifecycle || name.starts_with("dst.player.")) {
         return Err(Rejection::UnsupportedSchema);
     }
     if log.get("body").is_none()
@@ -377,9 +373,6 @@ pub fn decode_record(
     if coverage_only && !known {
         return Ok(None);
     }
-    if name == LEGACY_CHAT {
-        return Err(Rejection::UnsupportedSchema);
-    }
     let attrs = log["attributes"]
         .as_object()
         .ok_or(Rejection::InvalidEnvelope)?;
@@ -475,7 +468,7 @@ pub fn candidate_pattern(coverage_only: bool) -> &'static str {
         let names = events::EVENT_NAMES
             .iter()
             .copied()
-            .chain([COVERAGE, LEGACY_CHAT])
+            .chain([COVERAGE])
             .map(regex::escape)
             .collect::<Vec<_>>()
             .join("|");

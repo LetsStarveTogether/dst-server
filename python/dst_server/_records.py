@@ -1,11 +1,20 @@
 """Typed projections of validated SDK replies."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import MISSING, dataclass, fields, is_dataclass
+from datetime import UTC, datetime, timedelta
 from functools import cache
 from types import UnionType
-from typing import Any, Literal, Self, TypeVar, get_args, get_origin, get_type_hints
+from typing import (
+    Any,
+    Literal,
+    Self,
+    TypeAliasType,
+    TypeVar,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
 
 lazy from ._native import DstError
 
@@ -15,10 +24,23 @@ def error(code: str, message: str, details: Any = None) -> DstError:
     failure.code = code
     failure.message = message
     failure.details = details
+    failure.submitted = None
     return failure
 
 
+def _utc(value: datetime) -> datetime:
+    if value.utcoffset() is None:
+        message = "query datetimes must include a timezone"
+        raise error(code="invalid", message=message)
+    return value.astimezone(UTC)
+
+
 def _plain(value: Any) -> Any:
+    if isinstance(value, timedelta):
+        return {
+            "secs": value.days * 86400 + value.seconds,
+            "nanos": value.microseconds * 1000,
+        }
     if isinstance(value, datetime):
         return value.isoformat()
     if hasattr(value, "to_dict"):
@@ -41,23 +63,111 @@ def _construct(cls: Any, data: Mapping[str, Any], bindings: dict[Any, Any]) -> A
     })
 
 
-def _variant(options: tuple[Any, ...], raw: Any) -> Any:
-    choices = [option for option in options if option is not type(None)]
+def _bind_params(
+    type_params: tuple[Any, ...], args: tuple[Any, ...], bindings: dict[Any, Any]
+) -> dict[Any, Any]:
+    return {
+        **bindings,
+        **{
+            param: bindings.get(arg, arg)
+            for param, arg in zip(type_params, args, strict=True)
+        },
+    }
+
+
+def _unwrap_alias(hint: Any, bindings: dict[Any, Any]) -> tuple[Any, dict[Any, Any]]:
+    while True:
+        if isinstance(hint, TypeVar) and hint in bindings:
+            hint = bindings[hint]
+            continue
+        if isinstance(hint, TypeAliasType):
+            hint = hint.__value__
+            continue
+        origin = get_origin(hint)
+        if isinstance(origin, TypeAliasType):
+            bindings = _bind_params(origin.__type_params__, get_args(hint), bindings)
+            hint = origin.__value__
+            continue
+        return hint, bindings
+
+
+def _has_default(cls: Any, field_name: str) -> bool:
+    return is_dataclass(cls) and any(
+        field.name == field_name
+        and (field.default is not MISSING or field.default_factory is not MISSING)
+        for field in fields(cls)
+    )
+
+
+def _literal_match(
+    cls: Any, hints: Mapping[str, Any], raw: Mapping[str, Any], bindings: dict[Any, Any]
+) -> bool | None:
+    matched: bool | None = None
+    for name, field_hint in hints.items():
+        unwrapped, _ = _unwrap_alias(field_hint, bindings)
+        if get_origin(unwrapped) is not Literal:
+            continue
+        if name not in raw:
+            if not _has_default(cls, name):
+                return False
+            continue
+        val = raw[name]
+        if not any(
+            type(val) is type(lit) and val == lit for lit in get_args(unwrapped)
+        ):
+            return False
+        matched = True
+    return matched
+
+
+def _flatten_union(
+    options: tuple[Any, ...], bindings: dict[Any, Any]
+) -> list[tuple[Any, dict[Any, Any]]]:
+    flattened: list[tuple[Any, dict[Any, Any]]] = []
+    for option in options:
+        if option is type(None):
+            continue
+        unwrapped, next_bindings = _unwrap_alias(option, bindings)
+        if get_origin(unwrapped) is UnionType:
+            flattened.extend(_flatten_union(get_args(unwrapped), next_bindings))
+        else:
+            flattened.append((unwrapped, next_bindings))
+    return flattened
+
+
+def _variant(
+    options: tuple[Any, ...], raw: Any, bindings: dict[Any, Any]
+) -> tuple[Any, dict[Any, Any]]:
+    choices = _flatten_union(options, bindings)
     if len(choices) == 1:
         return choices[0]
+    if isinstance(raw, str):
+        types = [hint for hint, _ in choices]
+        if datetime in types and str not in types:
+            return datetime, bindings
     if isinstance(raw, Mapping):
-        for option in choices:
-            if (
-                hasattr(option, "from_dict")
-                and raw.keys() <= _annotations(option).keys()
-            ):
-                return option
-    return Any
+        fallback: tuple[Any, dict[Any, Any]] | None = None
+        for option, opt_bindings in choices:
+            cls = get_origin(option) or option
+            if not hasattr(cls, "from_dict"):
+                continue
+            hints = _annotations(cls)
+            discrim = _literal_match(cls, hints, raw, opt_bindings)
+            if discrim is True:
+                return option, opt_bindings
+            if discrim is None and fallback is None and raw.keys() <= hints.keys():
+                fallback = (option, opt_bindings)
+        if fallback is not None:
+            return fallback
+    return Any, bindings
 
 
 def _decode(hint: Any, raw: Any, bindings: dict[Any, Any]) -> Any:
     if raw is None or hint is Any:
         return raw
+    hint, bindings = _unwrap_alias(hint, bindings)
+    if hint is timedelta and isinstance(raw, Mapping):
+        return timedelta(seconds=raw["secs"], microseconds=raw["nanos"] // 1000)
     if hint is datetime and isinstance(raw, str):
         return datetime.fromisoformat(raw)
     if isinstance(hint, TypeVar):
@@ -65,12 +175,12 @@ def _decode(hint: Any, raw: Any, bindings: dict[Any, Any]) -> Any:
     origin = get_origin(hint)
     args = get_args(hint)
     if origin is UnionType:
-        return _decode(_variant(args, raw), raw, bindings)
-    if origin is list:
-        return [_decode(args[0], item, bindings) for item in raw]
-    if origin is tuple:
-        return tuple(
-            _decode(args[0] if args[-1] is Ellipsis else args[index], item, bindings)
+        chosen, next_bindings = _variant(args, raw, bindings)
+        return _decode(chosen, raw, next_bindings)
+    if origin in {list, tuple}:
+        repeated = origin is list or args[-1] is Ellipsis
+        return origin(
+            _decode(args[0] if repeated else args[index], item, bindings)
             for index, item in enumerate(raw)
         )
     if origin in {dict, Mapping}:
@@ -82,8 +192,9 @@ def _decode(hint: Any, raw: Any, bindings: dict[Any, Any]) -> Any:
     if isinstance(raw, Mapping) and hasattr(hint, "from_dict"):
         if origin is None:
             return hint.from_dict(raw)
-        params = dict(zip(origin.__type_params__, args, strict=True))
-        return _construct(origin, raw, bindings | params)
+        return _construct(
+            origin, raw, _bind_params(origin.__type_params__, args, bindings)
+        )
     return raw
 
 

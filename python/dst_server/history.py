@@ -15,9 +15,9 @@ lazy from ._history import (
     LogTrace,
     RejectionReason,
     ShardRun,
+    iter_history,
     observation_from_journal,
     participants,
-    read_history,
 )
 lazy from ._live_history import (
     LiveHistory,
@@ -74,10 +74,10 @@ __all__ = [
     "TelemetryPage",
     "Timeline",
     "TimelineEntry",
+    "iter_history",
     "merge_history",
     "observation_from_journal",
     "participants",
-    "read_history",
     "read_timeline",
     "subscribe_history",
 ]

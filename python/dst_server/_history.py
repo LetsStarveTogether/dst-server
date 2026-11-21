@@ -2,7 +2,7 @@
 # ruff: file-ignore[async-function-with-timeout]
 """Read a bounded window of managed room history from the local journal."""
 
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any, Literal, NamedTuple, Protocol, Self, TypedDict
@@ -14,9 +14,9 @@ from ._native import (
     event_userid_fields,
     normalize_event_filter,
 )
-from ._records import Failure, Record, error
-from .events import GameEvent
-from .logs import JournalRecord, _from_us, _utc
+from ._records import Failure, Record, _utc, error
+from .events import Capability, Fault, GameEvent, Recording, TelemetryStatus
+from .logs import JournalRecord, _from_us
 
 type Scalar = str | int | float | bool | None
 type RejectionReason = Literal[
@@ -25,18 +25,6 @@ type RejectionReason = Literal[
     "invalid_gameplay",
     "invalid_coverage",
     "unsupported_schema",
-]
-type _Profile = Literal["off", "timeline", "play"]
-type _TelemetryStatus = Literal["disabled", "active", "degraded", "failed"]
-type _Capability = Literal["disabled", "active", "unsupported", "failed"]
-type _Fault = Literal[
-    "callback_failed",
-    "encoding_failed",
-    "event_too_large",
-    "installation_failed",
-    "queue_full",
-    "schedule_failed",
-    "write_failed",
 ]
 type _HostIdKind = Literal["machine_id", "boot_id"]
 
@@ -55,7 +43,7 @@ class LogTrace(TypedDict, closed=True):
 
 class _LastError(TypedDict, closed=True):
     stage: str
-    message: _Fault
+    message: Fault
     count: int
     revision: int
 
@@ -74,11 +62,10 @@ class _RoomLoss(TypedDict, closed=True):
 
 
 class CoverageBody(TypedDict, closed=True):
-    requested_profile: _Profile
-    profile: _Profile
-    telemetry_status: _TelemetryStatus
-    capabilities: dict[str, _Capability]
-    faults: dict[str, _Fault]
+    recording: Recording
+    telemetry_status: TelemetryStatus
+    capabilities: dict[str, Capability]
+    faults: dict[str, Fault]
     revision: int
     errors: int
     play_queue_dropped: int
@@ -228,10 +215,10 @@ class HistoryRecord(_Observation):
 class EventCapture(Record):
     """What one coverage sample says about the selected event's producer hooks."""
 
-    profile: _Profile
-    profile_includes_event: bool
-    telemetry_status: _TelemetryStatus
-    capabilities: dict[str, _Capability | Literal["unknown"]]
+    recording: Recording
+    captured: bool
+    telemetry_status: TelemetryStatus
+    capabilities: dict[str, Capability | Literal["unknown"]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,14 +232,18 @@ class CoverageChange(_Observation):
 
     def capture_for(self, name: str) -> EventCapture:
         """Read the installed hooks at this sample's time in this shard run."""
-        minimum, hooks = event_capture(name)
-        profile = self.data["profile"]
-        return EventCapture(
-            profile,
-            profile == "play" or (profile == "timeline" and minimum == "timeline"),
-            self.data["telemetry_status"],
-            {hook: self.data["capabilities"].get(hook, "unknown") for hook in hooks},
+        statistics, hooks = event_capture(name)
+        recording = self.data["recording"]
+        status = self.data["telemetry_status"]
+        capabilities: dict[str, Capability | Literal["unknown"]] = {
+            hook: self.data["capabilities"].get(hook, "unknown") for hook in hooks
+        }
+        captured = (
+            (recording["game_logs"] or (recording["statistics"] and statistics))
+            and status in {"active", "degraded"}
+            and all(state == "active" for state in capabilities.values())
         )
+        return EventCapture(recording, captured, status, capabilities)
 
     @property
     def run(self) -> ShardRun:
@@ -364,28 +355,15 @@ class HistorySource(Protocol):
     ) -> HistoryPage: ...
 
 
-async def read_history(
+async def iter_history(
     host: HistorySource,
-    numbers: Sequence[int],
+    selection: HistorySelection,
     *,
-    since: datetime,
-    until: datetime,
     checkpoint: HistoryCheckpoint | None = None,
     timeout: float | None = None,
     page_size: int | None = None,
-    coverage_only: bool = False,
-    filter: EventFilter | None = None,
-    namespace: str | None = None,
 ) -> AsyncIterator[HistoryPage]:
-    """Scan a half-open receipt window, resuming from a matching checkpoint."""
-    selection = HistorySelection(
-        tuple(numbers),
-        since,
-        until,
-        namespace,
-        coverage_only,
-        EventFilter.resolve(filter),
-    )
+    """Iterate a journal selection, resuming from a matching checkpoint."""
     seen: set[str] = set()
     while True:
         previous = checkpoint.cursor if checkpoint is not None else None

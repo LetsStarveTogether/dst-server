@@ -49,10 +49,14 @@ async def journal(directory: Path) -> HistoryPage:
         chat,
         entry(3, MEAL, meal, instance="agent"),
     ]
-    host = journal_host(directory, [replace(row, timestamp=RECEIVED) for row in rows])
+    host = journal_host(
+        directory, [replace(row, timestamp=RECEIVED) for row in rows], node="north"
+    )
     read = partial(
         read_timeline, host, "north", [7], since=START, until=END, filter=WHERE
     )
+    with assert_raises(DstError, match="node"):
+        await read_timeline(host, "south", [7], since=START, until=END)
     early = await read()
     assert early.entries == ()
     read = partial(read, receipt_until=RECEIVED + timedelta(seconds=1))

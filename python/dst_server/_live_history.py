@@ -12,10 +12,11 @@ from ._history import (
     EventFilter,
     HistoryPage,
     HistoryRecord,
+    HistorySelection,
     RejectionReason,
     _failure,
     _native_row,
-    read_history,
+    iter_history,
 )
 from ._native import Subscription
 from ._records import Record, error
@@ -122,13 +123,11 @@ class LiveHistory:
         Returns:
             Pages of journal entries visible in that window.
         """
-        return read_history(
+        return iter_history(
             self._host,
-            [self._number],
-            since=since,
-            until=until,
-            filter=self._filter,
-            namespace=namespace,
+            HistorySelection(
+                (self._number,), since, until, namespace, filter=self._filter
+            ),
             page_size=page_size,
             timeout=timeout,
         )

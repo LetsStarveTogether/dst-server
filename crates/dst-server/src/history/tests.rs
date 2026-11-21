@@ -20,7 +20,7 @@ fn duplicate_json_members_cannot_change_a_journal_observation() {
     for (key, duplicate) in [
         (
             r#""event_name":"#,
-            r#""event_name":"dst.player.chat","event_name":"#,
+            r#""event_name":"dst.player.unknown","event_name":"#,
         ),
         (
             r#""log.record.uid":"#,
@@ -39,8 +39,8 @@ fn duplicate_json_members_cannot_change_a_journal_observation() {
 #[test]
 fn optional_log_headers_are_checked_when_present() {
     let decode = |log| decode_record(log, &EventFilter::default(), false);
-    let legacy = decode(meal()).unwrap().unwrap();
-    assert!(legacy.severity_text.is_none() && legacy.trace.is_none());
+    let basic = decode(meal()).unwrap().unwrap();
+    assert!(basic.severity_text.is_none() && basic.trace.is_none());
     let mut log = meal();
     log["severity_text"] = json!("info");
     log["trace_id"] = json!("a".repeat(32));
@@ -130,7 +130,7 @@ fn coverage_requires_its_agent_instance_and_ignores_gameplay_filters() {
     log["event_name"] = json!(COVERAGE);
     log["resource"] = json!({"service.instance.id":"agent"});
     log["body"] = json!({
-        "requested_profile":"off", "profile":"off", "telemetry_status":"disabled",
+        "recording":{"statistics":false,"game_logs":false}, "telemetry_status":"disabled",
         "capabilities":{}, "faults":{}, "revision":0, "errors":0, "play_queue_dropped":0,
         "last_error":null, "shard_loss":ShardLoss::default(), "room_loss":RoomLoss::default()
     });
@@ -184,7 +184,7 @@ fn lifecycle_metadata_and_filtered_gameplay_are_distinct() {
         log["event_name"] = json!(name);
         assert!(live_auxiliary(&log, true).unwrap());
     }
-    log["event_name"] = json!("dst.player.chat");
+    log["event_name"] = json!("dst.player.unknown");
     assert!(matches!(
         live_auxiliary(&log, true),
         Err(Rejection::UnsupportedSchema)
@@ -206,11 +206,11 @@ fn lifecycle_metadata_and_filtered_gameplay_are_distinct() {
 
 #[test]
 fn final_live_batches_preserve_evidence_and_replay_only_unambiguous_events() {
-    use crate::rpc::{Batch, StreamKind};
+    use crate::rpc::{StreamKind, SubscriptionBatch};
 
     let batch = |records, dropped| {
         LiveHistoryBatch::decode(
-            Batch {
+            SubscriptionBatch {
                 records,
                 dropped,
                 closed: true,

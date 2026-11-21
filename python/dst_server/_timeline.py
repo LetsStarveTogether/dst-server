@@ -19,7 +19,7 @@ from ._history import (
     ShardRun,
     _failure,
     _values,
-    read_history,
+    iter_history,
 )
 from ._live_history import LiveHistoryBatch
 from ._native import (
@@ -30,11 +30,11 @@ from ._native import (
     validate_coverage,
     validate_event,
 )
-from ._records import Record, error
+from ._records import Record, _utc, error
 from ._telemetry_history import RoomStream, TelemetryHistory, TelemetryHit
 from .events import event_names
 from .identity import RoomId, validate_node
-from .logs import NetdataLogs, _utc
+from .logs import NetdataLogs
 lazy from .management import LocalHost, RemoteHost
 
 type Page = HistoryPage | TelemetryHistory | LiveHistoryBatch
@@ -341,8 +341,8 @@ def _selected_rooms(
     netdata: NetdataLogs | None,
     streams: Sequence[RoomStream],
 ) -> tuple[int, ...]:
-    if isinstance(host, RemoteHost) and host.node != node:
-        message = "remote host does not match the requested node"
+    if isinstance(host, LocalHost | RemoteHost) and host.node != node:
+        message = "host does not match the requested node"
         raise error(code="invalid", message=message)
     rooms = tuple(RoomId(node, number).number for number in numbers)
     if not rooms or any(RoomId(node, s.number).number not in rooms for s in streams):
@@ -536,15 +536,8 @@ async def read_timeline(
     selection = HistorySelection(rooms, lower, upper, namespace, filter=selected)
     previous = None
     try:
-        async for page in read_history(
-            host,
-            rooms,
-            since=lower,
-            until=upper,
-            namespace=namespace,
-            filter=selected,
-            page_size=page_size,
-            timeout=timeout,
+        async for page in iter_history(
+            host, selection, page_size=page_size, timeout=timeout
         ):
             _check_journal(host, page, selection, page_size, previous)
             pages.append((node, page))

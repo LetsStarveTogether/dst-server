@@ -194,7 +194,7 @@ fn reader_scope(
     digest.update(executable.as_os_str().as_encoded_bytes());
     digest.update([0]);
     digest.update(serde_json::to_vec(selection)?);
-    let scope = crate::hex_lower(&digest.finalize());
+    let scope = hex::encode(digest.finalize());
     Ok((reader, scope))
 }
 
