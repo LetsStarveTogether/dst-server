@@ -26,12 +26,15 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use reqwest::{StatusCode, Url, header::RETRY_AFTER, redirect::Policy};
+use reqwest::{StatusCode, Url, header::RETRY_AFTER};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_json::json;
 use tokio::time::Instant;
 
-use crate::model::{self, ErrorCode, Outcome};
+use crate::{
+    Proxy, http,
+    model::{self, ErrorCode, Outcome},
+};
 
 const PUBLISHED_FILE_DETAILS: &str =
     "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/";
@@ -280,7 +283,8 @@ impl From<Error> for model::Error {
 #[derive(Clone)]
 pub struct SteamConfig {
     pub endpoint: String,
-    pub proxy: Option<String>,
+    /// Omit to inherit the SDK proxy.
+    pub proxy: Option<Proxy>,
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
     pub timeout: Duration,
@@ -341,34 +345,12 @@ impl SteamClient {
 
     /// An explicit proxy overrides the HTTP client's defaults.
     pub fn new_with(config: SteamConfig) -> crate::Result<Self> {
-        crate::http_endpoint(&config.endpoint)?;
+        http::endpoint(&config.endpoint)?;
         deadline("connect_timeout", config.connect_timeout)?;
         deadline("request_timeout", config.request_timeout)?;
         deadline("timeout", config.timeout)?;
-        Self::build(reqwest::Client::builder(), config).map_err(Into::into)
-    }
-
-    pub(crate) fn with_explicit_proxy(proxy: Option<&str>) -> Result<Self, Error> {
-        Self::build(
-            reqwest::Client::builder().no_proxy(),
-            SteamConfig {
-                proxy: proxy.map(str::to_owned),
-                ..SteamConfig::default()
-            },
-        )
-    }
-
-    fn build(http: reqwest::ClientBuilder, config: SteamConfig) -> Result<Self, Error> {
-        let mut http = http
-            .redirect(Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(config.connect_timeout)
-            .user_agent(concat!("dst-server/", env!("CARGO_PKG_VERSION")));
-        if let Some(proxy) = config.proxy {
-            http = http.proxy(reqwest::Proxy::all(proxy).map_err(Error::transport)?);
-        }
         Ok(Self {
-            http: http.build().map_err(Error::transport)?,
+            http: http::client(config.proxy, config.connect_timeout)?,
             endpoint: config.endpoint,
             timeout: config.timeout,
             request_timeout: config.request_timeout,
@@ -478,7 +460,7 @@ impl SteamClient {
                 retry_after,
             });
         }
-        crate::read_http_body(response, MAX_RESPONSE_BYTES, Error::transport, || {
+        http::read_body(response, MAX_RESPONSE_BYTES, Error::transport, || {
             Error::ResponseTooLarge
         })
         .await

@@ -12,6 +12,7 @@ use std::{
 };
 
 use anyhow::Context;
+use rustix::fs::FileType;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -210,7 +211,7 @@ pub fn prepare_shared(room: &mut RoomLock) -> Result<Setup> {
     let settings = room.read_optional_text(SETTINGS).map_err(launch_error)?;
     let ugc = Path::new(UGC);
     if let Some(kind) = room.entry_type(ugc).map_err(launch_error)?
-        && kind != libc::S_IFDIR
+        && kind != FileType::Directory
     {
         return Err(Error::configuration(
             "mods.ugc",
@@ -306,20 +307,7 @@ pub fn validate_proxy(proxy: Option<&str>) -> Result<()> {
     let Some(proxy) = proxy else {
         return Ok(());
     };
-    let valid = !proxy.is_empty()
-        && !proxy.chars().any(char::is_control)
-        && reqwest::Url::parse(proxy).is_ok_and(|url| {
-            matches!(url.scheme(), "http" | "https")
-                && url.host_str().is_some()
-                && url.port().is_none_or(|port| port > 0)
-        });
-    if !valid {
-        return Err(Error::invalid(
-            "proxy",
-            "download proxy must be an HTTP(S) URL with a valid host and port",
-        ));
-    }
-    Ok(())
+    crate::http::validate_proxy_url(proxy)
 }
 
 pub fn download_environment(proxy: Option<&str>) -> Result<Vec<(OsString, OsString)>> {

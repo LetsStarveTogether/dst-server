@@ -311,6 +311,7 @@ class KleiClient:
         access_token: str | None = None,
         *,
         endpoints: KleiEndpoints | None = None,
+        proxy: str | None = None,
         branch: str | None = None,
         regions: Sequence[Region] | None = None,
         platforms: Sequence[Platform] | None = None,
@@ -323,6 +324,7 @@ class KleiClient:
         self._client = _KleiClient(
             access_token,
             endpoints=endpoints,
+            proxy=proxy,
             branch=branch,
             regions=regions,
             platforms=platforms,

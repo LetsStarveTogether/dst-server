@@ -12,7 +12,7 @@ from urllib.parse import parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _check_helpers import assert_raises
-from dst_server import DstError, SteamClient
+from dst_server import DstError, SteamClient, set_default_proxy
 from dst_server.steam import (
     MAX_PUBLISHED_FILES,
     PublishedFile,
@@ -151,6 +151,17 @@ async def main(endpoint: str) -> None:
     await check_metadata(client)
     await check_failures(client)
     await check_timeouts(endpoint)
+    set_default_proxy(endpoint)
+    try:
+        proxy_client = SteamClient(endpoint="http://workshop.invalid/query")
+        with assert_raises(DstError) as raised:
+            set_default_proxy("http://private:password@[bad]")
+        assert "password" not in str(raised.value)
+    finally:
+        set_default_proxy()
+    reply((42, 9))
+    [file] = await proxy_client.get_published_file_details([42])
+    assert file.id == 42
     assert not REPLIES
 
 

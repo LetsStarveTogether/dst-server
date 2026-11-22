@@ -9,11 +9,12 @@ use std::{
 
 use chrono::NaiveDate;
 use dst_server::{
-    ErrorCode, KleiClient, Outcome,
+    ErrorCode, KleiClient, Outcome, Proxy,
     klei::{
         BatchOptions, KleiConfig, KleiEndpoints, Platform, Region, RequestOptions, Room, RoomQuery,
         SearchOptions, VersionOptions, VersionType, parse_players, parse_versions,
     },
+    set_default_proxy,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -168,6 +169,7 @@ impl Server {
     fn config(&self) -> KleiConfig {
         KleiConfig {
             access_token: Some("test-credential".into()),
+            proxy: Some(Proxy::Direct),
             endpoints: KleiEndpoints {
                 builds: format!("{}/builds", self.base),
                 versions: format!("{}/versions", self.base),
@@ -850,31 +852,37 @@ async fn cancelling_a_batch_stops_consuming_its_input() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn ambient_proxy_is_ignored_in_an_isolated_process() -> anyhow::Result<()> {
+async fn proxy_precedence_in_an_isolated_process() -> anyhow::Result<()> {
     const MARKER: &str = "DST_KLEI_PROXY_TEST_ENDPOINT";
     if let Ok(endpoint) = std::env::var(MARKER) {
         let mut config = KleiConfig::default();
         config.endpoints.builds = endpoint;
-        assert_eq!(
-            KleiClient::new_with(config)?.get_latest_build().await?,
-            736959
-        );
+        let from_env = KleiClient::new_with(config.clone())?;
+        set_default_proxy(Proxy::Direct)?;
+        let direct = KleiClient::new_with(config.clone())?;
+        let proxy = std::env::var("HTTP_PROXY")?;
+        config.proxy = Some(Proxy::Url(proxy.clone()));
+        let explicit = KleiClient::new_with(config.clone())?;
+        assert_eq!(from_env.get_latest_build().await?, 2);
+        assert_eq!(direct.get_latest_build().await?, 1);
+        assert_eq!(explicit.get_latest_build().await?, 2);
+        set_default_proxy(Proxy::Url(proxy))?;
+        config.proxy = Some(Proxy::Direct);
+        assert_eq!(KleiClient::new_with(config)?.get_latest_build().await?, 1);
         return Ok(());
     }
-    let server = Server::start(|_| async { Response::json(json!({"release": [736959]})) }).await?;
+    let server = Server::start(|_| async { Response::json(json!({"release": [1]})) }).await?;
+    let proxy = Server::start(|_| async { Response::json(json!({"release": [2]})) }).await?;
     let output = tokio::process::Command::new(std::env::current_exe()?)
         .args([
             "--exact",
-            "ambient_proxy_is_ignored_in_an_isolated_process",
+            "proxy_precedence_in_an_isolated_process",
             "--nocapture",
         ])
         .env(MARKER, format!("{}/builds", server.base))
-        .env("HTTP_PROXY", "http://127.0.0.1:1")
-        .env("http_proxy", "http://127.0.0.1:1")
-        .env("HTTPS_PROXY", "http://127.0.0.1:1")
-        .env("https_proxy", "http://127.0.0.1:1")
-        .env("ALL_PROXY", "http://127.0.0.1:1")
-        .env("all_proxy", "http://127.0.0.1:1")
+        .env("HTTP_PROXY", &proxy.base)
+        .env("http_proxy", &proxy.base)
+        .env_remove("REQUEST_METHOD")
         .env("NO_PROXY", "")
         .env("no_proxy", "")
         .kill_on_drop(true)

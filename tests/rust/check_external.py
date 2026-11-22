@@ -423,7 +423,11 @@ async def check(client: KleiClient, base: str) -> None:
     assert raised.value.code == "transport"
     assert raised.value.details == {"status": 503}
     assert TOKEN not in str(raised.value)
-    slow = KleiClient(endpoints={"builds": base + "/slow"})
+    with assert_raises(DstError) as invalid:
+        KleiClient(proxy="http://private:password@[bad]")
+    assert invalid.value.code == "invalid"
+    assert "password" not in str(invalid.value)
+    slow = KleiClient(endpoints={"builds": base + "/slow"}, proxy="direct")
     operation = asyncio.create_task(slow.get_latest_build())
     async with asyncio.timeout(3):
         assert await asyncio.to_thread(STARTED.wait, 3)

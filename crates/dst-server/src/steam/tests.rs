@@ -409,6 +409,7 @@ impl Server {
     pub(crate) fn client(&self) -> SteamClient {
         SteamClient::new_with(SteamConfig {
             endpoint: self.endpoint.clone(),
+            proxy: Some(Proxy::Direct),
             ..SteamConfig::default()
         })
         .unwrap()
@@ -451,11 +452,15 @@ async fn request_uses_anonymous_indexed_form_and_exact_ids() {
 }
 
 #[tokio::test]
-async fn agent_connects_directly_with_an_ambient_proxy() {
+async fn direct_overrides_the_environment_proxy() {
     const ENDPOINT: &str = "DST_TEST_STEAM_DIRECT_ENDPOINT";
     if let Ok(endpoint) = std::env::var(ENDPOINT) {
-        let mut client = SteamClient::with_explicit_proxy(None).unwrap();
-        client.endpoint = endpoint;
+        let client = SteamClient::new_with(SteamConfig {
+            endpoint,
+            proxy: Some(Proxy::Direct),
+            ..Default::default()
+        })
+        .unwrap();
         client.get_published_file_details(&IDS).await.unwrap();
         return;
     }
@@ -464,7 +469,7 @@ async fn agent_connects_directly_with_an_ambient_proxy() {
     let result = tokio::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "steam::tests::agent_connects_directly_with_an_ambient_proxy",
+            "steam::tests::direct_overrides_the_environment_proxy",
         ])
         .env(ENDPOINT, &server.endpoint)
         .env("http_proxy", &proxy.endpoint)
@@ -490,9 +495,12 @@ async fn explicit_proxy_receives_https_tunnels_and_preserves_safe_errors() {
     let mut url = Url::parse(&proxy.endpoint).unwrap();
     url.set_username("user").unwrap();
     url.set_password(Some(SECRET)).unwrap();
-    let mut client = SteamClient::with_explicit_proxy(Some(url.as_str())).unwrap();
-    client.endpoint =
-        "https://steam.invalid/ISteamRemoteStorage/GetPublishedFileDetails/v1/".into();
+    let client = SteamClient::new_with(SteamConfig {
+        endpoint: "https://steam.invalid/ISteamRemoteStorage/GetPublishedFileDetails/v1/".into(),
+        proxy: Some(Proxy::Url(url.into())),
+        ..Default::default()
+    })
+    .unwrap();
     let error = client.get_published_file_details(&IDS).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::Transport);
     assert_eq!(proxy.count(), MAX_ATTEMPTS);
@@ -517,14 +525,18 @@ async fn explicit_proxy_receives_https_tunnels_and_preserves_safe_errors() {
 #[test]
 fn invalid_proxy_configuration_does_not_expose_credentials() {
     let error = SteamClient::new_with(SteamConfig {
-        proxy: Some("http://user:private-proxy-password@[invalid]".into()),
+        proxy: Some(Proxy::Url(
+            "http://user:private-proxy-password@[invalid]".into(),
+        )),
         ..SteamConfig::default()
     })
     .unwrap_err();
     assert_eq!(error.code, ErrorCode::Invalid);
     assert!(!format!("{error} {error:?}").contains("private-proxy-password"));
     let client = SteamClient::new_with(SteamConfig {
-        proxy: Some("http://user:private-proxy-password@localhost".into()),
+        proxy: Some(Proxy::Url(
+            "http://user:private-proxy-password@localhost".into(),
+        )),
         endpoint: "http://localhost/?token=private".into(),
         ..SteamConfig::default()
     })
@@ -754,6 +766,7 @@ async fn retry_after_respects_client_and_per_call_timeouts() {
     .await;
     let client = SteamClient::new_with(SteamConfig {
         endpoint: server.endpoint.clone(),
+        proxy: Some(Proxy::Direct),
         timeout: Duration::from_secs(1),
         ..SteamConfig::default()
     })
@@ -915,6 +928,7 @@ async fn http2_errors_discard_peer_text_from_every_error_output() {
     });
     let client = SteamClient {
         http: reqwest::Client::builder()
+            .no_proxy()
             .http2_prior_knowledge()
             .timeout(REQUEST_TIMEOUT)
             .retry(reqwest::retry::never())

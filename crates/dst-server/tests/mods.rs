@@ -142,7 +142,7 @@ fn structured_and_raw_saves_reconcile_active_shards_and_shared_enablement() {
     };
     let (directory, mut lock) = configured_maintenance();
     let before = PolicyState::load(&lock).unwrap().mods;
-    let mut configuration = ClusterConfig::load(&lock).unwrap().into_value();
+    let mut configuration = ClusterConfig::load(&lock).unwrap().to_value();
     configuration["shards"]["Caves"]["mods"] = json!({});
     let changed = ClusterConfig::from_value(configuration)
         .unwrap()
@@ -262,10 +262,10 @@ fn ambiguous_mod_names_preserve_maintenance_without_implying_downloads() {
                 fs::write(directory.path().join(shard).join("modoverrides.lua"), old).unwrap();
             }
             let before = PolicyState::load(&lock).unwrap().mods;
-            let mut value = ClusterConfig::load(&lock).unwrap().into_value();
+            let mut value = ClusterConfig::load(&lock).unwrap().to_value();
             value["downloads"] = json!({});
             for shard in ["Master", "Caves"] {
-                value["shards"][shard]["mods"] = ModOverrides::parse(new).unwrap().into_value();
+                value["shards"][shard]["mods"] = ModOverrides::parse(new).unwrap().to_value();
             }
             let configuration = ClusterConfig::from_value(value).unwrap();
             assert_eq!(

@@ -54,7 +54,7 @@ impl SteamClient {
         let defaults = SteamConfig::default();
         let config = SteamConfig {
             endpoint: endpoint.unwrap_or(defaults.endpoint),
-            proxy,
+            proxy: proxy.map(Into::into),
             timeout: duration(timeout, "timeout")?.unwrap_or(defaults.timeout),
             request_timeout: duration(request_timeout, "request_timeout")?
                 .unwrap_or(defaults.request_timeout),

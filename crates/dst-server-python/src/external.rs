@@ -115,11 +115,12 @@ impl KleiClient {
 #[pymethods]
 impl KleiClient {
     #[new]
-    #[pyo3(signature = (access_token=None, *, endpoints=None, branch=None, regions=None, platforms=None, timeout=None, connect_timeout=None, max_response_bytes=None, lobby_concurrency=None, room_concurrency=None))]
+    #[pyo3(signature = (access_token=None, *, endpoints=None, proxy=None, branch=None, regions=None, platforms=None, timeout=None, connect_timeout=None, max_response_bytes=None, lobby_concurrency=None, room_concurrency=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         access_token: Option<String>,
         endpoints: Option<&Bound<'_, PyMapping>>,
+        proxy: Option<String>,
         branch: Option<String>,
         regions: Option<Vec<String>>,
         platforms: Option<Vec<String>>,
@@ -132,6 +133,7 @@ impl KleiClient {
         let defaults = KleiConfig::default();
         let config = KleiConfig {
             access_token,
+            proxy: proxy.map(Into::into),
             endpoints: match endpoints {
                 Some(endpoints) => deserialize_py(endpoints)
                     .map_err(|_| py_error(Error::invalid("endpoints", "invalid Klei endpoints")))?,

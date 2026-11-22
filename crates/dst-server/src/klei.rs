@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, net::Ipv4Addr, str::FromStr, sync::LazyLock, ti
 
 use chrono::NaiveDate;
 use regex::Regex;
-use reqwest::{Client, RequestBuilder, redirect::Policy};
+use reqwest::{Client, RequestBuilder};
 use scraper::{Html, Selector};
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -19,7 +19,9 @@ use serde::{
 use serde_json::{Map, Value, json};
 
 use crate::{
-    lua,
+    Proxy,
+    batch::{checked_concurrency, collect_in_order},
+    http, lua,
     model::{Error, ErrorCode, Outcome, Result},
 };
 
@@ -338,11 +340,13 @@ impl Default for KleiEndpoints {
 }
 
 /// Endpoint overrides are explicit and trusted, including their access to the
-/// room token. Redirects and ambient proxy configuration are always disabled.
+/// room token. Redirects are disabled.
 #[derive(Clone)]
 pub struct KleiConfig {
     pub access_token: Option<String>,
     pub endpoints: KleiEndpoints,
+    /// Omit to inherit the SDK proxy.
+    pub proxy: Option<Proxy>,
     pub branch: String,
     pub regions: Vec<Region>,
     pub platforms: Vec<Platform>,
@@ -358,6 +362,7 @@ impl Default for KleiConfig {
         Self {
             access_token: None,
             endpoints: KleiEndpoints::default(),
+            proxy: None,
             branch: "release".into(),
             regions: Region::ALL.into(),
             platforms: Platform::ALL.into(),
@@ -478,6 +483,19 @@ pub struct LobbyRows {
     pub invalid: usize,
 }
 
+fn room_queries(lobbies: &[QueryResult<LobbyQuery, LobbyRows>]) -> impl Iterator<Item = RoomQuery> {
+    lobbies
+        .iter()
+        .flat_map(|result| match &result.result {
+            Outcome::Success { value } => value.rows.as_slice(),
+            Outcome::Failure { .. } => &[],
+        })
+        .map(|lobby| RoomQuery {
+            row_id: lobby.row_id.clone(),
+            region: lobby.region,
+        })
+}
+
 fn valid_text(value: &str) -> bool {
     value.len() <= 4096 && !value.trim().is_empty() && !value.contains('\0')
 }
@@ -492,18 +510,8 @@ fn checked_timeout(field: &str, timeout: Duration) -> Result<Duration> {
     Ok(timeout)
 }
 
-fn checked_concurrency(value: usize) -> Result<usize> {
-    if value == 0 {
-        return Err(Error::invalid(
-            "concurrency",
-            "concurrency must be positive",
-        ));
-    }
-    Ok(value)
-}
-
 pub struct KleiClient {
-    client: Client,
+    http: Client,
     config: KleiConfig,
 }
 
@@ -512,7 +520,7 @@ impl KleiClient {
         Self::new_with(KleiConfig::default())
     }
 
-    pub fn new_with(config: KleiConfig) -> Result<Self> {
+    pub fn new_with(mut config: KleiConfig) -> Result<Self> {
         validate_text("branch", &config.branch)?;
         checked_concurrency(config.lobby_concurrency)?;
         checked_concurrency(config.room_concurrency)?;
@@ -541,21 +549,14 @@ impl KleiClient {
             &config.endpoints.lobby,
             &config.endpoints.room,
         ] {
-            crate::http_endpoint(
+            http::endpoint(
                 &endpoint
                     .replace("{region}", Region::UsEast.as_str())
                     .replace("{platform}", Platform::Steam.lobby_name()),
             )?;
         }
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(config.connect_timeout)
-            .user_agent(concat!("dst-server/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(http_error)?;
-        Ok(Self { client, config })
+        let http = http::client(config.proxy.take(), config.connect_timeout)?;
+        Ok(Self { http, config })
     }
 
     fn timeout(&self, timeout: Option<Duration>) -> Result<Duration> {
@@ -741,9 +742,7 @@ impl KleiClient {
         let payload = json!({"__gameId": "DontStarveTogether", "__token": token, "query": {"__rowId": row_id}});
         let bytes = self
             .read(
-                self.client
-                    .post(crate::http_endpoint(&endpoint)?)
-                    .json(&payload),
+                self.http.post(http::endpoint(&endpoint)?).json(&payload),
                 timeout,
             )
             .await?;
@@ -790,19 +789,14 @@ impl KleiClient {
                 .copied()
                 .map(move |platform| LobbyQuery { region, platform })
         });
-        Ok(crate::batch::collect(
-            queries.map(|query| async move {
-                QueryResult {
-                    query,
-                    result: self
-                        .lobby_rows(query.region, query.platform, host, timeout)
-                        .await
-                        .into(),
-                }
-            }),
-            concurrency,
-        )
-        .await)
+        let tasks = queries.map(|query| async move {
+            let result = self
+                .lobby_rows(query.region, query.platform, host, timeout)
+                .await
+                .into();
+            QueryResult { query, result }
+        });
+        Ok(collect_in_order(tasks, concurrency).await)
     }
 
     /// Iterators are consumed only as request slots become available. A slow
@@ -823,17 +817,14 @@ impl KleiClient {
         let concurrency =
             checked_concurrency(options.concurrency.unwrap_or(self.config.room_concurrency))?;
         let timeout = self.timeout(options.timeout)?;
-        Ok(crate::batch::collect(
-            rooms.into_iter().map(|query| async move {
-                let result = self
-                    .read_room(token, &query.row_id, query.region, timeout)
-                    .await
-                    .into();
-                QueryResult { query, result }
-            }),
-            concurrency,
-        )
-        .await)
+        let tasks = rooms.into_iter().map(|query| async move {
+            let result = self
+                .read_room(token, &query.row_id, query.region, timeout)
+                .await
+                .into();
+            QueryResult { query, result }
+        });
+        Ok(collect_in_order(tasks, concurrency).await)
     }
 
     pub async fn discover_rooms(&self) -> Result<RoomDiscovery> {
@@ -844,18 +835,7 @@ impl KleiClient {
         self.require_token()?;
         let batch = options.batch();
         let lobbies = self.get_lobbies_with(options).await?;
-        let queries: Vec<_> = lobbies
-            .iter()
-            .flat_map(|result| match &result.result {
-                Outcome::Success { value } => value.rows.as_slice(),
-                Outcome::Failure { .. } => &[],
-            })
-            .map(|lobby| RoomQuery {
-                row_id: lobby.row_id.clone(),
-                region: lobby.region,
-            })
-            .collect();
-        let rooms = self.get_rooms_with(queries, batch).await?;
+        let rooms = self.get_rooms_with(room_queries(&lobbies), batch).await?;
         Ok(RoomDiscovery { lobbies, rooms })
     }
 
@@ -869,7 +849,7 @@ impl KleiClient {
     }
 
     async fn get(&self, endpoint: &str, timeout: Duration) -> Result<Vec<u8>> {
-        self.read(self.client.get(crate::http_endpoint(endpoint)?), timeout)
+        self.read(self.http.get(http::endpoint(endpoint)?), timeout)
             .await
     }
 
@@ -882,7 +862,7 @@ impl KleiClient {
             )
             .with_details(json!({"status": response.status().as_u16()})));
         }
-        crate::read_http_body(response, self.config.max_response_bytes, http_error, || {
+        http::read_body(response, self.config.max_response_bytes, http_error, || {
             Error::new(ErrorCode::Overflow, "Klei response exceeds the byte limit")
         })
         .await

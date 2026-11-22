@@ -10,7 +10,7 @@ async fn anonymous_dst_workshop_queries() -> Result<()> {
         .ok()
         .filter(|proxy| !proxy.is_empty());
     let client = SteamClient::new_with(SteamConfig {
-        proxy,
+        proxy: proxy.map(dst_server::Proxy::Url),
         ..SteamConfig::default()
     })?;
     let ids = [2189004162, 1803285852, 378160973, 347079953, 1840284484].map(PublishedFileId);
