@@ -49,8 +49,24 @@ impl<T> Sender<T> {
         Ok(())
     }
 
+    /// Enqueue a final control message after all pending data.
+    pub(crate) async fn send_control(&self, value: T) {
+        let permit = self.bytes.clone().acquire_many_owned(0).await.unwrap();
+        let _ = self
+            .queue
+            .send(Item {
+                value,
+                _bytes: permit,
+            })
+            .await;
+    }
+
     pub(crate) fn is_closed(&self) -> bool {
         self.queue.is_closed()
+    }
+
+    pub(crate) async fn closed(&self) {
+        self.queue.closed().await;
     }
 }
 

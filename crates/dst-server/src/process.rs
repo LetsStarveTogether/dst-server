@@ -7,18 +7,22 @@ use std::{
     ffi::OsString,
     io,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsRawFd, OwnedFd},
         unix::process::ExitStatusExt,
     },
     path::PathBuf,
     process::{ExitStatus, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
+use rustix::{
+    io::{fcntl_dupfd_cloexec, ioctl_fionread},
+    process::{Pid, Signal, kill_process_group},
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     net::unix::pipe,
@@ -217,6 +221,7 @@ impl ExitReport {
 #[derive(Default)]
 struct Counters {
     dropped: [AtomicU64; 4],
+    telemetry_tail_dropped: AtomicBool,
     oversized: [AtomicU64; 4],
     read_errors: [AtomicU64; 4],
     native: std::sync::Mutex<NativeCapture>,
@@ -288,50 +293,38 @@ impl GameProcess {
     ) -> io::Result<(Self, ProcessOutput)> {
         // Keep child source descriptors above 5 before dup2. A source must not be
         // overwritten while installing a different protocol descriptor.
-        let (request_read, request_write) = open_pipe()?;
-        let (reply_read, reply_write) = open_pipe()?;
-        let (lifecycle_read, lifecycle_write) = open_pipe()?;
+        let (request_read, request_write) = io::pipe()?;
+        let (reply_read, reply_write) = io::pipe()?;
+        let (lifecycle_read, lifecycle_write) = io::pipe()?;
         let sources = [
-            above_protocol(request_read)?,
-            above_protocol(reply_write)?,
-            above_protocol(lifecycle_write)?,
+            above_protocol(request_read.into())?,
+            above_protocol(reply_write.into())?,
+            above_protocol(lifecycle_write.into())?,
         ];
-        let input = pipe::Sender::from_owned_fd(request_write)?;
-        let reply = pipe::Receiver::from_owned_fd(reply_read)?;
-        let lifecycle = pipe::Receiver::from_owned_fd(lifecycle_read)?;
-        let descriptors = sources.each_ref().map(AsRawFd::as_raw_fd);
+        let input = pipe::Sender::from_owned_fd(request_write.into())?;
+        let reply = pipe::Receiver::from_owned_fd(reply_read.into())?;
+        let lifecycle = pipe::Receiver::from_owned_fd(lifecycle_read.into())?;
         let mut command = Command::new(&spec.program);
-        command
-            .args(&spec.args)
-            .current_dir(&spec.cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true);
+        command.args(&spec.args).current_dir(&spec.cwd);
         if let Some(environment) = environment {
             command.env_clear().envs(environment);
         }
-        // SAFETY: only async-signal-safe dup2/close run between fork and exec.
-        // Sources are owned by this stack frame until spawn returns.
+        // SAFETY: only async-signal-safe dup2 runs after fork. The command owns
+        // the CLOEXEC sources until spawn returns, and exec closes the child's copies.
         unsafe {
             command.pre_exec(move || {
-                for (source, target) in descriptors.into_iter().zip(3..=5) {
-                    if libc::dup2(source, target) == -1 {
+                for (source, target) in sources.iter().zip(3..=5) {
+                    if libc::dup2(source.as_raw_fd(), target) == -1 {
                         return Err(io::Error::last_os_error());
                     }
-                }
-                for source in descriptors {
-                    libc::close(source);
                 }
                 Ok(())
             });
         }
-        let mut child = command.spawn()?;
-        drop(sources);
-        let pid = child.id().expect("spawned child has a PID");
-        let stdout = child.stdout.take().expect("stdout is piped");
-        let stderr = child.stderr.take().expect("stderr is piped");
+        let mut group = ProcessGroup::spawn(command)?;
+        let pid = group.pid();
+        let stdout = group.child.stdout.take().expect("stdout is piped");
+        let stderr = group.child.stderr.take().expect("stderr is piped");
         let (protocol_tx, protocol) = bounded::channel(PROTOCOL_QUEUE_LINES, PROTOCOL_QUEUE_BYTES);
         let (logs_tx, logs) = bounded::channel(LOG_QUEUE_LINES, LOG_QUEUE_BYTES);
         let (fatal_tx, fatal) = watch::channel(None);
@@ -352,7 +345,7 @@ impl GameProcess {
         let (stop, stop_rx) = watch::channel(Stop::Running);
         let (complete_tx, completion) = watch::channel(None);
         tokio::spawn(supervise(
-            child,
+            group,
             stop_rx,
             fatal,
             outputs,
@@ -377,6 +370,10 @@ impl GameProcess {
 
     pub fn stats(&self) -> OutputStats {
         self.counters.snapshot()
+    }
+
+    pub(crate) fn telemetry_tail_dropped(&self) -> bool {
+        self.counters.telemetry_tail_dropped.load(Ordering::Relaxed)
     }
 
     pub fn native_diagnostics(&self) -> NativeDiagnostics {
@@ -414,14 +411,9 @@ impl GameProcess {
                     "game process has exited",
                 ));
             }
-            let mut remaining: libc::c_int = 0;
-            // SAFETY: the descriptor is owned and remaining points to an int.
-            if unsafe { libc::ioctl(input.as_raw_fd(), libc::FIONREAD, &mut remaining) } == -1 {
-                return Err(io::Error::last_os_error());
-            }
             // Linux atomic writes do not imply message boundaries. Wait for the
             // prior chunk to be consumed so native cannot combine two requests.
-            if remaining != 0 {
+            if ioctl_fionread(&*input)? != 0 {
                 sleep(Duration::from_millis(10)).await;
                 continue;
             }
@@ -508,32 +500,11 @@ impl Drop for GameProcess {
     }
 }
 
-fn open_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut descriptors = [-1; 2];
-    // SAFETY: pipe2 writes two descriptors to the supplied array.
-    if unsafe { libc::pipe2(descriptors.as_mut_ptr(), libc::O_CLOEXEC) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: successful pipe2 returns two newly owned descriptors.
-    Ok(unsafe {
-        (
-            OwnedFd::from_raw_fd(descriptors[0]),
-            OwnedFd::from_raw_fd(descriptors[1]),
-        )
-    })
-}
-
 fn above_protocol(fd: OwnedFd) -> io::Result<OwnedFd> {
     if fd.as_raw_fd() > 5 {
         return Ok(fd);
     }
-    // SAFETY: F_DUPFD_CLOEXEC returns a new descriptor, preserving fd ownership.
-    let replacement = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 6) };
-    if replacement == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: replacement is a newly owned descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(replacement) })
+    Ok(fcntl_dupfd_cloexec(fd, 6)?)
 }
 
 fn fail_protocol(fatal: &watch::Sender<Option<String>>, message: String) {
@@ -625,7 +596,14 @@ impl Output {
         } else {
             &self.logs
         };
-        if queue.try_send(event, size).is_err() {
+        let dropped = queue.try_send(event, size).is_err();
+        if self.stream == StreamKind::Reply && !mandatory {
+            // Only a later telemetry frame can reveal a sequence gap to the driver.
+            self.counters
+                .telemetry_tail_dropped
+                .store(dropped, Ordering::Relaxed);
+        }
+        if dropped {
             self.dropped(mandatory);
         }
     }
@@ -751,26 +729,52 @@ pub fn native_message(line: &[u8]) -> &[u8] {
     message.strip_prefix(b" ").unwrap_or(message)
 }
 
-pub(crate) fn signal_group(pid: u32, signal: libc::c_int) -> io::Result<()> {
-    // SAFETY: the child was started as leader of this owned process group.
-    if unsafe { libc::kill(-(pid as libc::pid_t), signal) } == -1 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ESRCH) {
-            return Err(error);
+pub(crate) struct ProcessGroup {
+    pub(crate) child: Child,
+    pid: Pid,
+}
+
+impl ProcessGroup {
+    pub(crate) fn spawn(mut command: Command) -> io::Result<Self> {
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()?;
+        let pid = child.id().expect("spawned child has a PID");
+        let pid = Pid::from_raw(pid as i32).expect("child PID is positive");
+        Ok(Self { child, pid })
+    }
+
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid.as_raw_pid() as u32
+    }
+
+    pub(crate) fn signal(&self, signal: Signal) {
+        // Even if the group has already exited, the caller must still reap its leader.
+        let _ = kill_process_group(self.pid, signal);
+    }
+}
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        // Tokio clears the PID after reaping the leader, when the ID can be reused.
+        if self.child.id().is_some() {
+            self.signal(Signal::KILL);
         }
     }
-    Ok(())
 }
 
 async fn supervise(
-    mut child: Child,
+    mut group: ProcessGroup,
     mut stop: watch::Receiver<Stop>,
     mut fatal: watch::Receiver<Option<String>>,
     mut outputs: [JoinHandle<()>; 4],
     counters: Arc<Counters>,
     completion: watch::Sender<Completion>,
 ) {
-    let pid = child.id().expect("supervisor owns a running child");
     let mut deadline = None;
     let mut forced = false;
     let mut fatal_open = true;
@@ -780,23 +784,23 @@ async fn supervise(
             Stop::Running => (),
             Stop::Terminate(at) => {
                 if deadline.is_none() {
-                    let _ = signal_group(pid, libc::SIGTERM);
+                    group.signal(Signal::TERM);
                 }
                 deadline = Some(deadline.map_or(at, |current: Instant| current.min(at)));
             }
             Stop::Kill => {
                 forced = true;
-                let _ = signal_group(pid, libc::SIGKILL);
+                group.signal(Signal::KILL);
             }
         }
         if fatal.borrow_and_update().is_some() {
             forced = true;
-            let _ = signal_group(pid, libc::SIGKILL);
+            group.signal(Signal::KILL);
         }
         tokio::select! {
-            status = child.wait() => break status,
+            status = group.child.wait() => break status,
             changed = stop.changed(), if !forced => {
-                if changed.is_err() { forced = true; let _ = signal_group(pid, libc::SIGKILL); }
+                if changed.is_err() { forced = true; group.signal(Signal::KILL); }
             }
             changed = fatal.changed(), if !forced && fatal_open => {
                 // Reader tasks own the senders; ordinary EOF closes this watch.
@@ -804,12 +808,12 @@ async fn supervise(
             }
             _ = async { if let Some(at) = deadline { sleep_until(at).await; } }, if deadline.is_some() && !forced => {
                 forced = true;
-                let _ = signal_group(pid, libc::SIGKILL);
+                group.signal(Signal::KILL);
             }
         }
     };
     // Reclaim descendants that inherited a pipe after the game exited.
-    let _ = signal_group(pid, libc::SIGKILL);
+    group.signal(Signal::KILL);
     let drain_deadline = Instant::now() + OUTPUT_DRAIN_TIMEOUT;
     let mut output_drained = true;
     for task in &mut outputs {

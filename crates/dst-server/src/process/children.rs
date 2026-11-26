@@ -1,4 +1,8 @@
 //! Synthetic children only: these checks never start a game or touch a room.
+use rustix::{
+    io::Errno,
+    process::{Pid, WaitOptions, waitpid},
+};
 use std::{io, os::unix::process::ExitStatusExt, time::Duration};
 
 use super::{
@@ -19,22 +23,20 @@ fn python(source: &str, arguments: &[String]) -> (GameProcess, ProcessOutput) {
 }
 
 fn assert_reaped(pid: u32) {
-    let mut status = 0;
-    // SAFETY: waitpid is used only to assert that our former child was reaped.
-    assert_eq!(
-        unsafe { libc::waitpid(pid as i32, &mut status, libc::WNOHANG) },
-        -1
-    );
-    assert_eq!(
-        io::Error::last_os_error().raw_os_error(),
-        Some(libc::ECHILD)
-    );
+    let pid = Pid::from_raw(pid as i32).unwrap();
+    assert!(matches!(
+        waitpid(Some(pid), WaitOptions::NOHANG),
+        Err(Errno::CHILD)
+    ));
 }
 
 #[tokio::test]
 async fn five_children_have_isolated_pipes_and_drain_oversized_logs() {
     let script = r#"
 import os, sys
+assert os.getpgrp() == os.getpid()
+for fd in (3, 4, 5):
+    assert os.get_blocking(fd) and os.get_inheritable(fd)
 identity = sys.argv[1].encode()
 os.write(1, b'x' * (1024 * 1024 + 1) + b'\nafter\n')
 os.write(5, b'ready:' + identity + b'\n')
@@ -202,6 +204,7 @@ os.write(4, b'DST_DRIVER|{}\nDST_RPC|{}\nDST_RemoteCommandDone\n')
         assert!(report.status.success() && report.output_drained && !report.forced);
         assert!(report.protocol_error.is_none());
         assert!(report.stats.dropped[0] > 0);
+        assert!(child.telemetry_tail_dropped());
         for expected in [
             b"DST_DRIVER|{}\n".as_slice(),
             b"DST_RPC|{}\n",

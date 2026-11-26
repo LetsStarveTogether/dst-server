@@ -1,7 +1,7 @@
 //! Signal-aware command output. Never set O_NONBLOCK on a descriptor shared with the caller.
 use std::{
     fs::File,
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, IoSlice, Write},
     os::{
         fd::{AsFd, AsRawFd},
         unix::fs::{FileTypeExt, OpenOptionsExt},
@@ -9,6 +9,10 @@ use std::{
 };
 
 use anyhow::Result;
+use rustix::{
+    io::{Errno, ReadWriteFlags, pwritev2},
+    net::{SendFlags, send},
+};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, Interest, unix::AsyncFd};
 
@@ -54,40 +58,29 @@ impl Mode {
     }
 
     fn write(self, mut file: &File, bytes: &[u8]) -> io::Result<usize> {
-        let fd = file.as_raw_fd();
-        let ptr = bytes.as_ptr().cast();
-        // SAFETY: file and the immutable byte slice stay live for this single synchronous write.
-        let n = unsafe {
-            match self {
-                Self::Direct => return file.write(bytes),
-                Self::Socket => libc::send(
-                    fd,
-                    ptr,
-                    bytes.len(),
-                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-                ),
-                Self::Pipe => {
-                    let v = libc::iovec {
-                        iov_base: ptr.cast_mut(),
-                        iov_len: bytes.len(),
-                    };
-                    libc::pwritev2(fd, &v, 1, -1, libc::RWF_NOWAIT)
-                }
-            }
-        };
-        if n >= 0 {
-            return Ok(n as usize);
+        match self {
+            Self::Direct => file.write(bytes),
+            Self::Socket => Ok(send(
+                file,
+                bytes,
+                SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
+            )?),
+            // Pipes require the current offset (-1) even for a nonblocking write.
+            Self::Pipe => match pwritev2(
+                file,
+                &[IoSlice::new(bytes)],
+                u64::MAX,
+                ReadWriteFlags::NOWAIT,
+            ) {
+                // Older kernels require a separate open file description for nonblocking pipes.
+                Err(Errno::OPNOTSUPP | Errno::NOSYS) => File::options()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(format!("/proc/self/fd/{}", file.as_raw_fd()))?
+                    .write(bytes),
+                result => result.map_err(Into::into),
+            },
         }
-        let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::Unsupported {
-            // Older kernels require a separate open file description for nonblocking pipes.
-            return File::options()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(format!("/proc/self/fd/{fd}"))?
-                .write(bytes);
-        }
-        Err(error)
     }
 }
 
@@ -123,8 +116,9 @@ impl Output {
             }
             Err(e) if e.kind() == io::ErrorKind::WriteZero => {
                 // No bytes were sent. Stream large maps, closing the reader on cancellation.
-                let (writer, mut reader) = tokio::net::unix::pipe::pipe()?;
-                let writer = BufWriter::new(File::from(writer.into_blocking_fd()?));
+                let (reader, writer) = io::pipe()?;
+                let mut reader = tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into())?;
+                let writer = BufWriter::new(writer);
                 let task = tokio::task::spawn_blocking(move || write_json(writer, &value, compact));
                 loop {
                     let n = reader.read(&mut self.buf).await?;
@@ -201,4 +195,25 @@ pub(crate) async fn diagnostic(line: String) {
         }
         Err(_) => {}
     }
+}
+
+#[tokio::test]
+async fn writing_to_pipes_and_sockets_keeps_the_callers_descriptor_blocking() -> io::Result<()> {
+    use rustix::fs::{OFlags, fcntl_getfl};
+    use std::os::unix::net::UnixStream;
+
+    async fn round_trip(mut reader: impl io::Read, writer: impl AsFd) -> io::Result<()> {
+        let stream = Stream::open(&writer)?.expect("pollable output");
+        stream.write_all(b"ok").await?;
+        assert!(!fcntl_getfl(&writer)?.contains(OFlags::NONBLOCK));
+        let mut bytes = [0; 2];
+        reader.read_exact(&mut bytes)?;
+        assert_eq!(&bytes, b"ok");
+        Ok(())
+    }
+
+    let (reader, writer) = io::pipe()?;
+    round_trip(reader, writer).await?;
+    let (reader, writer) = UnixStream::pair()?;
+    round_trip(reader, writer).await
 }
