@@ -1,19 +1,13 @@
-use std::{
-    collections::BTreeSet,
-    fmt,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{borrow::Cow, collections::BTreeSet, fmt, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use tokio_util::sync::CancellationToken;
 
-use super::{SnapshotRef, checked_session, checked_snapshot_id, read_indexed_session};
+use super::{SnapshotRef, read_indexed_session, snapshot};
 use crate::{
     archive,
     config::{ClusterConfig, ConfigFiles},
     files::{self, RoomReader, StagedDirectory},
-    lua,
     maps::{self, MapFields, MapView, RawMapView},
 };
 
@@ -38,10 +32,14 @@ impl fmt::Debug for Save {
 }
 
 impl Save {
+    pub fn shards(&self) -> &BTreeSet<String> {
+        &self.shards
+    }
+
     /// A generation source, limited to configuration, shard indexes and custom world presets.
-    pub(crate) async fn open_archive(path: PathBuf) -> crate::Result<Self> {
-        let files = archive::read_config_archive(path).await?;
-        Self::from_files(&files)
+    pub(crate) async fn from_archive_config(file: std::fs::File) -> crate::Result<Self> {
+        let files = archive::RoomArchive::read(file, archive::RoomArchive::config).await?;
+        Self::from_files(files)
     }
 
     /// Open a dedicated room or a client slot without normalizing it or reading any snapshots.
@@ -59,14 +57,18 @@ impl Save {
         .context("save reader stopped")?
     }
 
-    /// Copy an unpacked collection of native files, keyed relative to the save root.
-    pub fn from_files(files: &ConfigFiles) -> crate::Result<Self> {
-        archive::validate_files(files)?;
-        let shards = archive::memory_shards(files)?;
+    /// Take ownership of an unpacked collection of native files, keyed relative to the save root.
+    pub fn from_files(files: ConfigFiles) -> crate::Result<Self> {
+        archive::validate_files(&files)?;
+        let shards = archive::memory_shards(&files)?;
         Ok(Self {
-            source: Arc::new(Source::Memory(files.clone())),
+            source: Arc::new(Source::Memory(files)),
             shards,
         })
+    }
+
+    pub(crate) fn same_source(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.source, &other.source)
     }
 
     pub(crate) fn reader(&self) -> Option<&RoomReader> {
@@ -97,7 +99,7 @@ impl Save {
 
     pub fn has_worlds(&self) -> crate::Result<bool> {
         for shard in &self.shards {
-            if self.get_session(shard)?.is_some() {
+            if self.active_session(shard)?.is_some() {
                 return Ok(true);
             }
         }
@@ -105,7 +107,7 @@ impl Save {
     }
 
     /// The active session selected by the shard index, if a world has been saved.
-    pub fn get_session(&self, shard: &str) -> crate::Result<Option<String>> {
+    pub fn active_session(&self, shard: &str) -> crate::Result<Option<String>> {
         if !self.shards.contains(shard) {
             return Err(crate::Error::new(
                 crate::ErrorCode::NotFound,
@@ -119,50 +121,114 @@ impl Save {
                 let Some(bytes) = files.get(&path) else {
                     return Ok(None);
                 };
-                let source = configuration_text(bytes, &path)?;
-                Ok(checked_session(lua::shard_session_id(source)?)?)
+                if bytes.len() > files::MAX_FILE_BYTES {
+                    return Err(anyhow::anyhow!(
+                        "{} exceeds the configuration byte limit",
+                        path.display()
+                    )
+                    .into());
+                }
+                Ok(super::parse_shardindex_session(bytes)?)
             }
         }
     }
 
-    fn session(&self, shard: &str) -> Result<String> {
-        self.get_session(shard)?
-            .with_context(|| format!("shard {shard} has no saved session"))
+    pub(super) fn require_session(&self, shard: &str) -> crate::Result<String> {
+        self.active_session(shard)?.ok_or_else(|| {
+            crate::Error::new(
+                crate::ErrorCode::NotFound,
+                format!("shard {shard} has no saved session"),
+            )
+        })
     }
 
-    fn names(&self, directory: &Path) -> Result<Vec<String>> {
+    pub(crate) fn file_names(files: &ConfigFiles, directory: &Path) -> Vec<String> {
+        files
+            .range(directory.to_owned()..)
+            .take_while(|(path, _)| path.starts_with(directory))
+            .filter(|(path, _)| path.parent() == Some(directory))
+            .filter_map(|(path, _)| path.file_name()?.to_str().map(str::to_owned))
+            .collect()
+    }
+
+    pub(super) fn names(&self, directory: &Path) -> Result<Vec<String>> {
         match self.source.as_ref() {
             Source::Directory(room) => Ok(files::optional(room.list_directory(directory))?
                 .unwrap_or_default()
                 .into_iter()
                 .map(|(name, _)| name)
                 .collect()),
-            Source::Memory(files) => Ok(files
-                .keys()
-                .filter(|path| path.parent() == Some(directory))
-                .filter_map(|path| path.file_name()?.to_str().map(str::to_owned))
+            Source::Memory(files) => Ok(Self::file_names(files, directory)),
+        }
+    }
+
+    pub(super) fn child_dirs(&self, directory: &Path) -> Result<Vec<String>> {
+        match self.source.as_ref() {
+            Source::Directory(room) => Ok(files::optional(room.list_directory(directory))?
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(_, kind)| kind.is_dir())
+                .map(|(name, _)| name)
                 .collect()),
+            Source::Memory(files) => {
+                let mut dirs = BTreeSet::new();
+                for (path, _) in files.range(directory.to_owned()..) {
+                    let Ok(relative) = path.strip_prefix(directory) else {
+                        break;
+                    };
+                    let mut parts = relative.iter();
+                    if let Some(name) = parts.next().and_then(|name| name.to_str())
+                        && parts.next().is_some()
+                    {
+                        dirs.insert(name.to_owned());
+                    }
+                }
+                Ok(dirs.into_iter().collect())
+            }
+        }
+    }
+
+    pub(super) fn read_save_bytes(&self, relative: &Path) -> Result<Option<Cow<'_, [u8]>>> {
+        let limit = dst_worldgen::MAX_SAVE_BYTES;
+        match self.source.as_ref() {
+            Source::Directory(room) => {
+                let Some(file) = files::optional(room.open_regular(relative))? else {
+                    return Ok(None);
+                };
+                Ok(Some(Cow::Owned(files::read_bounded_file(
+                    &file,
+                    limit as u64,
+                    "save file exceeds the byte limit",
+                )?)))
+            }
+            Source::Memory(files) => {
+                let Some(bytes) = files.get(relative) else {
+                    return Ok(None);
+                };
+                ensure!(
+                    bytes.len() <= limit,
+                    "{} exceeds the byte limit",
+                    relative.display()
+                );
+                Ok(Some(Cow::Borrowed(bytes)))
+            }
         }
     }
 
     /// List world file numbers, newest first. The newest file may still be in progress.
     pub fn list_snapshots(&self, shard: &str) -> crate::Result<Vec<SnapshotRef>> {
-        let Some(session) = self.get_session(shard)? else {
+        let Some(session) = self.active_session(shard)? else {
             return Ok(Vec::new());
         };
         let directory = Path::new(shard).join("save/session").join(&session);
-        let mut snapshots = Vec::new();
-        for name in self.names(&directory)? {
-            if let Some(snapshot) = checked_snapshot_id(&name)? {
-                snapshots.push(SnapshotRef {
-                    shard: shard.into(),
-                    session: session.clone(),
-                    snapshot,
-                });
-            }
-        }
-        snapshots.sort_unstable_by_key(|item| std::cmp::Reverse(item.snapshot));
-        Ok(snapshots)
+        Ok(snapshot::ids(self.names(&directory)?)?
+            .into_iter()
+            .map(|snapshot_id| SnapshotRef {
+                shard: shard.into(),
+                session: session.clone(),
+                snapshot_id,
+            })
+            .collect())
     }
 
     fn completed_world(
@@ -217,9 +283,9 @@ impl Save {
         let save = self.clone();
         let shard = shard.to_owned();
         let map = tokio::task::spawn_blocking(move || {
-            maps::select_snapshot(
+            snapshot::select(
                 &shard,
-                save.session(&shard)?,
+                save.require_session(&shard)?,
                 snapshot,
                 |directory| save.names(directory),
                 |selected| save.completed_world(selected, &fields, None),
@@ -268,20 +334,29 @@ impl Save {
         destination: &Path,
         cancel: &CancellationToken,
     ) -> crate::Result<()> {
-        Ok(maps::export_selected(
-            selected,
-            destination,
-            cancel,
-            |snapshot, output| self.completed_world(snapshot, &MapFields::terrain(), Some(output)),
-        )?)
+        if selected.is_empty() {
+            return Err(crate::Error::invalid(
+                "selected",
+                "select at least one snapshot to export",
+            ));
+        }
+        let check = || -> Result<()> {
+            ensure!(!cancel.is_cancelled(), "snapshot export cancelled");
+            Ok(())
+        };
+        check()?;
+        let output = StagedDirectory::new(destination)?;
+        let fields = MapFields::terrain();
+        let mut written = BTreeSet::new();
+        for snapshot in selected {
+            check()?;
+            let path = snapshot.world_file()?;
+            if written.insert(path.clone()) {
+                self.completed_world(snapshot, &fields, Some(&output))?
+                    .with_context(|| format!("incomplete world snapshot {}", path.display()))?;
+            }
+        }
+        check()?;
+        Ok(output.publish()?)
     }
-}
-
-fn configuration_text<'a>(bytes: &'a [u8], path: &Path) -> Result<&'a str> {
-    ensure!(
-        bytes.len() <= files::MAX_FILE_BYTES,
-        "{} exceeds the configuration byte limit",
-        path.display()
-    );
-    std::str::from_utf8(bytes).context("shard index is not UTF-8")
 }
