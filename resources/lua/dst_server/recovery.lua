@@ -22,7 +22,11 @@ function recovery.validate(request)
     assert(request.session_id == nil or text(request.session_id, 128))
     for key in pairs(request) do
         assert(key == "mode" or key == "session_id"
-            or (request.mode == "apply" and (key == "snapshot_id" or key == "world_file")))
+            or (request.mode == "apply" and (key == "snapshot_id" or key == "world_file"
+                or key == "original_id" or key == "original_file")))
+    end
+    if request.original_id ~= nil or request.original_file ~= nil then
+        assert(integer(request.original_id) and request.original_id > 0 and text(request.original_file, 4096))
     end
     if request.mode == "apply" then
         assert(text(request.session_id, 128) and integer(request.snapshot_id) and request.snapshot_id > 0
@@ -72,6 +76,10 @@ function recovery.run(index, request, emit, truncate)
         if current.snapshot_id < request.snapshot_id then fail("target_is_newer") end
         local changed = latest ~= request.world_file
         if changed then
+            if request.original_id ~= nil and
+                (current.snapshot_id ~= request.original_id or latest ~= request.original_file) then
+                fail("current_save_changed")
+            end
             if current.snapshot_id == request.snapshot_id then fail("target_path_mismatch") end
             if truncate ~= nil then truncate(session_id, request.snapshot_id)
             else TheNet:TruncateSnapshots(session_id, request.snapshot_id) end
@@ -97,6 +105,19 @@ end
 function recovery.gate(emit)
     local original = ShardIndex ~= nil and ShardIndex.Load or nil
     if type(original) ~= "function" then return nil end
+    local check = ShardIndex.CheckWorldFile
+    if type(check) == "function" then
+        ShardIndex.CheckWorldFile = function(self, ...)
+            local exists = check(self, ...)
+            local session = self:GetSession()
+            if not exists and type(session) == "string" and session ~= "" then
+                pcall(emit, { event = "world_file_missing", session_id = session })
+                Shutdown()
+                error("missing world file for existing session " .. tostring(session), 0)
+            end
+            return exists
+        end
+    end
     local resolved, request, pending, finished = false, nil, {}, false
     local start_server = StartDedicatedServer
     if type(start_server) == "function" then

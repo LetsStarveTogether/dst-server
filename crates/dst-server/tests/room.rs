@@ -145,11 +145,31 @@ async fn start_waits_for_native_sync_during_runtime_and_connection_checks() {
 
 #[tokio::test]
 async fn invalid_launch_options_fail_before_starting_games() {
-    let (temp, room) = room();
-    room.configure_driver_control(json!({"observe_loads":false}))
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("cluster");
+    fs::create_dir_all(root.join("Master")).unwrap();
+    fs::write(root.join("cluster.ini"), "").unwrap();
+    fs::write(root.join("Master/server.ini"), "[SHARD]\nis_master=true\n").unwrap();
+    for control in [
+        json!({"observe_loads":false}),
+        json!({"recovery":{"mode":"apply"}}),
+    ] {
+        let options = DriverOptions {
+            control,
+            ..Default::default()
+        };
+        let error = Room::open(
+            &root,
+            temp.path().join("game"),
+            options,
+            EventHub::default(),
+            Default::default(),
+        )
+        .err()
         .unwrap();
-    assert!(invoke(&room, Request::Start {}).await.is_err());
-    assert_eq!(room.status().phase, Phase::Failed);
+        assert_eq!(error.code, ErrorCode::Invalid);
+        assert_eq!(error.details["field"], "control");
+    }
     assert!(!temp.path().join("cluster/Master/native-lifecycle").exists());
     assert!(!temp.path().join("cluster/Caves/native-lifecycle").exists());
 }
@@ -158,20 +178,11 @@ async fn invalid_launch_options_fail_before_starting_games() {
 async fn preparation_failure_does_not_reuse_a_previous_driver() {
     let (temp, room) = room();
     invoke(&room, Request::Start {}).await.unwrap();
-    let previous_attempt = room
-        .with_lock(|lock| Ok(lock.read_state()?["agent_run"]["attempt_id"].clone()))
-        .unwrap();
+    let previous_attempt = room.status().operations.last.unwrap().id;
     invoke(&room, Request::Stop { notice: None }).await.unwrap();
     let stopped = room.with_lock(|lock| lock.read_state()).unwrap();
     invoke(&room, Request::Stop { notice: None }).await.unwrap();
-    let repeated = room.with_lock(|lock| lock.read_state()).unwrap();
-    assert_eq!(repeated["agent_run"], stopped["agent_run"]);
-    assert_eq!(repeated["recovery"], stopped["recovery"]);
-    room.with_lock(|lock| {
-        assert_eq!(lock.read_state()?["agent_run"]["active"], false);
-        Ok(())
-    })
-    .unwrap();
+    assert_eq!(room.with_lock(|lock| lock.read_state()).unwrap(), stopped);
     fs::write(
         temp.path()
             .join("cluster/mods/dedicated_server_mods_setup.lua"),
@@ -181,9 +192,9 @@ async fn preparation_failure_does_not_reuse_a_previous_driver() {
     assert!(invoke(&room, Request::Start {}).await.is_err());
     assert!(room.driver_states().is_empty());
     room.with_lock(|lock| {
-        let record = dst_server::recovery::load(lock)?.last_failure.unwrap();
+        let record = room.last_failure().unwrap();
         assert_ne!(json!(record.attempt_id), previous_attempt);
-        assert_eq!(lock.read_state()?["agent_run"]["active"], false);
+        assert!(!lock.read_state()?.contains_key("agent_run"));
         assert_eq!(
             record.trigger.stage,
             dst_server::recovery::FailureStage::Prepare
@@ -1171,11 +1182,7 @@ async fn save_returns_on_acceptance_and_unexpected_shard_exit_stops_the_room() {
     let states: Vec<_> = room.driver_states().into_values().collect();
     assert!(states.iter().all(|state| state.failure.is_none()));
     assert!(matches!(
-        room.with_lock(|lock| Ok(dst_server::recovery::load(lock)?
-            .last_failure
-            .unwrap()
-            .classification))
-            .unwrap(),
+        room.last_failure().unwrap().classification,
         dst_server::recovery::Failure::Retryable
     ));
     assert_eq!(

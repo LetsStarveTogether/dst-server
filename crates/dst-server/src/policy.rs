@@ -511,7 +511,7 @@ impl Inputs {
         Ok(())
     }
 
-    fn reliable(&self) -> bool {
+    pub(crate) fn reliable(&self) -> bool {
         self.all_ready
             && !self.expected_shards.is_empty()
             && self.presence.len() == self.expected_shards.len()

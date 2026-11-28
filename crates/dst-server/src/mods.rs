@@ -126,11 +126,16 @@ pub struct PreparedMods {
 impl PreparedMods {
     pub fn prepare(room: &mut RoomLock, executable: &Path, proxy: Option<String>) -> Result<Self> {
         validate_proxy(proxy.as_deref())?;
-        let executable = fs::canonicalize(executable).map_err(io_error)?;
+        let executable = fs::canonicalize(executable).map_err(|error| {
+            crate::configuration::launch_error(
+                anyhow::Error::new(error)
+                    .context(format!("resolve game executable {}", executable.display())),
+            )
+        })?;
         if !executable.is_file() {
             return Err(Error::invalid(
                 "executable",
-                "DST executable must be a regular file",
+                format!("{} must be a regular game executable", executable.display()),
             ));
         }
         let setup = prepare_shared(room)?;
@@ -205,10 +210,17 @@ pub fn prepare_shared(room: &mut RoomLock) -> Result<Setup> {
     {
         return Err(Error::invalid(
             "mods.ugc",
-            "shared UGC must be a directory without symlinks",
+            format!("{} must be a directory without symlinks", ugc.display()),
         ));
     }
-    let setup = scan_setup(setup_source.as_deref().unwrap_or_default())?;
+    let setup = scan_setup(setup_source.as_deref().unwrap_or_default()).map_err(|mut error| {
+        error.message = format!(
+            "{}: {}",
+            room.directory().join(SETUP).display(),
+            error.message
+        );
+        error
+    })?;
     files::create_directory(&ugc).map_err(file_error)?;
     let mut changes = BTreeMap::new();
     if setup_source.is_none() {

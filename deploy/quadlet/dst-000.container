@@ -1,6 +1,8 @@
 # Managed by dst-server: room container v1
 [Unit]
 Description=Don't Starve Together dst-000
+StartLimitIntervalSec=30min
+StartLimitBurst=4
 
 [Container]
 Image="quay.io/wh2099/dst-server:latest"
@@ -26,7 +28,8 @@ Environment="OTEL_TRACES_EXPORTER=none"
 
 [Service]
 Restart=on-failure
-RestartSec=5
+RestartPreventExitStatus=78
+RestartSec=30
 TimeoutStartSec=900
 TimeoutStopSec=600
 

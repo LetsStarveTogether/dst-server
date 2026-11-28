@@ -107,6 +107,35 @@ impl RoomReader {
         &self.directory
     }
 
+    pub(crate) fn check_game_storage_access(&self) -> Result<()> {
+        for name in [c".", c"trash", c"Agreements"] {
+            // SAFETY: the room owns the directory descriptor and each name is NUL-terminated.
+            if unsafe {
+                libc::faccessat(
+                    self.root.0.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::W_OK | libc::X_OK,
+                    libc::AT_EACCESS,
+                )
+            } == 0
+            {
+                continue;
+            }
+            let error = std::io::Error::last_os_error();
+            if name != c"." && error.kind() == std::io::ErrorKind::NotFound {
+                continue;
+            }
+            let path = self.directory.join(name.to_str()?);
+            return Err(error).with_context(|| {
+                format!(
+                    "game storage directory {} must be writable and searchable",
+                    path.display()
+                )
+            });
+        }
+        Ok(())
+    }
+
     pub fn read_text(&self, relative: impl AsRef<Path>) -> Result<String> {
         let relative = relative.as_ref();
         let (parent, name) = self.root.parent(relative, false)?;
@@ -135,11 +164,15 @@ impl RoomReader {
         parent.open_file(&name, libc::O_RDONLY, 0)
     }
 
-    pub(crate) fn has_file(&self, relative: &Path) -> Result<bool> {
+    pub(crate) fn entry_type(&self, relative: &Path) -> Result<Option<libc::mode_t>> {
         let Some((parent, name)) = self.root.existing_parent(relative)? else {
-            return Ok(false);
+            return Ok(None);
         };
-        match parent.kind(&name)? {
+        parent.kind(&name)
+    }
+
+    pub(crate) fn has_file(&self, relative: &Path) -> Result<bool> {
+        match self.entry_type(relative)? {
             None => Ok(false),
             Some(libc::S_IFREG) => Ok(true),
             Some(_) => bail!("{} must be a regular file", relative.display()),
@@ -163,6 +196,40 @@ impl RoomReader {
         let mut names = Vec::new();
         for (name, kind) in self.root.entries()? {
             if name.starts_with('.') || name == "mods" {
+                continue;
+            }
+            let storage_directory = configuration::is_game_storage_directory(&name);
+            if storage_directory || name.eq_ignore_ascii_case("banned_mods.txt") {
+                let marker = Path::new(&name).join("server.ini");
+                if kind.is_dir()
+                    && self
+                        .entry_type(&marker)
+                        .with_context(|| {
+                            format!(
+                                "inspect game storage at {}",
+                                self.directory.join(&marker).display()
+                            )
+                        })?
+                        .is_some()
+                {
+                    bail!(
+                        "{} defines a shard at a reserved game storage path",
+                        self.directory.join(&marker).display()
+                    );
+                }
+                if storage_directory {
+                    ensure!(
+                        kind.is_dir(),
+                        "{} must be a directory for game storage",
+                        self.directory.join(&name).display()
+                    );
+                } else {
+                    ensure!(
+                        kind.is_file(),
+                        "{} must be a regular file for the game's Mod ban list",
+                        self.directory.join(&name).display()
+                    );
+                }
                 continue;
             }
             ensure!(
@@ -250,7 +317,10 @@ impl RoomLock {
         let opened = room.root.0.metadata()?;
         ensure!(
             (current.dev(), current.ino()) == (opened.dev(), opened.ino()),
-            "room directory changed while acquiring its lock"
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "room directory changed while acquiring its lock"
+            )
         );
         Ok(room)
     }
@@ -281,7 +351,7 @@ impl RoomLock {
     }
 
     pub(crate) fn write_driver_options(&self, shard: &str, encoded: &[u8]) -> Result<()> {
-        configuration::validate_shard_name(shard)?;
+        configuration::validate_configured_shard_name(shard)?;
         let directory = self.root.child(shard, false, 0o755)?;
         ensure!(
             directory.kind("server.ini")? == Some(libc::S_IFREG),

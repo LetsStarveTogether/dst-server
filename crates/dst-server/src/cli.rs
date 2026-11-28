@@ -277,6 +277,7 @@ pub fn main(arguments: impl IntoIterator<Item = OsString>) -> u8 {
         }
     };
     let compact = arguments.json;
+    let agent = matches!(arguments.command, Command::Agent { .. });
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -294,7 +295,15 @@ pub fn main(arguments: impl IntoIterator<Item = OsString>) -> u8 {
             } else {
                 eprintln!("{error:#}");
             }
-            1
+            if agent
+                && error
+                    .downcast_ref::<model::Error>()
+                    .is_some_and(|error| error.code == model::ErrorCode::Invalid)
+            {
+                dst_server::agent::CONFIG_EXIT_STATUS
+            } else {
+                1
+            }
         }
     }
 }

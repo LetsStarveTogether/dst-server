@@ -87,13 +87,15 @@ pub(super) fn select_shards(
     conversion: Conversion,
     mut with_file: impl FnMut(&Path) -> Result<BTreeSet<String>>,
 ) -> Result<BTreeSet<String>> {
-    let shards = with_file(Path::new("server.ini"))?;
+    let mut shards = with_file(Path::new("server.ini"))?;
     // Dedicated rooms retain saves after a shard is removed. Client slots can have only indexes.
     if shards.is_empty() && conversion == Conversion::Import {
-        with_file(Path::new("save/shardindex"))
-    } else {
-        Ok(shards)
+        shards = with_file(Path::new("save/shardindex"))?;
     }
+    for name in &shards {
+        configuration::validate_configured_shard_name(name)?;
+    }
+    Ok(shards)
 }
 
 pub(super) fn directory_shards(
@@ -101,6 +103,16 @@ pub(super) fn directory_shards(
     entries: &[(String, FileType)],
     conversion: Conversion,
 ) -> Result<BTreeSet<String>> {
+    for (name, entry) in entries {
+        if entry.is_dir()
+            && configuration::is_game_storage_directory(name)
+            && room
+                .entry_type(&Path::new(name).join("server.ini"))?
+                .is_some()
+        {
+            configuration::validate_configured_shard_name(name)?;
+        }
+    }
     select_shards(conversion, |marker| {
         let mut shards = BTreeSet::new();
         for (name, entry) in entries {

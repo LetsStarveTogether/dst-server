@@ -17,7 +17,6 @@ use crate::{
     logs::{JournalLogs, JournalQuery, JournalResult, JournalStream, JournalUnits},
     model::{Envelope, Request, Target},
     policy::{ModPhase, Policy, PolicyState},
-    recovery,
     rooms::{Room, RoomStore},
     rpc::Client,
     settings::ClusterConfig,
@@ -36,6 +35,13 @@ pub struct UnitStatus {
     pub sub: String,
     pub job_id: u32,
     pub result: String,
+    pub exec_main_code: Option<i32>,
+    pub exec_main_status: Option<i32>,
+    pub restart: Option<String>,
+    pub restart_usec: Option<String>,
+    pub start_limit_interval_usec: Option<String>,
+    pub start_limit_burst: Option<u32>,
+    pub restart_prevent_exit_status: Option<String>,
 }
 impl UnitStatus {
     pub fn running(&self) -> bool {
@@ -96,7 +102,7 @@ impl Systemd {
         let output = self
             .command(&[
                 "show",
-                "--property=Id,LoadState,ActiveState,SubState,Job,Result",
+                "--property=Id,LoadState,ActiveState,SubState,Job,Result,ExecMainCode,ExecMainStatus,Restart,RestartUSec,StartLimitIntervalUSec,StartLimitBurst,RestartPreventExitStatus",
                 "--",
                 unit,
             ])
@@ -138,6 +144,23 @@ impl Systemd {
             sub,
             job_id,
             result: fields.get("Result").unwrap_or(&"").to_string(),
+            exec_main_code: fields.get("ExecMainCode").map(|v| v.parse()).transpose()?,
+            exec_main_status: fields
+                .get("ExecMainStatus")
+                .map(|v| v.parse())
+                .transpose()?,
+            restart: fields.get("Restart").map(ToString::to_string),
+            restart_usec: fields.get("RestartUSec").map(ToString::to_string),
+            start_limit_interval_usec: fields
+                .get("StartLimitIntervalUSec")
+                .map(ToString::to_string),
+            start_limit_burst: fields
+                .get("StartLimitBurst")
+                .map(|v| v.parse())
+                .transpose()?,
+            restart_prevent_exit_status: fields
+                .get("RestartPreventExitStatus")
+                .map(ToString::to_string),
         })
     }
     pub async fn list_units(&self, units: &[String]) -> Result<BTreeMap<String, UnitStatus>> {
@@ -240,6 +263,10 @@ impl Host {
     }
     /// Discover managed services even when their native room files need repair.
     pub fn managed_numbers(&self) -> Result<Vec<u16>> {
+        self.discover_services(true)
+    }
+
+    pub(crate) fn discover_services(&self, validate: bool) -> Result<Vec<u16>> {
         if !self.quadlet_dir.try_exists()? {
             return Ok(Vec::new());
         }
@@ -258,7 +285,14 @@ impl Host {
                 continue;
             }
             let number: u16 = digits.parse()?;
-            if number <= crate::rooms::MAX_ROOM_SLOT && self.managed_unit(number).is_ok() {
+            if number <= crate::rooms::MAX_ROOM_SLOT
+                && if validate {
+                    self.managed_unit(number).is_ok()
+                } else {
+                    crate::deployment::read_regular(&self.quadlet_dir.join(&name))
+                        .is_ok_and(|source| source.lines().next() == Some(crate::deployment::OWNER))
+                }
+            {
                 numbers.push(number);
             }
         }
@@ -617,22 +651,13 @@ impl Host {
                 deployment.check_native_ports()?;
                 self.systemd.reload().await?;
                 let state = self.systemd.status(&unit).await?;
-                if action == "start" && !state.running() {
-                    let mut lock = self.lock_inactive(number).await?;
-                    let all_day = Policy::load(&lock)?
-                        .schedule_at(chrono::Utc::now())?
-                        .next_change
-                        .is_none();
-                    recovery::explicit_start(&mut lock, all_day)?;
-                }
                 if state.active == "failed" {
+                    ensure!(
+                        action == "restart",
+                        "{unit} failed ({}). Repair the room and use host restart",
+                        state.result
+                    );
                     self.systemd.reset_failed(&unit).await?;
-                }
-                if action == "start" && state.running() {
-                    let status = self.observe(number, true).await?;
-                    if status.recovery_closed() {
-                        self.call(number, Request::Start {}).await?;
-                    }
                 }
             }
             match action {
@@ -1087,7 +1112,7 @@ mod tests {
         assert_eq!(status["policy"]["timezone"], "UTC");
         assert_eq!(status["schedule"]["open"], false);
         assert_eq!(status["maintenance"]["phase"]["state"], "idle");
-        assert_eq!(status["recovery"]["restarts_used"], 0);
+        assert_eq!(status["recovery"]["used"], false);
         assert!(status["configuration_error"].is_null());
         assert!(host.wait_ready(1, Duration::from_secs(1)).await.is_err());
     }
@@ -1241,61 +1266,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn offline_failures_remain_visible_and_only_explicit_all_day_start_resets_recovery() {
+    async fn host_start_and_restart_preserve_the_rollback_budget_for_every_schedule() {
         let (_temporary, host) = offline_host().await;
-        let mut lock = RoomLock::try_acquire(host.rooms.path(1).unwrap()).unwrap();
+        let directory = host.rooms.path(1).unwrap();
+        let mut lock = RoomLock::try_acquire(&directory).unwrap();
         lock.update_state(|document| {
-            document.insert("recovery".into(), json!({"restarts_used":2}));
+            document.insert("recovery".into(), json!({"used":true}));
             Ok(())
         })
         .unwrap();
-        recovery::on_failure(
-            &mut lock,
-            recovery::Failure::Configuration,
-            &Default::default(),
-            &Default::default(),
-            0,
-        )
-        .unwrap();
         drop(lock);
-        let status = host.status(1, true).await.unwrap();
-        assert_eq!(status["recovery"]["closed"], "configuration");
-        assert_eq!(status["recovery"]["restarts_used"], 2);
-        assert!(status["error"].as_str().unwrap().contains("configuration"));
-        assert!(
-            host.wait_ready(1, Duration::from_secs(1))
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("configuration")
-        );
-        host.restart(1, false, Duration::from_secs(2))
-            .await
-            .unwrap();
-        assert_eq!(
-            host.status(1, true).await.unwrap()["recovery"],
-            status["recovery"]
-        );
-        host.start(1, false, Duration::from_secs(2)).await.unwrap();
-        let restarted = host.status(1, true).await.unwrap();
-        assert!(restarted["recovery"]["closed"].is_null());
-        assert_eq!(restarted["recovery"]["restarts_used"], 0);
-        host.set_policy(1, &closed_policy()).await.unwrap();
-        let mut lock = RoomLock::try_acquire(host.rooms.path(1).unwrap()).unwrap();
-        recovery::on_failure(
-            &mut lock,
-            recovery::Failure::Configuration,
-            &Default::default(),
-            &Default::default(),
-            0,
-        )
-        .unwrap();
-        drop(lock);
-        host.start(1, false, Duration::from_secs(2)).await.unwrap();
-        assert_eq!(
-            host.status(1, true).await.unwrap()["recovery"]["closed"],
-            "configuration"
-        );
+        for policy in [Policy::default(), closed_policy()] {
+            host.set_policy(1, &policy).await.unwrap();
+            let before = RoomLock::try_acquire(&directory)
+                .unwrap()
+                .read_state()
+                .unwrap();
+            for action in ["start", "restart"] {
+                host.transition(1, action, false, Duration::from_secs(2))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    RoomLock::try_acquire(&directory)
+                        .unwrap()
+                        .read_state()
+                        .unwrap(),
+                    before
+                );
+                assert_eq!(
+                    host.status(1, false).await.unwrap()["recovery"]["used"],
+                    true
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -1344,13 +1347,10 @@ mod tests {
         let targets = json!({"42":{"version":"2","shards":["Master"]}});
         maintenance.mods.targets = serde_json::from_value(targets.clone()).unwrap();
         maintenance.save(&mut lock).unwrap();
-        recovery::on_failure(
-            &mut lock,
-            recovery::Failure::Mods,
-            &Default::default(),
-            &Default::default(),
-            0,
-        )
+        lock.update_state(|document| {
+            document.insert("recovery".into(), json!({"used":true}));
+            Ok(())
+        })
         .unwrap();
         drop(lock);
         std::fs::write(

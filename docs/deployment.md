@@ -29,47 +29,41 @@ Enable `podman-auto-update.timer` if you want systemd to update these tagged ima
 
 ## Replacing a Running Deployment
 
-1. Record the running image digest, game build, wheel hash and Python ABI separately for release and beta.
-   A push to `main` can publish both shared image tags.
-   Pin rooms awaiting replacement to their existing image or suspend their automatic updates before publishing.
-2. Inspect the effective Quadlet, its drop-ins, port mappings and policy.
-   Record the maintenance origin, recovery budget and each shard's fixed restore target.
-   Keep the current intent for closed rooms.
-   Prepare the new state and unit offline on a private copy with the candidate tools.
-   Render the managed unit with the candidate Host so the Agent inherits `PODMAN_SYSTEMD_UNIT`.
-   The candidate unit uses `LogDriver=passthrough` in `[Container]` to send Agent stdout to the service journal.
-   A custom telemetry room name belongs in `OTEL_RESOURCE_ATTRIBUTES` as `dst.cluster.name`.
-   Wait for an active maintenance job to finish if its original operation identity cannot be established.
-   Remove obsolete `last_wall` and `last_monotonic` fields from `policy_state` on the offline copy.
-   An idle maintenance record with no pending targets uses an explicit empty `policy_state.mods.targets` object.
-   Inspect `DST_SERVER_TELEMETRY_PROFILE` in the unit and its drop-ins.
-   A fleet unit with `history` needs `play` for the current player action coverage.
-   Render the current stop settings and remove `SuccessExitStatus=8` and `RestartForceExitStatus=8` on the copy.
-3. Run the candidate and its wheel on a disposable copy with its own mounts, socket, network, Mod data and test credentials.
-   Exercise opening, saving and stopping a normal room, and reopening the Agent of a room held closed by recovery.
-   Rehearse restoring the prior image, wheel, Mod files and state on the copy.
-4. During the maintenance window, announce the stop.
-   Record each saveable shard's current snapshot and request a save.
-   Verify a newer readable snapshot on each shard and inspect the native exit results.
-   Forge and Gorge disable saves, so verify their expected exits separately.
-5. Stop the service and exclude other writers.
-   Take a restorable copy of world data, management state, permissions, Mods and UGC.
-   Re-read `agent_run` after the previous Agent exits cleanly.
-   An active run or a failure missing its attempt ID needs inspection before conversion.
-   Keep the room lock inode, update the state and install the complete unit with its original port mappings.
-   Reload systemd and start the service according to its prior intent.
-   Check the Agent and confirm shard readiness or the expected recovery closure.
-   An explicit SDK Host start can authorize a retry in a room closed by recovery.
-6. Verify one room before continuing.
-   On failure, keep the candidate saves and diagnostics.
-   Rehearse loading any new player progress with the previous artifacts on a copy before returning the room to players.
+1. Record the running digest and game build for each room, plus the Host wheel hash and Python ABI.
+   Pin rooms to their current digests or suspend automatic updates before merging changes to shared channel tags.
+2. Inspect each room's management state, maintenance phase, port mappings and nonempty `trash/`.
+   Move manual backups outside the room before letting the game own this directory.
+   Keep 0.6 rooms with a pending retry, recovery closure or rollback target on the previous Agent.
+   Complete the operation or inspect a copy before upgrading.
+3. Upgrade the Host, Python clients and bot first.
+   Test a release and a beta room on private copies with separate sockets, ports, credentials and Mod data.
+   Check both shards can load, save, regenerate and move their previous session directories into that room's trash.
+4. Announce the canary stop and save both shards.
+   Check the native exit receipts and stop the service.
+   Back up world data, management state, permissions, Mods and UGC outside the room.
+   Preserve the room lock inode, the original ports and the opening schedule.
+5. Install the candidate image for one room, reload systemd, and start the service according to its previous schedule.
+   Inspect the effective restart settings and all shard identities.
+   Keep new player progress on failure and verify that the previous image can load a copy before returning to that version.
 
 ## Resident Agent
 
 Generated Quadlets use `Timezone=local`, `RunInit=true` and `Restart=on-failure`.
-Reload systemd after replacing a unit and recreate the container to apply its new image and stop settings.
+The shared `dst-.container.d/30-configuration-exit.conf` applies the restart settings to existing managed units.
+Systemd restarts the room after 30 seconds and admits four starts in a 30 minute interval.
+A configuration failure exits with status 78 and stops the service.
+After fixing the reported path or a repeated failure, run `dst-server host restart --room N`.
+Use `--no-wait` to return when systemd accepts the job.
+To inspect effective settings for room 048, run the following command.
 
-The Agent stays available when the schedule is closed, Mod maintenance has failed, or recovery is exhausted.
+```sh
+systemctl show dst-048.service -p Result -p ExecMainCode -p ExecMainStatus \
+  -p Restart -p RestartUSec -p RestartPreventExitStatus -p StartLimitIntervalUSec -p StartLimitBurst
+```
+
+Reload systemd after installing the drop-in.
+
+The Agent stays available during scheduled closures and after Mod maintenance exhausts its attempts.
 It checks the policy on startup, every 30 seconds, and after configuration or maintenance changes.
 At an opening it completes pending maintenance and recovery before starting all configured shards.
 At closure it saves and stops all games, keeping the container and control socket available.
@@ -189,53 +183,26 @@ A timed-out or disconnected mutation is never automatically resent.
 The Agent keeps the current operation and last result in memory.
 A required shard failure stops the entire room.
 Scheduled closure keeps the Agent running; explicit stop exits the container with code `0`.
-Abnormal exits, forced termination or an IPC fault require a fresh container, with the recovery decision persisted first.
-Known configuration, disk, permission or Mod problems remain closed and report the cause.
-Retryable faults receive two current-save restarts, 30 seconds apart.
-The login case requires the exact adjacent native login-host CURL 6 and empty Account Failed 6 lines within five seconds.
-It applies before any generation, readiness or world identity.
-Other messages do not grant retry permission, and observed login or Lua diagnostics alone do not terminate a running game.
-Each failed shard must supply its own evidence; a healthy sibling cannot authorize an unknown shard.
-Control errors, missing final exit results or undrained output block recovery.
-The original cause and trigger survive cleanup signals and abnormal exit codes.
-Later independent failures and unforced abnormal exits also constrain classification using their original shard evidence.
-Persistent health-check failure has room scope; every required shard still needs its own valid identity and final exit report.
-Login faults never authorize rollback and still require a complete catalog with a session and latest native world file.
-New worlds without those saved identities remain closed.
-Current saves may differ by at most `MAX_SNAPSHOT_GAP = 3` across all required shards.
-Larger gaps remain closed with `snapshot_gap_exceeded`.
-Snapshot changes during a started attempt do not block the next retry.
-Startup also waits through the world reload caused by native shard synchronization.
-An unstarted retry still requires its recorded saves.
-After those fail, only a proven load failure may try one previous complete room snapshot.
-Every target must exist in the same session and precede the failed snapshot.
-It must be no more than three snapshot numbers behind any shard's latest save.
-Snapshot numbers also advance for manual saves, so this limit does not guarantee a particular number of game days.
-Recovery records absolute targets before applying them and resumes those same targets after interruption.
-The compact JSON stores current save identities inside `retry` and omits absent optional fields.
-`last_failure` stores one bounded cause and disposition, including per-shard evidence and final exit facts.
-It also records classification, catalog errors, decision, budget and correlated recovery result.
-The first report is saved before cleanup; final facts and classification follow reaping.
-An interrupted Agent with a known failure needs a complete report before recovery can proceed.
-Failure consumption and budget reservation share one atomic state update.
-Starting the retry and setting its new active identity share another.
-Pending retries survive Agent replacement without another charge; a started interruption preserves the spent attempt.
-Only readiness of the associated recovery attempt marks success.
-Normal maintenance, stopping and budget resets preserve the report.
-Before its own attempt starts, a new Room also preserves the previous active run or completed failure during empty stops.
-Failure-evidence persistence errors keep subsequent cleanup conservative, including when an earlier wait is cancelled.
-After recovery reaches readiness, a later Agent interruption starts a new incident without restoring the spent budget.
-Fatal or already closed failures skip catalog work, while either catalog phase failing closes with its original cause retained.
-Preparation rechecks all shards and records completion once, after every native receipt is verified.
-It never repeatedly reinterprets "previous snapshot".
+Ordinary failures exit the Agent and let systemd restart the room with its latest saves.
+Five minutes of continuous control failure in the same shard processes and generations triggers a room shutdown.
+The service journal records the failing shards, command, launch source, error code and available native exit results.
+The Agent reports Workshop and telemetry failures in their respective events.
 
-Thirty minutes of continuous readiness across the same shard processes and world generations restore the recovery budget.
-At the next opening, an unstarted retry checks its reserved saves again before launching any shard.
-An exhausted room keeps its Agent available; a scheduled room gets a new opportunity at the next opening.
-Repeated checks within the same opening do not reset it.
-An always-open room requires an explicit Host start after exhaustion.
-Container startup reads the persisted recovery state and preserves its remaining budget.
-After container exit, use Host status to inspect that state and the current schedule.
+Two consecutive native decode failures for the same world file and session trigger snapshot inspection.
+A known session whose world file is missing stops startup.
+Recovery selects the newest common snapshot earlier than the damaged file.
+Each shard can move back at most three snapshot numbers.
+For example, a room at 54 can return to 52 when it is the nearest shared eligible snapshot.
+Before truncation, the Agent records each shard's session, original file and target file in `.dst-server.json`.
+After interruption it verifies the current files and skips shards already at the target.
+It applies the recorded change only to shards still at their original save.
+A different world or new player progress requires operator review.
+After all receipts agree it records that the rollback was used and opens the room.
+A further automatic rollback requires 30 minutes of uninterrupted health across the same shards and world generations.
+
+Normal closure preserves the last reliable player activity time and each shard's world identity.
+After reopening, reliable observations from the same worlds resume the idle interval.
+An abnormal exit, a world change or uncertain presence restarts the interval at the next reliable observation.
 
 ## Build and Release Resources
 

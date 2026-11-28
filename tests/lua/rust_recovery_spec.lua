@@ -89,4 +89,17 @@ local a, b, c = ShardIndex.Load(index, function(...) return ... end, "again")
 assert(a == "again" and b == nil and c == "last")
 a, b, c = StartDedicatedServer("again", nil, "last")
 assert(a == "again" and b == nil and c == "last" and starts == 2)
+catalog[2] = { snapshot_id = 2, world_file = path(2) }
+request.original_id, request.original_file = 4, path(4)
+assert(not recovery.run(index, request, emit))
+assert(records[#records].error == "current_save_changed" and #truncations == 1)
+
+ShardIndex = { Load = native_load, CheckWorldFile = function() return false end }
+assert(recovery.gate(emit))
+assert(not ShardIndex.CheckWorldFile({ GetSession = function() return nil end }))
+assert(not ShardIndex.CheckWorldFile({ GetSession = function() return "" end }))
+local before_missing = shutdowns
+assert(not pcall(ShardIndex.CheckWorldFile, index))
+assert(shutdowns == before_missing + 1 and records[#records].event == "world_file_missing")
+assert(records[#records].session_id == "SESSION")
 io.write("ok\n")

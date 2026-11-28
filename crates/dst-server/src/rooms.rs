@@ -1022,7 +1022,12 @@ mod tests {
         let mut state = crate::policy::PolicyState::load(&guard).unwrap();
         state.queue_mod_update(false).unwrap();
         state.save(&mut guard).unwrap();
-        crate::recovery::begin_run(&mut guard, "first-run".into()).unwrap();
+        guard
+            .update_state(|state| {
+                state.insert("recovery".into(), json!({"used":true}));
+                Ok(())
+            })
+            .unwrap();
         assert!(store.save(&room).is_err());
         assert_eq!(store.numbers().unwrap(), [16]);
         drop(guard);
@@ -1059,8 +1064,7 @@ mod tests {
         assert_eq!(control["template"], "custom");
         assert_eq!(control["policy"]["mod_auto_update"], false);
         assert_eq!(crate::policy::PolicyState::load(&guard).unwrap(), state);
-        assert_eq!(control["agent_run"]["attempt_id"], "first-run");
-        assert_eq!(control["recovery"]["restarts_used"], 0);
+        assert_eq!(control["recovery"]["used"], true);
         assert!(!control.contains_key("cluster"));
         assert!(!control.contains_key("deployment"));
         drop(guard);

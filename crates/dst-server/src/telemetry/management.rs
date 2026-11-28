@@ -1,8 +1,6 @@
-//! Bounded summaries of the current recovery facts, emitted only after persistence.
+//! Native Lua error observations.
 
-use crate::recovery::{Decision, RecoveryState, RunState};
-use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use serde_json::json;
 
 pub(crate) fn lua_diagnostic(
     diagnostic: Option<&crate::process::NativeDiagnostic>,
@@ -31,53 +29,6 @@ pub(crate) fn lua_diagnostic(
         ("dst.runtime.generation".into(), json!(generation)),
     ]);
     Some(log)
-}
-
-pub(crate) fn recovery_records(state: &RecoveryState, run: &RunState) -> BTreeMap<String, Value> {
-    let failure = state.last_failure.as_ref();
-    let decision = failure
-        .and_then(|failure| failure.decision.as_ref())
-        .map(|decision| match decision {
-            Decision::RetryCurrent {
-                attempt,
-                not_before_ms,
-                ..
-            } => json!({"action":"retry_current","attempt":attempt,"not_before_ms":not_before_ms}),
-            Decision::Restore { target, resumed } => {
-                json!({"action":"restore","snapshot_id":target.snapshot_id,"resumed":resumed})
-            }
-            Decision::StayClosed { reason } => json!({"action":"stay_closed","reason":reason}),
-        });
-    let mut records = BTreeMap::from([(
-        String::new(),
-        json!({
-            "attempt_id":failure.map(|failure| &failure.attempt_id),
-            "operation_id":failure.and_then(|failure| failure.trigger.operation_id.as_ref()),
-            "recovery_attempt_id":failure.and_then(|failure| failure.recovery_attempt_id.as_ref()),
-            "run_attempt_id":run.attempt_id,"active":run.active,
-            "cause":failure.map(|failure| failure.cause),
-            "trigger":failure.map(|failure| &failure.trigger),
-            "complete":failure.map(|failure| failure.complete),
-            "classification":failure.map(|failure| json!(failure.classification)["kind"].clone()),
-            "catalog_error":failure.and_then(|failure| failure.catalog_error.as_ref()),
-            "decision":decision,"result":failure.and_then(|failure| failure.result),
-            "restarts_used":state.restarts_used,"closed":state.closed,
-            "retry_started":state.retry.as_ref().map(|retry| retry.started),
-            "target_phase":state.target.as_ref().map(|target| target.phase),
-        }),
-    )]);
-    if let Some(failure) = failure {
-        for (name, shard) in &failure.shards {
-            records.insert(name.clone(), json!({
-                "attempt_id":failure.attempt_id,"recovery_attempt_id":failure.recovery_attempt_id,
-                "shard":name,"process_id":shard.process_id,"nonce":shard.nonce,"generation":shard.generation,
-                "failed":shard.failed,"cause":shard.cause,"evidence_current":shard.evidence_current,
-                "native_diagnostics":shard.native_diagnostics,"control_error":shard.control_error,
-                "exit":shard.exit.as_ref().map(|exit| json!({"returncode":exit.returncode,"forced":exit.forced,"output_drained":exit.output_drained,"protocol_error":exit.protocol_error.is_some(),"read_errors":exit.stats.read_errors})),
-            }));
-        }
-    }
-    records
 }
 
 #[cfg(test)]

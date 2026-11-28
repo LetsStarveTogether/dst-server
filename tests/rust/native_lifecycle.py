@@ -203,7 +203,7 @@ class Fixture:
         )
         assert native_processes(self.init_pid) == {}
         control = json.loads((self.cluster / ".dst-server.json").read_text())
-        assert control["agent_run"]["active"] is True, control
+        assert "agent_run" not in control and not control.get("recovery"), control
         return {
             "agent_pid": agents[0],
             "game_pids": games,
@@ -349,7 +349,7 @@ class Fixture:
             for shard in stopped["shards"]
         ), stopped
         control = await self.exited()
-        assert control["agent_run"]["active"] is False, control
+        assert not control.get("recovery", {}).get("target"), control
         return {
             "before": before,
             "after": after,
@@ -472,7 +472,13 @@ async def snapshot_gaps(fixture, evidence):
         "return true"
     )
     for gap in (3, 4):
-        for _ in range(gap):
+        current = {
+            name: (await fixture.client.call("runtime", shard=name))["snapshot"]
+            for name in names
+        }
+        ahead = current["world-2"] - min(current.values())
+        assert ahead <= gap, current
+        for _ in range(gap - ahead):
             await fixture.client.call(
                 "execute_json", {"source": source}, shard="world-2"
             )
@@ -491,15 +497,13 @@ async def snapshot_gaps(fixture, evidence):
         evidence["kills"].append(await fixture.kill_agent())
         await fixture.close_container()
         fixture.launch()
-        if gap == 3:
-            state = await fixture.connect()
-            recovery = state["agent"]["recovery"]
-            assert recovery.get("closed") is None, state
-        else:
-            state = await fixture.connect("failed")
-            recovery = state["agent"]["recovery"]
-            assert recovery["closed"] == "snapshot_gap_exceeded", state
-        assert recovery["restarts_used"] == 1, state
+        state = await fixture.connect()
+        recovery = state["agent"]["recovery"]
+        assert (
+            not recovery["failed"]
+            and not recovery["used"]
+            and recovery["target"] is None
+        ), state
         evidence[f"snapshot_gap_{gap}"] = {
             "before": snapshots,
             "recreated": state,
@@ -537,15 +541,13 @@ async def check(arguments, report):
                     )
                     await fixture.close_container()
                     fixture.launch()
-                    if attempt <= 2:
-                        state = await fixture.connect()
-                        recovery = state["agent"]["recovery"]
-                        assert recovery.get("closed") is None, state
-                    else:
-                        state = await fixture.connect("failed")
-                        recovery = state["agent"]["recovery"]
-                        assert recovery["closed"] == "current_retries_exhausted", state
-                    assert recovery["restarts_used"] == min(attempt, 2), state
+                    state = await fixture.connect()
+                    recovery = state["agent"]["recovery"]
+                    assert (
+                        not recovery["failed"]
+                        and not recovery["used"]
+                        and recovery["target"] is None
+                    ), state
                     evidence.setdefault("recreated", []).append(state)
             else:
                 await snapshot_gaps(fixture, evidence)

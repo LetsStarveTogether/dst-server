@@ -11,7 +11,6 @@ use chrono::{Timelike, Utc};
 use dst_server::{
     files::RoomLock,
     model::{Envelope, ErrorCode, Request, Target},
-    recovery::{ClosedReason, RecoveryState},
     rpc::{Client, StreamKind},
 };
 use serde_json::{Value, json};
@@ -158,6 +157,13 @@ if not prepared.exists():
             .filter_map(|line| line.strip_prefix("DST_RECORD|"))
             .map(|record| serde_json::from_str(record).unwrap())
             .collect()
+    }
+
+    fn logged_failure(&self) -> bool {
+        self.records().iter().any(|record| {
+            record["body"]["stage"] == "failure_finalized"
+                && record["body"]["failure"]["complete"] == true
+        })
     }
 
     fn control(&self) -> Value {
@@ -580,8 +586,8 @@ async fn failed_telemetry_drain_preserves_requested_exit() {
         } else {
             "start\n"
         });
-        assert_eq!(agent.control()["agent_run"]["active"], false);
-        assert_eq!(agent.control()["agent_run"]["failure"].is_null(), code == 0);
+        assert!(agent.control().get("agent_run").is_none());
+        assert_eq!(agent.logged_failure(), code != 0);
         let log = agent.log();
         assert!(log.contains("telemetry shutdown did not complete"), "{log}");
         assert!(log.contains("\"observability_error\":\""), "{log}");
@@ -717,7 +723,7 @@ async fn policy_changes_open_and_close_games_repeatedly_in_the_same_agent() {
         let stopped = agent.client_in_phase("stopped").await;
         stopped.close().await.unwrap();
         assert!(agent.child.try_wait().unwrap().is_none());
-        assert_eq!(agent.control()["agent_run"]["active"], false);
+        assert!(agent.control().get("agent_run").is_none());
         assert!(RoomLock::try_acquire(&agent.root).is_err());
         for pid in pids {
             assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
@@ -832,28 +838,12 @@ async fn closed_agent_reports_invalid_mod_setup_and_accepts_its_repair() {
 }
 
 #[tokio::test]
-async fn exhausted_recovery_stays_available_and_explicit_start_resets_the_budget() {
-    let recovery = RecoveryState {
-        closed: Some(ClosedReason::CurrentRetriesExhausted),
-        restarts_used: 2,
-        ..Default::default()
-    };
-    let mut agent = Agent::with_control(json!({
-        "policy":{"mod_auto_update":false},
-        "recovery":recovery,
-    }));
-    let client = agent.client_in_phase("failed").await;
+async fn a_legacy_pending_rollback_stops_before_opening_to_players() {
+    let original = json!({"restarts_used":2,"target":{"snapshot_id":52}});
+    let mut agent = Agent::with_control(json!({"recovery":original}));
+    agent.wait(78).await;
     agent.assert_no_games();
-    assert_eq!(agent.control()["recovery"], json!(recovery));
-    assert!(agent.root.join(".dst-agent.sock").exists());
-    call(&client, Request::Start {}).await;
-    client.close().await.unwrap();
-    let client = agent.client().await;
-    assert!(agent.control()["recovery"]["closed"].is_null());
-    assert_eq!(agent.control()["recovery"]["restarts_used"], 0);
-    call(&client, Request::Stop { notice: None }).await;
-    agent.wait(0).await;
-    client.close().await.unwrap();
+    assert_eq!(agent.control()["recovery"], original);
 }
 
 #[tokio::test]
@@ -949,7 +939,7 @@ async fn accepted_work_survives_disconnect_and_stop_replies_before_exit() {
     }
     agent.wait(0).await;
     let control = agent.control();
-    assert_eq!(control["agent_run"]["active"], false);
+    assert!(control.get("agent_run").is_none());
     for pid in pids {
         assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
     }
@@ -965,7 +955,7 @@ async fn accepted_work_survives_disconnect_and_stop_replies_before_exit() {
 }
 
 #[tokio::test]
-async fn unexpected_exit_persists_failure_before_requesting_container_rebuild() {
+async fn unexpected_exit_records_failure_before_requesting_container_rebuild() {
     let mut agent = Agent::spawn(false, false);
     let client = agent.client().await;
     let error = client
@@ -986,8 +976,8 @@ async fn unexpected_exit_persists_failure_before_requesting_container_rebuild() 
     ));
     agent.wait(1).await;
     let control = agent.control();
-    assert_eq!(control["agent_run"]["active"], false);
-    assert!(control["agent_run"]["failure"]["kind"].is_string());
+    assert!(control.get("agent_run").is_none());
+    assert!(agent.logged_failure());
     assert!(!agent.root.join(".dst-agent.sock").exists());
 }
 
@@ -1029,7 +1019,7 @@ async fn kill_interrupts_a_restart_countdown_and_requests_failure_recovery() {
     assert_eq!(failure.code, ErrorCode::Unknown);
     agent.wait(1).await;
     agent.assert_native_lifecycle("start\n");
-    assert!(agent.control()["agent_run"]["failure"]["kind"].is_string());
+    assert!(agent.logged_failure());
 }
 
 #[tokio::test]
@@ -1072,8 +1062,8 @@ async fn restart_replaces_games_in_the_same_agent() {
     assert_eq!(restarted["restart"], true);
     assert!(agent.child.try_wait().unwrap().is_none());
     agent.assert_native_lifecycle("start\nshutdown\nshutdown_save\nstart\n");
-    assert_eq!(agent.control()["agent_run"]["active"], true);
-    assert!(agent.control()["agent_run"]["failure"].is_null());
+    assert!(agent.control().get("agent_run").is_none());
+    assert!(!agent.logged_failure());
     call(&client, Request::Stop { notice: None }).await;
     agent.wait(0).await;
     agent.assert_native_lifecycle(
@@ -1161,7 +1151,7 @@ async fn termination_announces_for_sixty_seconds_before_native_shutdown() {
         );
     }
     agent.assert_native_lifecycle("start\nshutdown\nshutdown_save\n");
-    assert_eq!(agent.control()["agent_run"]["active"], false);
+    assert!(agent.control().get("agent_run").is_none());
     let records = agent.records();
     assert!(
         records
@@ -1205,11 +1195,8 @@ async fn later_signals_end_the_notice_and_preserve_abnormal_exit_as_failure() {
         }
         agent.wait(if abnormal { 1 } else { 0 }).await;
         agent.assert_native_lifecycle("start\nshutdown\nshutdown_save\n");
-        assert_eq!(agent.control()["agent_run"]["active"], false);
-        assert_eq!(
-            agent.control()["agent_run"]["failure"].is_object(),
-            abnormal
-        );
+        assert!(agent.control().get("agent_run").is_none());
+        assert_eq!(agent.logged_failure(), abnormal);
         assert!(!agent.root.join(".dst-agent.sock").exists());
         assert_eq!(
             fs::read_to_string(agent.root.join("announcements"))

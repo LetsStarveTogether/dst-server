@@ -189,7 +189,7 @@ impl Host {
 
     pub async fn list(&self) -> Result<Vec<Value>> {
         self.batch(
-            &self.managed_numbers()?,
+            &self.discover_services(false)?,
             &HostOperation::Status { game: false },
         )
         .await

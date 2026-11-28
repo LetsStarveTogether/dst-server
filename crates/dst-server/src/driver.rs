@@ -68,6 +68,46 @@ impl Default for DriverOptions {
 }
 
 impl DriverOptions {
+    pub(crate) fn validate_live(&self) -> crate::model::Result<()> {
+        if !self
+            .control
+            .as_object()
+            .is_some_and(|control| control.is_empty())
+        {
+            return Err(crate::model::Error::invalid(
+                "control",
+                "live games require empty driver control options",
+            ));
+        }
+        for arg in &self.extra_args {
+            let arg = arg.to_string_lossy();
+            let flag = arg
+                .split('=')
+                .next()
+                .unwrap_or(&arg)
+                .trim_start_matches('-');
+            if arg.starts_with('-')
+                && [
+                    "persistent_storage_root",
+                    "conf_dir",
+                    "cluster",
+                    "shard",
+                    "ugc_directory",
+                    "monitor_parent_process",
+                    "external_port",
+                ]
+                .iter()
+                .any(|owned| flag.eq_ignore_ascii_case(owned))
+            {
+                return Err(crate::model::Error::invalid(
+                    "extra_args",
+                    format!("the room manages {arg}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The shards about to launch read the same nonce and options on every Lua reload.
     pub fn save<'a>(
         &self,
@@ -443,64 +483,58 @@ pub struct Driver {
     handle: Arc<Handle>,
 }
 
+pub(crate) fn shard_process(
+    cluster: &Cluster,
+    executable: &Path,
+    shard: &str,
+    extra_args: Vec<OsString>,
+) -> SetupResult<ProcessSpec> {
+    ensure!(
+        cluster
+            .shards
+            .iter()
+            .any(|candidate| candidate.name == shard),
+        "shard is not part of the validated cluster"
+    );
+    let program = executable
+        .canonicalize()
+        .with_context(|| format!("resolve game executable {}", executable.display()))?;
+    let cwd = program
+        .parent()
+        .context("game executable has no directory")?
+        .to_owned();
+    let mut args = vec![
+        "-persistent_storage_root".into(),
+        cluster.directory.as_os_str().into(),
+        "-conf_dir".into(),
+        ".".into(),
+        "-cluster".into(),
+        ".".into(),
+        "-shard".into(),
+        shard.into(),
+        "-ugc_directory".into(),
+        cluster.directory.join("mods/ugc").into(),
+        "-monitor_parent_process".into(),
+        std::process::id().to_string().into(),
+    ];
+    args.extend(extra_args);
+    args.push("-cloudserver".into());
+    Ok(ProcessSpec { program, args, cwd })
+}
+
 impl Driver {
-    /// Launch a shard with optional event delivery. Control-only callers can pass `None`.
-    pub fn spawn(
+    pub(crate) fn spawn(
         cluster: &Cluster,
         executable: &Path,
         shard: &str,
         nonce: &str,
         extra_args: Vec<OsString>,
         events: Option<DriverEventSender>,
-    ) -> SetupResult<Self> {
-        ensure!(
-            cluster
-                .shards
-                .iter()
-                .any(|candidate| candidate.name == shard),
-            "shard is not part of the validated cluster"
-        );
-        let executable = executable
-            .canonicalize()
-            .context("resolve game executable")?;
-        let mut args: Vec<OsString> = vec![
-            "-persistent_storage_root".into(),
-            cluster
-                .directory
-                .parent()
-                .context("cluster has no parent")?
-                .into(),
-            "-conf_dir".into(),
-            ".".into(),
-            "-cluster".into(),
-            cluster
-                .directory
-                .file_name()
-                .context("cluster has no name")?
-                .into(),
-            "-shard".into(),
-            shard.into(),
-            "-ugc_directory".into(),
-            cluster.directory.join("mods/ugc").into(),
-            "-monitor_parent_process".into(),
-            std::process::id().to_string().into(),
-        ];
-        args.extend(extra_args);
-        args.push("-cloudserver".into());
-        let cwd = executable
-            .parent()
-            .context("game executable has no directory")?
-            .to_owned();
-        Self::attach(
-            ProcessSpec {
-                program: executable,
-                args,
-                cwd,
-            },
-            nonce.to_owned(),
-            shard.to_owned(),
-            events,
-        )
+    ) -> crate::model::Result<Self> {
+        shard_process(cluster, executable, shard, extra_args)
+            .and_then(|spec| Self::attach(spec, nonce.to_owned(), shard.to_owned(), events))
+            .with_context(|| format!("launch {} for {shard}", executable.display()))
+            .map_err(crate::configuration::launch_error)
     }
 
     /// Attach the same driver to an explicit launch command, useful for isolated tests.
@@ -827,7 +861,9 @@ fn validate_control(control: &Value) -> SetupResult<()> {
         ensure!(
             request.keys().all(|key| key == "mode"
                 || key == "session_id"
-                || (mode == "apply" && ["snapshot_id", "world_file"].contains(&key.as_str()))),
+                || (mode == "apply"
+                    && ["snapshot_id", "world_file", "original_id", "original_file"]
+                        .contains(&key.as_str()))),
             "unknown recovery option"
         );
         if mode == "apply" || request.contains_key("session_id") {
@@ -838,6 +874,17 @@ fn validate_control(control: &Value) -> SetupResult<()> {
                         && value.len() <= 128
                         && !value.contains(['\0', '\r', '\n'])),
                 "invalid recovery session"
+            );
+        }
+        if request.contains_key("original_id") || request.contains_key("original_file") {
+            ensure!(
+                safe_integer(&recovery["original_id"]).is_some_and(|id| id > 0)
+                    && recovery["original_file"]
+                        .as_str()
+                        .is_some_and(|file| !file.is_empty()
+                            && file.len() <= 4096
+                            && !file.contains(['\0', '\r', '\n'])),
+                "invalid original recovery snapshot"
             );
         }
         if mode == "apply" {

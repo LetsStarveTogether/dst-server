@@ -17,13 +17,21 @@ pub(super) struct HostStatus {
 impl Host {
     pub async fn status(&self, number: u16, game: bool) -> Result<Value> {
         let mut status = self.observe(number, game).await?;
-        if status.service.running()
-            && let Err(error) = self
-                .managed_unit(number)
-                .and_then(|unit| unit.check_native_ports())
-            && error.is::<crate::deployment::PublishedPortMismatch>()
-        {
-            status.configuration_error = Some(error.to_string());
+        match self.managed_unit(number) {
+            Err(_) => {
+                status.configuration_error = Some(format!(
+                    "invalid managed Quadlet at {}",
+                    self.quadlet_dir
+                        .join(format!("dst-{number:03}.container"))
+                        .display()
+                ))
+            }
+            Ok(unit) => {
+                if let Err(error) = unit.check_native_ports() {
+                    status.configuration_error =
+                        Some(format!("{}: {error:#}", unit.cluster.display()));
+                }
+            }
         }
         Ok(status.report())
     }
@@ -48,7 +56,12 @@ impl Host {
                         error
                             .downcast_ref::<crate::deployment::PublishedPortMismatch>()
                             .map_or_else(
-                                || "room configuration could not be loaded".into(),
+                                || {
+                                    format!(
+                                        "room configuration could not be loaded from {}",
+                                        directory.display()
+                                    )
+                                },
                                 ToString::to_string,
                             ),
                     );
@@ -96,7 +109,19 @@ impl Host {
             }
         }
         if !directory.is_dir() {
-            status.configuration_error = Some("room directory is missing".into());
+            status.configuration_error = Some(format!(
+                "room directory is missing: {}",
+                directory.display()
+            ));
+        }
+        if status.service.active == "failed" {
+            let service = &status.service;
+            let exit = match (service.exec_main_code, service.exec_main_status) {
+                (Some(1), Some(code)) => format!(", exit status {code}"),
+                (Some(2 | 3), Some(signal)) => format!(", signal {signal}"),
+                _ => String::new(),
+            };
+            status.error = Some(format!("{unit}: {}{exit}", service.result));
         }
         Ok(status)
     }
@@ -118,20 +143,19 @@ impl HostStatus {
             "sub": self.service.sub, "job_id": self.service.job_id, "units": {Host::unit(self.number): &self.service},
             "game": self.game, "policy": control.map(|c| &c.policy), "schedule": control.map(|c| &c.schedule),
             "maintenance": control.map(|c| &c.maintenance), "recovery": control.map(|c| &c.recovery),
-            "error": self.error.as_ref().or(self.configuration_error.as_ref()), "configuration_error": self.configuration_error,
+            "error": self.configuration_error.as_ref().or(self.error.as_ref()), "configuration_error": self.configuration_error,
         })
-    }
-
-    pub(super) fn recovery_closed(&self) -> bool {
-        self.control()
-            .is_some_and(|control| control.recovery.closed.is_some())
     }
 
     fn check_failures(&self) -> Result<()> {
         if let Some(error) = &self.configuration_error {
             bail!("{error}");
         }
-        ensure!(self.service.active != "failed", "room service failed");
+        ensure!(
+            self.service.active != "failed",
+            "{}",
+            self.error.as_deref().unwrap_or("room service failed")
+        );
         ensure!(
             self.control()
                 .is_none_or(|c| c.maintenance.phase != ModPhase::Failed),

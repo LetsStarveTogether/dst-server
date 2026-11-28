@@ -285,7 +285,10 @@ fn control(pump: &Pump, payload: &[u8]) -> DriverResult<()> {
         if !advance_generation(shared, generation) {
             return false;
         }
-        if record["event"] == "world_load_failed" {
+        if matches!(
+            record["event"].as_str(),
+            Some("world_load_failed" | "world_file_missing")
+        ) {
             shared.state.load_failure = Some(record.clone());
         }
         shared.state.last_control = Some(record.clone());

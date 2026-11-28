@@ -56,14 +56,55 @@ pub(crate) enum ClusterKey {
 /// Discovery never loads tokens, saves, world overrides or Lua programs.
 /// INI diagnostics identify a file and line without echoing configuration values.
 pub fn discover(directory: impl AsRef<Path>) -> Result<Cluster> {
-    let directory = directory.as_ref();
+    read_topology(&open_cluster(directory.as_ref())?, ClusterKey::Required)
+}
+
+pub(crate) fn lock_for_launch(directory: &Path) -> crate::model::Result<files::RoomLock> {
+    let path = std::path::absolute(directory).map_err(|error| launch_error(error.into()))?;
+    files::RoomLock::try_acquire(&path)
+        .with_context(|| format!("lock room {}", path.display()))
+        .map_err(launch_error)
+}
+
+pub(crate) fn launch_topology(room: &files::RoomLock) -> crate::model::Result<Cluster> {
+    let inspect = || -> Result<Cluster> {
+        ensure!(
+            room.directory().parent().is_some(),
+            "a filesystem root cannot be a room storage directory"
+        );
+        let cluster = read_topology(room, ClusterKey::Required)?;
+        room.check_game_storage_access()?;
+        Ok(cluster)
+    };
+    inspect()
+        .with_context(|| format!("inspect room {}", room.directory().display()))
+        .map_err(launch_error)
+}
+
+pub(crate) fn launch_error(error: anyhow::Error) -> crate::model::Error {
+    use std::io::ErrorKind;
+    if error.downcast_ref::<std::io::Error>().is_some_and(|cause| {
+        !matches!(
+            cause.kind(),
+            ErrorKind::PermissionDenied
+                | ErrorKind::ReadOnlyFilesystem
+                | ErrorKind::NotADirectory
+                | ErrorKind::NotFound
+        )
+    }) {
+        crate::model::Error::new(crate::model::ErrorCode::Internal, format!("{error:#}"))
+    } else {
+        crate::model::Error::invalid("cluster", format!("{error:#}"))
+    }
+}
+
+fn open_cluster(directory: &Path) -> Result<RoomReader> {
     reject_symlink_components(directory)?;
     ensure!(directory.is_dir(), "cluster path must be a directory");
     let directory = directory
         .canonicalize()
         .context("resolve cluster directory")?;
-    let reader = RoomReader::open(&directory)?;
-    read_topology(&reader, ClusterKey::Required)
+    RoomReader::open(&directory)
 }
 
 pub(crate) fn read_topology(reader: &RoomReader, key: ClusterKey) -> Result<Cluster> {
@@ -145,6 +186,18 @@ pub(crate) fn validate_shard_name(name: &str) -> Result<()> {
         "unsafe shard directory name"
     );
     Ok(())
+}
+
+pub(crate) fn is_game_storage_directory(name: &str) -> bool {
+    name.eq_ignore_ascii_case("trash") || name.eq_ignore_ascii_case("Agreements")
+}
+
+pub(crate) fn validate_configured_shard_name(name: &str) -> Result<()> {
+    ensure!(
+        !is_game_storage_directory(name) && !name.eq_ignore_ascii_case("banned_mods.txt"),
+        "{name}/server.ini defines a shard at a reserved game storage path. Choose a different shard directory"
+    );
+    validate_shard_name(name)
 }
 
 fn reject_symlink_components(path: &Path) -> Result<()> {
@@ -348,6 +401,50 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
+    }
+
+    fn discover_for_launch(directory: &Path) -> crate::model::Result<Cluster> {
+        launch_topology(&lock_for_launch(directory)?)
+    }
+
+    #[test]
+    fn game_storage_accepts_recycled_sessions_and_rejects_misplaced_shard_configuration() {
+        let root = cluster(1);
+        for name in ["trash", "Agreements", "Trash"] {
+            let storage = root.path().join(name);
+            let recycled = storage.join("1700000000_0123456789ABCDEF");
+            fs::create_dir_all(&recycled).unwrap();
+            fs::write(recycled.join("server.ini"), "old data").unwrap();
+            assert_eq!(discover_for_launch(root.path()).unwrap().shards.len(), 1);
+            let marker = storage.join("server.ini");
+            fs::write(&marker, [0xff]).unwrap();
+            let error = discover_for_launch(root.path()).unwrap_err();
+            assert_eq!(error.code, crate::model::ErrorCode::Invalid);
+            assert!(error.message.contains(&format!("{name}/server.ini")));
+            assert_eq!(fs::read(&marker).unwrap(), [0xff]);
+            fs::remove_file(marker).unwrap();
+        }
+        let root = cluster(1);
+        fs::write(root.path().join("trash"), b"misplaced file").unwrap();
+        assert!(
+            discover_for_launch(root.path())
+                .unwrap_err()
+                .message
+                .contains("trash must be a directory")
+        );
+        let root = cluster(1);
+        let bans = root.path().join("banned_mods.txt");
+        fs::write(&bans, b"").unwrap();
+        assert_eq!(discover_for_launch(root.path()).unwrap().shards.len(), 1);
+        fs::remove_file(&bans).unwrap();
+        fs::create_dir(&bans).unwrap();
+        fs::write(bans.join("server.ini"), b"").unwrap();
+        assert!(
+            discover_for_launch(root.path())
+                .unwrap_err()
+                .message
+                .contains("banned_mods.txt/server.ini")
+        );
     }
 
     #[test]

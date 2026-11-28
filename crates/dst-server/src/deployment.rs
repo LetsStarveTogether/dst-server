@@ -16,7 +16,7 @@ pub const DEFAULT_IMAGE: &str = "quay.io/wh2099/dst-server:latest";
 pub(crate) const BETA_IMAGE: &str = "quay.io/wh2099/dst-server:beta";
 pub const PUBLISHED_PORTS_ENV: &str = "DST_SERVER_PUBLISHED_PORTS";
 pub(crate) const SYSTEMD_UNIT_ENV: &str = "PODMAN_SYSTEMD_UNIT";
-const OWNER: &str = "# Managed by dst-server: room container v1";
+pub(crate) const OWNER: &str = "# Managed by dst-server: room container v1";
 const LIMIT: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -221,7 +221,7 @@ impl ContainerUnit {
     pub fn render(&self) -> Result<String> {
         self.validate()?;
         let mut source = format!(
-            "{OWNER}\n[Unit]\nDescription=Don't Starve Together {}\n\n[Container]\nImage={}\nPull=never\nRunInit=true\nTimezone=local\nLogDriver=passthrough\nExec=/usr/local/bin/dst-server agent\nStopSignal=SIGTERM\nStopTimeout=540\n",
+            "{OWNER}\n[Unit]\nDescription=Don't Starve Together {}\nStartLimitIntervalSec=30min\nStartLimitBurst=4\n\n[Container]\nImage={}\nPull=never\nRunInit=true\nTimezone=local\nLogDriver=passthrough\nExec=/usr/local/bin/dst-server agent\nStopSignal=SIGTERM\nStopTimeout=540\n",
             escape(&self.name),
             quote(&self.options.image)
         );
@@ -262,7 +262,7 @@ impl ContainerUnit {
                 quote(&format!("{name}={value}"))
             ));
         }
-        source.push_str("\n[Service]\nRestart=on-failure\nRestartSec=5\nTimeoutStartSec=900\nTimeoutStopSec=600\n");
+        source.push_str(&format!("\n[Service]\nRestart=on-failure\nRestartPreventExitStatus={}\nRestartSec=30\nTimeoutStartSec=900\nTimeoutStopSec=600\n", crate::agent::CONFIG_EXIT_STATUS));
         if self.options.start_on_boot {
             source.push_str("\n[Install]\nWantedBy=default.target\n");
         }
@@ -365,8 +365,24 @@ impl ContainerUnit {
             options,
             published_game_ports: serde_json::from_str(&published)?,
         };
+        let mut expected = parse_sections(&unit.render()?)?;
+        let prevent = ("Service".into(), "RestartPreventExitStatus".into());
+        // Units generated before configuration errors had their own exit status omit this setting.
+        if !fields.contains_key(&prevent) {
+            expected.remove(&prevent);
+        }
+        for name in ["StartLimitIntervalSec", "StartLimitBurst"] {
+            let key = ("Unit".into(), name.into());
+            if !fields.contains_key(&key) {
+                expected.remove(&key);
+            }
+        }
+        let delay = ("Service".into(), "RestartSec".into());
+        if fields.get(&delay).is_some_and(|v| v == &["5"]) {
+            expected.insert(delay, vec!["5".into()]);
+        }
         ensure!(
-            parse_sections(&unit.render()?)? == fields,
+            expected == fields,
             "unsupported or inconsistent managed Quadlet fields"
         );
         Ok((unit, fields))
@@ -396,6 +412,7 @@ impl ContainerUnit {
         let required = &updated[&volume];
         let mut volumes = required.clone();
         let mut fixed = BTreeMap::new();
+        let mut exits: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for path in dropins(directory, &self.name, "container")? {
             let fields = parse_sections(&read_regular(&path)?)?;
             for (key, mut values) in fields {
@@ -409,13 +426,39 @@ impl ContainerUnit {
                     }
                     continue;
                 }
+                if key.0 == "Service"
+                    && matches!(
+                        key.1.as_str(),
+                        "RestartPreventExitStatus" | "RestartForceExitStatus" | "SuccessExitStatus"
+                    )
+                {
+                    let seen = exits.entry(key.1.clone()).or_insert_with(|| {
+                        updated
+                            .get(&key)
+                            .into_iter()
+                            .flatten()
+                            .flat_map(|v| v.split_whitespace().map(str::to_owned))
+                            .collect()
+                    });
+                    for value in values {
+                        if value.is_empty() {
+                            seen.clear();
+                        } else {
+                            seen.extend(value.split_whitespace().map(str::to_owned));
+                        }
+                    }
+                    continue;
+                }
+                if (key.0 == "Unit"
+                    && matches!(key.1.as_str(), "StartLimitIntervalSec" | "StartLimitBurst"))
+                    || (key.0 == "Service" && key.1 == "RestartSec")
+                {
+                    continue;
+                }
                 if matches!(
                     (key.0.as_str(), key.1.as_str()),
                     ("Container", "ServiceName" | "StopSignal" | "StopTimeout")
-                        | (
-                            "Service",
-                            "TimeoutStopSec" | "SuccessExitStatus" | "RestartForceExitStatus"
-                        )
+                        | ("Service", "TimeoutStopSec")
                 ) {
                     fixed.insert(
                         key,
@@ -437,6 +480,18 @@ impl ContainerUnit {
                     bail!("drop-in overrides {}.{}: {}", key.0, key.1, path.display());
                 }
             }
+        }
+        for (key, values) in exits {
+            let expected = if key == "RestartPreventExitStatus" {
+                BTreeSet::from([crate::agent::CONFIG_EXIT_STATUS.to_string()])
+            } else {
+                BTreeSet::new()
+            };
+            ensure!(
+                values == expected,
+                "drop-in overrides Service.{key} in {}",
+                directory.display()
+            );
         }
         for (key, (actual, path)) in fixed {
             let (actual, required) = if key.1 == "ServiceName" {
@@ -1503,6 +1558,11 @@ mod tests {
         assert_eq!(ContainerUnit::load(&path).unwrap(), unit);
         let rendered = unit.render().unwrap();
         assert!(rendered.contains("Restart=on-failure\n"));
+        let prevent = "RestartPreventExitStatus=78\n";
+        assert!(rendered.contains(prevent));
+        std::fs::write(&path, rendered.replace(prevent, "")).unwrap();
+        assert_eq!(ContainerUnit::load(&path).unwrap(), unit);
+        unit.save(units.path()).unwrap();
         assert!(!rendered.contains("SuccessExitStatus="));
         assert!(!rendered.contains("RestartForceExitStatus="));
         let generator = Path::new("/usr/lib/systemd/system-generators/podman-system-generator");

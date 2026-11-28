@@ -14,8 +14,7 @@ use crate::driver::{DriverOptions, DriverState, TelemetryProfile};
 use crate::files::RoomLock;
 use crate::model::{Error, ErrorCode, Result};
 use crate::recovery::{
-    self, Catalog, Catalogs, FixedTarget, RecoveryErrorReason as Reason, Snapshot, TargetPhase,
-    native_path,
+    self, Catalog, Catalogs, FixedTarget, RecoveryErrorReason as Reason, Snapshot, native_path,
 };
 use crate::room::{Room, StoppedOperation};
 
@@ -75,7 +74,7 @@ async fn catalog_stopped(
     deadline: Instant,
     cancelled: &mut oneshot::Receiver<()>,
 ) -> Result<Catalogs> {
-    let cluster = configuration::discover(stopped.directory()).map_err(internal)?;
+    let cluster = stopped.with_lock(|lock| Ok(configuration::launch_topology(lock)?))?;
     let mut catalogs = Catalogs::new();
     for shard in &cluster.shards {
         let record = native(
@@ -99,12 +98,11 @@ async fn apply_stopped(
     deadline: Instant,
     cancelled: &mut oneshot::Receiver<()>,
 ) -> Result<()> {
-    let cluster = configuration::discover(stopped.directory()).map_err(internal)?;
+    let cluster = stopped.with_lock(|lock| Ok(configuration::launch_topology(lock)?))?;
     stopped.with_lock(|lock| {
         let state = recovery::load(lock)?;
-        ensure!(state.closed.is_none(), "recovery incident is closed");
         ensure!(
-            target.phase == TargetPhase::Preparing && state.target.as_ref() == Some(&target),
+            !state.used && state.target.as_ref() == Some(&target),
             "requested recovery target differs from the persisted target"
         );
         let expected: BTreeSet<_> = cluster
@@ -121,10 +119,16 @@ async fn apply_stopped(
         }
         Ok(())
     })?;
-    for shard in &cluster.shards {
+    let catalogs = catalog_stopped(stopped, deadline, cancelled).await?;
+    let pending = recovery::replay_shards(&target, &catalogs)
+        .map_err(|error| Error::invalid("recovery", error.to_string()))?;
+    for shard in cluster
+        .shards
+        .iter()
+        .filter(|shard| pending.contains(&shard.name))
+    {
         let saved = &target.shards[&shard.name];
-        // Repeating an already-applied shard is safe: native recovery verifies the
-        // exact target and reports changed=false, even after an Agent crash.
+        let original = &target.original[&shard.name];
         let record = native(
             stopped,
             &cluster,
@@ -132,6 +136,7 @@ async fn apply_stopped(
             json!({
                 "mode":"apply", "session_id":saved.session_id,
                 "snapshot_id":saved.snapshot_id, "world_file":saved.world_file,
+                "original_id":original.snapshot_id, "original_file":original.world_file,
             }),
             deadline,
             cancelled,
@@ -179,6 +184,7 @@ async fn native(
         control: json!({"recovery":request}),
         extra_args: vec!["-skip_update_server_mods".into(), "-offline".into()],
     };
+    let command = request["mode"].clone();
     let nonce = stopped.with_lock(|lock| options.save(lock, [shard]))?;
     let driver = stopped.spawn_driver(cluster, shard, &nonce, options.extra_args)?;
     let outcome = tokio::select! {
@@ -199,6 +205,10 @@ async fn native(
     // Driver owns its process supervisor. Always await it here before releasing the
     // stopped-operation guard, including on timeout or cancellation.
     let cleanup = driver.kill().await;
+    if let Err(error) = &outcome {
+        let state = driver.snapshot();
+        stopped.record_native_error(shard, &command, error, state.exit.as_ref());
+    }
     match (outcome, cleanup) {
         (result, Ok(_)) => result,
         (Ok(_), Err(cleanup)) => Err(Error::new(
@@ -340,10 +350,6 @@ fn valid_text(value: &str, limit: usize) -> bool {
     !value.is_empty() && value.len() <= limit && !value.chars().any(char::is_control)
 }
 
-fn internal(error: impl std::fmt::Display) -> Error {
-    Error::new(ErrorCode::Internal, error.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,10 +380,15 @@ if scenario == 'sleep':
     time.sleep(30)
     sys.exit(0)
 if scenario == 'empty': sys.exit(0)
-if scenario in ('refuse', 'shutdown_refusal'): record = {'event':'recovery_failed', 'error':'shutdown' if scenario == 'shutdown_refusal' else 'fixture refusal'}
+if scenario in ('shutdown_refusal','refuse') or (scenario == 'refuse_apply' and request['mode'] == 'apply'): record = {'event':'recovery_failed', 'error':'shutdown' if scenario == 'shutdown_refusal' else 'fixture refusal'}
 elif request['mode'] == 'catalog':
     record = json.loads((directory / 'catalog').read_text())
 else:
+    catalog = json.loads((directory / 'catalog').read_text())
+    assert request['original_file'] == catalog['latest_world_file']
+    catalog['latest_world_file'] = request['world_file']
+    catalog['snapshots'] = [s for s in catalog['snapshots'] if s['snapshot_id'] <= request['snapshot_id']]
+    (directory / 'catalog').write_text(json.dumps(catalog))
     changed = not (directory / 'applied').exists()
     (directory / 'applied').write_text(str(request['snapshot_id']))
     record = dict(request, event='recovery_applied', changed=changed)
@@ -471,7 +482,19 @@ if scenario == 'ready': os.write(5, b'DST_Master_Ready\n')
                         )
                     })
                     .collect(),
-                phase: TargetPhase::Preparing,
+                original: catalogs
+                    .iter()
+                    .map(|(name, catalog)| {
+                        (
+                            name.clone(),
+                            SavedShard {
+                                session_id: catalog.session_id.clone(),
+                                snapshot_id: 3,
+                                world_file: catalog.latest_world_file.clone(),
+                            },
+                        )
+                    })
+                    .collect(),
             };
             self.room
                 .with_lock(|lock| {
@@ -479,6 +502,20 @@ if scenario == 'ready': os.write(5, b'DST_Master_Ready\n')
                         state.insert(
                             "recovery".into(),
                             serde_json::to_value(RecoveryState {
+                                confirmed: true,
+                                failed: target
+                                    .original
+                                    .iter()
+                                    .map(|(name, original)| {
+                                        (
+                                            name.clone(),
+                                            recovery::FailedLoad {
+                                                session_id: original.session_id.clone(),
+                                                world_file: original.world_file.clone(),
+                                            },
+                                        )
+                                    })
+                                    .collect(),
                                 target: Some(target.clone()),
                                 ..Default::default()
                             })?,
@@ -551,30 +588,18 @@ if scenario == 'ready': os.write(5, b'DST_Master_Ready\n')
             session_id: current.session_id.clone(),
             world_file: current.latest_world_file.clone(),
         };
-        let decision = fixture
+        let target = fixture
             .room
             .with_lock(|lock| {
-                lock.update_state(|state| {
-                    state.insert(
-                        "recovery".into(),
-                        json!({"restarts_used":recovery::CURRENT_RESTARTS}),
-                    );
-                    Ok(())
-                })?;
-                recovery::on_failure(
-                    lock,
-                    recovery::Failure::LoadFailure {
-                        shards: [("Master".into(), failed)].into(),
-                    },
-                    &catalogs.keys().cloned().collect(),
-                    &catalogs,
-                    1,
-                )
+                let failure = recovery::Failure::LoadFailure {
+                    shards: [("Master".into(), failed)].into(),
+                };
+                recovery::observe_failure(lock, &failure)?;
+                recovery::observe_failure(lock, &failure)?;
+                recovery::select_target(lock, &catalogs.keys().cloned().collect(), &catalogs)
             })
             .unwrap();
-        assert!(
-            matches!(decision, recovery::Decision::Restore { target, .. } if target.snapshot_id == 1)
-        );
+        assert_eq!(target.snapshot_id, 1);
         fs::write(world.with_file_name("0000000003"), b"").unwrap();
         let error = catalog(fixture.room.clone(), Duration::from_secs(5))
             .await
@@ -610,7 +635,7 @@ if scenario == 'ready': os.write(5, b'DST_Master_Ready\n')
             assert!(!fixture.root.join("Caves/applied").exists());
         }
         fs::write(&cave_file, b"native world").unwrap();
-        fixture.scenario("Caves", "refuse");
+        fixture.scenario("Caves", "refuse_apply");
         assert!(
             apply(fixture.room.clone(), target.clone(), Duration::from_secs(5))
                 .await
@@ -618,7 +643,6 @@ if scenario == 'ready': os.write(5, b'DST_Master_Ready\n')
         );
         let state = fixture.room.with_lock(|lock| recovery::load(lock)).unwrap();
         let partial = state.target.unwrap();
-        assert_eq!(partial.phase, TargetPhase::Preparing);
         assert_eq!(partial.shards, target.shards);
         fixture.scenario("Caves", "wrong_receipt");
         assert!(
@@ -635,10 +659,8 @@ if scenario == 'ready': os.write(5, b'DST_Master_Ready\n')
                 .room
                 .with_lock(|lock| recovery::load(lock))
                 .unwrap()
-                .target
-                .unwrap()
-                .phase,
-            TargetPhase::Preparing
+                .target,
+            Some(partial.clone())
         );
         fixture.scenario("Caves", "ok");
         apply(
@@ -648,18 +670,10 @@ if scenario == 'ready': os.write(5, b'DST_Master_Ready\n')
         )
         .await
         .unwrap();
-        let completed = fixture
-            .room
-            .with_lock(|lock| recovery::load(lock))
-            .unwrap()
-            .target
-            .unwrap();
-        assert_eq!(completed.phase, TargetPhase::Starting);
-        assert_eq!(completed.shards, partial.shards);
-        assert_eq!(
-            fs::read_to_string(fixture.root.join("Master/calls")).unwrap(),
-            "catalog\ncatalog\napply\napply\napply\n"
-        );
+        let completed = fixture.room.with_lock(|lock| recovery::load(lock)).unwrap();
+        assert!(completed.used && completed.target.is_none());
+        let calls = fs::read_to_string(fixture.root.join("Master/calls")).unwrap();
+        assert_eq!(calls.lines().filter(|&mode| mode == "apply").count(), 1);
         fixture
             .room
             .with_lock(|lock| {

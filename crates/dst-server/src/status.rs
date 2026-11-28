@@ -8,7 +8,7 @@ use crate::{
     model::{Phase, RoomStatus},
     mods::monitor::Check,
     policy::{ModMaintenance, Policy, PolicyState, ScheduleState},
-    recovery::{self, RecoveryState},
+    recovery::{self, ClosedReason},
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -16,17 +16,42 @@ pub(crate) struct ControlStatus {
     pub policy: Policy,
     pub schedule: ScheduleState,
     pub maintenance: ModMaintenance,
-    pub recovery: RecoveryState,
+    pub recovery: RecoveryStatus,
+}
+
+/// Readers can observe a 0.6 rollback while the old Agent finishes it.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct RecoveryStatus {
+    pub closed: Option<ClosedReason>,
+    #[serde(flatten)]
+    fields: Map<String, Value>,
 }
 
 impl ControlStatus {
     pub fn from_document(document: Map<String, Value>) -> Result<Self> {
         let policy = Policy::from_document(&document)?;
+        let recovery = match document.get("recovery") {
+            Some(old) if old.get("restarts_used").is_some() => {
+                let fields = [
+                    "restarts_used",
+                    "last_open_window_ms",
+                    "closed",
+                    "retry",
+                    "target",
+                    "last_failure",
+                ]
+                .into_iter()
+                .filter_map(|key| old.get(key).map(|v| (key.to_owned(), v.clone())))
+                .collect();
+                serde_json::from_value(Value::Object(fields))?
+            }
+            _ => serde_json::from_value(serde_json::to_value(recovery::decode(&document)?)?)?,
+        };
         Ok(Self {
             schedule: policy.schedule_at(Utc::now())?,
             policy,
             maintenance: PolicyState::from_document(&document)?.mods,
-            recovery: recovery::decode(&document)?,
+            recovery,
         })
     }
 }

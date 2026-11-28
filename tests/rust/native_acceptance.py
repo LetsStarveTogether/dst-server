@@ -70,6 +70,16 @@ def check_save(binary: Path, fixture: Path, state: dict, report: dict) -> None:
     report["saved"] = saved
 
 
+def check_regeneration(binary: Path, fixture: Path, report: dict) -> None:
+    cluster = fixture / "cluster"
+    call(binary, fixture, report, "regenerate", {"require_empty": True}, timeout=180)
+    for name, runtime in report["saved"].items():
+        old_session = runtime["session_id"]
+        assert not (cluster / name / "save/session" / old_session).exists()
+        (retired,) = (cluster / "trash").glob(f"*_{old_session}")
+        assert any(file.name.isdigit() for file in retired.iterdir())
+
+
 def main() -> None:  # ruff: ignore[too-many-locals, too-many-statements]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True)
@@ -197,6 +207,7 @@ def main() -> None:  # ruff: ignore[too-many-locals, too-many-statements]
                 exercise_profile(binary, fixture, report, profile)
                 if profile == "play":
                     check_save(binary, fixture, state, report)
+                    check_regeneration(binary, fixture, report)
                     lifecycle = report
                 stop(binary, fixture, report, process)
             finally:

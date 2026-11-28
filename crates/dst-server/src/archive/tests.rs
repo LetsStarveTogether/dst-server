@@ -143,7 +143,14 @@ async fn apply_import_replaces_cumulative_layers_and_preserves_other_files() {
         let mut policy_state = crate::policy::PolicyState::default();
         policy_state.queue_mod_update(false).unwrap();
         policy_state.save(&mut room).unwrap();
-        crate::recovery::begin_run(&mut room, "previous-world".into()).unwrap();
+        room.update_state(|state| {
+            state.insert(
+                "agent_run".into(),
+                serde_json::json!({"active":true,"attempt_id":"previous-world"}),
+            );
+            Ok(())
+        })
+        .unwrap();
         drop(room);
         let before: BTreeMap<_, _> = tree(target.path()).into_iter().collect();
         let lock_inode = fs::metadata(target.path().join(crate::files::ROOM_LOCK_FILE))
@@ -252,7 +259,7 @@ async fn apply_import_replaces_cumulative_layers_and_preserves_other_files() {
             state,
             serde_json::json!({"policy":{"idle_regeneration":true},"template":"custom"})
         );
-        let mut room = RoomLock::try_acquire(target.path()).unwrap();
+        let room = RoomLock::try_acquire(target.path()).unwrap();
         assert!(
             crate::policy::Policy::load(&room)
                 .unwrap()
@@ -262,8 +269,8 @@ async fn apply_import_replaces_cumulative_layers_and_preserves_other_files() {
             crate::policy::PolicyState::load(&room).unwrap(),
             Default::default()
         );
-        crate::recovery::begin_run(&mut room, "imported-world".into()).unwrap();
-        assert_eq!(crate::recovery::load(&room).unwrap().restarts_used, 0);
+        crate::recovery::live_start(&room).unwrap();
+        assert!(!crate::recovery::load(&room).unwrap().used);
     }
 }
 
@@ -848,6 +855,8 @@ async fn import_ignores_room_markers_in_excluded_directories() {
     for name in [
         "mods/workshop-999/server.ini",
         "mods/cluster.ini",
+        "trash/1700000000_0123456789ABCDEF/server.ini",
+        "Agreements/cluster.ini",
         "__MACOSX/cluster.ini",
         ".hidden/server.ini",
     ] {
@@ -875,6 +884,62 @@ async fn import_ignores_room_markers_in_excluded_directories() {
                 .files()
                 .contains_key(Path::new("mods/workshop-999/server.ini"))
         );
+    }
+}
+
+#[tokio::test]
+async fn native_transfers_reject_shards_named_for_game_storage() {
+    let source = cluster();
+    let marker = "trash/server.ini";
+    fs::create_dir(source.path().join("trash")).unwrap();
+    fs::write(source.path().join(marker), [0xff]).unwrap();
+    let error = prepare(
+        &RoomReader::open(source.path()).unwrap(),
+        1,
+        &ExportOptions {
+            room_id: Some("Room".into()),
+            ..Default::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains(marker), "{error:#}");
+    for input in [
+        ImportSource::Path(source.path().into()),
+        ImportSource::Archive(zip_archive(&tree(source.path()))),
+    ] {
+        let error = import_cluster(input).await.err().unwrap();
+        assert!(error.to_string().contains(marker), "{error:#}");
+    }
+    fs::remove_file(source.path().join(marker)).unwrap();
+    fs::create_dir(source.path().join(marker)).unwrap();
+    fs::write(source.path().join(marker).join("child"), b"").unwrap();
+    let directory_error = import_cluster(ImportSource::Path(source.path().into()))
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(directory_error.contains(marker));
+    for prefix in ["", "download/"] {
+        for explicit in [false, true] {
+            let mut writer = ZipWriter::new(memory_file().unwrap());
+            if explicit {
+                writer
+                    .add_directory(format!("{prefix}{marker}/"), SimpleFileOptions::default())
+                    .unwrap();
+            }
+            for (name, bytes) in tree(source.path()) {
+                writer
+                    .start_file(format!("{prefix}{name}"), SimpleFileOptions::default())
+                    .unwrap();
+                writer.write_all(&bytes).unwrap();
+            }
+            let archive = ImportSource::Archive(writer.finish().unwrap());
+            assert_eq!(
+                import_cluster(archive).await.err().unwrap().to_string(),
+                directory_error
+            );
+        }
     }
 }
 

@@ -60,6 +60,13 @@ store.save(room.edit("/cluster/settings/cluster_description", "Friday games"))
 ```
 
 Each shard directory with a `server.ini` participates in the room, with exactly one master.
+The game uses the room as its persistent storage root.
+It moves retired sessions into `trash/` and stores agreement data in `Agreements/`.
+The game can delete retired sessions from `trash/` at startup when their timestamps are about seven days old.
+Room exports omit `trash/`.
+Filesystem snapshots of the whole room retain its contents for the lifetime of each snapshot.
+It may also write the Mod ban list to `banned_mods.txt` in the room directory.
+Using any of these names for a shard stops room startup with a configuration error.
 Use Host to update the managed Quadlet when changing port mappings or deployment settings.
 Changing a shard's internal game or query port offline through Host preserves its host port unless you supply a new mapping.
 Keep the room lock file and `.dst-server.json` across service replacements to preserve lock ownership and recovery state.

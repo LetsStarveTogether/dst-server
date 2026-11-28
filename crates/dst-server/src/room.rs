@@ -56,7 +56,8 @@ enum StartOutcome {
 
 struct RunAttempt {
     id: String,
-    evidence_lost: bool,
+    failure: Option<recovery::FailureRecord>,
+    source: Option<Source>,
 }
 
 pub struct StoppedOperation {
@@ -78,20 +79,41 @@ impl StoppedOperation {
     ) -> Result<T> {
         self.room.with_lock(callback)
     }
+    pub(crate) fn record_native_error(
+        &self,
+        shard: &str,
+        command: &Value,
+        error: &Error,
+        exit: Option<&crate::process::ExitSummary>,
+    ) {
+        self.room.record_management("dst.recovery.transition", json!({"stage":"preloader_failed","source":"recovery","shard":shard,"command":command,"error":error,"exit":exit}), "ERROR", None);
+    }
     pub(crate) fn record_prepared(&self) -> Result<()> {
         self.check_interrupted()?;
-        self.room
-            .update_recovery("target_prepared", None, recovery::mark_prepared)
+        self.with_lock(recovery::mark_prepared)?;
+        self.room.record_management(
+            "dst.recovery.transition",
+            json!({"stage":"rollback_completed"}),
+            "INFO",
+            None,
+        );
+        Ok(())
     }
     pub(crate) fn check_interrupted(&self) -> Result<()> {
-        if self.interrupted.has_changed().unwrap_or(true) {
+        if self.interrupted.has_changed().unwrap_or(true)
+            || self.room.service_shutdown.borrow().is_some()
+        {
             return Err(Error::shutdown(ErrorCode::Unknown));
         }
         Ok(())
     }
     pub(crate) async fn interrupted(&self) {
         let mut interrupted = self.interrupted.clone();
-        let _ = interrupted.changed().await;
+        let mut service = self.room.service_shutdown.subscribe();
+        tokio::select! {
+            _ = interrupted.changed() => {},
+            _ = service.wait_for(Option::is_some) => {},
+        }
     }
     pub(crate) fn spawn_driver(
         &self,
@@ -102,7 +124,7 @@ impl StoppedOperation {
     ) -> Result<Driver> {
         let _drivers = self.room.drivers.lock().unwrap();
         self.check_interrupted()?;
-        Driver::spawn(cluster, self.executable(), shard, nonce, arguments, None).map_err(internal)
+        Driver::spawn(cluster, self.executable(), shard, nonce, arguments, None)
     }
 }
 
@@ -113,7 +135,7 @@ pub struct Room {
     runtime: Mutex<Option<tokio::runtime::Handle>>,
     lock: Mutex<Option<RoomLock>>,
     cluster: Mutex<Cluster>,
-    options: Mutex<DriverOptions>,
+    options: DriverOptions,
     ports: Mutex<BTreeMap<String, u16>>,
     drivers: Mutex<BTreeMap<String, Driver>>,
     attempt: Mutex<Option<RunAttempt>>,
@@ -123,14 +145,13 @@ pub struct Room {
     interrupted: watch::Sender<u64>,
     restart_required: AtomicBool,
     shutdown_pending: AtomicU64,
-    service_shutdown: Mutex<Option<ShutdownDeadlines>>,
+    service_shutdown: watch::Sender<Option<ShutdownDeadlines>>,
     shutdown_expedited: AtomicBool,
     stop_intent: watch::Sender<Option<StopIntent>>,
     fault_cleanup: Mutex<Option<watch::Receiver<Option<Result<StopResult>>>>>,
     telemetry: Arc<RoomTelemetry>,
     relays: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     telemetry_close: Mutex<Option<watch::Receiver<Option<Result<Value>>>>>,
-    recovery_observed: Mutex<BTreeMap<String, Value>>,
 }
 
 impl Room {
@@ -141,8 +162,9 @@ impl Room {
         events: EventHub,
         mut telemetry: TelemetryConfig,
     ) -> Result<Arc<Self>> {
-        let lock = RoomLock::try_acquire(directory.as_ref()).map_err(internal)?;
-        let cluster = configuration::discover(directory.as_ref()).map_err(internal)?;
+        let lock = configuration::lock_for_launch(directory.as_ref())?;
+        let cluster = configuration::launch_topology(&lock)?;
+        options.validate_live()?;
         let initial = RoomStatus {
             phase: Phase::Stopped,
             master: cluster.master().name.clone(),
@@ -178,7 +200,7 @@ impl Room {
             runtime: Mutex::new(tokio::runtime::Handle::try_current().ok()),
             lock: Mutex::new(Some(lock)),
             cluster: Mutex::new(cluster),
-            options: Mutex::new(options),
+            options,
             ports: Mutex::new(BTreeMap::new()),
             drivers: Mutex::new(BTreeMap::new()),
             attempt: Mutex::new(None),
@@ -188,14 +210,13 @@ impl Room {
             interrupted,
             restart_required: AtomicBool::new(false),
             shutdown_pending: AtomicU64::new(0),
-            service_shutdown: Mutex::new(None),
+            service_shutdown: watch::channel(None).0,
             shutdown_expedited: AtomicBool::new(false),
             stop_intent: watch::channel(None).0,
             fault_cleanup: Mutex::new(None),
             telemetry,
             relays: Mutex::new(Vec::new()),
             telemetry_close: Mutex::new(None),
-            recovery_observed: Mutex::new(BTreeMap::new()),
         }))
     }
 
@@ -284,80 +305,6 @@ impl Room {
         );
     }
 
-    pub(crate) fn update_recovery<T>(
-        &self,
-        stage: &str,
-        context: Option<&OperationContext>,
-        update: impl FnOnce(&mut RoomLock) -> anyhow::Result<T>,
-    ) -> Result<T> {
-        self.update_recovery_if_changed(stage, context, |lock| Ok((update(lock)?, true)))
-    }
-
-    pub(crate) fn update_recovery_if_changed<T>(
-        &self,
-        stage: &str,
-        context: Option<&OperationContext>,
-        update: impl FnOnce(&mut RoomLock) -> anyhow::Result<(T, bool)>,
-    ) -> Result<T> {
-        // Keep the observed summary in the same order as persisted recovery updates.
-        let mut previous = self.recovery_observed.lock().unwrap();
-        let (result, snapshot, changed) = self.with_lock(|lock| {
-            let (result, changed) = update(lock)?;
-            let snapshot = changed
-                .then(|| recovery::load_with_run(lock).ok())
-                .flatten();
-            Ok((result, snapshot, changed))
-        })?;
-        if !changed {
-            return Ok(result);
-        }
-        if let Some((state, run)) = snapshot {
-            let stage = if stage == "failure_finalized" && run.failure.is_none() {
-                "stopped"
-            } else {
-                stage
-            };
-            let mut records = crate::telemetry::management::recovery_records(&state, &run);
-            for (key, body) in &mut records {
-                let reset = stage.strip_prefix("reset_");
-                if reset.is_some() && !key.is_empty()
-                    || reset.is_none() && previous.get(key) == Some(body)
-                {
-                    continue;
-                }
-                let mut body = body.clone();
-                body["stage"] = json!(if reset.is_some() {
-                    "budget_reset"
-                } else {
-                    stage
-                });
-                if let Some(reason) = reset {
-                    body["reason"] = json!(reason);
-                }
-                self.record_management(
-                    "dst.recovery.transition",
-                    body,
-                    if stage != "stopped"
-                        && (state.closed.is_some()
-                            || matches!(
-                                stage,
-                                "failure_captured" | "failure_finalized" | "recovery_failed"
-                            ))
-                    {
-                        "ERROR"
-                    } else {
-                        "INFO"
-                    },
-                    context,
-                );
-            }
-            *previous = records;
-        } else {
-            self.telemetry.observation_failed();
-        }
-        Ok(result)
-    }
-
     pub async fn while_stopped(self: &Arc<Self>) -> Result<StoppedOperation> {
         let interrupted = self.interrupted.subscribe();
         self.ensure_open()?;
@@ -403,6 +350,7 @@ impl Room {
             kind,
             stage,
             code: Some(code),
+            command: None,
             force_requested,
             operation_id: self
                 .status()
@@ -418,7 +366,7 @@ impl Room {
         trigger: FailureTrigger,
         states: &BTreeMap<String, DriverState>,
         failed: &BTreeSet<String>,
-    ) -> Result<()> {
+    ) {
         let required = self
             .cluster
             .lock()
@@ -429,44 +377,66 @@ impl Room {
             .collect();
         let mut attempt = self.attempt.lock().unwrap();
         let Some(attempt) = attempt.as_mut() else {
-            return Ok(());
+            return;
         };
-        let result = self.update_recovery("failure_captured", None, |lock| {
-            recovery::record_failure(lock, &attempt.id, trigger, &required, states, failed)
-        });
-        attempt.evidence_lost |= result.is_err();
-        result
+        if let Some(record) = &mut attempt.failure {
+            record.trigger.force_requested |= trigger.force_requested;
+            if !record.complete {
+                record.merge_observed(states);
+            }
+        } else {
+            attempt.failure = Some(recovery::FailureRecord::capture(
+                attempt.id.clone(),
+                trigger,
+                &required,
+                states,
+                failed,
+            ));
+        }
     }
-    fn merge_failure(&self, states: &BTreeMap<String, DriverState>) -> Result<()> {
-        let mut attempt = self.attempt.lock().unwrap();
-        let Some(attempt) = attempt.as_mut() else {
-            return Ok(());
-        };
-        let result = self.update_recovery("failure_captured", None, |lock| {
-            recovery::merge_failure(lock, &attempt.id, states)
-        });
-        attempt.evidence_lost |= result.is_err();
-        result
+
+    fn merge_failure(&self, states: &BTreeMap<String, DriverState>) {
+        if let Some(record) = self
+            .attempt
+            .lock()
+            .unwrap()
+            .as_mut()
+            .and_then(|run| run.failure.as_mut())
+            && !record.complete
+        {
+            record.merge_observed(states);
+        }
     }
+
+    pub fn last_failure(&self) -> Option<recovery::FailureRecord> {
+        self.attempt.lock().unwrap().as_ref()?.failure.clone()
+    }
+
     pub(crate) fn finish_failure(&self) -> Result<()> {
         self.finish_failure_after(None)
     }
     fn finish_failure_after(&self, before: Option<&BTreeMap<String, DriverState>>) -> Result<()> {
         let states = self.driver_states();
         let mut current = self.attempt.lock().unwrap();
-        let Some(attempt) = current.as_mut() else {
+        let Some(run) = current.as_mut() else {
             return Ok(());
         };
-        let result = self.update_recovery("failure_finalized", None, |lock| {
-            recovery::finish_failure(lock, &attempt.id, before, &states, attempt.evidence_lost)
-        });
-        match result {
-            Ok(true) => *current = None,
-            Ok(false) => {}
-            Err(error) => {
-                attempt.evidence_lost = true;
-                return Err(error);
+        let Some(record) = run.failure.as_mut() else {
+            *current = None;
+            return Ok(());
+        };
+        if !record.complete {
+            if let Some(before) = before {
+                record.merge_observed(before);
             }
+            record.finish(&states);
+            self.record_management(
+                "dst.recovery.transition",
+                json!({"stage":"failure_finalized","source":run.source,"failure":record}),
+                "ERROR",
+                None,
+            );
+            self.with_lock(|lock| recovery::observe_failure(lock, &record.classification))?;
         }
         Ok(())
     }
@@ -492,39 +462,22 @@ impl Room {
             Phase::Starting => FailureStage::Startup,
             _ => FailureStage::Runtime,
         };
-        let persisted = self.record_failure(
-            self.failure_trigger(
-                FailureTriggerKind::Operation,
-                stage,
-                error.code,
-                false,
-                Some(&context),
-            ),
-            &states,
-            failed,
+        let mut trigger = self.failure_trigger(
+            FailureTriggerKind::Operation,
+            stage,
+            error.code,
+            false,
+            Some(&context),
         );
-        self.start_fault_cleanup(error, persisted.clone(), context);
-        let result = self
-            .wait_fault_cleanup()
+        trigger.command = error.details["command"].as_str().map(str::to_owned);
+        self.record_failure(trigger, &states, failed);
+        self.start_fault_cleanup(error, context);
+        self.wait_fault_cleanup()
             .await?
-            .ok_or_else(|| Error::new(ErrorCode::Internal, "fault cleanup was not started"))?;
-        persisted.map(|()| result)
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "fault cleanup was not started"))
     }
 
-    fn start_fault_cleanup(
-        self: &Arc<Self>,
-        error: Error,
-        persisted: Result<()>,
-        mut context: OperationContext,
-    ) {
-        if let Err(error) = &persisted {
-            self.record_management(
-                "dst.recovery.transition",
-                json!({"stage":"persistence_failed","error_code":error.code}),
-                "ERROR",
-                Some(&context),
-            );
-        }
+    fn start_fault_cleanup(self: &Arc<Self>, error: Error, mut context: OperationContext) {
         let mut current = self.fault_cleanup.lock().unwrap();
         if current.is_some() {
             return;
@@ -538,9 +491,7 @@ impl Room {
             let operation = context.status("fault_cleanup", Target::Room);
             let observation = room.begin_operation(&operation, &mut context, "started");
             let result = if permit.is_ok() {
-                room.stop_inner(false, Some(&context))
-                    .await
-                    .and_then(|result| persisted.map(|()| result))
+                room.stop_inner(false, Some(&context)).await
             } else {
                 Err(Error::new(
                     ErrorCode::Internal,
@@ -613,11 +564,7 @@ impl Room {
         *self.ports.lock().unwrap() = ports;
         Ok(())
     }
-    pub fn configure_driver_control(&self, control: Value) -> Result<()> {
-        self.require_stopped()?;
-        self.options.lock().unwrap().control = control;
-        Ok(())
-    }
+
     pub fn require_stopped(&self) -> Result<()> {
         let drivers = self.drivers.lock().unwrap();
         if drivers.values().any(|driver| driver.snapshot().running) {
@@ -852,7 +799,6 @@ impl Room {
             .with_request_players(&envelope.request);
         let operation = context.status(envelope.request.method(), envelope.target.clone());
         let killing = matches!(envelope.request, Request::Kill {});
-        let mut kill_persistence = Ok(());
         if killing {
             let states = self.driver_states();
             let mut trigger = self.failure_trigger(
@@ -863,8 +809,7 @@ impl Room {
                 Some(&context),
             );
             trigger.operation_id = Some(operation.id.clone());
-            kill_persistence =
-                self.record_failure(trigger, &states, &states.keys().cloned().collect());
+            self.record_failure(trigger, &states, &states.keys().cloned().collect());
             self.restart_required.store(true, Ordering::Release);
             self.interrupt();
             for driver in self.drivers().values() {
@@ -954,9 +899,7 @@ impl Room {
                         false,
                         Some(&context),
                     );
-                    if let Err(error) = room.record_failure(trigger, &states, &BTreeSet::new()) {
-                        result.as_mut().unwrap_err().details = json!({"persistence":error});
-                    }
+                    room.record_failure(trigger, &states, &BTreeSet::new());
                     room.restart_required.store(true, Ordering::Release);
                 }
                 let cleanup = room.stop_inner(false, Some(&context)).await;
@@ -966,9 +909,6 @@ impl Room {
                 if failed_start {
                     room.set_phase(Phase::Failed, result.as_ref().err().cloned());
                 }
-            }
-            if let Err(error) = kill_persistence {
-                result = Err(error);
             }
             room.finish_operation(
                 &operation,
@@ -1071,16 +1011,45 @@ impl Room {
         serde_json::from_value(value).map_err(internal)
     }
     pub async fn refresh_health(self: &Arc<Self>) -> Result<Value> {
-        let health = self.all("health", json!({})).await;
-        if health.is_empty()
-            || !health.iter().all(
-                |shard| matches!(&shard.result, Outcome::Success { value } if control_ready(value)),
-            )
-        {
-            return Err(
-                Error::new(ErrorCode::NotReady, "required shard control is unhealthy")
-                    .with_details(json!(health)),
-            );
+        let health = join_all(
+            self.drivers()
+                .into_iter()
+                .map(|(shard, driver)| async move {
+                    let result = driver
+                        .request("health", json!({}), Duration::from_secs(5))
+                        .await
+                        .map_err(driver_error)
+                        .and_then(|value| {
+                            if control_ready(&value) {
+                                Ok(value)
+                            } else {
+                                Err(Error::new(
+                                    ErrorCode::NotReady,
+                                    "shard control is unhealthy",
+                                ))
+                            }
+                        });
+                    ShardResult {
+                        shard,
+                        result: result.into(),
+                    }
+                }),
+        )
+        .await;
+        let failures: BTreeMap<_, _> = health
+            .iter()
+            .filter_map(|shard| match &shard.result {
+                Outcome::Failure { error } => Some((&shard.shard, error)),
+                Outcome::Success { .. } => None,
+            })
+            .collect();
+        if health.is_empty() || !failures.is_empty() {
+            let code = failures
+                .values()
+                .next()
+                .map_or(ErrorCode::NotReady, |error| error.code);
+            return Err(Error::new(code, "required shard health check failed")
+                .with_details(json!({"command":"health", "shards":failures.keys().collect::<Vec<_>>(), "failures":failures})));
         }
         self.wait_ready(Duration::from_secs(4), false).await?;
         value(health)
@@ -1098,44 +1067,79 @@ impl Room {
         }
         self.refresh_shard(state);
         let phase = self.status.borrow().phase;
-        if state.running || !matches!(phase, Phase::Starting | Phase::Running) {
+        if !matches!(phase, Phase::Starting | Phase::Running) {
             return;
         }
-        let mut error = Error::new(
-            ErrorCode::Transport,
-            state.failure.as_ref().map_or_else(
-                || "configured shard exited unexpectedly".into(),
-                |error| error.message.clone(),
-            ),
-        )
-        .with_details(json!({"shard":state.shard}));
+        let load = recovery::verified_load_failure(state);
+        let missing = state
+            .load_failure
+            .as_ref()
+            .filter(|record| record["event"] == "world_file_missing");
+        if state.running && load.is_none() && missing.is_none() {
+            return;
+        }
+        let error = if let Some(file) = &load {
+            Error::new(ErrorCode::Lua, "native world decode failed")
+                .with_details(json!({"shard":state.shard,"file":file}))
+        } else if let Some(event) = missing {
+            Error::invalid(
+                "session",
+                format!(
+                    "missing world file for {} in {}",
+                    event["session_id"],
+                    self.directory
+                        .join(&state.shard)
+                        .join("save/session")
+                        .display()
+                ),
+            )
+        } else {
+            Error::new(
+                ErrorCode::Transport,
+                state.failure.as_ref().map_or_else(
+                    || "configured shard exited unexpectedly".into(),
+                    |error| error.message.clone(),
+                ),
+            )
+            .with_details(json!({"shard":state.shard}))
+        };
         let stage = if phase == Phase::Starting {
             FailureStage::Startup
         } else {
             FailureStage::Runtime
         };
         self.restart_required.store(true, Ordering::Release);
-        let trigger = self.failure_trigger(
-            FailureTriggerKind::ProcessExited,
+        let mut trigger = self.failure_trigger(
+            if load.is_some() || missing.is_some() {
+                FailureTriggerKind::Operation
+            } else {
+                FailureTriggerKind::ProcessExited
+            },
             stage,
             error.code,
             false,
             None,
         );
-        let persisted = self.record_failure(
+        if load.is_some() || missing.is_some() {
+            trigger.command = Some("load_world".into());
+        }
+        self.record_failure(
             trigger,
             &self.driver_states(),
             &BTreeSet::from([state.shard.clone()]),
         );
-        if let Err(persistence) = &persisted {
-            error.details = json!({"shard":state.shard,"persistence":persistence});
-        }
         self.set_phase(Phase::Failed, Some(error.clone()));
+        if state.running {
+            driver.request_shutdown(Instant::now() + Duration::from_secs(10));
+        }
         self.start_fault_cleanup(
             error,
-            persisted,
             OperationContext::new(Source::Recovery, Layer::Room, None),
         );
+    }
+
+    pub(crate) fn launch_topology(&self) -> Result<Cluster> {
+        self.with_lock(|lock| Ok(configuration::launch_topology(lock)?))
     }
 
     async fn start_inner(self: &Arc<Self>, context: Option<&OperationContext>) -> Result<Value> {
@@ -1161,6 +1165,7 @@ impl Room {
                 "the room container must be recreated after a forced or abnormal stop",
             ));
         }
+        let cluster = self.launch_topology()?;
         self.drivers.lock().unwrap().clear();
         let attempt_id = self
             .status()
@@ -1168,19 +1173,18 @@ impl Room {
             .current
             .map(|operation| operation.id)
             .unwrap_or_else(|| ulid::Ulid::generate().to_string());
-        {
-            let mut attempt = self.attempt.lock().unwrap();
-            *attempt = None;
-            self.update_recovery("started", context, |lock| {
-                recovery::begin_run(lock, attempt_id.clone())
-            })?;
-            *attempt = Some(RunAttempt {
-                id: attempt_id,
-                evidence_lost: false,
-            });
-        }
+        self.with_lock(|lock| {
+            recovery::live_start(lock)
+                .map_err(configuration::launch_error)
+                .map_err(Into::into)
+        })?;
+        *self.attempt.lock().unwrap() = Some(RunAttempt {
+            id: attempt_id,
+            source: context.map(|ctx| ctx.source),
+            failure: None,
+        });
         self.set_phase(Phase::Preparing, None);
-        let result = self.prepare_and_start(duration).await;
+        let result = self.prepare_and_start(cluster, duration).await;
         if matches!(result, Ok(StartOutcome::Cancelled)) {
             let cleanup = self.stop_inner(false, context).await;
             return Err(
@@ -1201,36 +1205,27 @@ impl Room {
                 false,
                 context,
             );
-            if let Err(persistence) =
-                self.record_failure(trigger, &self.driver_states(), &BTreeSet::new())
-            {
-                error.details = json!({"cause":error.details,"persistence":persistence});
-            }
+            self.record_failure(trigger, &self.driver_states(), &BTreeSet::new());
             self.restart_required.store(true, Ordering::Release);
             let cleanup = self.stop_inner(false, context).await;
             error.details = json!({"cause":error.details,"cleanup":Outcome::from(cleanup)});
             self.set_phase(Phase::Failed, Some(error.clone()));
             return Err(error);
         }
-        {
-            let attempt = self.attempt.lock().unwrap();
-            let attempt = attempt
-                .as_ref()
-                .ok_or_else(|| internal("room run attempt is missing"))?;
-            self.update_recovery("ready", context, |lock| {
-                recovery::mark_ready(lock, &attempt.id)
-            })?;
-        }
+        self.with_lock(recovery::clear_failed_loads)?;
         self.set_phase(Phase::Running, None);
         value(self.status())
     }
 
-    async fn prepare_and_start(self: &Arc<Self>, duration: Duration) -> Result<StartOutcome> {
+    async fn prepare_and_start(
+        self: &Arc<Self>,
+        cluster: Cluster,
+        duration: Duration,
+    ) -> Result<StartOutcome> {
         self.with_lock(|lock| {
             crate::mods::PreparedMods::prepare(lock, &self.executable, None)?;
             Ok(())
         })?;
-        let cluster = configuration::discover(&self.directory).map_err(internal)?;
         crate::telemetry::validate_context(
             &self.telemetry.local.resource,
             &self.cluster_name,
@@ -1254,7 +1249,7 @@ impl Room {
                 .collect();
         });
         self.set_phase(Phase::Starting, None);
-        let options = self.options.lock().unwrap().clone();
+        let options = &self.options;
         let nonce = self.with_lock(|lock| {
             options.save(lock, cluster.shards.iter().map(|shard| shard.name.as_str()))
         })?;
@@ -1275,8 +1270,7 @@ impl Room {
                 &nonce,
                 extra_args,
                 Some(sender),
-            )
-            .map_err(internal)?;
+            )?;
             drivers.insert(shard.name.clone(), driver.clone());
             self.monitor(shard.name.clone(), &driver, events);
         }
@@ -1289,11 +1283,11 @@ impl Room {
         let deadline = Instant::now() + duration;
         let drivers = self.drivers();
         loop {
-            for driver in drivers.values() {
+            for (name, driver) in &drivers {
                 driver
                     .wait_ready(deadline.saturating_duration_since(Instant::now()))
                     .await
-                    .map_err(driver_error)?;
+                    .map_err(|error| shard_check(name, "ready", driver_error(error)))?;
             }
             let generations: Vec<_> = drivers
                 .values()
@@ -1301,7 +1295,7 @@ impl Room {
                 .collect();
             let connected = async {
                 let remaining = || COMMAND.min(deadline.saturating_duration_since(Instant::now()));
-                for driver in drivers.values() {
+                for (name, driver) in &drivers {
                     // Recovery needs runtime evidence for this generation; reload also verifies its snapshot.
                     let state = driver.snapshot();
                     let session = state
@@ -1316,11 +1310,12 @@ impl Room {
                         let runtime = driver
                             .request("runtime", json!({}), remaining())
                             .await
-                            .map_err(driver_error)?;
+                            .map_err(|error| shard_check(name, "runtime", driver_error(error)))?;
                         if runtime["session_id"].as_str().is_none_or(str::is_empty) {
-                            return Err(Error::new(
-                                ErrorCode::Protocol,
-                                "runtime has no world session",
+                            return Err(shard_check(
+                                name,
+                                "runtime",
+                                Error::new(ErrorCode::Protocol, "runtime has no world session"),
                             ));
                         }
                     }
@@ -1335,9 +1330,15 @@ impl Room {
                             remaining(),
                         )
                         .await
-                        .map_err(driver_error)?;
+                        .map_err(|error| {
+                            shard_check(name, "connected_shards", driver_error(error))
+                        })?;
                     let peers = peers.as_array().ok_or_else(|| {
-                        Error::new(ErrorCode::Protocol, "invalid native shard connections")
+                        shard_check(
+                            name,
+                            "connected_shards",
+                            Error::new(ErrorCode::Protocol, "invalid native shard connections"),
+                        )
                     })?;
                     let mut current = peers.iter().filter(|peer| peer["is_current"] == true);
                     let id = current
@@ -1346,15 +1347,23 @@ impl Room {
                         .and_then(|peer| peer["id"].as_str())
                         .filter(|id| !id.is_empty() && current.next().is_none())
                         .ok_or_else(|| {
-                            Error::new(
-                                ErrorCode::Protocol,
-                                "invalid current shard in native connections",
+                            shard_check(
+                                name,
+                                "connected_shards",
+                                Error::new(
+                                    ErrorCode::Protocol,
+                                    "invalid current shard in native connections",
+                                ),
                             )
                         })?;
                     if ids.insert(id.to_owned(), name.clone()).is_some() {
-                        return Err(Error::new(
-                            ErrorCode::Conflict,
-                            "shards report duplicate native identities",
+                        return Err(shard_check(
+                            name,
+                            "connected_shards",
+                            Error::new(
+                                ErrorCode::Conflict,
+                                "shards report duplicate native identities",
+                            ),
                         ));
                     }
                     let ready: BTreeSet<_> = peers
@@ -1401,10 +1410,18 @@ impl Room {
                 _ => {}
             }
             if Instant::now() >= deadline {
+                let shards: Vec<_> = self
+                    .status()
+                    .shards
+                    .into_iter()
+                    .filter(|shard| !shard.readiness.ready())
+                    .map(|shard| shard.name)
+                    .collect();
                 return Err(Error::new(
                     ErrorCode::Timeout,
                     "configured shard connections did not become ready",
-                ));
+                )
+                .with_details(json!({"command":"connected_shards", "shards":shards})));
             }
             sleep(Duration::from_millis(250)).await;
         }
@@ -1416,7 +1433,7 @@ impl Room {
         context: Option<&OperationContext>,
     ) -> Result<StopResult> {
         let before = self.driver_states();
-        let capture = if force {
+        if force {
             self.restart_required.store(true, Ordering::Release);
             self.record_failure(
                 self.failure_trigger(
@@ -1434,16 +1451,19 @@ impl Room {
         };
         self.set_phase(Phase::Stopping, None);
         let drivers = self.drivers();
-        let service = *self.service_shutdown.lock().unwrap();
+        let service = *self.service_shutdown.borrow();
         let stopped = join_all(drivers.into_iter().map(|(name, driver)| {
             let before = &before;
             async move {
                 let report = if force {
                     driver.kill().await
                 } else if let Some(service) = service {
-                    let native = (Instant::now() + Duration::from_secs_f64(STOP_TIMEOUT)).min(service.native);
+                    let native = (Instant::now() + Duration::from_secs_f64(STOP_TIMEOUT))
+                        .min(service.native);
                     let terminate = (native + Duration::from_secs(10)).min(service.terminate);
-                    driver.stop_until(crate::driver::StopDeadlines { native, terminate }).await
+                    driver
+                        .stop_until(crate::driver::StopDeadlines { native, terminate })
+                        .await
                 } else {
                     driver.stop(Duration::from_secs_f64(STOP_TIMEOUT)).await
                 };
@@ -1451,7 +1471,10 @@ impl Room {
                 let stopped = after.exit.clone();
                 let mut result = report.map_err(driver_error).and_then(|report| {
                     if !report.output_drained {
-                        return Err(Error::new(ErrorCode::Transport, "game output did not drain"));
+                        return Err(Error::new(
+                            ErrorCode::Transport,
+                            "game output did not drain",
+                        ));
                     }
                     if !force {
                         if let Some(error) = &report.protocol_error {
@@ -1461,23 +1484,37 @@ impl Room {
                             return Err(driver_error(error));
                         }
                         if !report.status.success() || report.forced {
-                            return Err(Error::new(ErrorCode::Transport, "game process did not exit cleanly"));
+                            return Err(Error::new(
+                                ErrorCode::Transport,
+                                "game process did not exit cleanly",
+                            ));
                         }
                     }
                     Ok(ShardStopped::from(&report))
                 });
                 if let Err(error) = &mut result {
                     self.restart_required.store(true, Ordering::Release);
-                    let trigger = self.failure_trigger(FailureTriggerKind::Operation, FailureStage::Shutdown, error.code, force, context);
-                    let persisted = self.record_failure(trigger, before, &BTreeSet::from([name.clone()]));
-                    error.details = json!({"stopped":stopped,"force_requested":force,"cause":error.details,"persistence_error":persisted.err()});
+                    let trigger = self.failure_trigger(
+                        FailureTriggerKind::Operation,
+                        FailureStage::Shutdown,
+                        error.code,
+                        force,
+                        context,
+                    );
+                    self.record_failure(trigger, before, &BTreeSet::from([name.clone()]));
+                    error.details =
+                        json!({"stopped":stopped,"force_requested":force,"cause":error.details});
                 }
                 self.refresh_shard(&after);
-                ShardResult { shard: name, result: result.into() }
+                ShardResult {
+                    shard: name,
+                    result: result.into(),
+                }
             }
-        })).await;
+        }))
+        .await;
         // Every retained report is final now, including failures from sibling cleanup.
-        let persisted = capture.and(self.finish_failure_after(Some(&before)));
+        let persisted = self.finish_failure_after(Some(&before));
         let failure = stopped
             .iter()
             .any(|result| matches!(result.result, Outcome::Failure { .. }));
@@ -1932,12 +1969,17 @@ fn driver_error(error: DriverError) -> Error {
     Error::new(code, error.message.clone()).with_details(json!(error))
 }
 
+fn shard_check(shard: &str, command: &str, mut error: Error) -> Error {
+    error.details = json!({"command":command,"shards":[shard],"cause":error.details});
+    error
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn login_timeout_preserves_cause_and_cleanup_exit_before_retry_is_reserved() {
+    async fn login_timeout_reports_exit_without_creating_a_rollback_record() {
         use std::{fs, os::unix::fs::PermissionsExt};
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("cluster");
@@ -1965,9 +2007,9 @@ raise SystemExit(7)
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::Timeout);
+        let record = room.last_failure().unwrap();
         room.with_lock(|lock| {
-            let state = recovery::load(lock)?;
-            let record = state.last_failure.unwrap();
+            assert!(!lock.read_state()?.contains_key("recovery"));
             assert_eq!(record.cause, recovery::FailureCause::LoginTransport);
             assert_eq!(record.trigger.code, Some(ErrorCode::Timeout));
             assert_eq!(record.trigger.stage, FailureStage::Startup);
@@ -1977,29 +2019,7 @@ raise SystemExit(7)
             let exit = record.shards["Master"].exit.as_ref().unwrap();
             assert_eq!(exit.returncode, Some(7));
             assert!(!exit.forced && exit.output_drained);
-            let required = BTreeSet::from(["Master".into()]);
-            let catalogs = BTreeMap::from([(
-                "Master".into(),
-                recovery::Catalog {
-                    session_id: "SESSION".into(),
-                    latest_world_file: "session/SESSION/0000000001".into(),
-                    snapshots: vec![recovery::Snapshot {
-                        snapshot_id: 1,
-                        world_file: Some("session/SESSION/0000000001".into()),
-                    }],
-                },
-            )]);
-            let decision =
-                recovery::on_failure(lock, record.classification, &required, &catalogs, 100)?;
-            assert!(matches!(
-                decision,
-                recovery::Decision::RetryCurrent { attempt: 1, .. }
-            ));
-            assert!(!recovery::load_run(lock)?.active);
-            assert_eq!(
-                recovery::load(lock)?.last_failure.unwrap().cause,
-                recovery::FailureCause::LoginTransport
-            );
+            assert!(!lock.read_state()?.contains_key("agent_run"));
             Ok(())
         })
         .unwrap();
