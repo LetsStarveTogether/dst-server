@@ -74,7 +74,13 @@ class Handler(BaseHTTPRequestHandler):
                 '<div class="ipsDataItem_meta">Released 06/11/26</div></a></li>'
             )
         elif self.path == "/lobby/us-east-1-Steam":
-            self.respond({"GET": [lobby_row()]})
+            self.respond({
+                "GET": [
+                    lobby_row() | {"v": -1},
+                    lobby_row(),
+                    lobby_row() | {"port": "bad"},
+                ]
+            })
         elif self.path == "/lobby/eu-central-1-Steam":
             self.respond(TOKEN, 503)
         elif self.path.startswith("/lobby/"):
@@ -114,7 +120,7 @@ async def check(client: KleiClient, base: str) -> None:
     assert versions[0]["number"] == 736959
     assert versions[0]["date"] == "2026-06-11"
     assert versions[0]["is_current_release"] is True
-    lobby = (await client.lobby("us-east-1"))[0]
+    (lobby,) = await client.lobby("us-east-1")
     assert lobby["future_field"] == {
         "exact": 9_007_199_254_740_993,
         "nested": [None, False, 0, "", 0.25],

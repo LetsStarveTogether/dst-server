@@ -550,6 +550,7 @@ impl KleiClient {
             .collect())
     }
 
+    /// Omits individual lobby entries that fail validation for the requested region.
     pub async fn lobby(&self, region: Region, platform: Platform) -> Result<Vec<Lobby>> {
         let endpoint = self
             .config
@@ -558,7 +559,9 @@ impl KleiClient {
             .replace("{region}", region.as_str())
             .replace("{platform}", platform.lobby_name());
         let bytes = self.read(self.client.get(endpoint_url(&endpoint)?)).await?;
-        decode_rows(&bytes, region)
+        Ok(decode_rows(&bytes, region)?
+            .filter_map(Result::ok)
+            .collect())
     }
 
     pub async fn room(&self, row_id: &str, region: Region) -> Result<Option<Room>> {
@@ -578,7 +581,7 @@ impl KleiClient {
         let bytes = self
             .read(self.client.post(endpoint_url(&endpoint)?).json(&payload))
             .await?;
-        let mut rooms = decode_rows::<Room>(&bytes, region)?;
+        let mut rooms = decode_rows::<Room>(&bytes, region)?.collect::<Result<Vec<_>>>()?;
         let room = rooms.pop();
         if !rooms.is_empty()
             || room
@@ -734,7 +737,10 @@ fn decode<T: DeserializeOwned>(bytes: &[u8], kind: &str) -> Result<T> {
     })
 }
 
-fn decode_rows<T: DeserializeOwned>(bytes: &[u8], region: Region) -> Result<Vec<T>> {
+fn decode_rows<T: DeserializeOwned>(
+    bytes: &[u8],
+    region: Region,
+) -> Result<impl Iterator<Item = Result<T>>> {
     #[derive(Deserialize)]
     struct Rows {
         #[serde(rename = "GET")]
@@ -742,24 +748,21 @@ fn decode_rows<T: DeserializeOwned>(bytes: &[u8], region: Region) -> Result<Vec<
         #[serde(flatten)]
         _metadata: IgnoredAny,
     }
-    decode::<Rows>(bytes, "row")?
-        .rows
-        .into_iter()
-        .map(|mut value| {
-            let row = value
-                .as_object_mut()
-                .ok_or_else(|| Error::new(ErrorCode::Protocol, "Klei row must be an object"))?;
-            let row_region = row
-                .entry("region")
-                .or_insert_with(|| region.as_str().into());
-            if row_region.as_str() != Some(region.as_str()) {
-                return Err(Error::new(
-                    ErrorCode::Protocol,
-                    "Klei row is outside the requested region",
-                ));
-            }
-            serde_json::from_value(value)
-                .map_err(|_| Error::new(ErrorCode::Protocol, "Klei row does not match its schema"))
-        })
-        .collect()
+    let rows = decode::<Rows>(bytes, "row")?.rows;
+    Ok(rows.into_iter().map(move |mut value| {
+        let row = value
+            .as_object_mut()
+            .ok_or_else(|| Error::new(ErrorCode::Protocol, "Klei row must be an object"))?;
+        let row_region = row
+            .entry("region")
+            .or_insert_with(|| region.as_str().into());
+        if row_region.as_str() != Some(region.as_str()) {
+            return Err(Error::new(
+                ErrorCode::Protocol,
+                "Klei row is outside the requested region",
+            ));
+        }
+        serde_json::from_value(value)
+            .map_err(|_| Error::new(ErrorCode::Protocol, "Klei row does not match its schema"))
+    }))
 }
