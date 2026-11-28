@@ -1338,6 +1338,40 @@ async fn reload_confirms_every_generation_session_and_selected_snapshot() {
 }
 
 #[tokio::test]
+async fn regeneration_reports_unknown_when_the_reloaded_shards_cannot_be_confirmed() {
+    let (temp, room) = room();
+    invoke(&room, Request::Start {}).await.unwrap();
+    let cluster = temp.path().join("cluster");
+    fs::write(cluster.join("Caves/connected-shards.json"), "[]").unwrap();
+    let error = invoke(
+        &room,
+        Request::Regenerate {
+            expected_session_id: Some("S_Master".into()),
+            require_empty: Some(true),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unknown);
+    assert_eq!(error.details["cause"]["code"], "protocol");
+    assert_eq!(
+        error.details["cause"]["details"]["shards"],
+        json!(["Caves"])
+    );
+    assert_eq!(
+        error.details["cause"]["details"]["command"],
+        "connected_shards"
+    );
+    let applied: Value =
+        serde_json::from_slice(&fs::read(cluster.join("reload-request")).unwrap()).unwrap();
+    assert_eq!(applied["id"], 1);
+    let last = room.status().operations.last.unwrap();
+    assert_eq!(last.method, "regenerate");
+    assert_eq!(last.error, Some(ErrorCode::Unknown));
+    room.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn health_checks_each_native_self_id_and_waits_for_its_ready_peers() {
     let (temp, room) = room();
     invoke(&room, Request::Start {}).await.unwrap();
@@ -1363,6 +1397,11 @@ async fn health_checks_each_native_self_id_and_waits_for_its_ready_peers() {
         {"id":"2","name":"Caves","is_current":true,"ready":true},
     ]);
     fs::write(&response, serde_json::to_vec(&peers).unwrap()).unwrap();
+    let error = room.refresh_health().await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Timeout);
+    assert_eq!(error.details["command"], "connected_shards");
+    assert_eq!(error.details["shards"], json!(["Caves"]));
+    assert!(!room.requires_container_restart());
     let check = {
         let room = room.clone();
         tokio::spawn(async move { room.refresh_health().await })
@@ -1376,6 +1415,13 @@ async fn health_checks_each_native_self_id_and_waits_for_its_ready_peers() {
     .await;
     fs::remove_file(response).unwrap();
     check.await.unwrap().unwrap();
+    let held = caves.join("hold-connected_shards");
+    fs::write(&held, "").unwrap();
+    let error = room.refresh_health().await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Timeout);
+    assert_eq!(error.details["shards"], json!(["Caves"]));
+    assert_eq!(error.details["command"], "connected_shards");
+    fs::remove_file(held).unwrap();
     assert!(
         runtime.exists(),
         "health requested runtime again in the same generation"

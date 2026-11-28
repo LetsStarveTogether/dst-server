@@ -520,29 +520,34 @@ pub async fn serve(
     events: EventHub,
     mut shutdown: oneshot::Receiver<()>,
 ) -> Result<()> {
+    let socket_error = |error: std::io::Error| {
+        crate::configuration::launch_error(
+            anyhow::Error::new(error).context(format!("prepare Agent socket {}", path.display())),
+        )
+    };
     if let Ok(metadata) = std::fs::symlink_metadata(path) {
         if !metadata.file_type().is_socket() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "socket path is not a Unix socket",
+            return Err(Error::configuration(
+                "socket",
+                format!("{} must be a Unix socket", path.display()),
             ));
         }
         match UnixStream::connect(path).await {
             Ok(_) => {
                 return Err(Error::new(
                     ErrorCode::Busy,
-                    "another Agent is listening on the socket",
+                    format!("another Agent is listening on {}", path.display()),
                 ));
             }
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                std::fs::remove_file(path).map_err(transport)?
+                std::fs::remove_file(path).map_err(socket_error)?
             }
-            Err(e) => return Err(transport(e)),
+            Err(e) => return Err(socket_error(e)),
         }
     }
-    let listener = UnixListener::bind(path).map_err(transport)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(transport)?;
-    let metadata = std::fs::symlink_metadata(path).map_err(transport)?;
+    let listener = UnixListener::bind(path).map_err(socket_error)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(socket_error)?;
+    let metadata = std::fs::symlink_metadata(path).map_err(socket_error)?;
     struct SocketFile {
         path: PathBuf,
         inode: u64,

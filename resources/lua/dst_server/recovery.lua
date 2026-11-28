@@ -74,13 +74,16 @@ function recovery.run(index, request, emit, truncate)
         if target.world_file ~= request.world_file then fail("target_path_mismatch") end
         if current == nil then fail("current_not_found") end
         if current.snapshot_id < request.snapshot_id then fail("target_is_newer") end
-        local changed = latest ~= request.world_file
+        if request.original_id ~= nil and
+            (current.snapshot_id ~= request.original_id or latest ~= request.original_file) then
+            fail("current_save_changed")
+        end
+        if current.snapshot_id == request.snapshot_id and latest ~= request.world_file then
+            fail("target_path_mismatch")
+        end
+        -- A pinned request can truncate newer player saves with the world already at target.
+        local changed = latest ~= request.world_file or request.original_id ~= nil
         if changed then
-            if request.original_id ~= nil and
-                (current.snapshot_id ~= request.original_id or latest ~= request.original_file) then
-                fail("current_save_changed")
-            end
-            if current.snapshot_id == request.snapshot_id then fail("target_path_mismatch") end
             if truncate ~= nil then truncate(session_id, request.snapshot_id)
             else TheNet:TruncateSnapshots(session_id, request.snapshot_id) end
         end

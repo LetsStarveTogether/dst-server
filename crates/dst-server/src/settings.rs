@@ -21,6 +21,23 @@ use types::Resolve;
 
 pub const PERMISSION_FIELDS: [&str; 3] = ["adminlist", "whitelist", "blocklist"];
 
+/// A file and a diagnostic that can be shown without exposing native configuration values.
+#[derive(Debug, thiserror::Error)]
+#[error("{path}: {message}")]
+pub(crate) struct NativeFileIssue {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+impl NativeFileIssue {
+    pub(crate) fn new(path: impl Into<PathBuf>, message: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            message: message.into(),
+        }
+    }
+}
+
 /// Forge and Gorge each use distinct world and inventory rules.
 pub(crate) fn event_game_mode(mode: &str) -> Option<&str> {
     matches!(mode, "lavaarena" | "quagmire").then_some(mode)
@@ -958,10 +975,20 @@ fn load_cluster(
     world_kinds: &BTreeMap<String, String>,
     level_kinds: &BTreeMap<String, String>,
 ) -> Result<Value> {
-    let required = |path: &Path| {
-        read(path)?.with_context(|| format!("missing native configuration: {}", path.display()))
+    let read = |path: &Path| {
+        read(path).with_context(|| NativeFileIssue::new(path, "cannot read native settings"))
     };
-    let settings = parse_ini("ClusterSettings", &required(Path::new("cluster.ini"))?)?;
+    let cluster_ini = Path::new("cluster.ini");
+    let source = read(cluster_ini)?
+        .with_context(|| NativeFileIssue::new(cluster_ini, "missing native configuration"))?;
+    // The native INI parser reports schema fields and line numbers without echoing their values.
+    let ini = |path: &Path, model, source: &str| {
+        parse_ini(model, source).map_err(|error| {
+            let diagnostic = NativeFileIssue::new(path, error.to_string());
+            error.context(diagnostic)
+        })
+    };
+    let settings = ini(cluster_ini, "ClusterSettings", &source)?;
     let token = read(Path::new("cluster_token.txt"))?.unwrap_or_default();
     let token = token
         .strip_suffix("\r\n")
@@ -970,33 +997,37 @@ fn load_cluster(
     let mut shards = Map::new();
     let mut enabled_items = BTreeSet::new();
     for name in directories {
-        let Some(source) = read(&Path::new(&name).join("server.ini"))? else {
+        let path = Path::new(&name).join("server.ini");
+        let Some(source) = read(&path)? else {
             continue;
         };
-        let mut shard = json!({"settings":parse_ini("ShardSettings", &source)?});
+        let mut shard = json!({"settings":ini(&path, "ShardSettings", &source)?});
         for (field, filename) in [
             ("mods", "modoverrides.lua"),
             ("world", "worldgenoverride.lua"),
             ("level", "leveldataoverride.lua"),
         ] {
-            if let Some(source) = read(&Path::new(&name).join(filename))? {
-                shard[field] = match field {
-                    "mods" => {
-                        let mods = ModOverrides::parse(&source)?;
+            let path = Path::new(&name).join(filename);
+            if let Some(source) = read(&path)? {
+                let value = match field {
+                    "mods" => ModOverrides::parse(&source).map(|mods| {
                         enabled_items.extend(mods.workshop_items());
                         mods.into_value()
-                    }
+                    }),
                     "world" => WorldgenOverride::parse_with_kind(
                         &source,
                         world_kinds.get(&name).map(String::as_str),
-                    )?
-                    .into_value(),
+                    )
+                    .map(|world| world.into_value()),
                     _ => LevelDataOverride::parse_with_kind(
                         &source,
                         level_kinds.get(&name).map(String::as_str),
-                    )?
-                    .into_value(),
+                    )
+                    .map(|level| level.into_value()),
                 };
+                shard[field] = value.with_context(|| {
+                    NativeFileIssue::new(path, format!("invalid shard {field} configuration"))
+                })?;
             }
         }
         shards.insert(name, shard);
@@ -1009,7 +1040,10 @@ fn load_cluster(
     )?;
     let mut cluster = json!({"settings":settings,"shards":shards,"token":token});
     for field in PERMISSION_FIELDS {
-        if let Some(source) = read_bytes(Path::new(&format!("{field}.txt")))? {
+        let path = PathBuf::from(format!("{field}.txt"));
+        if let Some(source) = read_bytes(&path)
+            .with_context(|| NativeFileIssue::new(path, "cannot read native list"))?
+        {
             let users = files::permission_users(&source);
             cluster[field] = json!(if users.is_empty() {
                 String::new()
@@ -1019,12 +1053,19 @@ fn load_cluster(
         }
     }
     if let Some(source) = read(Path::new("mods/modsettings.lua"))? {
-        let settings = ModSettings::parse(&source)?;
+        let settings = ModSettings::parse(&source).with_context(|| {
+            NativeFileIssue::new("mods/modsettings.lua", "invalid Mod settings")
+        })?;
         enabled_items.extend(settings.workshop_items());
         cluster["mod_settings"] = settings.into_value();
     }
     if let Some(source) = read(Path::new("mods/dedicated_server_mods_setup.lua"))? {
-        let mut downloads = WorkshopDownloads::parse(&source)?;
+        let mut downloads = WorkshopDownloads::parse(&source).with_context(|| {
+            NativeFileIssue::new(
+                "mods/dedicated_server_mods_setup.lua",
+                "invalid Workshop downloads",
+            )
+        })?;
         downloads.exclude_enabled(&enabled_items);
         cluster["downloads"] = downloads.into_value();
     }

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, UdpSocket};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
@@ -269,15 +269,17 @@ impl ContainerUnit {
         Ok(source)
     }
     pub(crate) fn load_for_room(path: impl AsRef<Path>, directory: &Path) -> Result<Self> {
+        let path = path.as_ref();
         let unit = Self::load(path)?;
-        unit.check_room_directory(directory)?;
+        unit.check_room_directory(directory, path)?;
         Ok(unit)
     }
 
-    fn check_room_directory(&self, directory: &Path) -> Result<()> {
+    fn check_room_directory(&self, directory: &Path, path: &Path) -> Result<()> {
         ensure!(
             self.cluster == std::path::absolute(directory)?,
-            "Quadlet must mount the selected room directory"
+            "{}: Container.Volume must mount the selected room directory",
+            path.display()
         );
         Ok(())
     }
@@ -285,7 +287,8 @@ impl ContainerUnit {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let source = read_regular(path)?;
-        let (unit, fields) = Self::load_source(path, &source)?;
+        let (unit, fields) = Self::load_source(path, &source)
+            .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
         unit.validate_dropins(
             path.parent().context("unit needs parent")?,
             Some(&fields),
@@ -352,7 +355,9 @@ impl ContainerUnit {
             .into_iter()
             .flatten()
         {
-            options.ports.push(PortMapping::parse(value)?);
+            options
+                .ports
+                .push(PortMapping::parse(value).context("invalid Container.PublishPort")?);
         }
         options.environment = unit_environment(&fields)?;
         let published = options
@@ -363,9 +368,14 @@ impl ContainerUnit {
             name,
             cluster: cluster.into(),
             options,
-            published_game_ports: serde_json::from_str(&published)?,
+            published_game_ports: serde_json::from_str(&published)
+                .context("invalid Container.Environment DST_SERVER_PUBLISHED_PORTS")?,
         };
-        let mut expected = parse_sections(&unit.render()?)?;
+        let mut expected = parse_sections(
+            &unit
+                .render()
+                .context("invalid managed container or port configuration")?,
+        )?;
         let prevent = ("Service".into(), "RestartPreventExitStatus".into());
         // Units generated before configuration errors had their own exit status omit this setting.
         if !fields.contains_key(&prevent) {
@@ -381,10 +391,14 @@ impl ContainerUnit {
         if fields.get(&delay).is_some_and(|v| v == &["5"]) {
             expected.insert(delay, vec!["5".into()]);
         }
-        ensure!(
-            expected == fields,
-            "unsupported or inconsistent managed Quadlet fields"
-        );
+        if expected != fields {
+            if let Some(((section, key), _)) =
+                expected.iter().find(|(k, v)| fields.get(*k) != Some(*v))
+            {
+                bail!("unsupported or inconsistent managed Quadlet fields: {section}.{key}");
+            }
+            bail!("unsupported managed Quadlet field");
+        }
         Ok((unit, fields))
     }
     pub fn validate_update(&self, directory: impl AsRef<Path>) -> Result<()> {
@@ -395,7 +409,7 @@ impl ContainerUnit {
         let old = if path.try_exists()? {
             let source = read_regular(&path)?;
             let (unit, fields) = Self::load_source(&path, &source)?;
-            unit.check_room_directory(&self.cluster)?;
+            unit.check_room_directory(&self.cluster, &path)?;
             Some(fields)
         } else {
             None
@@ -410,18 +424,26 @@ impl ContainerUnit {
     ) -> Result<()> {
         let volume = ("Container".into(), "Volume".into());
         let required = &updated[&volume];
-        let mut volumes = required.clone();
+        let main = directory.join(self.filename());
+        let mut volume_reset = main.clone();
+        let mut volumes: Vec<_> = required
+            .iter()
+            .cloned()
+            .map(|v| (v, main.clone()))
+            .collect();
         let mut fixed = BTreeMap::new();
-        let mut exits: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut exits = BTreeMap::new();
         for path in dropins(directory, &self.name, "container")? {
-            let fields = parse_sections(&read_regular(&path)?)?;
+            let fields = parse_sections(&read_regular(&path)?)
+                .with_context(|| format!("invalid Quadlet syntax in {}", path.display()))?;
             for (key, mut values) in fields {
                 if key == volume {
                     for value in values {
                         if value.is_empty() {
                             volumes.clear();
+                            volume_reset = path.clone();
                         } else {
-                            volumes.push(value);
+                            volumes.push((value, path.clone()));
                         }
                     }
                     continue;
@@ -432,19 +454,24 @@ impl ContainerUnit {
                         "RestartPreventExitStatus" | "RestartForceExitStatus" | "SuccessExitStatus"
                     )
                 {
-                    let seen = exits.entry(key.1.clone()).or_insert_with(|| {
-                        updated
+                    let (seen, reset) = exits.entry(key.1.clone()).or_insert_with(|| {
+                        let codes = updated
                             .get(&key)
                             .into_iter()
                             .flatten()
-                            .flat_map(|v| v.split_whitespace().map(str::to_owned))
-                            .collect()
+                            .flat_map(|v| v.split_whitespace())
+                            .map(|code| (code.to_owned(), main.clone()))
+                            .collect::<BTreeMap<_, _>>();
+                        (codes, main.clone())
                     });
                     for value in values {
                         if value.is_empty() {
                             seen.clear();
+                            *reset = path.clone();
                         } else {
-                            seen.extend(value.split_whitespace().map(str::to_owned));
+                            for code in value.split_whitespace() {
+                                seen.entry(code.to_owned()).or_insert_with(|| path.clone());
+                            }
                         }
                     }
                     continue;
@@ -467,13 +494,19 @@ impl ContainerUnit {
                     continue;
                 }
                 if key.0 == "Container" && key.1 == "PublishPort" {
-                    bail!("drop-in overrides managed ports: {}", path.display());
+                    bail!(
+                        "drop-in overrides managed ports (Container.PublishPort): {}",
+                        path.display()
+                    );
                 }
                 if key.0 == "Container" && key.1 == "Environment" {
                     let changed = changed_environment(old, updated)?;
                     for value in values {
                         validate_dropin_environment(&value, &changed).with_context(|| {
-                            format!("drop-in overrides managed environment: {}", path.display())
+                            format!(
+                                "drop-in overrides Container.Environment: {}",
+                                path.display()
+                            )
                         })?;
                     }
                 } else if old.and_then(|fields| fields.get(&key)) != updated.get(&key) {
@@ -481,17 +514,17 @@ impl ContainerUnit {
                 }
             }
         }
-        for (key, values) in exits {
-            let expected = if key == "RestartPreventExitStatus" {
-                BTreeSet::from([crate::agent::CONFIG_EXIT_STATUS.to_string()])
-            } else {
-                BTreeSet::new()
-            };
-            ensure!(
-                values == expected,
-                "drop-in overrides Service.{key} in {}",
-                directory.display()
-            );
+        for (key, (mut codes, reset)) in exits {
+            let missing = key == "RestartPreventExitStatus"
+                && codes
+                    .remove(&crate::agent::CONFIG_EXIT_STATUS.to_string())
+                    .is_none();
+            if let Some(path) = codes.values().next() {
+                bail!("drop-in overrides Service.{key}: {}", path.display());
+            }
+            if missing {
+                bail!("drop-in overrides Service.{key}: {}", reset.display());
+            }
         }
         for (key, (actual, path)) in fixed {
             let (actual, required) = if key.1 == "ServiceName" {
@@ -513,7 +546,7 @@ impl ContainerUnit {
                 path.display()
             );
         }
-        validate_room_volumes(required, &volumes)
+        validate_room_volumes(required, &volumes, &volume_reset)
     }
     pub fn save(&self, directory: impl AsRef<Path>) -> Result<PathBuf> {
         self.prepare_save(directory.as_ref())?.publish()
@@ -543,19 +576,25 @@ impl ContainerUnit {
     }
 }
 
-fn validate_room_volumes(required: &[String], volumes: &[String]) -> Result<()> {
+fn validate_room_volumes(
+    required: &[String],
+    volumes: &[(String, PathBuf)],
+    reset: &Path,
+) -> Result<()> {
     let mut mounted = [false; 2];
-    for volume in volumes {
+    for (volume, path) in volumes {
         // A one-field Volume creates an anonymous volume at that destination.
         let literal = volume_unescape(volume.split(':').nth(1).unwrap_or(volume))
-            .context("cannot resolve Quadlet volume destination")?;
+            .with_context(|| format!("invalid Container.Volume in {}", path.display()))?;
         let destination = Path::new(&literal);
-        validate_directory_path(destination).context("invalid Quadlet volume destination")?;
+        validate_directory_path(destination)
+            .with_context(|| format!("invalid Container.Volume in {}", path.display()))?;
         for (index, target) in ["/cluster", "/install/mods"].iter().enumerate() {
             if destination == Path::new(target) {
                 ensure!(
                     !mounted[index] && *volume == required[index],
-                    "drop-in overrides the managed {target} volume"
+                    "drop-in overrides the managed {target} volume (Container.Volume): {}",
+                    path.display()
                 );
                 mounted[index] = true;
             }
@@ -563,7 +602,8 @@ fn validate_room_volumes(required: &[String], volumes: &[String]) -> Result<()> 
     }
     ensure!(
         mounted == [true; 2],
-        "drop-in removes a managed room volume"
+        "drop-in removes a managed room volume (Container.Volume): {}",
+        reset.display()
     );
     Ok(())
 }
@@ -1160,19 +1200,58 @@ pub(crate) fn validate_real_directory(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-pub(crate) fn read_regular(path: &Path) -> Result<String> {
+fn open_regular(path: &Path) -> Result<File> {
     validate_real_directory(path.parent().context("file needs parent")?)?;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)?;
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
     ensure!(
-        file.metadata()?.is_file() && file.metadata()?.len() <= LIMIT,
-        "file is not regular or exceeds limit"
+        file.metadata()?.is_file(),
+        "{} must be a regular file",
+        path.display()
+    );
+    Ok(file)
+}
+
+pub(crate) fn has_owner_marker(path: &Path) -> Result<bool> {
+    let file = match open_regular(path) {
+        Ok(file) => file,
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    // The remainder can be invalid UTF-8 or too large to parse. It is still a managed room.
+    let mut first = Vec::new();
+    BufReader::new(file.take(OWNER.len() as u64 + 2)).read_until(b'\n', &mut first)?;
+    Ok(std::str::from_utf8(&first)
+        .ok()
+        .and_then(|line| line.lines().next())
+        == Some(OWNER))
+}
+
+pub(crate) fn read_regular(path: &Path) -> Result<String> {
+    let file = open_regular(path)?;
+    ensure!(
+        file.metadata()?.len() <= LIMIT,
+        "{} exceeds size limit",
+        path.display()
     );
     let mut source = String::new();
-    file.take(LIMIT + 1).read_to_string(&mut source)?;
-    ensure!(source.len() as u64 <= LIMIT, "file exceeds limit");
+    file.take(LIMIT + 1)
+        .read_to_string(&mut source)
+        .with_context(|| format!("read {}", path.display()))?;
+    ensure!(
+        source.len() as u64 <= LIMIT,
+        "{} exceeds size limit",
+        path.display()
+    );
     Ok(source)
 }
 #[cfg(test)]

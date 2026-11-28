@@ -261,10 +261,12 @@ impl Policy {
         {
             state.mods = ModMaintenance::default();
         }
+        if clock_changed || !self.idle_regeneration {
+            state.clock = IdleClock::default();
+            state.closed_activity = None;
+        }
         if self.idle_regeneration {
-            state.observe_activity(now, inputs, clock_changed)?;
-        } else {
-            state.activity = None;
+            state.clock.observe(now, inputs);
         }
         let mut plan = Plan {
             schedule,
@@ -332,8 +334,7 @@ impl Policy {
         if state.mods.phase == ModPhase::Idle
             && inputs.all_ready
             && let Some(day) = inputs.master_day
-            && let Some(activity) = &mut state.activity
-            && !activity.interrupted
+            && let Some(activity) = &mut state.clock.last
             && inputs.reliable_empty()
             && now.signed_duration_since(activity.last_active_at) > retention(day)
         {
@@ -471,6 +472,8 @@ pub struct Inputs {
 pub struct Presence {
     pub session_id: String,
     pub observation: String,
+    #[serde(default)]
+    pub observation_restarted: bool,
     pub reliable: bool,
     pub client_count: u64,
     pub player_count: u64,
@@ -495,18 +498,7 @@ impl Inputs {
             "expected shards must be nonempty and unique"
         );
         for presence in self.presence.values() {
-            ensure!(
-                !presence.session_id.is_empty() && !presence.observation.is_empty(),
-                "presence identity is missing"
-            );
-            ensure!(
-                [presence.idle_seconds, presence.observed_seconds]
-                    .iter()
-                    .all(|value| value.is_finite()
-                        && *value >= 0.0
-                        && Duration::try_from_secs_f64(*value).is_ok()),
-                "presence times must be finite nonnegative durations"
-            );
+            presence.validate()?;
         }
         Ok(())
     }
@@ -531,15 +523,137 @@ impl Inputs {
     }
 }
 
+impl Presence {
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.session_id.is_empty() && !self.observation.is_empty(),
+            "presence identity is missing"
+        );
+        ensure!(
+            self.idle_seconds >= 0.0
+                && self.idle_seconds <= self.observed_seconds
+                && Duration::try_from_secs_f64(self.observed_seconds)
+                    .ok()
+                    .and_then(|duration| TimeDelta::from_std(duration).ok())
+                    .is_some(),
+            "invalid presence durations"
+        );
+        Ok(())
+    }
+
+    fn last_activity(&self, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        if self.client_count > 0 || self.player_count > 0 {
+            return Some(at);
+        }
+        if self.idle_seconds == self.observed_seconds {
+            return None;
+        }
+        let idle =
+            TimeDelta::from_std(Duration::try_from_secs_f64(self.idle_seconds).ok()?).ok()?;
+        at.checked_sub_signed(idle)
+    }
+}
+
+/// A normal closure can carry this timestamp across the next opening of the same worlds.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Activity {
+pub struct ClosedActivity {
     pub sessions: BTreeMap<String, String>,
-    pub observations: BTreeMap<String, String>,
-    pub observed_seconds: BTreeMap<String, f64>,
     pub last_active_at: DateTime<Utc>,
-    pub clean_shutdown: bool,
-    pub interrupted: bool,
+}
+
+/// Per-process observation identities and times are only meaningful while the game is running.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct IdleClock {
+    pub last: Option<ClosedActivity>,
+    observations: BTreeMap<String, (String, f64)>,
+}
+
+impl IdleClock {
+    pub fn reopen(last: Option<ClosedActivity>) -> Self {
+        Self {
+            last,
+            ..Self::default()
+        }
+    }
+
+    fn continuous(&self, name: &str, presence: &Presence) -> bool {
+        self.last.as_ref().and_then(|last| last.sessions.get(name)) == Some(&presence.session_id)
+            && self.observations.get(name).map_or(
+                !presence.observation_restarted,
+                |(identity, seconds)| {
+                    identity == &presence.observation && *seconds <= presence.observed_seconds
+                },
+            )
+    }
+
+    fn observe(&mut self, now: DateTime<Utc>, inputs: &Inputs) {
+        if !inputs.reliable() {
+            if inputs.game_running
+                && !inputs.clean_stop_in_progress
+                && !self.observations.is_empty()
+            {
+                *self = Self::default();
+            }
+            return;
+        }
+        let last_active_at = self
+            .last
+            .as_ref()
+            .filter(|last| {
+                last.sessions.len() == inputs.presence.len()
+                    && inputs
+                        .presence
+                        .iter()
+                        .all(|(name, p)| self.continuous(name, p))
+            })
+            .map_or(now, |last| last.last_active_at.min(now));
+        self.last = Some(ClosedActivity {
+            sessions: inputs
+                .presence
+                .iter()
+                .map(|(name, p)| (name.clone(), p.session_id.clone()))
+                .collect(),
+            last_active_at: inputs
+                .presence
+                .values()
+                .filter_map(|p| p.last_activity(now))
+                .fold(last_active_at, Ord::max),
+        });
+        self.observations = inputs
+            .presence
+            .iter()
+            .map(|(name, p)| (name.clone(), (p.observation.clone(), p.observed_seconds)))
+            .collect();
+    }
+
+    pub(crate) fn close(
+        &self,
+        receipts: &BTreeMap<String, (DateTime<Utc>, Presence)>,
+    ) -> Option<ClosedActivity> {
+        let Some(mut last) = self.last.clone() else {
+            return Some(ClosedActivity {
+                sessions: receipts
+                    .iter()
+                    .map(|(name, (_, p))| (name.clone(), p.session_id.clone()))
+                    .collect(),
+                last_active_at: receipts.values().map(|(at, _)| *at).max()?,
+            });
+        };
+        if last.sessions.len() != receipts.len() {
+            return None;
+        }
+        let previous_activity = last.last_active_at;
+        for (name, (at, presence)) in receipts {
+            if !presence.reliable || !self.continuous(name, presence) || *at < previous_activity {
+                return None;
+            }
+            if let Some(active) = presence.last_activity(*at) {
+                last.last_active_at = last.last_active_at.max(active);
+            }
+        }
+        Some(last)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -549,12 +663,23 @@ struct ClosingNotice {
     minutes: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+struct LegacyActivity {
+    sessions: BTreeMap<String, String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyState {
     pub current_opening: Option<DateTime<Utc>>,
     pub last_opening: Option<DateTime<Utc>>,
-    pub activity: Option<Activity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_activity: Option<ClosedActivity>,
+    #[serde(skip)]
+    pub clock: IdleClock,
+    // Older Agents stored the last poll here without a final observation from the game.
+    #[serde(default, rename = "activity", skip_serializing)]
+    legacy_activity: Option<LegacyActivity>,
     pub mods: ModMaintenance,
     last_closing_notice: Option<ClosingNotice>,
 }
@@ -562,30 +687,14 @@ pub struct PolicyState {
 impl PolicyState {
     pub fn validate(&self) -> Result<()> {
         self.mods.validate()?;
-        if let Some(activity) = &self.activity {
+        if let Some(activity) = &self.closed_activity {
             ensure!(
                 !activity.sessions.is_empty()
-                    && activity.sessions.keys().eq(activity.observations.keys())
                     && activity
                         .sessions
-                        .keys()
-                        .eq(activity.observed_seconds.keys()),
-                "activity shard identities differ"
-            );
-            ensure!(
-                activity
-                    .sessions
-                    .values()
-                    .chain(activity.observations.values())
-                    .all(|value| !value.is_empty()),
-                "activity identities cannot be empty"
-            );
-            ensure!(
-                activity
-                    .observed_seconds
-                    .values()
-                    .all(|value| value.is_finite() && *value >= 0.0),
-                "invalid activity observation duration"
+                        .iter()
+                        .all(|(name, session)| !name.is_empty() && !session.is_empty()),
+                "closed activity is missing its shard or world identity"
             );
         }
         Ok(())
@@ -609,13 +718,16 @@ impl PolicyState {
         })
     }
 
-    /// Call only after native normal shutdown, process reaping and output draining.
-    pub fn record_clean_shutdown(&mut self) {
-        if let Some(activity) = &mut self.activity
-            && !activity.interrupted
-        {
-            activity.clean_shutdown = true;
-        }
+    pub(crate) fn recorded_session(&self, shard: &str) -> Option<&str> {
+        self.closed_activity
+            .as_ref()
+            .and_then(|activity| activity.sessions.get(shard))
+            .or_else(|| self.legacy_activity.as_ref()?.sessions.get(shard))
+            .map(String::as_str)
+    }
+
+    pub(crate) fn has_legacy_activity(&self) -> bool {
+        self.legacy_activity.is_some()
     }
 
     /// Invoke after startup cleanup confirms no previous updater is still writing.
@@ -628,11 +740,6 @@ impl PolicyState {
             // A successful download already fulfilled the previous Agent's request to exit.
             ModPhase::Verifying => self.mods.resume_game = true,
             _ => {}
-        }
-        if let Some(activity) = &mut self.activity
-            && !activity.clean_shutdown
-        {
-            activity.interrupted = true;
         }
         Ok(())
     }
@@ -728,80 +835,6 @@ impl PolicyState {
             _ => {}
         }
         Ok(true)
-    }
-
-    fn observe_activity(
-        &mut self,
-        now: DateTime<Utc>,
-        inputs: &Inputs,
-        clock_changed: bool,
-    ) -> Result<()> {
-        if clock_changed && let Some(activity) = &mut self.activity {
-            activity.interrupted = true;
-            activity.clean_shutdown = false;
-        }
-        if !inputs.reliable() {
-            if let Some(activity) = &mut self.activity
-                && !activity.clean_shutdown
-                && !inputs.clean_stop_in_progress
-            {
-                activity.interrupted = true;
-            }
-            return Ok(());
-        }
-        let sessions = inputs
-            .presence
-            .iter()
-            .map(|(name, value)| (name.clone(), value.session_id.clone()))
-            .collect();
-        let observations = inputs
-            .presence
-            .iter()
-            .map(|(name, value)| (name.clone(), value.observation.clone()))
-            .collect();
-        let observed_seconds = inputs
-            .presence
-            .iter()
-            .map(|(name, value)| (name.clone(), value.observed_seconds))
-            .collect();
-        let continuous = self.activity.as_ref().is_some_and(|previous| {
-            !previous.interrupted
-                && previous.sessions == sessions
-                && (previous.clean_shutdown
-                    || previous.observations == observations
-                        && inputs.presence.iter().all(|(name, current)| {
-                            previous
-                                .observed_seconds
-                                .get(name)
-                                .is_some_and(|old| current.observed_seconds >= *old)
-                        }))
-        });
-        let mut last_active_at = if continuous {
-            self.activity.as_ref().unwrap().last_active_at.min(now)
-        } else {
-            now
-        };
-        for presence in inputs.presence.values() {
-            if presence.client_count != 0 || presence.player_count != 0 {
-                last_active_at = now;
-            } else if presence.idle_seconds < presence.observed_seconds {
-                let idle = TimeDelta::from_std(Duration::try_from_secs_f64(presence.idle_seconds)?)
-                    .context("presence idle duration is too large")?;
-                let observed_activity = now
-                    .checked_sub_signed(idle)
-                    .context("presence activity timestamp is out of range")?;
-                last_active_at = last_active_at.max(observed_activity);
-            }
-        }
-        self.activity = Some(Activity {
-            sessions,
-            observations,
-            observed_seconds,
-            last_active_at,
-            clean_shutdown: false,
-            interrupted: false,
-        });
-        Ok(())
     }
 }
 

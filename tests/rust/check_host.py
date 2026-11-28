@@ -261,20 +261,45 @@ def main() -> None:
             False,
         ]
         damaged = root / "002" / "cluster.ini"
+        original_ini = damaged.read_bytes()
         damaged.unlink()
         damaged.mkdir()
         (units / "dst-298.container").write_text("[Container]\nImage=fixture\n")
-        result = subprocess.run(
-            [*command, "list"], capture_output=True, text=True, check=False, timeout=30
-        )
-        assert result.returncode == 0, result.stderr
-        listed = json.loads(result.stdout)
-        assert [entry["number"] for entry in listed] == [1, 2]
-        assert listed[1]["result"]["value"]["configuration_error"]
-        assert (
-            listed[0]["result"]["value"]["recovery"]["last_failure"]["cause"]
-            == "agent_interrupted"
-        )
+        override = units / "dst-002.container.d" / "name.conf"
+        override.parent.mkdir()
+        override.write_text("[Container]\nServiceName=PRIVATE_VALUE\n")
+        host = Host(root, units, systemctl=systemctl)
+        assert host.is_managed(2)
+        assert not host.is_managed(298)
+        for arguments in (["list"], ["status", "--all", "--service-only"]):
+            result = subprocess.run(
+                [*command, *arguments],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            )
+            listed = json.loads(result.stdout)
+            assert [entry["number"] for entry in listed] == [1, 2]
+            assert all(entry["result"]["ok"] for entry in listed)
+            damaged_status = listed[1]["result"]["value"]
+            assert damaged_status["configuration_error"] == (
+                f"drop-in overrides Container.ServiceName: {override}"
+            )
+            assert "PRIVATE_VALUE" not in result.stdout
+            assert (
+                listed[0]["result"]["value"]["recovery"]["last_failure"]["cause"]
+                == "agent_interrupted"
+            )
+        assert asyncio.run(host.status(2, game=False)) == damaged_status
+        override.unlink()
+        damaged.rmdir()
+        damaged.write_bytes(original_ini)
+        mod_config = root / "002" / "forest" / "modoverrides.lua"
+        mod_config.write_text("PRIVATE_VALUE has invalid syntax")
+        problem = asyncio.run(host.status(2, game=False))["configuration_error"]
+        assert str(mod_config) in problem
+        assert "PRIVATE_VALUE" not in problem
         result = subprocess.run(
             [*command, "stop", "--all", "--no-wait"],
             capture_output=True,

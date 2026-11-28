@@ -53,12 +53,13 @@ function commands.regenerate(args)
         and #GetPlayerClientTable() > 0 then
         wire.reject()
     end
-    c_regenerateworld()
+    if not pcall(c_regenerateworld) then wire.indeterminate() end
     return true
 end
 
 function commands.regenerate_shard(args)
-    c_regenerateshard(not values.required_boolean(args, "preserve_settings"))
+    local erase = not values.required_boolean(args, "preserve_settings")
+    if not pcall(c_regenerateshard, erase) then wire.indeterminate() end
     return true
 end
 

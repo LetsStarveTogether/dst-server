@@ -124,7 +124,17 @@ impl DriverOptions {
             "driver options exceed the native size limit"
         );
         for shard in shards {
-            room.write_driver_options(shard, &encoded)?;
+            room.write_driver_options(shard, &encoded)
+                .with_context(|| {
+                    format!(
+                        "write {}",
+                        room.directory()
+                            .join(shard)
+                            .join("dst_server_driver.json")
+                            .display()
+                    )
+                })
+                .map_err(crate::configuration::launch_error)?;
         }
         Ok(nonce)
     }
@@ -381,6 +391,7 @@ struct Shared {
     stop_requested: bool,
     // Lua reports a local epoch; its public identity is allocated here.
     observation: Option<(u64, String)>,
+    shutdown_activity: Option<(chrono::DateTime<chrono::Utc>, crate::policy::Presence)>,
     // Only one native command may be awaiting its uncorrelated Done/Busy marker.
     active: Option<Pending>,
 }
@@ -601,6 +612,7 @@ impl Driver {
                 state,
                 stop_requested: false,
                 observation: None,
+                shutdown_activity: None,
                 active: None,
             }),
             snapshots,
@@ -622,6 +634,24 @@ impl Driver {
     pub fn snapshot(&self) -> DriverState {
         self.handle.inner.snapshot()
     }
+    pub(crate) fn take_shutdown_activity(
+        &self,
+    ) -> Option<(chrono::DateTime<chrono::Utc>, crate::policy::Presence)> {
+        let mut shared = self.handle.inner.shared.lock().expect("driver state lock");
+        let receipt = shared.shutdown_activity.take()?;
+        let exit = shared.state.exit.as_ref()?;
+        if exit.returncode == Some(0)
+            && !exit.forced
+            && exit.output_drained
+            && exit.protocol_error.is_none()
+            && shared.state.failure.is_none()
+        {
+            Some(receipt)
+        } else {
+            None
+        }
+    }
+
     /// Control and loss changes notify; a contiguous telemetry sequence only updates the value.
     pub fn watch(&self) -> watch::Receiver<DriverState> {
         self.handle.inner.snapshots.subscribe()
@@ -660,11 +690,18 @@ impl Driver {
     }
 
     pub async fn wait_ready(&self, duration: Duration) -> DriverResult<DriverState> {
-        let deadline = deadline(duration)?;
+        self.ready_after(None, deadline(duration)?).await
+    }
+
+    pub(crate) async fn ready_after(
+        &self,
+        generation: Option<u64>,
+        deadline: Instant,
+    ) -> DriverResult<DriverState> {
         let mut state = self.watch();
         loop {
             let snapshot = state.borrow_and_update().clone();
-            if snapshot.ready {
+            if snapshot.ready && snapshot.generation > generation {
                 return Ok(snapshot);
             }
             if !snapshot.running || snapshot.failure.is_some() {
@@ -694,7 +731,35 @@ impl Driver {
         arguments: Value,
         duration: Duration,
     ) -> DriverResult<Value> {
-        let deadline = deadline(duration)?;
+        self.request_until(method, arguments, deadline(duration)?)
+            .await
+    }
+
+    /// A read can report its timeout even when the native reply arrives later.
+    pub(crate) async fn read_until(
+        &self,
+        method: &str,
+        arguments: Value,
+        deadline: Instant,
+    ) -> DriverResult<Value> {
+        let result = self.request_until(method, arguments, deadline).await;
+        match result {
+            Err(error) if error.code == DriverErrorCode::Unknown && Instant::now() >= deadline => {
+                Err(DriverError::new(
+                    DriverErrorCode::Timeout,
+                    format!("{method} deadline exceeded"),
+                ))
+            }
+            result => result,
+        }
+    }
+
+    async fn request_until(
+        &self,
+        method: &str,
+        arguments: Value,
+        deadline: Instant,
+    ) -> DriverResult<Value> {
         if !valid_method(method) || !arguments.is_object() {
             return Err(DriverError::new(
                 DriverErrorCode::InvalidRequest,

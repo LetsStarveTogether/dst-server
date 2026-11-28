@@ -31,27 +31,14 @@ impl ControlStatus {
     pub fn from_document(document: Map<String, Value>) -> Result<Self> {
         let policy = Policy::from_document(&document)?;
         let recovery = match document.get("recovery") {
-            Some(old) if old.get("restarts_used").is_some() => {
-                let fields = [
-                    "restarts_used",
-                    "last_open_window_ms",
-                    "closed",
-                    "retry",
-                    "target",
-                    "last_failure",
-                ]
-                .into_iter()
-                .filter_map(|key| old.get(key).map(|v| (key.to_owned(), v.clone())))
-                .collect();
-                serde_json::from_value(Value::Object(fields))?
-            }
-            _ => serde_json::from_value(serde_json::to_value(recovery::decode(&document)?)?)?,
+            Some(old) if old.get("phase").is_none() => recovery::legacy_status(old)?,
+            _ => serde_json::to_value(recovery::decode(&document)?)?,
         };
         Ok(Self {
             schedule: policy.schedule_at(Utc::now())?,
             policy,
             maintenance: PolicyState::from_document(&document)?.mods,
-            recovery,
+            recovery: serde_json::from_value(recovery)?,
         })
     }
 }
@@ -86,5 +73,41 @@ impl GameStatus {
                 self.room.phase == Phase::Stopped
                     && shards.iter().all(|s| !s.readiness.process_running)
             }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn readers_see_legacy_recovery_and_writers_preserve_a_spent_rollback() {
+        let old_target = json!({"snapshot_id":52,"phase":"ready","shards":{
+            "Master":{"session_id":"D6BBA545D6BBA545","snapshot_id":52,
+                "world_file":"session/D6BBA545D6BBA545/0000000052"}
+        }});
+        for record in [
+            json!({"restarts_used":2,"target":old_target,"last_failure":{"attempt_id":"old"}}),
+            json!({"used":true}),
+        ] {
+            let mut document = Map::from_iter([
+                ("recovery".into(), record.clone()),
+                ("agent_run".into(), json!({"active":false})),
+                ("room_name".into(), json!("001")),
+            ]);
+            let before = ControlStatus::from_document(document.clone()).unwrap();
+            let public = serde_json::to_value(before.recovery).unwrap();
+            for (key, value) in record.as_object().unwrap() {
+                assert_eq!(&public[key], value);
+            }
+            recovery::upgrade(&mut document).unwrap();
+            assert_eq!(document["recovery"], json!({"phase":"used"}));
+            assert_eq!(document["room_name"], "001");
+            assert!(!document.contains_key("agent_run"));
+            let upgraded = document.clone();
+            recovery::upgrade(&mut document).unwrap();
+            assert_eq!(document, upgraded);
+        }
     }
 }

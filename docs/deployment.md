@@ -33,8 +33,10 @@ Enable `podman-auto-update.timer` if you want systemd to update these tagged ima
    Pin rooms to their current digests or suspend automatic updates before merging changes to shared channel tags.
 2. Inspect each room's management state, maintenance phase, port mappings and nonempty `trash/`.
    Move manual backups outside the room before letting the game own this directory.
-   Keep 0.6 rooms with a pending retry, recovery closure or rollback target on the previous Agent.
+   Keep 0.6 rooms with a pending retry, recovery closure or unfinished rollback on the previous Agent.
    Complete the operation or inspect a copy before upgrading.
+   On its first locked startup, 0.7 removes completed 0.6 fault records and preserves a consumed rollback allowance.
+   An earlier 0.7 candidate's pinned rollback lacks the original player file evidence and requires operator review.
 3. Upgrade the Host, Python clients and bot first.
    Test a release and a beta room on private copies with separate sockets, ports, credentials and Mod data.
    Check both shards can load, save, regenerate and move their previous session directories into that room's trash.
@@ -149,6 +151,7 @@ A slow restart can exceed this wait; pass a larger `timeout` when needed and que
 | Console | The submitted Lua chunk returned; asynchronous game work needs its own confirmation. |
 
 The Agent owns accepted operations independently of client waiters.
+If it submits a world change and then loses confirmation, the caller receives `unknown` with the underlying error and shard.
 Default completion budgets include the notice delay and up to ten seconds for its first and final requests.
 
 | Request | Default 60-second notice | Explicit `notice: null` |
@@ -188,19 +191,20 @@ Five minutes of continuous control failure in the same shard processes and gener
 The service journal records the failing shards, command, launch source, error code and available native exit results.
 The Agent reports Workshop and telemetry failures in their respective events.
 
-Two consecutive native decode failures for the same world file and session trigger snapshot inspection.
-A known session whose world file is missing stops startup.
+On startup, the shard index must identify a session with a world file whenever the shard already has saves.
+A missing or damaged index stops the room with the path to inspect.
+Two independent starts that fail to decode the same world file in the same session trigger snapshot inspection.
 Recovery selects the newest common snapshot earlier than the damaged file.
-Each shard can move back at most three snapshot numbers.
-For example, a room at 54 can return to 52 when it is the nearest shared eligible snapshot.
-Before truncation, the Agent records each shard's session, original file and target file in `.dst-server.json`.
-After interruption it verifies the current files and skips shards already at the target.
-It applies the recorded change only to shards still at their original save.
-A different world or new player progress requires operator review.
+Each shard can move back at most three numbers from its highest world or player snapshot.
+For example, a world at 54 with a player at 55 can return to 52, while a shared target of 51 stops the room for review.
+Before truncation, the Agent records both the original and expected file digests for every shard in `.dst-server.json`.
+After interruption it verifies the entire room before changing a file.
+It skips shards already at the target and applies the saved plan to shards still at their original state.
+A different world, a new player save or a rewrite under the same number requires operator review.
 After all receipts agree it records that the rollback was used and opens the room.
 A further automatic rollback requires 30 minutes of uninterrupted health across the same shards and world generations.
 
-Normal closure preserves the last reliable player activity time and each shard's world identity.
+Normal closure preserves the last player activity time when every shard reports its final observation and exits cleanly.
 After reopening, reliable observations from the same worlds resume the idle interval.
 An abnormal exit, a world change or uncertain presence restarts the interval at the next reliable observation.
 

@@ -107,6 +107,31 @@ impl RoomReader {
         &self.directory
     }
 
+    fn check_current_directory(&self) -> Result<()> {
+        let opened = self.root.0.metadata()?;
+        let current = match Directory::open(self.directory()) {
+            Ok(current) => Some(current.0.metadata()?),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        ensure!(
+            current.is_some_and(
+                |current| (current.dev(), current.ino()) == (opened.dev(), opened.ino())
+            ),
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "room directory changed while acquiring its lock"
+            )
+        );
+        Ok(())
+    }
+
     pub(crate) fn check_game_storage_access(&self) -> Result<()> {
         for name in [c".", c"trash", c"Agreements"] {
             // SAFETY: the room owns the directory descriptor and each name is NUL-terminated.
@@ -143,10 +168,15 @@ impl RoomReader {
     }
 
     pub fn read_optional_text(&self, relative: impl AsRef<Path>) -> Result<Option<String>> {
-        self.read_optional_bytes(relative)?
-            .map(String::from_utf8)
-            .transpose()
-            .context("read UTF-8 configuration text")
+        let relative = relative.as_ref();
+        self.read_optional_bytes(relative)
+            .and_then(|bytes| {
+                bytes
+                    .map(String::from_utf8)
+                    .transpose()
+                    .context("read UTF-8 configuration text")
+            })
+            .with_context(|| format!("read {}", self.directory.join(relative).display()))
     }
 
     pub fn read_optional_bytes(&self, relative: impl AsRef<Path>) -> Result<Option<Vec<u8>>> {
@@ -199,7 +229,7 @@ impl RoomReader {
                 continue;
             }
             let storage_directory = configuration::is_game_storage_directory(&name);
-            if storage_directory || name.eq_ignore_ascii_case("banned_mods.txt") {
+            if configuration::reserved_game_storage(&name) {
                 let marker = Path::new(&name).join("server.ini");
                 if kind.is_dir()
                     && self
@@ -234,7 +264,8 @@ impl RoomReader {
             }
             ensure!(
                 !kind.is_symlink(),
-                "managed directory entries cannot be symlinks"
+                "managed directory entries cannot be symlinks: {}",
+                self.directory.join(&name).display()
             );
             if kind.is_dir() {
                 names.push(name);
@@ -257,8 +288,11 @@ impl RoomReader {
 
     pub fn read_ini(&self, relative: impl AsRef<Path>) -> Result<IniDocument> {
         let relative = relative.as_ref();
-        let source = self.read_text(relative)?;
-        Ok(configuration::Ini::parse(relative, &source, ini_kind(relative))?.into_sections())
+        let path = self.directory.join(relative);
+        let source = self
+            .read_text(relative)
+            .with_context(|| format!("read {}", path.display()))?;
+        Ok(configuration::Ini::parse(&path, &source, ini_kind(relative))?.into_sections())
     }
 
     /// Static data only: executable Lua produces an error here without affecting
@@ -296,9 +330,21 @@ impl Drop for RoomLock {
 
 impl RoomLock {
     pub fn try_acquire(directory: impl AsRef<Path>) -> Result<Self> {
-        let directory = directory.as_ref();
-        let root = Directory::open(directory)?;
-        let lock = root.open_file(ROOM_LOCK_FILE, libc::O_RDWR | libc::O_CREAT, 0o600)?;
+        Self::from_reader(RoomReader::open(directory)?)
+    }
+
+    pub(crate) fn from_reader(reader: RoomReader) -> Result<Self> {
+        let lock = match reader
+            .root
+            .open_file(ROOM_LOCK_FILE, libc::O_RDWR | libc::O_CREAT, 0o600)
+        {
+            Ok(lock) => lock,
+            Err(error) => {
+                // Import may have exchanged and already removed our opened directory.
+                reader.check_current_directory()?;
+                return Err(error);
+            }
+        };
         lock.try_lock()
             .map_err(|error| match error {
                 TryLockError::WouldBlock => std::io::Error::from_raw_os_error(libc::EWOULDBLOCK),
@@ -306,22 +352,11 @@ impl RoomLock {
             })
             .context("room is busy or cannot be locked")?;
         let room = Self {
-            reader: RoomReader {
-                directory: directory.to_owned(),
-                root,
-            },
+            reader,
             _lock: lock,
             owner_pid: std::process::id(),
         };
-        let current = Directory::open(directory)?.0.metadata()?;
-        let opened = room.root.0.metadata()?;
-        ensure!(
-            (current.dev(), current.ino()) == (opened.dev(), opened.ino()),
-            std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "room directory changed while acquiring its lock"
-            )
-        );
+        room.check_current_directory()?;
         Ok(room)
     }
 
@@ -1324,6 +1359,24 @@ mod tests {
         });
         parent.read_exact(&mut [0]).unwrap();
         (parent, launched)
+    }
+
+    #[test]
+    fn locking_a_replaced_directory_retries_even_after_import_removed_the_old_root() {
+        let staging = tempfile::tempdir().unwrap();
+        let path = staging.path().join("room");
+        std::fs::create_dir(&path).unwrap();
+        let old = RoomReader::open(&path).unwrap();
+        let removed = staging.path().join("previous-room");
+        std::fs::rename(&path, &removed).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::remove_dir(&removed).unwrap();
+        let error = RoomLock::from_reader(old).err().unwrap();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(RoomLock::try_acquire(&path).is_ok());
     }
 
     #[test]

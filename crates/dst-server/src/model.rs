@@ -50,6 +50,8 @@ pub struct Error {
     pub message: String,
     #[serde(default)]
     pub details: Value,
+    #[serde(skip)]
+    requires_repair: bool,
 }
 
 impl Error {
@@ -58,6 +60,7 @@ impl Error {
             code,
             message: message.into(),
             details: Value::Null,
+            requires_repair: false,
         }
     }
 
@@ -68,6 +71,19 @@ impl Error {
 
     pub fn invalid(field: &str, message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Invalid, message).with_details(json!({ "field": field }))
+    }
+
+    pub(crate) fn configuration(field: &str, message: impl Into<String>) -> Self {
+        Self::invalid(field, message).requiring_repair()
+    }
+
+    pub(crate) fn requiring_repair(mut self) -> Self {
+        self.requires_repair = true;
+        self
+    }
+
+    pub(crate) fn requires_repair(&self) -> bool {
+        self.requires_repair
     }
 
     pub(crate) fn shutdown(code: ErrorCode) -> Self {

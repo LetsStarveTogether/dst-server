@@ -53,7 +53,7 @@ struct Controller {
     operations: Mutex<OperationHistory>,
     stable: Mutex<Option<(Vec<model::SessionIdentity>, Instant)>>,
     unhealthy: Mutex<Option<(ShardGenerations, Instant)>>,
-    previous_activity: Mutex<Option<policy::Activity>>,
+    idle_clock: Mutex<policy::IdleClock>,
     error: Mutex<Option<String>>,
     mod_check: Mutex<crate::mods::monitor::Check>,
     mod_check_requested: Notify,
@@ -162,21 +162,25 @@ impl Controller {
 
     fn initialize(&self) -> model::Result<()> {
         let policy = self.room.with_lock(|lock| {
-            (|| {
-                recovery::load(lock)?;
-                PolicyState::load(lock)?;
-                Policy::load(lock)
-            })()
+            lock.update_state(|document| {
+                let policy = Policy::from_document(document)?;
+                PolicyState::from_document(document)?;
+                recovery::upgrade(document)?;
+                Ok(policy)
+            })
             .with_context(|| {
                 format!(
-                    "read {}",
-                    lock.directory().join(".dst-server.json").display()
+                    "initialize {}",
+                    lock.directory().join(crate::files::STATE_FILE).display()
                 )
             })
             .map_err(crate::configuration::launch_error)
             .map_err(Into::into)
         })?;
         self.update_policy("agent_started", None, |lock, state| {
+            if state.has_legacy_activity() {
+                crate::configuration::launch_topology(lock)?;
+            }
             state.resume_after_restart(Utc::now())?;
             if policy.mod_auto_update {
                 Self::inspect_mod_setup(lock, &mut state.mods);
@@ -206,47 +210,16 @@ impl Controller {
     }
 
     async fn recover(&self, context: Option<&OperationContext>) -> model::Result<()> {
-        let state = self.recovery()?;
-        let target = if let Some(target) = state.target {
-            target
-        } else if state.confirmed {
-            let catalogs =
-                match preloader::catalog(self.room.clone(), Duration::from_secs(120)).await {
-                    Err(error)
-                        if error.code != ErrorCode::Invalid && recovery::needs_repair(&error) =>
-                    {
-                        self.room.with_lock(recovery::clear_failed_loads)?;
-                        return Err(error);
-                    }
-                    result => result?,
-                };
+        if self.recovery()?.pending() {
             self.check_start_allowed()?;
-            let required = self
-                .room
-                .launch_topology()?
-                .shards
-                .into_iter()
-                .map(|shard| shard.name)
-                .collect();
-            self.room.with_lock(|lock| {
-                match recovery::select_target(lock, &required, &catalogs) {
-                    Ok(target) => Ok(target),
-                    Err(error) => {
-                        recovery::clear_failed_loads(lock)?;
-                        Err(Error::invalid("recovery", error.to_string()).into())
-                    }
-                }
-            })?
-        } else {
-            return Ok(());
-        };
-        self.room.record_management(
-            "dst.recovery.transition",
-            json!({"stage":"prepare_target","target":target}),
-            "WARN",
-            context,
-        );
-        preloader::apply(self.room.clone(), target, Duration::from_secs(120)).await
+            preloader::recover(
+                self.room.clone(),
+                Duration::from_secs(120),
+                context.cloned(),
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     fn status(&self) -> model::Result<Value> {
@@ -573,7 +546,7 @@ impl Controller {
             context,
         );
         eprintln!("room startup failed: {error} {}", error.details);
-        self.request_exit(if recovery::needs_repair(error) {
+        self.request_exit(if error.requires_repair() {
             CONFIG_EXIT_STATUS
         } else {
             1
@@ -605,19 +578,16 @@ impl Controller {
         {
             return self.status();
         }
-        self.update_policy("game_start", context, |_, state| {
-            let mut previous = self.previous_activity.lock().unwrap();
-            *previous = state
-                .activity
-                .as_ref()
-                .filter(|activity| activity.clean_shutdown && !activity.interrupted)
-                .cloned();
-            if let Some(activity) = state.activity.as_mut() {
-                activity.clean_shutdown = false;
-                activity.interrupted = true;
-            }
-            Ok(())
-        })?;
+        let closed = self
+            .update_policy("game_start", context, |lock, state| {
+                if state.closed_activity.is_some() {
+                    // The closed world's identity is evidence for cold-start storage validation.
+                    crate::configuration::launch_topology(lock)?;
+                }
+                Ok(state.closed_activity.take())
+            })
+            .inspect_err(|error| self.start_failed(error, context))?;
+        *self.idle_clock.lock().unwrap() = policy::IdleClock::reopen(closed);
         *self.mod_check.lock().unwrap() = Default::default();
         let fallback = OperationContext::new(Source::Recovery, Layer::Policy, None);
         let result = self
@@ -664,8 +634,14 @@ impl Controller {
         if self.room.requires_container_restart() {
             return Ok(());
         }
-        self.update_policy("shutdown", None, |_, state| {
-            state.record_clean_shutdown();
+        let receipts = self.room.take_shutdown_activity();
+        self.update_policy("shutdown", None, |lock, state| {
+            let clock = std::mem::take(&mut *self.idle_clock.lock().unwrap());
+            if !Policy::load(lock)?.idle_regeneration {
+                state.closed_activity = None;
+            } else if state.closed_activity.is_none() {
+                state.closed_activity = receipts.as_ref().and_then(|all| clock.close(all));
+            }
             if state.mods.phase == ModPhase::Updating {
                 state.finish_mod_update(
                     Utc::now(),
@@ -996,14 +972,10 @@ impl Controller {
             let mut previous = self.last_tick.lock().unwrap();
             inputs.previous_tick = previous
                 .map(|(before, instant)| (before, monotonic.saturating_duration_since(instant)));
-            if inputs.game_running
-                && !inputs.busy
-                && let Some(previous) = self.previous_activity.lock().unwrap().take()
-                && inputs.reliable()
-            {
-                state.activity = Some(previous);
-            }
+            let mut clock = self.idle_clock.lock().unwrap();
+            state.clock = std::mem::take(&mut *clock);
             let plan = policy.plan(&mut state, wall, &inputs)?;
+            *clock = std::mem::take(&mut state.clock);
             if plan.new_opening.is_some() {
                 self.changed.notify_one();
             }
@@ -1092,8 +1064,7 @@ impl Controller {
         mut interrupted: watch::Receiver<u64>,
     ) -> model::Result<()> {
         let recovering = if matches!(action, policy::Action::Start) {
-            let state = self.recovery()?;
-            state.target.is_some() || state.confirmed
+            self.recovery()?.pending()
         } else {
             false
         };
@@ -1223,10 +1194,7 @@ impl Controller {
             policy::Action::Announce { message, .. } => {
                 self.announce(message, context).await?;
             }
-            policy::Action::UpdateMods { .. } => {
-                self.room
-                    .launch_topology()
-                    .inspect_err(|error| self.start_failed(error, Some(context)))?;
+            policy::Action::UpdateMods { attempt } => {
                 let request = Envelope::new(
                     Target::Room,
                     Request::UpdateMods {
@@ -1236,6 +1204,19 @@ impl Controller {
                 )?;
                 let result = self.room.invoke_in_context(request, context).await;
                 *self.mod_check.lock().unwrap() = Default::default();
+                if let Err(error) = &result
+                    && error.requires_repair()
+                {
+                    self.start_failed(error, Some(context));
+                    self.update_policy("configuration_error", Some(context), |_, state| {
+                        // The downloader never started. Keep the request for the repaired room.
+                        state.mods.phase = ModPhase::Pending;
+                        state.mods.attempts = attempt - 1;
+                        state.mods.error = Some(error.to_string());
+                        Ok(())
+                    })?;
+                    return Err(error.clone());
+                }
                 let outcome = mod_download_outcome(&result);
                 let resume_game = self.update_policy(outcome, Some(context), |_, state| {
                     let resume_game = state.mods.resume_game;
@@ -1245,11 +1226,7 @@ impl Controller {
                     )?;
                     Ok(resume_game)
                 })?;
-                result.inspect_err(|error| {
-                    if error.code == ErrorCode::Invalid {
-                        self.start_failed(error, Some(context));
-                    }
-                })?;
+                result?;
                 if !resume_game {
                     self.request_exit(0);
                 }
@@ -1397,7 +1374,7 @@ fn internal(error: impl std::fmt::Display) -> Error {
     Error::new(ErrorCode::Internal, error.to_string())
 }
 
-/// Return 1 only after a failed container's game children have been reaped.
+/// Return the supervisor's exit status after reaping every game process.
 /// The outer LocalSet is shared with the Cap'n Proto server.
 pub async fn run(options: Options) -> Result<u8> {
     let mut termination =
@@ -1419,7 +1396,7 @@ pub async fn run(options: Options) -> Result<u8> {
             .to_str()
             .and_then(|ports| serde_json::from_str(ports).ok())
             .ok_or_else(|| {
-                Error::invalid(
+                Error::configuration(
                     "external_ports",
                     format!(
                         "invalid {} in the room unit",
@@ -1441,7 +1418,7 @@ pub async fn run(options: Options) -> Result<u8> {
         operations: Mutex::new(OperationHistory::default()),
         stable: Mutex::new(None),
         unhealthy: Mutex::new(None),
-        previous_activity: Mutex::new(None),
+        idle_clock: Mutex::default(),
         error: Mutex::new(None),
         mod_check: Mutex::new(Default::default()),
         mod_check_requested: Notify::new(),
@@ -1588,22 +1565,12 @@ pub async fn run(options: Options) -> Result<u8> {
         if room.requires_container_restart() && exit == 0 {
             exit = 1;
         }
-        if room
-            .last_failure()
-            .is_some_and(|record| record.trigger.code == Some(ErrorCode::Invalid))
-            || *controller.exit.borrow() == Some(CONFIG_EXIT_STATUS)
-        {
+        if *controller.exit.borrow() == Some(CONFIG_EXIT_STATUS) {
             exit = CONFIG_EXIT_STATUS;
         }
-        for (shard, state) in room.driver_states() {
-            if let Some(event) = &state.load_failure
-                && event["event"] == "world_file_missing"
-                && let Some(session) = event["session_id"].as_str()
-            {
-                eprintln!(
-                    "missing world file for {shard} session {session} in {}",
-                    options.cluster.join(&shard).join("save/session").display()
-                );
+        for state in room.driver_states().values() {
+            if let Some(error) = room.missing_world_file(state) {
+                eprintln!("{error}");
                 exit = CONFIG_EXIT_STATUS;
             }
         }
@@ -2072,7 +2039,10 @@ mod tests {
             if scenario != "runtime" {
                 assert!(matches!(failure.classification, recovery::Failure::Unknown));
             }
-            assert!(!controller.recovery().unwrap().used);
+            assert_ne!(
+                controller.recovery().unwrap(),
+                recovery::RecoveryState::Used {}
+            );
             assert!(
                 controller
                     .room
@@ -2234,6 +2204,11 @@ mod tests {
         for name in ["Master", "Caves"] {
             let saved = cluster.join(name).join(format!("save/session/S_{name}"));
             fs::create_dir_all(&saved).unwrap();
+            fs::write(
+                cluster.join(name).join("save/shardindex"),
+                format!(r#"return {{session_id="S_{name}",server={{}}}}"#),
+            )
+            .unwrap();
             for id in [52, 54] {
                 fs::write(saved.join(format!("{id:010}")), "world").unwrap();
             }
@@ -2277,7 +2252,10 @@ mod tests {
                 result.unwrap();
             }
             assert_eq!(cluster.join("Master/catalog-calls").exists(), repeat);
-            assert!(!controller.recovery().unwrap().used);
+            assert_ne!(
+                controller.recovery().unwrap(),
+                recovery::RecoveryState::Used {}
+            );
         }
     }
 
@@ -2317,7 +2295,10 @@ mod tests {
         controller.tick().await.unwrap();
         wait_for(|| controller.exit.borrow().is_some()).await;
         assert_eq!(*controller.exit.borrow(), Some(CONFIG_EXIT_STATUS));
-        assert!(controller.recovery().unwrap().target.is_none());
+        assert!(!matches!(
+            controller.recovery().unwrap(),
+            recovery::RecoveryState::Pinned { .. }
+        ));
         assert!(
             cluster
                 .join("Master/save/session/S_Master/0000000055")
@@ -2384,7 +2365,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(controller.room.status().phase, Phase::Starting);
-        assert!(controller.recovery().unwrap().used);
+        assert_eq!(
+            controller.recovery().unwrap(),
+            recovery::RecoveryState::Used {}
+        );
         let mut deadlines = ShutdownDeadlines::new(Instant::now());
         deadlines.handoff = Instant::now() + Duration::from_millis(80);
         controller.closing.store(true, Ordering::Release);
@@ -2408,7 +2392,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!controller.room.requires_container_restart());
-        assert!(controller.recovery().unwrap().used);
+        assert_eq!(
+            controller.recovery().unwrap(),
+            recovery::RecoveryState::Used {}
+        );
         controller.room.close_telemetry().await.unwrap();
         drop(controller);
         wait_for(|| crate::files::RoomLock::try_acquire(&cluster).is_ok()).await;
@@ -2422,7 +2409,10 @@ mod tests {
         .unwrap();
         let controller = test_controller(room);
         controller.recover(None).await.unwrap();
-        assert!(controller.recovery().unwrap().used);
+        assert_eq!(
+            controller.recovery().unwrap(),
+            recovery::RecoveryState::Used {}
+        );
         assert!(!cluster.join("Master/catalog-calls").exists());
         controller.room.close_telemetry().await.unwrap();
     }
@@ -3309,7 +3299,7 @@ if '-only_update_server_mods' in sys.argv:
             operations: Mutex::new(OperationHistory::default()),
             stable: Mutex::new(None),
             unhealthy: Mutex::new(None),
-            previous_activity: Mutex::new(None),
+            idle_clock: Mutex::default(),
             error: Mutex::new(None),
             mod_check: Mutex::new(Default::default()),
             mod_check_requested: Notify::new(),
@@ -3733,7 +3723,10 @@ if '-only_update_server_mods' in sys.argv:
                 saved.metadata().unwrap().ino()
             );
         }
-        assert!(controller.recovery().unwrap().used);
+        assert_eq!(
+            controller.recovery().unwrap(),
+            recovery::RecoveryState::Used {}
+        );
         controller
             .room
             .with_lock(|lock| one_hour_window(-30).save(lock))
@@ -3748,7 +3741,10 @@ if '-only_update_server_mods' in sys.argv:
                 && controller.room.status().phase == Phase::Running
         })
         .await;
-        assert!(controller.recovery().unwrap().used);
+        assert_eq!(
+            controller.recovery().unwrap(),
+            recovery::RecoveryState::Used {}
+        );
         controller.room.shutdown_priority().await.unwrap();
     }
 
@@ -4316,45 +4312,88 @@ if '-only_update_server_mods' in sys.argv:
     }
 
     #[tokio::test]
-    async fn clean_idle_time_survives_the_same_world_but_a_crash_before_observation_resets_it() {
-        let (_dir, _, controller) = running_controller().await;
+    async fn idle_continues_only_from_final_observations_of_every_shard() {
+        let (_dir, cluster, controller) = running_controller().await;
         enable_idle_regeneration(&controller).await;
-        let last_active = Utc::now() - chrono::TimeDelta::minutes(2);
-        controller
-            .update_policy("fixture", None, |_, state| {
-                state.activity.as_mut().unwrap().last_active_at = last_active;
-                Ok(())
-            })
-            .unwrap();
+        // A player entered and left Caves after the last policy tick.
+        let receipt = cluster.join("Caves/shutdown-presence.json");
+        fs::write(&receipt, r#"{"observed_seconds":120,"idle_seconds":1}"#).unwrap();
+        let before = Utc::now() - chrono::TimeDelta::seconds(1);
         controller.stop(None, None, None).await.unwrap();
+        let closed = controller.policy_state().unwrap().closed_activity.unwrap();
+        assert!(closed.last_active_at >= before && closed.last_active_at <= Utc::now());
         controller.start(None).await.unwrap();
-        let during_launch = controller.policy_state().unwrap().activity.unwrap();
-        assert!(during_launch.interrupted && !during_launch.clean_shutdown);
+        assert!(controller.policy_state().unwrap().closed_activity.is_none());
         controller.tick().await.unwrap();
         assert_eq!(
-            controller
-                .policy_state()
-                .unwrap()
-                .activity
-                .unwrap()
-                .last_active_at,
-            last_active
+            controller.idle_clock.lock().unwrap().last,
+            Some(closed.clone())
         );
+
+        // Even a clean process exit cannot carry time past a missing final observation.
+        fs::write(&receipt, "null").unwrap();
         controller.stop(None, None, None).await.unwrap();
+        assert!(controller.policy_state().unwrap().closed_activity.is_none());
         controller.start(None).await.unwrap();
-        // A replacement Agent has only the state written before opening the game.
-        controller.previous_activity.lock().unwrap().take();
         controller.tick().await.unwrap();
         assert!(
             controller
-                .policy_state()
+                .idle_clock
+                .lock()
                 .unwrap()
-                .activity
+                .last
+                .as_ref()
                 .unwrap()
                 .last_active_at
-                > last_active
+                > closed.last_active_at
+        );
+
+        fs::remove_file(receipt).unwrap();
+        controller.stop(None, None, None).await.unwrap();
+        let closed = controller.policy_state().unwrap().closed_activity.unwrap();
+        controller.start(None).await.unwrap();
+        // A replacement Agent has only the state on disk after the game was reopened.
+        *controller.idle_clock.lock().unwrap() = Default::default();
+        controller.tick().await.unwrap();
+        assert!(
+            controller
+                .idle_clock
+                .lock()
+                .unwrap()
+                .last
+                .as_ref()
+                .unwrap()
+                .last_active_at
+                > closed.last_active_at
         );
         controller.room.shutdown_priority().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutting_down_the_agent_preserves_a_rejected_final_observation() {
+        let (_dir, cluster, controller) = running_controller().await;
+        enable_idle_regeneration(&controller).await;
+        fs::write(
+            cluster.join("Caves/shutdown-presence.json"),
+            r#"{"observation_epoch":1}"#,
+        )
+        .unwrap();
+        let context = OperationContext::new(Source::AgentShutdown, Layer::Policy, None);
+        controller
+            .perform_action(
+                policy::Action::Stop {
+                    reason: policy::StopReason::Schedule,
+                    message: None,
+                },
+                &context,
+            )
+            .await
+            .unwrap();
+        assert!(controller.policy_state().unwrap().closed_activity.is_none());
+
+        controller.shutdown_game(None, &context).await.unwrap();
+        controller.record_stop().unwrap();
+        assert!(controller.policy_state().unwrap().closed_activity.is_none());
     }
 
     async fn enable_idle_regeneration(controller: &Controller) {
@@ -4362,39 +4401,21 @@ if '-only_update_server_mods' in sys.argv:
             .inputs(&controller.room.status(), false)
             .await
             .unwrap();
-        controller
-            .room
-            .with_lock(|lock| {
-                Policy {
-                    mod_auto_update: false,
-                    idle_regeneration: true,
-                    ..Default::default()
-                }
-                .save(lock)?;
-                let mut state = PolicyState::load(lock)?;
-                state.activity = Some(policy::Activity {
-                    sessions: inputs
-                        .presence
-                        .iter()
-                        .map(|(name, presence)| (name.clone(), presence.session_id.clone()))
-                        .collect(),
-                    observations: inputs
-                        .presence
-                        .iter()
-                        .map(|(name, presence)| (name.clone(), presence.observation.clone()))
-                        .collect(),
-                    observed_seconds: inputs
-                        .presence
-                        .iter()
-                        .map(|(name, presence)| (name.clone(), presence.observed_seconds))
-                        .collect(),
-                    last_active_at: Utc::now() - chrono::TimeDelta::hours(7),
-                    clean_shutdown: false,
-                    interrupted: false,
-                });
-                state.save(lock)
-            })
+        let policy = Policy {
+            mod_auto_update: false,
+            idle_regeneration: true,
+            ..Default::default()
+        };
+        controller.room.with_lock(|lock| policy.save(lock)).unwrap();
+        let mut state = PolicyState::default();
+        policy
+            .plan(
+                &mut state,
+                Utc::now() - chrono::TimeDelta::hours(7),
+                &inputs,
+            )
             .unwrap();
+        *controller.idle_clock.lock().unwrap() = state.clock;
     }
 
     async fn wait_for(condition: impl Fn() -> bool) {
@@ -4443,14 +4464,7 @@ if '-only_update_server_mods' in sys.argv:
         fs::remove_file(hold).unwrap();
         tick.await.unwrap().unwrap();
         assert!(!cluster.join("reload-request").exists());
-        assert!(
-            controller
-                .policy_state()
-                .unwrap()
-                .activity
-                .unwrap()
-                .interrupted
-        );
+        assert!(controller.idle_clock.lock().unwrap().last.is_none());
 
         // Current observations still trigger the intended idle policy.
         enable_idle_regeneration(&controller).await;
@@ -4529,20 +4543,19 @@ if '-only_update_server_mods' in sys.argv:
                 .unwrap(),
             reload
         );
-        assert!(
-            controller
-                .policy_state()
-                .unwrap()
-                .activity
-                .unwrap()
-                .interrupted
-        );
+        assert!(controller.idle_clock.lock().unwrap().last.is_none());
         advance(Duration::from_secs(61)).await;
         controller.tick().await.unwrap();
-        assert!(controller.recovery().unwrap().used);
+        assert_eq!(
+            controller.recovery().unwrap(),
+            recovery::RecoveryState::Used {}
+        );
         advance(recovery::STABLE_RESET).await;
         controller.tick().await.unwrap();
-        assert!(!controller.recovery().unwrap().used);
+        assert_ne!(
+            controller.recovery().unwrap(),
+            recovery::RecoveryState::Used {}
+        );
         controller.room.shutdown().await.unwrap();
     }
 

@@ -104,13 +104,11 @@ pub(super) fn directory_shards(
     conversion: Conversion,
 ) -> Result<BTreeSet<String>> {
     for (name, entry) in entries {
-        if entry.is_dir()
-            && configuration::is_game_storage_directory(name)
-            && room
-                .entry_type(&Path::new(name).join("server.ini"))?
-                .is_some()
-        {
-            configuration::validate_configured_shard_name(name)?;
+        if entry.is_dir() && configuration::reserved_game_storage(name) {
+            let marker = Path::new(name).join("server.ini");
+            if room.entry_type(&marker)?.is_some() {
+                configuration::check_storage_marker(&marker)?;
+            }
         }
     }
     select_shards(conversion, |marker| {
@@ -140,7 +138,7 @@ impl Paths {
             let is_directory = prefix != path || directory;
             let name = part.to_str().context("archive path is not UTF-8")?;
             let session = prefix.parent().and_then(Path::parent);
-            let player = name.starts_with("KU_")
+            let player = crate::saves::raw_player_id(name).is_some()
                 && session
                     .and_then(Path::file_name)
                     .is_some_and(|name| name == "session")
@@ -279,19 +277,18 @@ impl NativeFiles {
         let index = index
             .map(|bytes| lua::parse_return_table(std::str::from_utf8(bytes)?))
             .transpose()?;
-        let session = match index.as_ref().and_then(|index| index.get("session_id")) {
-            None | Some(Value::Null) => "",
-            Some(value) => value
-                .as_str()
-                .context("shard session ID must be a string")?,
-        };
-        if session.is_empty() {
+        if let Some(session) = index
+            .as_ref()
+            .map(crate::saves::indexed_session)
+            .transpose()?
+            .flatten()
+        {
+            self.validate_snapshot(shard, session)?;
+        } else {
             ensure!(
                 !has_session_files(&self.entries, shard),
                 "shard {shard} has session files but no active session in shardindex"
             );
-        } else {
-            self.validate_snapshot(shard, session)?;
         }
         index
             .map(|index| sanitize_shard_index(index, encode, conversion))
@@ -299,12 +296,8 @@ impl NativeFiles {
     }
 
     fn validate_snapshot(&self, shard: &str, session: &str) -> Result<()> {
-        ensure!(
-            files::relative_components(Path::new(session))?.len() == 1,
-            "invalid shard session ID"
-        );
         let directory = Path::new(shard).join("save/session").join(session);
-        let mut latest: Option<(u32, &[u8])> = None;
+        let mut latest: Option<(u64, &[u8])> = None;
         for (path, bytes) in self
             .entries
             .range(directory.clone()..)
@@ -314,15 +307,12 @@ impl NativeFiles {
                 continue;
             }
             let name = path.file_name().unwrap().to_str().unwrap();
-            if name.len() != 10 || !name.bytes().all(|byte| byte.is_ascii_digit()) {
-                continue;
+            if let Some(id) = crate::saves::checked_snapshot_id(name)
+                .with_context(|| format!("inspect {}", path.display()))?
+            {
+                // Fixed-width snapshot names sort by sequence in the file map.
+                latest = Some((id, bytes));
             }
-            let id = name
-                .parse::<u32>()
-                .with_context(|| format!("invalid world snapshot number: {}", path.display()))?;
-            ensure!(id > 0, "world snapshot number must be positive");
-            // Fixed-width snapshot names sort by sequence in the file map.
-            latest = Some((id, bytes));
         }
         let (id, bytes) = latest.with_context(|| {
             format!("shard {shard} has no world snapshot for its indexed session")
@@ -534,12 +524,7 @@ pub(super) fn player_path(path: &Path, encoded: bool) -> Result<PathBuf> {
         .map(|part| part.to_str().unwrap().to_owned())
         .collect();
     if parts.len() >= 6 && parts[1] == "save" && parts[2] == "session" {
-        if parts[4].starts_with("KU_") {
-            let userid = if parts[4].len() == 12 && parts[4].ends_with('_') {
-                &parts[4][..11]
-            } else {
-                &parts[4]
-            };
+        if let Some(userid) = crate::saves::raw_player_id(&parts[4]) {
             let name = encode_klei_id(userid)?;
             parts[4] = if encoded { name } else { format!("{userid}_") };
         } else if !encoded && parts[4].starts_with("A7") {

@@ -16,16 +16,19 @@ pub(super) struct HostStatus {
 
 impl Host {
     pub async fn status(&self, number: u16, game: bool) -> Result<Value> {
+        if !self.is_managed(number)? {
+            return Err(crate::model::Error::new(
+                crate::model::ErrorCode::NotFound,
+                format!(
+                    "no managed Quadlet for room {number:03} in {}",
+                    self.quadlet_dir.display()
+                ),
+            )
+            .into());
+        }
         let mut status = self.observe(number, game).await?;
         match self.managed_unit(number) {
-            Err(_) => {
-                status.configuration_error = Some(format!(
-                    "invalid managed Quadlet at {}",
-                    self.quadlet_dir
-                        .join(format!("dst-{number:03}.container"))
-                        .display()
-                ))
-            }
+            Err(error) => status.configuration_error = Some(error.to_string()),
             Ok(unit) => {
                 if let Err(error) = unit.check_native_ports() {
                     status.configuration_error =
@@ -53,27 +56,35 @@ impl Host {
                 let state = lock.read_state()?;
                 if let Err(error) = self.rooms.load_from_state(number, &lock, &state) {
                     status.configuration_error = Some(
-                        error
-                            .downcast_ref::<crate::deployment::PublishedPortMismatch>()
-                            .map_or_else(
-                                || {
-                                    format!(
-                                        "room configuration could not be loaded from {}",
-                                        directory.display()
-                                    )
-                                },
-                                ToString::to_string,
-                            ),
+                        if let Some(issue) =
+                            error.downcast_ref::<crate::settings::NativeFileIssue>()
+                        {
+                            format!(
+                                "{}: {}",
+                                directory.join(&issue.path).display(),
+                                issue.message
+                            )
+                        } else if error.is::<crate::deployment::PublishedPortMismatch>() {
+                            error.to_string()
+                        } else {
+                            format!(
+                                "room configuration could not be loaded from {}",
+                                directory.display()
+                            )
+                        },
                     );
                 }
                 ControlStatus::from_document(state)
             })();
             match saved {
                 Ok(control) => status.saved = Some(control),
-                Err(_) => {
-                    status.configuration_error =
-                        Some("room control state could not be loaded".into())
+                Err(_) if status.configuration_error.is_none() => {
+                    status.configuration_error = Some(format!(
+                        "room control state could not be loaded from {}",
+                        directory.join(crate::files::STATE_FILE).display()
+                    ));
                 }
+                Err(_) => {}
             }
             if status.configuration_error.is_some() {
                 let current = self.systemd.status(&unit).await?;

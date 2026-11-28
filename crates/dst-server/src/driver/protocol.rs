@@ -77,6 +77,7 @@ fn advance_generation(shared: &mut Shared, generation: u64) -> bool {
     shared.state.control_count = 0;
     shared.state.telemetry_sequence = 0;
     shared.observation = None;
+    shared.shutdown_activity = None;
     if let Some(active) = &mut shared.active
         && active.record.generation != generation
     {
@@ -175,25 +176,11 @@ fn rpc(inner: &Inner, payload: &[u8]) -> DriverResult<()> {
                 if active.record.method == "presence"
                     && shared.state.generation == Some(active.record.generation)
                 {
-                    let fields = data
-                        .as_object_mut()
-                        .ok_or_else(|| Reason::Rpc.error("invalid presence result"))?;
-                    let epoch = fields
-                        .remove("observation_epoch")
-                        .as_ref()
-                        .and_then(safe_integer)
-                        .ok_or_else(|| Reason::Rpc.error("invalid presence observation epoch"))?;
-                    if shared
-                        .observation
-                        .as_ref()
-                        .is_none_or(|(previous, _)| *previous != epoch)
-                    {
-                        shared.observation = Some((epoch, Ulid::generate().to_string()));
-                    }
-                    fields.insert(
-                        "observation".into(),
-                        json!(shared.observation.as_ref().unwrap().1),
-                    );
+                    identify_observation(
+                        &mut data,
+                        &mut shared.observation,
+                        shared.state.generation_changes,
+                    )?;
                 }
                 if active.record.method == "runtime"
                     && shared.state.generation == Some(active.record.generation)
@@ -273,6 +260,32 @@ fn native_barrier(inner: &Inner, line: &[u8]) {
     });
 }
 
+fn identify_observation(
+    data: &mut Value,
+    observation: &mut Option<(u64, String)>,
+    generation_changes: u64,
+) -> DriverResult<()> {
+    let fields = data
+        .as_object_mut()
+        .ok_or_else(|| Reason::Rpc.error("invalid presence result"))?;
+    let epoch = fields
+        .remove("observation_epoch")
+        .as_ref()
+        .and_then(safe_integer)
+        .ok_or_else(|| Reason::Rpc.error("invalid presence observation epoch"))?;
+    if observation
+        .as_ref()
+        .is_none_or(|(previous, _)| *previous != epoch)
+    {
+        *observation = Some((epoch, Ulid::generate().to_string()));
+    }
+    fields.insert("observation".into(), json!(observation.as_ref().unwrap().1));
+    if epoch != 0 || generation_changes != 0 {
+        fields.insert("observation_restarted".into(), Value::Bool(true));
+    }
+    Ok(())
+}
+
 fn control(pump: &Pump, payload: &[u8]) -> DriverResult<()> {
     let inner = &pump.inner;
     let record = mandatory_record(inner, payload)?;
@@ -280,6 +293,27 @@ fn control(pump: &Pump, payload: &[u8]) -> DriverResult<()> {
         .ok_or_else(|| Reason::Generation.error("invalid control generation"))?;
     if !record["event"].as_str().is_some_and(valid_method) {
         return Err(Reason::Control.error("invalid control record"));
+    }
+    if record["event"] == "shutdown_activity" {
+        inner.change(|shared| {
+            if shared.stop_requested && shared.state.generation == Some(generation) {
+                let mut data = record["presence"].clone();
+                shared.shutdown_activity = identify_observation(
+                    &mut data,
+                    &mut shared.observation,
+                    shared.state.generation_changes,
+                )
+                .ok()
+                .and_then(|()| serde_json::from_value::<crate::policy::Presence>(data).ok())
+                .filter(|presence| {
+                    presence.reliable
+                        && presence.validate().is_ok()
+                        && Some(&presence.session_id) == shared.state.session_id.as_ref()
+                })
+                .map(|presence| (chrono::Utc::now(), presence));
+            }
+        });
+        return Ok(());
     }
     let accepted = inner.change(|shared| {
         if !advance_generation(shared, generation) {

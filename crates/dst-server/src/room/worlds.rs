@@ -362,77 +362,89 @@ impl Room {
             }
         }
         let deadline = Instant::now() + Duration::from_secs_f64(RELOAD_TIMEOUT);
-        match self
+        let dispatch_error = match self
             .driver(&shard)?
             .request(method, native_arguments(args), COMMAND)
             .await
         {
-            Ok(_) => {}
+            Ok(_) => None,
             Err(error)
                 if error.written
                     && matches!(
                         error.code,
-                        DriverErrorCode::Unknown | DriverErrorCode::Timeout
-                    ) => {}
-            Err(error) => return Err(driver_error(error)),
-        }
-        self.set_phase(Phase::Starting, None);
-        loop {
-            let drivers = self.drivers();
-            let all_ready = drivers.iter().all(|(name, driver)| {
-                let state = driver.snapshot();
-                let changed = matches!(request, Request::RegenerateShard { .. }) && name != &shard
-                    || state
-                        .generation
-                        .is_some_and(|generation| generation > initial[name].generation);
-                state.running && state.ready && changed
-            });
-            if drivers.values().any(|driver| !driver.snapshot().running) {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "shard exited while reloading the world",
-                ));
-            }
-            if all_ready {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "new world generation did not become ready",
-                ));
-            }
-            sleep(Duration::from_millis(100)).await;
-        }
-        self.wait_ready(
-            deadline.saturating_duration_since(Instant::now()),
-            snapshot_id.is_some(),
-        )
-        .await?;
-        for (name, driver) in self.drivers() {
-            let state = driver.snapshot();
-            let current = identity(&state)?;
-            let runtime = state.runtime.as_ref().ok_or_else(|| {
-                Error::new(ErrorCode::Protocol, "reloaded world runtime is unavailable")
-            })?;
-            let regenerating = matches!(request, Request::Regenerate { .. })
-                || matches!(request, Request::RegenerateShard { .. }) && name == shard;
-            if regenerating && current.session_id == initial[&name].session_id
-                || !regenerating && current.session_id != initial[&name].session_id
+                        DriverErrorCode::Unknown
+                            | DriverErrorCode::Timeout
+                            | DriverErrorCode::Transport
+                            | DriverErrorCode::Protocol
+                    ) =>
             {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "reloaded world has an unexpected session identity",
-                ));
+                Some(driver_error(error))
             }
-            if snapshot_id.is_some_and(|id| runtime["snapshot"].as_u64() != Some(id + 1)) {
-                return Err(Error::new(
+            Err(error) => return Err(driver_error(error)),
+        };
+        self.set_phase(Phase::Starting, None);
+        self.confirm_reload(request, &shard, &initial, snapshot_id, deadline)
+            .await
+            .map_err(|cause| {
+                let mut details = json!({"command":method, "shard":shard, "cause":cause});
+                if let Some(error) = dispatch_error {
+                    details["dispatch"] = json!(error);
+                }
+                Error::new(
                     ErrorCode::Unknown,
-                    "reloaded world did not confirm the requested snapshot",
-                ));
-            }
-        }
+                    format!("cannot confirm {method}: {cause}"),
+                )
+                .with_details(details)
+            })?;
         self.set_phase(Phase::Running, None);
         Ok(selected.unwrap_or(Value::Null))
+    }
+
+    async fn confirm_reload(
+        &self,
+        request: &Request,
+        shard: &str,
+        initial: &BTreeMap<String, SessionIdentity>,
+        snapshot_id: Option<u64>,
+        deadline: Instant,
+    ) -> Result<()> {
+        let drivers = self.drivers();
+        futures::future::try_join_all(drivers.iter().map(|(name, driver)| async move {
+            let reloading = !matches!(request, Request::RegenerateShard { .. }) || name == shard;
+            let generation = reloading.then(|| initial[name].generation);
+            driver
+                .ready_after(generation, deadline)
+                .await
+                .map(drop)
+                .map_err(|error| shard_check(name, "ready", driver_error(error)))
+        }))
+        .await?;
+        self.wait_ready(deadline, snapshot_id.is_some()).await?;
+        for (name, driver) in drivers {
+            let state = driver.snapshot();
+            let context = |error| shard_check(&name, "runtime", error);
+            let current = identity(&state).map_err(context)?;
+            let regenerating = matches!(request, Request::Regenerate { .. })
+                || matches!(request, Request::RegenerateShard { .. }) && name == shard;
+            if (current.session_id != initial[&name].session_id) != regenerating {
+                return Err(context(Error::new(
+                    ErrorCode::StaleReference,
+                    "reloaded world has an unexpected session identity",
+                )));
+            }
+            if let Some(id) = snapshot_id
+                && state
+                    .runtime
+                    .as_ref()
+                    .and_then(|runtime| runtime["snapshot"].as_u64())
+                    != Some(id + 1)
+            {
+                return Err(context(Error::new(
+                    ErrorCode::Conflict,
+                    "reloaded world did not confirm the requested snapshot",
+                )));
+            }
+        }
+        Ok(())
     }
 }

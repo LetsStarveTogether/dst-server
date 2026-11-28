@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use anyhow::Context;
 use full_moon::ast::{Expression, FunctionCall, LastStmt, Stmt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -133,7 +134,7 @@ impl PreparedMods {
             )
         })?;
         if !executable.is_file() {
-            return Err(Error::invalid(
+            return Err(Error::configuration(
                 "executable",
                 format!("{} must be a regular game executable", executable.display()),
             ));
@@ -202,13 +203,17 @@ impl PreparedMods {
 /// Validate every existing managed file before creating any shared Mod files.
 /// Existing setup and settings scripts are preserved byte for byte.
 pub fn prepare_shared(room: &mut RoomLock) -> Result<Setup> {
-    let setup_source = room.read_optional_text(SETUP).map_err(file_error)?;
-    let settings = room.read_optional_text(SETTINGS).map_err(file_error)?;
+    let setup_source = room
+        .read_optional_text(SETUP)
+        .map_err(crate::configuration::launch_error)?;
+    let settings = room
+        .read_optional_text(SETTINGS)
+        .map_err(crate::configuration::launch_error)?;
     let ugc = room.directory().join("mods/ugc");
     if let Ok(metadata) = fs::symlink_metadata(&ugc)
         && !metadata.file_type().is_dir()
     {
-        return Err(Error::invalid(
+        return Err(Error::configuration(
             "mods.ugc",
             format!("{} must be a directory without symlinks", ugc.display()),
         ));
@@ -219,9 +224,11 @@ pub fn prepare_shared(room: &mut RoomLock) -> Result<Setup> {
             room.directory().join(SETUP).display(),
             error.message
         );
-        error
+        error.requiring_repair()
     })?;
-    files::create_directory(&ugc).map_err(file_error)?;
+    files::create_directory(&ugc)
+        .with_context(|| format!("create {}", ugc.display()))
+        .map_err(crate::configuration::launch_error)?;
     let mut changes = BTreeMap::new();
     if setup_source.is_none() {
         changes.insert(SETUP.into(), String::new());
@@ -231,43 +238,54 @@ pub fn prepare_shared(room: &mut RoomLock) -> Result<Setup> {
     }
     room.while_stopped()
         .write_files(changes, Vec::new(), PermissionFiles::Preserve)
-        .map_err(file_error)?;
+        .map_err(crate::configuration::launch_error)?;
     Ok(setup)
 }
 
 /// The room container mounts the same Mod directory at /install/mods and inside
 /// its native cluster. Require that shared directory before invoking DST.
 pub fn activate(executable: &Path, room: &Path) -> Result<()> {
-    let executable = fs::canonicalize(executable).map_err(io_error)?;
-    let room = fs::canonicalize(room).map_err(io_error)?;
+    let resolve = |path: &Path| {
+        fs::canonicalize(path)
+            .with_context(|| format!("resolve {}", path.display()))
+            .map_err(crate::configuration::launch_error)
+    };
+    let executable = resolve(executable)?;
+    let room = resolve(room)?;
     let install = executable.parent().and_then(Path::parent).ok_or_else(|| {
-        Error::invalid(
+        Error::configuration(
             "executable",
-            "DST executable must reside in its bin64 directory",
+            format!(
+                "{} must reside in its bin64 directory",
+                executable.display()
+            ),
         )
     })?;
     let install_mods = install.join("mods");
     let room_mods = room.join("mods");
-    if install_mods == room_mods
-        || install_mods.starts_with(&room_mods)
-        || room_mods.starts_with(&install_mods)
-    {
-        return Err(Error::invalid(
+    let mount = format!(
+        "{} must mount the room's shared Mod directory {}",
+        install_mods.display(),
+        room_mods.display()
+    );
+    if install_mods.starts_with(&room_mods) || room_mods.starts_with(&install_mods) {
+        return Err(Error::configuration(
             "mods",
-            "install and room Mod paths cannot contain each other",
+            format!("{mount}: paths cannot contain each other"),
         ));
     }
-    let source = fs::metadata(&room_mods).map_err(io_error)?;
-    let target = fs::metadata(&install_mods).map_err(io_error)?;
+    let metadata = |path: &Path| {
+        fs::metadata(path)
+            .with_context(|| format!("{mount}: inspect {}", path.display()))
+            .map_err(crate::configuration::launch_error)
+    };
+    let source = metadata(&room_mods)?;
+    let target = metadata(&install_mods)?;
     if !source.is_dir()
         || !target.is_dir()
-        || source.dev() != target.dev()
-        || source.ino() != target.ino()
+        || (source.dev(), source.ino()) != (target.dev(), target.ino())
     {
-        return Err(Error::new(
-            ErrorCode::Conflict,
-            "install/mods must mount the room's shared Mod directory",
-        ));
+        return Err(Error::configuration("mods", mount));
     }
     Ok(())
 }
@@ -276,7 +294,7 @@ pub(crate) fn proxy_from_env() -> Result<Option<String>> {
     let proxy = std::env::var("DST_SERVER_MOD_PROXY")
         .ok()
         .filter(|proxy| !proxy.is_empty());
-    validate_proxy(proxy.as_deref())?;
+    validate_proxy(proxy.as_deref()).map_err(Error::requiring_repair)?;
     Ok(proxy)
 }
 
@@ -525,8 +543,4 @@ fn io_error(error: std::io::Error) -> Error {
         },
         format!("Mod file or process error: {error}"),
     )
-}
-
-fn file_error(error: anyhow::Error) -> Error {
-    Error::invalid("mods", error.to_string())
 }

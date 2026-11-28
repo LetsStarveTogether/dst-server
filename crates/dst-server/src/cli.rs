@@ -41,14 +41,9 @@ enum Command {
         executable: PathBuf,
         #[arg(long)]
         socket: Option<PathBuf>,
-        /// Select which game events each shard records.
-        #[arg(
-            long,
-            env = "DST_SERVER_TELEMETRY_PROFILE",
-            value_enum,
-            default_value_t
-        )]
-        profile: TelemetryProfile,
+        /// Select which game events each shard records (defaults to DST_SERVER_TELEMETRY_PROFILE or play).
+        #[arg(long, value_enum)]
+        profile: Option<TelemetryProfile>,
         #[arg(long)]
         offline: bool,
     },
@@ -298,7 +293,7 @@ pub fn main(arguments: impl IntoIterator<Item = OsString>) -> u8 {
             if agent
                 && error
                     .downcast_ref::<model::Error>()
-                    .is_some_and(|error| error.code == model::ErrorCode::Invalid)
+                    .is_some_and(model::Error::requires_repair)
             {
                 dst_server::agent::CONFIG_EXIT_STATUS
             } else {
@@ -318,6 +313,19 @@ async fn run(arguments: Arguments) -> Result<u8> {
             profile,
             offline,
         } => {
+            let profile = match (profile, std::env::var_os("DST_SERVER_TELEMETRY_PROFILE")) {
+                (Some(profile), _) => profile,
+                (None, Some(value)) => value
+                    .to_str()
+                    .and_then(|value| TelemetryProfile::from_str(value, false).ok())
+                    .ok_or_else(|| {
+                        model::Error::configuration(
+                            "profile",
+                            "DST_SERVER_TELEMETRY_PROFILE must be off, timeline or play",
+                        )
+                    })?,
+                (None, None) => TelemetryProfile::default(),
+            };
             let mut driver = dst_server::driver::DriverOptions {
                 profile,
                 ..Default::default()

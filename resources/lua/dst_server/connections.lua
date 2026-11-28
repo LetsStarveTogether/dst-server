@@ -6,6 +6,7 @@ local installed = false
 local reliable = false
 local observation_epoch = 0
 local identities = {}
+local observation
 
 local function activity()
     local ok, now = pcall(GetTimeReal)
@@ -56,7 +57,7 @@ function connections.client(userid, native)
     return client
 end
 
-function connections.install(inst)
+function connections.install(inst, report_shutdown)
     local capture = state.telemetry_active
     for name, paused in pairs({ OnSimPaused = true, OnSimUnpaused = false }) do
         local original = _G[name]
@@ -93,6 +94,16 @@ function connections.install(inst)
             identities[userid] = nil
             if capture then telemetry.emit(event_name, { userid = userid }) end
         end, true))
+    end
+    if report_shutdown and type(Shutdown) == "function" then
+        local shutdown = Shutdown
+        Shutdown = function(...)
+            -- c_shutdown saves asynchronously. This callback is the final Lua turn before TheSim:Quit().
+            pcall(function()
+                if reliable then report_shutdown(observation()) end
+            end)
+            return shutdown(...)
+        end
     end
     installed = true
 end
@@ -154,7 +165,7 @@ local function snapshot()
     }
 end
 
-function connections.presence()
+observation = function()
     local client_count = #GetPlayerClientTable()
     local player_count = 0
     for _, player in ipairs(AllPlayers) do
@@ -167,19 +178,24 @@ function connections.presence()
     elseif client_count > 0 or player_count > 0 then
         last_active = now
     end
-    local cycles = TheWorld.state and TheWorld.state.cycles
     return {
-        day = type(cycles) == "number" and cycles + 1 or json.null,
         observation_epoch = observation_epoch,
         session_id = TheWorld.meta.session_identifier,
         client_count = client_count,
         player_count = player_count,
-        max_players = TheNet:GetServerMaxPlayers(),
         reliable = installed and reliable and observed_since ~= nil,
         idle_seconds = math.max(0, now - (last_active or now)),
         observed_seconds = math.max(0, now - (observed_since or now)),
-        outdated_mods = state.outdated_mods,
     }
+end
+
+function connections.presence()
+    local data = observation()
+    local cycles = TheWorld.state and TheWorld.state.cycles
+    data.day = type(cycles) == "number" and cycles + 1 or json.null
+    data.max_players = TheNet:GetServerMaxPlayers()
+    data.outdated_mods = state.outdated_mods
+    return data
 end
 
 function connections.start(inst)

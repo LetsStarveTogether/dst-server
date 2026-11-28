@@ -347,16 +347,11 @@ pub(super) fn read_outcome(reader: wire::outcome::Reader<'_>) -> Result<Result<V
             let error = error.map_err(transport)?;
             let message = text(error.get_message()).map_err(transport)?;
             budget.text(&message)?;
-            Err(Error {
-                code: read_error_code(error.get_code().map_err(transport)?),
-                message,
-                details: read_value_with_budget(
-                    error.get_details().map_err(transport)?,
-                    &mut budget,
-                    0,
-                )
-                .map_err(transport)?,
-            })
+            let code = read_error_code(error.get_code().map_err(transport)?);
+            let details =
+                read_value_with_budget(error.get_details().map_err(transport)?, &mut budget, 0)
+                    .map_err(transport)?;
+            Err(Error::new(code, message).with_details(details))
         }
     })
 }

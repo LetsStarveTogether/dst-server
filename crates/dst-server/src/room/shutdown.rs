@@ -350,10 +350,8 @@ mod tests {
             if mode == "generation-exit" {
                 assert!(!record.shards["Caves"].evidence_current);
                 assert!(
-                    room.with_lock(|lock| recovery::load(lock))
-                        .unwrap()
-                        .failed
-                        .is_empty()
+                    room.with_lock(|lock| recovery::load(lock)).unwrap()
+                        == recovery::RecoveryState::Clear {}
                 );
             }
             room.close_telemetry().await.unwrap();
@@ -425,10 +423,8 @@ mod tests {
         room.wait_fault_cleanup().await.unwrap();
         assert!(room.last_failure().unwrap().complete);
         assert!(
-            room.with_lock(|lock| recovery::load(lock))
-                .unwrap()
-                .failed
-                .is_empty()
+            room.with_lock(|lock| recovery::load(lock)).unwrap()
+                == recovery::RecoveryState::Clear {}
         );
         assert!(
             room.driver_states()

@@ -68,6 +68,18 @@ def perform_save(shutdown: bool = False) -> None:
     snapshot += 1
 
 
+def presence() -> dict[str, object]:
+    return {
+        "session_id": session,
+        "observation_epoch": 0,
+        "reliable": True,
+        "client_count": 0,
+        "player_count": 0,
+        "idle_seconds": 0,
+        "observed_seconds": 0,
+    }
+
+
 def health() -> dict[str, object]:
     profile = options["profile"]
     return {
@@ -127,6 +139,14 @@ if recovery_request is not None:
 
 if (root / "ignore-term").exists():
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+save_dir = root / name / "save"
+if not (save_dir / "shardindex").exists():
+    world = save_dir / "session" / session
+    world.mkdir(parents=True, exist_ok=True)
+    (world / "0000000001").write_bytes(b"world")
+    (save_dir / "shardindex").write_text(
+        f'return {{session_id="{session}",server={{}}}}'
+    )
 record_lifecycle("start")
 bootstrap()
 while True:
@@ -200,6 +220,13 @@ while True:
             time.sleep(5)
         time.sleep(0.08)
         perform_save(shutdown=True)
+        receipt = root / name / "shutdown-presence.json"
+        overrides = json.loads(receipt.read_text()) if receipt.exists() else {}
+        if overrides is not None:
+            control({
+                "event": "shutdown_activity",
+                "presence": {**presence(), **overrides},
+            })
         os.write(5, b"DST_Stopping\nDST_Shutdown\n")
         shutdown_mode = root / name / "shutdown-mode"
         if shutdown_mode.exists():
@@ -253,17 +280,7 @@ while True:
         if response.exists():
             data = json.loads(response.read_text())
     if method == "presence":
-        data = {
-            "day": 3,
-            "reliable": True,
-            "client_count": 0,
-            "player_count": 0,
-            "idle_seconds": 0,
-            "observed_seconds": 0,
-            "session_id": session,
-            "observation_epoch": 0,
-            "outdated_mods": [],
-        }
+        data = {**presence(), "day": 3, "outdated_mods": []}
     if method == "list_snapshots":
         snapshots = [
             {"snapshot_id": i, "world_file": f"session/{session}/{i:010}"}

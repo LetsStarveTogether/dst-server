@@ -88,9 +88,23 @@ impl StoppedOperation {
     ) {
         self.room.record_management("dst.recovery.transition", json!({"stage":"preloader_failed","source":"recovery","shard":shard,"command":command,"error":error,"exit":exit}), "ERROR", None);
     }
-    pub(crate) fn record_prepared(&self) -> Result<()> {
+    pub(crate) fn record_target(
+        &self,
+        target: &recovery::FixedTarget,
+        context: Option<&OperationContext>,
+    ) {
+        self.room.record_management(
+            "dst.recovery.transition",
+            json!({"stage":"prepare_target","target":target}),
+            "WARN",
+            context,
+        );
+    }
+    pub(crate) fn record_prepared(&self, target: &recovery::FixedTarget) -> Result<()> {
         self.check_interrupted()?;
-        self.with_lock(recovery::mark_prepared)?;
+        self.with_lock(|lock| {
+            Ok(recovery::mark_prepared(lock, target).map_err(configuration::launch_error)?)
+        })?;
         self.room.record_management(
             "dst.recovery.transition",
             json!({"stage":"rollback_completed"}),
@@ -164,7 +178,7 @@ impl Room {
     ) -> Result<Arc<Self>> {
         let lock = configuration::lock_for_launch(directory.as_ref())?;
         let cluster = configuration::launch_topology(&lock)?;
-        options.validate_live()?;
+        options.validate_live().map_err(Error::requiring_repair)?;
         let initial = RoomStatus {
             phase: Phase::Stopped,
             master: cluster.master().name.clone(),
@@ -191,7 +205,8 @@ impl Room {
             &telemetry.resource,
             &cluster_name,
             cluster.shards.iter().map(|shard| shard.name.as_str()),
-        )?;
+        )
+        .map_err(Error::requiring_repair)?;
         let telemetry = Arc::new(RoomTelemetry::new(telemetry, events));
         Ok(Arc::new(Self {
             cluster_name,
@@ -338,6 +353,23 @@ impl Room {
             .map(|(name, driver)| (name, driver.snapshot()))
             .collect()
     }
+    pub(crate) fn take_shutdown_activity(
+        &self,
+    ) -> Option<BTreeMap<String, (chrono::DateTime<chrono::Utc>, crate::policy::Presence)>> {
+        // Drain every shard, including when a sibling lacks its final observation.
+        let receipts: BTreeMap<_, _> = self
+            .drivers()
+            .into_iter()
+            .filter_map(|(name, driver)| Some((name, driver.take_shutdown_activity()?)))
+            .collect();
+        let expected = self.status().shards;
+        (receipts.len() == expected.len()
+            && expected
+                .iter()
+                .all(|shard| receipts.contains_key(&shard.name)))
+        .then_some(receipts)
+    }
+
     fn failure_trigger(
         &self,
         kind: FailureTriggerKind,
@@ -556,9 +588,12 @@ impl Room {
         if ports.keys().cloned().collect::<BTreeSet<_>>() != names
             || ports.values().any(|port| *port == 0)
         {
-            return Err(Error::invalid(
+            return Err(Error::configuration(
                 "external_ports",
-                "published ports must identify every configured shard",
+                format!(
+                    "{} must identify every configured shard",
+                    crate::deployment::PUBLISHED_PORTS_ENV
+                ),
             ));
         }
         *self.ports.lock().unwrap() = ports;
@@ -904,7 +939,7 @@ impl Room {
                 }
                 let cleanup = room.stop_inner(false, Some(&context)).await;
                 if let Err(error) = &mut result {
-                    error.details = json!({"cause":error.details,"cleanup":Outcome::from(cleanup)});
+                    record_cleanup(error, cleanup);
                 }
                 if failed_start {
                     room.set_phase(Phase::Failed, result.as_ref().err().cloned());
@@ -1011,12 +1046,13 @@ impl Room {
         serde_json::from_value(value).map_err(internal)
     }
     pub async fn refresh_health(self: &Arc<Self>) -> Result<Value> {
+        let deadline = Instant::now() + Duration::from_secs(5);
         let health = join_all(
             self.drivers()
                 .into_iter()
                 .map(|(shard, driver)| async move {
                     let result = driver
-                        .request("health", json!({}), Duration::from_secs(5))
+                        .read_until("health", json!({}), deadline)
                         .await
                         .map_err(driver_error)
                         .and_then(|value| {
@@ -1051,8 +1087,26 @@ impl Room {
             return Err(Error::new(code, "required shard health check failed")
                 .with_details(json!({"command":"health", "shards":failures.keys().collect::<Vec<_>>(), "failures":failures})));
         }
-        self.wait_ready(Duration::from_secs(4), false).await?;
+        self.wait_ready(deadline.min(Instant::now() + Duration::from_secs(4)), false)
+            .await?;
         value(health)
+    }
+
+    pub(crate) fn missing_world_file(&self, state: &DriverState) -> Option<Error> {
+        let event = state.load_failure.as_ref()?;
+        if event["event"] != "world_file_missing" {
+            return None;
+        }
+        let session = event["session_id"].as_str()?;
+        let path = self.directory.join(&state.shard).join("save/session");
+        Some(Error::configuration(
+            "session",
+            format!(
+                "missing world file for {} session {session} in {}",
+                state.shard,
+                path.display()
+            ),
+        ))
     }
 
     fn observe_monitored_shard(self: &Arc<Self>, driver: &Driver, state: &DriverState) {
@@ -1071,28 +1125,16 @@ impl Room {
             return;
         }
         let load = recovery::verified_load_failure(state);
-        let missing = state
-            .load_failure
-            .as_ref()
-            .filter(|record| record["event"] == "world_file_missing");
+        let missing = self.missing_world_file(state);
+        let load_error = load.is_some() || missing.is_some();
         if state.running && load.is_none() && missing.is_none() {
             return;
         }
         let error = if let Some(file) = &load {
             Error::new(ErrorCode::Lua, "native world decode failed")
                 .with_details(json!({"shard":state.shard,"file":file}))
-        } else if let Some(event) = missing {
-            Error::invalid(
-                "session",
-                format!(
-                    "missing world file for {} in {}",
-                    event["session_id"],
-                    self.directory
-                        .join(&state.shard)
-                        .join("save/session")
-                        .display()
-                ),
-            )
+        } else if let Some(error) = missing {
+            error
         } else {
             Error::new(
                 ErrorCode::Transport,
@@ -1110,7 +1152,7 @@ impl Room {
         };
         self.restart_required.store(true, Ordering::Release);
         let mut trigger = self.failure_trigger(
-            if load.is_some() || missing.is_some() {
+            if load_error {
                 FailureTriggerKind::Operation
             } else {
                 FailureTriggerKind::ProcessExited
@@ -1120,7 +1162,7 @@ impl Room {
             false,
             None,
         );
-        if load.is_some() || missing.is_some() {
+        if load_error {
             trigger.command = Some("load_world".into());
         }
         self.record_failure(
@@ -1208,7 +1250,7 @@ impl Room {
             self.record_failure(trigger, &self.driver_states(), &BTreeSet::new());
             self.restart_required.store(true, Ordering::Release);
             let cleanup = self.stop_inner(false, context).await;
-            error.details = json!({"cause":error.details,"cleanup":Outcome::from(cleanup)});
+            record_cleanup(&mut error, cleanup);
             self.set_phase(Phase::Failed, Some(error.clone()));
             return Err(error);
         }
@@ -1230,7 +1272,8 @@ impl Room {
             &self.telemetry.local.resource,
             &self.cluster_name,
             cluster.shards.iter().map(|shard| shard.name.as_str()),
-        )?;
+        )
+        .map_err(Error::requiring_repair)?;
         *self.cluster.lock().unwrap() = cluster.clone();
         self.status.send_modify(|status| {
             status.master = cluster.master().name.clone();
@@ -1274,18 +1317,18 @@ impl Room {
             drivers.insert(shard.name.clone(), driver.clone());
             self.monitor(shard.name.clone(), &driver, events);
         }
-        self.wait_ready(duration, false)
+        self.wait_ready(Instant::now() + duration, false)
             .await
             .map(|()| StartOutcome::Ready)
     }
 
-    async fn wait_ready(&self, duration: Duration, verify_snapshot: bool) -> Result<()> {
-        let deadline = Instant::now() + duration;
+    async fn wait_ready(&self, deadline: Instant, verify_snapshot: bool) -> Result<()> {
         let drivers = self.drivers();
+        let command_deadline = || deadline.min(Instant::now() + COMMAND);
         loop {
             for (name, driver) in &drivers {
                 driver
-                    .wait_ready(deadline.saturating_duration_since(Instant::now()))
+                    .ready_after(None, deadline)
                     .await
                     .map_err(|error| shard_check(name, "ready", driver_error(error)))?;
             }
@@ -1294,7 +1337,6 @@ impl Room {
                 .map(|driver| driver.snapshot().generation)
                 .collect();
             let connected = async {
-                let remaining = || COMMAND.min(deadline.saturating_duration_since(Instant::now()));
                 for (name, driver) in &drivers {
                     // Recovery needs runtime evidence for this generation; reload also verifies its snapshot.
                     let state = driver.snapshot();
@@ -1308,7 +1350,7 @@ impl Room {
                         || session != state.session_id.as_deref()
                     {
                         let runtime = driver
-                            .request("runtime", json!({}), remaining())
+                            .read_until("runtime", json!({}), command_deadline())
                             .await
                             .map_err(|error| shard_check(name, "runtime", driver_error(error)))?;
                         if runtime["session_id"].as_str().is_none_or(str::is_empty) {
@@ -1324,10 +1366,10 @@ impl Room {
                 let mut connections = Vec::with_capacity(drivers.len());
                 for (name, driver) in &drivers {
                     let peers = driver
-                        .request(
+                        .read_until(
                             "connected_shards",
                             json!({"current_name":name}),
-                            remaining(),
+                            command_deadline(),
                         )
                         .await
                         .map_err(|error| {
@@ -1409,6 +1451,8 @@ impl Room {
                 Err(error) => return Err(error),
                 _ => {}
             }
+            tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(250)))
+                .await;
             if Instant::now() >= deadline {
                 let shards: Vec<_> = self
                     .status()
@@ -1423,7 +1467,6 @@ impl Room {
                 )
                 .with_details(json!({"command":"connected_shards", "shards":shards})));
             }
-            sleep(Duration::from_millis(250)).await;
         }
     }
 
@@ -1614,6 +1657,7 @@ impl Room {
         }
         let proxy = crate::mods::proxy_from_env()?;
         let prepared = self.with_lock(|lock| {
+            configuration::launch_topology(lock)?;
             Ok(crate::mods::PreparedMods::prepare(
                 lock,
                 &self.executable,
@@ -1972,6 +2016,13 @@ fn driver_error(error: DriverError) -> Error {
 fn shard_check(shard: &str, command: &str, mut error: Error) -> Error {
     error.details = json!({"command":command,"shards":[shard],"cause":error.details});
     error
+}
+
+fn record_cleanup(error: &mut Error, cleanup: Result<StopResult>) {
+    if !error.details.is_null() && !error.details.is_object() {
+        error.details = json!({"cause":error.details});
+    }
+    error.details["cleanup"] = json!(Outcome::from(cleanup));
 }
 
 #[cfg(test)]

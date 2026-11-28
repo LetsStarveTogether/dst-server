@@ -35,6 +35,7 @@ fn running() -> Inputs {
                     Presence {
                         session_id: format!("{name}-world"),
                         observation: format!("{name}-observation"),
+                        observation_restarted: false,
                         reliable: true,
                         client_count: 0,
                         player_count: 0,
@@ -713,14 +714,14 @@ fn idle_requires_continuous_observation_and_strict_threshold() {
             .is_none()
     );
     assert_eq!(
-        state.activity.as_ref().unwrap().last_active_at,
+        state.clock.last.as_ref().unwrap().last_active_at,
         now + TimeDelta::days(1)
     );
     let disabled_at = now + TimeDelta::days(2);
     Policy::default()
         .plan(&mut state, disabled_at, &input)
         .unwrap();
-    assert!(state.activity.is_none());
+    assert!(state.clock.last.is_none());
     let enabled_at = disabled_at + TimeDelta::days(3);
     assert!(
         policy
@@ -729,7 +730,7 @@ fn idle_requires_continuous_observation_and_strict_threshold() {
             .action
             .is_none()
     );
-    assert_eq!(state.activity.unwrap().last_active_at, enabled_at);
+    assert_eq!(state.clock.last.unwrap().last_active_at, enabled_at);
 }
 
 #[test]
@@ -749,11 +750,12 @@ fn clean_shutdown_preserves_idle_but_world_changes_and_clock_jumps_reset_it() {
     policy
         .plan(&mut state, now + TimeDelta::hours(1), &stopping)
         .unwrap();
-    state.record_clean_shutdown();
+    state.closed_activity = state.clock.last.take();
     state = serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
     state
         .resume_after_restart(now + TimeDelta::hours(2))
         .unwrap();
+    state.clock = dst_server::policy::IdleClock::reopen(state.closed_activity.take());
     for presence in input.presence.values_mut() {
         presence.observation.push_str("-new");
     }
@@ -782,7 +784,7 @@ fn clean_shutdown_preserves_idle_but_world_changes_and_clock_jumps_reset_it() {
             .is_none()
     );
     assert_eq!(
-        state.activity.as_ref().unwrap().last_active_at,
+        state.clock.last.as_ref().unwrap().last_active_at,
         now + TimeDelta::days(2)
     );
     input.previous_tick = Some((now + TimeDelta::days(2), Duration::from_secs(30)));
@@ -794,7 +796,7 @@ fn clean_shutdown_preserves_idle_but_world_changes_and_clock_jumps_reset_it() {
         )
         .unwrap();
     assert_eq!(
-        state.activity.as_ref().unwrap().last_active_at,
+        state.clock.last.as_ref().unwrap().last_active_at,
         now + TimeDelta::days(2)
     );
 }

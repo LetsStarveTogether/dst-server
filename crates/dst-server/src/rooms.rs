@@ -495,12 +495,15 @@ impl RoomStore {
     ) -> Result<Room> {
         let mut room = Room {
             number,
-            template: saved_template(control)?,
+            template: saved_template(control).with_context(|| {
+                settings::NativeFileIssue::new(files::STATE_FILE, "invalid template")
+            })?,
             cluster: ClusterConfig::load(guard)?,
             deployment: DeploymentOptions::default(),
             policy: serde_json::from_value(
                 control.get("policy").cloned().unwrap_or_else(|| json!({})),
-            )?,
+            )
+            .with_context(|| settings::NativeFileIssue::new(files::STATE_FILE, "invalid policy"))?,
         };
         if let Some(unit) = self.deployment(number, guard.directory())? {
             if check_ports {

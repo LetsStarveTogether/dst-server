@@ -377,6 +377,13 @@ assert(observed.truncated_snapshots[1] == "SESSION" and observed.truncated_snaps
 assert(observed.snapshot_rollback == 0)
 assert(observed.paused == true)
 assert(observed.regenerated_shard == false)
+local native_regenerate = c_regenerateworld
+c_regenerateworld = function() error("lost result after regeneration began") end
+local regeneration = json.decode(require("dst_server.wire").response(function()
+    return driver.call("regenerate", {})
+end))
+assert(not regeneration.ok and regeneration.error == "indeterminate")
+c_regenerateworld = native_regenerate
 assert(observed.rollback == 1)
 assert(observed.kicked == "KU_TEST")
 assert(observed.banned[1] == "KU_TEST" and observed.banned[2] == 60)

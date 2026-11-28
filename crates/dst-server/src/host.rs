@@ -261,6 +261,14 @@ impl Host {
     pub fn unit(number: u16) -> String {
         format!("dst-{number:03}.service")
     }
+    /// Look up this room's ownership marker independently of its native configuration.
+    pub fn is_managed(&self, number: u16) -> Result<bool> {
+        self.rooms.path(number)?;
+        crate::deployment::has_owner_marker(
+            &self.quadlet_dir.join(format!("dst-{number:03}.container")),
+        )
+    }
+
     /// Discover managed services even when their native room files need repair.
     pub fn managed_numbers(&self) -> Result<Vec<u16>> {
         self.discover_services(true)
@@ -289,8 +297,7 @@ impl Host {
                 && if validate {
                     self.managed_unit(number).is_ok()
                 } else {
-                    crate::deployment::read_regular(&self.quadlet_dir.join(&name))
-                        .is_ok_and(|source| source.lines().next() == Some(crate::deployment::OWNER))
+                    self.is_managed(number).unwrap_or(false)
                 }
             {
                 numbers.push(number);
@@ -1112,7 +1119,7 @@ mod tests {
         assert_eq!(status["policy"]["timezone"], "UTC");
         assert_eq!(status["schedule"]["open"], false);
         assert_eq!(status["maintenance"]["phase"]["state"], "idle");
-        assert_eq!(status["recovery"]["used"], false);
+        assert_eq!(status["recovery"]["phase"], "clear");
         assert!(status["configuration_error"].is_null());
         assert!(host.wait_ready(1, Duration::from_secs(1)).await.is_err());
     }
@@ -1134,7 +1141,10 @@ mod tests {
         let directory = host.rooms.path(1).unwrap();
         let ini = std::fs::read(directory.join("cluster.ini")).unwrap();
         let before = std::fs::read(directory.join(crate::files::STATE_FILE)).unwrap();
-        let expected = "Quadlet must mount the selected room directory";
+        let expected = format!(
+            "{}: Container.Volume must mount the selected room directory",
+            path.display()
+        );
         assert!(host.managed_numbers().unwrap().is_empty());
         assert_eq!(
             host.stop(1, false, Duration::from_secs(2))

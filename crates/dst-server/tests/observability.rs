@@ -255,6 +255,7 @@ async fn exports_polled_presence_event_counts_and_operation_spans() -> anyhow::R
     let mut reading = Presence {
         session_id: identity.session_id.clone(),
         observation: "poll".into(),
+        observation_restarted: false,
         client_count: 3,
         player_count: 2,
         idle_seconds: 0.0,

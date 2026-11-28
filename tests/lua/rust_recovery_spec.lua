@@ -93,6 +93,10 @@ catalog[2] = { snapshot_id = 2, world_file = path(2) }
 request.original_id, request.original_file = 4, path(4)
 assert(not recovery.run(index, request, emit))
 assert(records[#records].error == "current_save_changed" and #truncations == 1)
+latest = path(2)
+request.original_id, request.original_file = 2, latest
+assert(recovery.run(index, request, emit))
+assert(records[#records].changed and #truncations == 2, "pinned world with newer player saves must run native truncation")
 
 ShardIndex = { Load = native_load, CheckWorldFile = function() return false end }
 assert(recovery.gate(emit))

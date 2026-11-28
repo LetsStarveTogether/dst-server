@@ -1,6 +1,7 @@
 //! Destructive integration checks restricted to explicitly marked disposable rooms.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+#[cfg(test)]
 use std::fs;
 use std::future::{Future, poll_fn};
 use std::path::Path;
@@ -18,7 +19,7 @@ use crate::process::{
 };
 use crate::{
     driver::{DriverOptions, shard_process},
-    files::RoomLock,
+    files::{RoomLock, RoomReader},
 };
 
 struct Shard {
@@ -235,14 +236,19 @@ pub async fn player_fixture(
 }
 
 fn disposable(path: &Path) -> Result<(RoomLock, Cluster)> {
-    let lock = configuration::lock_for_launch(path)?;
+    let reader = RoomReader::open(std::path::absolute(path)?)?;
+    let marker = Path::new(".dst-rust-probe");
+    let check_marker = |reader: &RoomReader| {
+        ensure!(
+            reader.entry_type(marker)? == Some(libc::S_IFREG),
+            "probe requires a regular .dst-rust-probe marker in a disposable room"
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+    check_marker(&reader)?;
+    let lock = RoomLock::from_reader(reader)?;
+    check_marker(&lock)?;
     let cluster = configuration::launch_topology(&lock)?;
-    let marker = fs::symlink_metadata(cluster.directory.join(".dst-rust-probe"))
-        .context("probe requires a .dst-rust-probe marker in a disposable room")?;
-    ensure!(
-        marker.file_type().is_file(),
-        "probe marker must be a regular file"
-    );
     Ok((lock, cluster))
 }
 
@@ -867,6 +873,7 @@ mod tests {
         .unwrap();
         let cluster = configuration::discover(dir.path()).unwrap();
         assert!(disposable(dir.path()).is_err());
+        assert!(!dir.path().join(crate::files::ROOM_LOCK_FILE).exists());
         fs::write(dir.path().join(".dst-rust-probe"), "disposable").unwrap();
         assert!(disposable(dir.path()).is_ok());
         for result in [

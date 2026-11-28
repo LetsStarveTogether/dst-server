@@ -498,12 +498,7 @@ async def snapshot_gaps(fixture, evidence):
         await fixture.close_container()
         fixture.launch()
         state = await fixture.connect()
-        recovery = state["agent"]["recovery"]
-        assert (
-            not recovery["failed"]
-            and not recovery["used"]
-            and recovery["target"] is None
-        ), state
+        assert state["agent"]["recovery"]["phase"] == "clear", state
         evidence[f"snapshot_gap_{gap}"] = {
             "before": snapshots,
             "recreated": state,
@@ -542,12 +537,7 @@ async def check(arguments, report):
                     await fixture.close_container()
                     fixture.launch()
                     state = await fixture.connect()
-                    recovery = state["agent"]["recovery"]
-                    assert (
-                        not recovery["failed"]
-                        and not recovery["used"]
-                        and recovery["target"] is None
-                    ), state
+                    assert state["agent"]["recovery"]["phase"] == "clear", state
                     evidence.setdefault("recreated", []).append(state)
             else:
                 await snapshot_gaps(fixture, evidence)

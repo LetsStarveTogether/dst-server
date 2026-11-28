@@ -270,7 +270,7 @@ async fn apply_import_replaces_cumulative_layers_and_preserves_other_files() {
             Default::default()
         );
         crate::recovery::live_start(&room).unwrap();
-        assert!(!crate::recovery::load(&room).unwrap().used);
+        assert!(crate::recovery::load(&room).unwrap() != crate::recovery::RecoveryState::Used {});
     }
 }
 
@@ -912,34 +912,37 @@ async fn native_transfers_reject_shards_named_for_game_storage() {
         assert!(error.to_string().contains(marker), "{error:#}");
     }
     fs::remove_file(source.path().join(marker)).unwrap();
-    fs::create_dir(source.path().join(marker)).unwrap();
-    fs::write(source.path().join(marker).join("child"), b"").unwrap();
-    let directory_error = import_cluster(ImportSource::Path(source.path().into()))
-        .await
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(directory_error.contains(marker));
-    for prefix in ["", "download/"] {
-        for explicit in [false, true] {
-            let mut writer = ZipWriter::new(memory_file().unwrap());
-            if explicit {
-                writer
-                    .add_directory(format!("{prefix}{marker}/"), SimpleFileOptions::default())
-                    .unwrap();
+    for marker in ["trash/server.ini", "banned_mods.txt/server.ini"] {
+        fs::create_dir_all(source.path().join(marker)).unwrap();
+        fs::write(source.path().join(marker).join("child"), b"").unwrap();
+        let directory_error = import_cluster(ImportSource::Path(source.path().into()))
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(directory_error.contains(marker));
+        for prefix in ["", "download/"] {
+            for explicit in [false, true] {
+                let mut writer = ZipWriter::new(memory_file().unwrap());
+                if explicit {
+                    writer
+                        .add_directory(format!("{prefix}{marker}/"), SimpleFileOptions::default())
+                        .unwrap();
+                }
+                for (name, bytes) in tree(source.path()) {
+                    writer
+                        .start_file(format!("{prefix}{name}"), SimpleFileOptions::default())
+                        .unwrap();
+                    writer.write_all(&bytes).unwrap();
+                }
+                let archive = ImportSource::Archive(writer.finish().unwrap());
+                assert_eq!(
+                    import_cluster(archive).await.err().unwrap().to_string(),
+                    directory_error
+                );
             }
-            for (name, bytes) in tree(source.path()) {
-                writer
-                    .start_file(format!("{prefix}{name}"), SimpleFileOptions::default())
-                    .unwrap();
-                writer.write_all(&bytes).unwrap();
-            }
-            let archive = ImportSource::Archive(writer.finish().unwrap());
-            assert_eq!(
-                import_cluster(archive).await.err().unwrap().to_string(),
-                directory_error
-            );
         }
+        fs::remove_dir_all(source.path().join(marker)).unwrap();
     }
 }
 

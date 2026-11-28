@@ -595,6 +595,62 @@ async fn failed_telemetry_drain_preserves_requested_exit() {
 }
 
 #[tokio::test]
+async fn configuration_errors_stop_the_agent_and_identify_the_source() {
+    let mut agent = Agent::with_environment(
+        json!({"policy":{"mod_auto_update":false}}),
+        &[("DST_SERVER_TELEMETRY_PROFILE", "typo")],
+    );
+    agent.wait(78).await;
+    assert!(agent.log().contains("DST_SERVER_TELEMETRY_PROFILE"));
+    agent.assert_no_games();
+
+    for file in ["cluster.ini", "Caves/server.ini"] {
+        let path = agent.root.join(file);
+        let original = fs::read(&path).unwrap();
+        fs::write(&path, [0xff]).unwrap();
+        agent.relaunch();
+        agent.wait(78).await;
+        assert!(agent.log().contains(path.to_str().unwrap()));
+        fs::write(path, original).unwrap();
+    }
+    let options = agent.root.join("Master/dst_server_driver.json");
+    fs::create_dir(&options).unwrap();
+    agent.relaunch();
+    agent.wait(78).await;
+    assert!(agent.log().contains(options.to_str().unwrap()));
+    fs::remove_dir(options).unwrap();
+
+    let room_mods = agent.root.join("mods");
+    let install_mods = agent.directory.path().join("install/mods");
+    fs::write(
+        room_mods.join("dedicated_server_mods_setup.lua"),
+        "ServerModSetup('123')",
+    )
+    .unwrap();
+    agent.relaunch();
+    agent.wait(78).await;
+    assert!(
+        agent
+            .log()
+            .lines()
+            .any(|line| line.contains(room_mods.to_str().unwrap())
+                && line.contains(install_mods.to_str().unwrap()))
+    );
+
+    fs::create_dir(install_mods).unwrap();
+    let mut control = agent.control();
+    control["policy"]["mod_auto_update"] = true.into();
+    fs::write(
+        agent.root.join(".dst-server.json"),
+        serde_json::to_vec(&control).unwrap(),
+    )
+    .unwrap();
+    agent.relaunch();
+    agent.wait(78).await;
+    assert_eq!(agent.control()["policy_state"]["mods"]["attempts"], 0);
+}
+
+#[tokio::test]
 async fn initial_mod_download_finishes_before_automatic_game_start() {
     let mut agent = Agent::spawn(false, true);
     let client = agent.client().await;
@@ -640,7 +696,7 @@ async fn closed_room_with_pending_automatic_mods_accepts_stop_and_manual_update(
 }
 
 #[tokio::test]
-async fn closed_start_keeps_the_agent_and_defers_recovery_without_starting_games() {
+async fn closed_start_clears_finished_legacy_recovery_without_starting_games() {
     let mut agent = Agent::spawn(true, false);
     let client = agent.client_in_phase("stopped").await;
     agent.assert_no_games();
@@ -652,6 +708,7 @@ async fn closed_start_keeps_the_agent_and_defers_recovery_without_starting_games
 
     let mut control = agent.control();
     control["agent_run"] = json!({"active":true,"attempt_id":"interrupted","failure":null});
+    control["recovery"] = json!({"restarts_used":1,"last_failure":{"attempt_id":"previous"}});
     fs::write(
         agent.root.join(".dst-server.json"),
         serde_json::to_vec(&control).unwrap(),
@@ -660,7 +717,13 @@ async fn closed_start_keeps_the_agent_and_defers_recovery_without_starting_games
     agent.relaunch();
     let client = agent.client_in_phase("stopped").await;
     agent.assert_no_games();
-    assert_eq!(agent.control()["agent_run"], control["agent_run"]);
+    let saved = agent.control();
+    assert!(saved.get("agent_run").is_none());
+    assert!(saved.get("recovery").is_none());
+    assert_eq!(saved["policy"], control["policy"]);
+    let recovery = &call(&client, Request::Status {}).await["agent"]["recovery"];
+    assert_eq!(recovery["phase"], "clear");
+    assert!(recovery.get("last_failure").is_none());
     call(&client, Request::Stop { notice: None }).await;
     agent.wait(0).await;
     client.close().await.unwrap();
@@ -839,11 +902,25 @@ async fn closed_agent_reports_invalid_mod_setup_and_accepts_its_repair() {
 
 #[tokio::test]
 async fn a_legacy_pending_rollback_stops_before_opening_to_players() {
-    let original = json!({"restarts_used":2,"target":{"snapshot_id":52}});
-    let mut agent = Agent::with_control(json!({"recovery":original}));
-    agent.wait(78).await;
-    agent.assert_no_games();
-    assert_eq!(agent.control()["recovery"], original);
+    for (recovery, reason) in [
+        (
+            json!({"restarts_used":2,"target":{"phase":"preparing","snapshot_id":52,
+                "shards":{"Master":{"session_id":"D6BBA545D6BBA545","snapshot_id":52,
+                    "world_file":"session/D6BBA545D6BBA545/0000000052"}}}}),
+            "unfinished 0.6 recovery",
+        ),
+        (
+            json!({"confirmed":true,"target":{"snapshot_id":52}}),
+            "original player progress",
+        ),
+    ] {
+        let original = json!({"recovery":recovery,"agent_run":{"active":false}});
+        let mut agent = Agent::with_control(original.clone());
+        agent.wait(78).await;
+        agent.assert_no_games();
+        assert_eq!(agent.control(), original);
+        assert!(agent.log().contains(reason), "{}", agent.log());
+    }
 }
 
 #[tokio::test]
@@ -956,7 +1033,10 @@ async fn accepted_work_survives_disconnect_and_stop_replies_before_exit() {
 
 #[tokio::test]
 async fn unexpected_exit_records_failure_before_requesting_container_rebuild() {
-    let mut agent = Agent::spawn(false, false);
+    let mut agent = Agent::with_control(json!({
+        "policy":{"mod_auto_update":false},
+        "recovery":{"restarts_used":1,"last_failure":{"attempt_id":"previous-agent"}}
+    }));
     let client = agent.client().await;
     let error = client
         .call(
@@ -979,6 +1059,15 @@ async fn unexpected_exit_records_failure_before_requesting_container_rebuild() {
     assert!(control.get("agent_run").is_none());
     assert!(agent.logged_failure());
     assert!(!agent.root.join(".dst-agent.sock").exists());
+    client.close().await.unwrap();
+    agent.relaunch();
+    let restarted = agent.client().await;
+    let recovery = &call(&restarted, Request::Status {}).await["agent"]["recovery"];
+    assert_eq!(recovery["phase"], "clear");
+    assert!(recovery.get("last_failure").is_none());
+    call(&restarted, Request::Stop { notice: None }).await;
+    agent.wait(0).await;
+    restarted.close().await.unwrap();
 }
 
 #[tokio::test]

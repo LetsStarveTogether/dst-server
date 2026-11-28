@@ -56,6 +56,10 @@ class Host:  # ruff: ignore[too-many-public-methods]
     def rooms(self) -> RoomStore:
         return self._host.rooms
 
+    def is_managed(self, number: int) -> bool:
+        """Read the ownership marker in the selected room's Quadlet."""
+        return self._host.is_managed(number)
+
     def units(self, number: int) -> builtins.list[str]:
         return self._host.units(number)
 

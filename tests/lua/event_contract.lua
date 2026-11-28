@@ -119,7 +119,9 @@ assert(health.capabilities.public_chat == (profile == "off" and "disabled" or "a
 local optional = profile == "play" and "active" or "disabled"
 assert(health.capabilities.actions == optional and health.capabilities.deployment == optional)
 local connections = require("dst_server.connections")
-connections.install(TheWorld)
+local final_activity, quit = nil, false
+Shutdown = function() quit = true end
+connections.install(TheWorld, function(presence) final_activity = presence end)
 connections.start(TheWorld)
 if profile ~= "off" then require("dst_server.vote_events").install() end
 assert(not pcall(driver.install, options), "a second install must not stack wrappers")
@@ -146,6 +148,15 @@ now, AllPlayers = 15000, {}
 assert(roster_reads == 0 and id_lookups == 0)
 local control = driver.call("presence")
 assert(control.reliable and control.idle_seconds == 3 and control.day == 2 and roster_reads == 1)
+-- The save callback sees even a visit entirely after the last poll.
+now = 17000
+TheWorld:PushEvent("ms_clientauthenticationcomplete", {userid = "KU_LOBBY"})
+now = 19000
+TheWorld:PushEvent("ms_clientdisconnected", {userid = "KU_LOBBY"})
+now = 20000
+Shutdown()
+assert(quit and final_activity.session_id == "SESSION" and final_activity.observation_epoch == 0)
+assert(final_activity.client_count == 0 and final_activity.idle_seconds == 1 and final_activity.observed_seconds == 20)
 Networking_ModOutOfDateAnnouncement("ExampleMod")
 assert(driver.call("presence").outdated_mods[1] == "ExampleMod")
 OnSimPaused()

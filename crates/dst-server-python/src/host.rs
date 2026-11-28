@@ -85,6 +85,11 @@ impl Host {
         }
     }
 
+    fn is_managed(&self, py: Python<'_>, number: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let number = room_number(number)?;
+        py.detach(|| self.inner.is_managed(number)).map_err(error)
+    }
+
     fn units(&self, number: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
         self.inner.units(room_number(number)?).map_err(error)
     }

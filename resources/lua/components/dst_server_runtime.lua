@@ -12,7 +12,9 @@ function Runtime:Initialize()
     if self.installed == nil then
         self.installed = bootstrap.install()
         if self.installed then
-            self.connections_ready = telemetry.install("connections", function() connections.install(self.inst) end)
+            self.connections_ready = telemetry.install("connections", function()
+                connections.install(self.inst, bootstrap.shutdown_activity)
+            end)
         end
     end
     if self.installed and self.post_initialized and not self.reported then

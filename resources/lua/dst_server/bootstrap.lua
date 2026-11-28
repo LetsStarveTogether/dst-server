@@ -22,12 +22,18 @@ function bootstrap.report(category)
     publish({ error = category, generation = options ~= nil and options.generation or json.null })
 end
 
-local function control(record)
+local function send_control(record)
     record.nonce = options ~= nil and options.nonce or json.null
     record.generation = options ~= nil and options.generation or json.null
-    local ok = pcall(function()
-        TheSim:LuaPrintRemote("DST_CONTROL|" .. wire.encode(record, 64 * 1024 - 13) .. "\n")
-    end)
+    TheSim:LuaPrintRemote("DST_CONTROL|" .. wire.encode(record, 64 * 1024 - 13) .. "\n")
+end
+
+function bootstrap.shutdown_activity(presence)
+    send_control({ event = "shutdown_activity", presence = presence })
+end
+
+local function control(record)
+    local ok = pcall(send_control, record)
     if not ok then bootstrap.report("publication_failed") end
     return ok
 end

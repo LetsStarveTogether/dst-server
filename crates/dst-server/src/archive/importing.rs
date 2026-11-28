@@ -16,7 +16,7 @@ use super::{
     reader::Reader,
 };
 use crate::{
-    configuration::is_game_storage_directory,
+    configuration::{check_storage_marker, reserved_game_storage},
     files::{self, RoomLock, RoomReader},
     lua,
     settings::{ClusterConfig, PERMISSION_FIELDS, event_game_mode},
@@ -349,7 +349,7 @@ fn directory_root(path: &Path) -> Result<PathBuf> {
     for (name, kind) in reader.list_directory("")? {
         if kind.is_dir()
             && wrapper_directory(&name)
-            && !(direct && (name == "mods" || is_game_storage_directory(&name)))
+            && !(direct && (name == "mods" || reserved_game_storage(&name)))
         {
             let child = path.join(&name);
             if is_root(
@@ -489,7 +489,7 @@ fn archive_root(entries: &[Entry]) -> Result<PathBuf> {
     }
     if roots.contains(Path::new("")) {
         roots.retain(|root| {
-            root != Path::new("mods") && !is_game_storage_directory(root.to_str().unwrap())
+            root != Path::new("mods") && !reserved_game_storage(root.to_str().unwrap())
         });
     } else {
         // A wrapped room can itself have a shard named "save".
@@ -595,13 +595,7 @@ fn read_archive(mut file: File) -> Result<NativeFiles> {
     let root = archive_root(&entries)?;
     for entry in &entries {
         if let Ok(relative) = entry.path.strip_prefix(&root) {
-            let mut parts = relative.iter();
-            if let Some(name) = parts.next().and_then(|v| v.to_str())
-                && crate::configuration::is_game_storage_directory(name)
-                && parts.next().is_some_and(|part| part == "server.ini")
-            {
-                crate::configuration::validate_configured_shard_name(name)?;
-            }
+            check_storage_marker(relative)?;
         }
     }
     let shards = native::select_shards(native::Conversion::Import, |marker| {
