@@ -5,47 +5,6 @@
       "OTEL_TRACES_EXPORTER": "none"
     }
   },
-  "schedules": [
-    {
-      "label": "白饭",
-      "window": {
-        "end": "18:00",
-        "start": "10:00"
-      },
-      "rooms": [
-        [16, 19],
-        [46, 49],
-        [66, 66],
-        [86, 89]
-      ]
-    },
-    {
-      "label": "晚宴",
-      "window": {
-        "end": "00:00",
-        "start": "18:00"
-      },
-      "rooms": [
-        [20, 27],
-        [50, 57],
-        [67, 68],
-        [90, 97]
-      ]
-    },
-    {
-      "label": "夜饮",
-      "window": {
-        "end": "08:00",
-        "start": "00:00"
-      },
-      "rooms": [
-        [28, 29],
-        [58, 59],
-        [69, 69],
-        [98, 99]
-      ]
-    }
-  ],
   "parts": {
     "CAVES": {
       "mods": {},
@@ -150,7 +109,10 @@
       "shards": {
         "xforge": {
           "level": {
-            "background_node_range": [0, 1],
+            "background_node_range": [
+              0,
+              1
+            ],
             "desc": "",
             "id": "LAVAARENA",
             "location": "lavaarena",
@@ -273,7 +235,10 @@
       "shards": {
         "gorge": {
           "level": {
-            "background_node_range": [0, 1],
+            "background_node_range": [
+              0,
+              1
+            ],
             "desc": "",
             "id": "QUAGMIRE",
             "location": "quagmire",
@@ -366,6 +331,83 @@
       }
     }
   },
+  "schedules": [
+    {
+      "label": "白饭",
+      "rooms": [
+        [
+          16,
+          19
+        ],
+        [
+          46,
+          49
+        ],
+        [
+          66,
+          66
+        ],
+        [
+          86,
+          89
+        ]
+      ],
+      "window": {
+        "end": "18:00",
+        "start": "10:00"
+      }
+    },
+    {
+      "label": "晚宴",
+      "rooms": [
+        [
+          20,
+          27
+        ],
+        [
+          50,
+          57
+        ],
+        [
+          67,
+          68
+        ],
+        [
+          90,
+          97
+        ]
+      ],
+      "window": {
+        "end": "00:00",
+        "start": "18:00"
+      }
+    },
+    {
+      "label": "夜饮",
+      "rooms": [
+        [
+          28,
+          29
+        ],
+        [
+          58,
+          59
+        ],
+        [
+          69,
+          69
+        ],
+        [
+          98,
+          99
+        ]
+      ],
+      "window": {
+        "end": "08:00",
+        "start": "00:00"
+      }
+    }
+  ],
   "shared": {
     "common": {
       "settings": {
@@ -630,11 +672,8 @@
   },
   "templates": [
     {
-      "name": "pure_survival",
       "label": "纯净生存",
-      "rooms": [
-        [0, 29]
-      ],
+      "name": "pure_survival",
       "parts": [
         "FOREST_CAVES"
       ],
@@ -642,15 +681,17 @@
         "settings": {
           "pause_when_empty": true
         }
-      }
+      },
+      "rooms": [
+        [
+          0,
+          29
+        ]
+      ]
     },
     {
-      "name": "pure_endless",
       "label": "纯净无尽",
-      "rooms": [
-        [30, 59],
-        [100, 100]
-      ],
+      "name": "pure_endless",
       "parts": [
         "FOREST_CAVES",
         "ENDLESS"
@@ -659,14 +700,21 @@
         "settings": {
           "pause_when_empty": true
         }
-      }
+      },
+      "rooms": [
+        [
+          30,
+          59
+        ],
+        [
+          100,
+          100
+        ]
+      ]
     },
     {
-      "name": "semi_survival",
       "label": "半纯生存",
-      "rooms": [
-        [60, 69]
-      ],
+      "name": "semi_survival",
       "parts": [
         "FOREST_CAVES",
         "semi"
@@ -675,14 +723,17 @@
         "settings": {
           "pause_when_empty": true
         }
-      }
+      },
+      "rooms": [
+        [
+          60,
+          69
+        ]
+      ]
     },
     {
-      "name": "semi_endless",
       "label": "半纯无尽",
-      "rooms": [
-        [70, 99]
-      ],
+      "name": "semi_endless",
       "parts": [
         "FOREST_CAVES",
         "ENDLESS",
@@ -692,14 +743,17 @@
         "settings": {
           "pause_when_empty": true
         }
-      }
+      },
+      "rooms": [
+        [
+          70,
+          99
+        ]
+      ]
     },
     {
-      "name": "afk",
       "label": "挂皮肤",
-      "rooms": [
-        [200, 204]
-      ],
+      "name": "afk",
       "preset": {
         "settings": {
           "max_players": 64,
@@ -743,14 +797,17 @@
             }
           }
         }
-      }
+      },
+      "rooms": [
+        [
+          200,
+          204
+        ]
+      ]
     },
     {
-      "name": "lights_out_survival",
       "label": "永夜生存",
-      "rooms": [
-        [216, 217]
-      ],
+      "name": "lights_out_survival",
       "parts": [
         "FOREST_CAVES",
         "LIGHTS_OUT_GENERATION",
@@ -760,14 +817,17 @@
         "settings": {
           "pause_when_empty": true
         }
-      }
+      },
+      "rooms": [
+        [
+          216,
+          217
+        ]
+      ]
     },
     {
-      "name": "lights_out_endless",
       "label": "永夜无尽",
-      "rooms": [
-        [218, 219]
-      ],
+      "name": "lights_out_endless",
       "parts": [
         "FOREST_CAVES",
         "LIGHTS_OUT_GENERATION",
@@ -778,44 +838,21 @@
         "settings": {
           "pause_when_empty": true
         }
-      }
+      },
+      "rooms": [
+        [
+          218,
+          219
+        ]
+      ]
     },
     {
-      "name": "island_adventure",
       "label": "岛屿冒险",
-      "rooms": [
-        [210, 212]
-      ],
+      "name": "island_adventure",
       "parts": [
         "SHARDED"
       ],
       "preset": {
-        "settings": {
-          "max_players": 6,
-          "pause_when_empty": true
-        },
-        "shards": {
-          "shipwrecked": {
-            "settings": {},
-            "world": {
-              "settings_preset": "SHIPWRECKED_ENDLESS",
-              "worldgen_preset": "SHIPWRECKED_ENDLESS"
-            }
-          },
-          "volcano": {
-            "settings": {
-              "id": 2,
-              "is_master": false,
-              "master_server_port": 27017,
-              "name": "volcano",
-              "server_port": 11000
-            },
-            "world": {
-              "settings_preset": "SURVIVAL_VOLCANO_CLASSIC",
-              "worldgen_preset": "SURVIVAL_VOLCANO_CLASSIC"
-            }
-          }
-        },
         "mods": {
           "entries": {
             "workshop-1467214795": {
@@ -858,15 +895,44 @@
               "enabled": true
             }
           }
+        },
+        "settings": {
+          "max_players": 6,
+          "pause_when_empty": true
+        },
+        "shards": {
+          "shipwrecked": {
+            "settings": {},
+            "world": {
+              "settings_preset": "SHIPWRECKED_ENDLESS",
+              "worldgen_preset": "SHIPWRECKED_ENDLESS"
+            }
+          },
+          "volcano": {
+            "settings": {
+              "id": 2,
+              "is_master": false,
+              "master_server_port": 27017,
+              "name": "volcano",
+              "server_port": 11000
+            },
+            "world": {
+              "settings_preset": "SURVIVAL_VOLCANO_CLASSIC",
+              "worldgen_preset": "SURVIVAL_VOLCANO_CLASSIC"
+            }
+          }
         }
-      }
+      },
+      "rooms": [
+        [
+          210,
+          212
+        ]
+      ]
     },
     {
-      "name": "hamlet",
       "label": "云霄国度",
-      "rooms": [
-        [213, 215]
-      ],
+      "name": "hamlet",
       "preset": {
         "settings": {
           "max_players": 6,
@@ -889,14 +955,17 @@
             }
           }
         }
-      }
+      },
+      "rooms": [
+        [
+          213,
+          215
+        ]
+      ]
     },
     {
-      "name": "adventure",
       "label": "冒险",
-      "rooms": [
-        [205, 205]
-      ],
+      "name": "adventure",
       "parts": [
         "SHARDED"
       ],
@@ -1014,14 +1083,17 @@
             }
           }
         }
-      }
+      },
+      "rooms": [
+        [
+          205,
+          205
+        ]
+      ]
     },
     {
-      "name": "gorge",
       "label": "暴食",
-      "rooms": [
-        [206, 206]
-      ],
+      "name": "gorge",
       "parts": [
         "QUAGMIRE",
         "SHARDED"
@@ -1048,23 +1120,21 @@
             }
           }
         }
-      }
+      },
+      "rooms": [
+        [
+          206,
+          206
+        ]
+      ]
     },
     {
-      "name": "forge",
       "label": "熔炉",
-      "rooms": [
-        [207, 209]
-      ],
+      "name": "forge",
       "parts": [
         "LAVAARENA"
       ],
       "preset": {
-        "settings": {
-          "autosaver_enabled": false,
-          "max_players": 6,
-          "tick_rate": 1
-        },
         "mods": {
           "entries": {
             "workshop-1938752683": {
@@ -1153,8 +1223,19 @@
               "enabled": true
             }
           }
+        },
+        "settings": {
+          "autosaver_enabled": false,
+          "max_players": 6,
+          "tick_rate": 1
         }
-      }
+      },
+      "rooms": [
+        [
+          207,
+          209
+        ]
+      ]
     }
   ]
 }
