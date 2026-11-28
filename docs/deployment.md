@@ -198,6 +198,7 @@ Recovery selects the newest common snapshot earlier than the damaged file.
 Each shard can move back at most three numbers from its highest world or player snapshot.
 For example, a world at 54 with a player at 55 can return to 52, while a shared target of 51 stops the room for review.
 Before truncation, the Agent records both the original and expected file digests for every shard in `.dst-server.json`.
+The check covers player snapshots and the `savelocation` records that track travel between shards.
 After interruption it verifies the entire room before changing a file.
 It skips shards already at the target and applies the saved plan to shards still at their original state.
 A different world, a new player save or a rewrite under the same number requires operator review.

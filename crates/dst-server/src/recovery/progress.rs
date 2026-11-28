@@ -1,5 +1,9 @@
 //! Fingerprint the latest retained save and everything native truncation can remove.
-use std::{fs::FileType, io::Read, path::Path};
+use std::{
+    fs::FileType,
+    io::{BufReader, Read},
+    path::Path,
+};
 
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
@@ -57,6 +61,21 @@ impl Progress {
                     after.update(fingerprint);
                 }
             }
+            if !owner.as_os_str().is_empty()
+                && entries.iter().any(|(name, _)| name == "savelocation")
+            {
+                let path = owner.join("savelocation");
+                let (latest, original, projected) =
+                    location_digests(room, &directory, &path, target).with_context(|| {
+                        format!(
+                            "read player location {}",
+                            room.directory().join(&directory).join(path).display()
+                        )
+                    })?;
+                highest = highest.max(latest);
+                before.update(original);
+                after.update(projected);
+            }
             Ok(highest)
         };
         let world = measure(Path::new(""), &entries)?;
@@ -88,11 +107,47 @@ impl Progress {
     }
 }
 
+fn path_digest(path: &Path) -> Sha256 {
+    Sha256::new()
+        .chain_update(path.as_os_str().as_encoded_bytes())
+        .chain_update([0])
+}
+
+/// Native truncation keeps the location header and moves through the target snapshot.
+fn location_digests(
+    room: &RoomLock,
+    directory: &Path,
+    path: &Path,
+    target: u64,
+) -> Result<(u64, [u8; 32], [u8; 32])> {
+    let file = room.open_regular(directory.join(path))?;
+    let size = file.metadata()?.len();
+    ensure!(size % 8 == 1, "invalid player location record length");
+    let mut file = BufReader::new(file);
+    let mut header = [0];
+    file.read_exact(&mut header)?;
+    ensure!(header == [0x81], "unknown player location format");
+    let mut before = path_digest(path).chain_update(header);
+    let mut after = before.clone();
+    let mut latest = 0;
+    for _ in 0..size / 8 {
+        // Each move stores a big-endian snapshot number followed by a shard ID.
+        let mut record = [0; 8];
+        file.read_exact(&mut record)?;
+        let id = u64::from(u32::from_be_bytes(record[..4].try_into().unwrap()));
+        ensure!(id > latest, "unordered player location snapshots");
+        before.update(record);
+        if id <= target {
+            after.update(record);
+        }
+        latest = id;
+    }
+    Ok((latest, before.finalize().into(), after.finalize().into()))
+}
+
 fn file_digest(room: &RoomLock, directory: &Path, path: &Path) -> Result<[u8; 32]> {
     let mut file = room.open_regular(directory.join(path))?;
-    let mut digest = Sha256::new();
-    digest.update(path.as_os_str().as_encoded_bytes());
-    digest.update([0]);
+    let mut digest = path_digest(path);
     let mut buffer = [0; 32768];
     loop {
         let n = file.read(&mut buffer)?;

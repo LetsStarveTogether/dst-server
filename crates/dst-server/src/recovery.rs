@@ -1093,6 +1093,29 @@ mod tests {
                 .contains("55 to 51")
         );
         assert!(newest.exists());
+        let location = player.join("savelocation");
+        let moves = |entries: &[(u32, u32)]| {
+            let mut result = vec![0x81];
+            for (id, shard) in entries {
+                result.extend(id.to_be_bytes());
+                result.extend(shard.to_be_bytes());
+            }
+            result
+        };
+        let original_location = moves(&[(52, 2), (54, 1)]);
+        for invalid in [vec![0x82], vec![0x81, 0], moves(&[(55, 1), (52, 2)])] {
+            std::fs::write(&location, invalid).unwrap();
+            let error = select_target(&mut room, &required, &catalogs).unwrap_err();
+            assert!(format!("{error:#}").contains("player location"));
+        }
+        std::fs::write(&location, moves(&[(52, 2), (56, 1)])).unwrap();
+        assert!(
+            select_target(&mut room, &required, &catalogs)
+                .unwrap_err()
+                .to_string()
+                .contains("56 to 52")
+        );
+        std::fs::write(&location, &original_location).unwrap();
         let target = select_target(&mut room, &required, &catalogs).unwrap();
         assert_eq!(target.snapshot_id, 52);
         drop(room);
@@ -1100,6 +1123,9 @@ mod tests {
         let RecoveryState::Pinned { target } = load(&room).unwrap() else {
             panic!()
         };
+        std::fs::write(&location, moves(&[(52, 1), (54, 1)])).unwrap();
+        assert!(replay_shards(&room, &target, &catalogs).is_err());
+        std::fs::write(&location, &original_location).unwrap();
         std::fs::write(&retained, "rewritten at same number").unwrap();
         assert!(replay_shards(&room, &target, &catalogs).is_err());
         std::fs::write(&retained, "recent player").unwrap();
@@ -1113,6 +1139,9 @@ mod tests {
         }
         assert!(replay_shards(&room, &target, &catalogs).is_err());
         std::fs::remove_file(&newest).unwrap();
+        assert!(replay_shards(&room, &target, &catalogs).is_err());
+        std::fs::write(&location, moves(&[(52, 2)])).unwrap();
+
         assert_eq!(
             replay_shards(&room, &target, &catalogs).unwrap(),
             BTreeSet::from(["Caves".into()])
