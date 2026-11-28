@@ -1,9 +1,23 @@
 //! Native save names and the evidence required to load an existing shard.
 
+pub(crate) mod inspect;
+pub(crate) mod klei;
+pub(crate) mod player;
 mod save;
+pub(crate) mod snapshot;
+pub(crate) mod world;
 
-pub use crate::maps::SnapshotRef;
+pub use inspect::{
+    SaveInspection, ShardSummary, inspect, inspect_world, list_players, query_entities,
+};
+pub use klei::{DecodedKlei, KleiEncoding, decode_klei, encode_klei};
+pub use player::{PlayerData, PlayerSnapshotState, PlayerSummary, parse_player};
 pub use save::Save;
+pub use snapshot::SnapshotRef;
+pub use world::{
+    EntityFilter, EntityQueryResult, SavedEntity, WorldClock, WorldSeason, WorldSummary,
+    parse_world, parse_world_entities,
+};
 
 use std::path::{Path, PathBuf};
 
@@ -15,7 +29,6 @@ use crate::{
     configuration::Cluster,
     driver::Runtime,
     files::{self, RoomReader},
-    lua,
     model::{self, Error, ErrorCode, MAX_SAFE_INTEGER},
     policy::PolicyState,
     recovery::{RecoveryState, Snapshot},
@@ -136,8 +149,12 @@ impl SnapshotPage {
     }
 }
 
+pub(crate) fn is_snapshot_name(name: &str) -> bool {
+    name.len() == 10 && name.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 pub(crate) fn checked_snapshot_id(name: &str) -> Result<Option<u64>> {
-    if name.len() != 10 || !name.bytes().all(|byte| byte.is_ascii_digit()) {
+    if !is_snapshot_name(name) {
         return Ok(None);
     }
     let id = name
@@ -176,13 +193,18 @@ pub(crate) fn raw_player_id(name: &str) -> Option<&str> {
     })
 }
 
+pub(crate) fn parse_shardindex_session(bytes: &[u8]) -> Result<Option<String>> {
+    let text = std::str::from_utf8(bytes).context("shardindex is not UTF-8")?;
+    checked_session(crate::lua::shard_session_id(text)?)
+}
+
 pub(crate) fn read_indexed_session(room: &RoomReader, shard: &str) -> Result<Option<String>> {
     let index = Path::new(shard).join("save/shardindex");
     let read = || -> Result<Option<String>> {
-        let Some(source) = room.read_optional_text(&index)? else {
+        let Some(bytes) = room.read_optional_bytes(&index)? else {
             return Ok(None);
         };
-        checked_session(lua::shard_session_id(&source)?)
+        parse_shardindex_session(&bytes)
     };
     read().with_context(|| format!("read {}", room.directory().join(index).display()))
 }

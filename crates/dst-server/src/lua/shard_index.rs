@@ -12,7 +12,7 @@ use full_moon::{
 };
 use serde_json::Value;
 
-use super::{metadata_source, parse_script, string, string_bytes, value};
+use super::{Grammar, parse_metadata, string, string_bytes, value};
 
 fn index_fields(ast: &Ast) -> Result<HashMap<Value, Literal<'_>>> {
     let Some(LastStmt::Return(statement)) = ast.nodes().last_stmt() else {
@@ -66,7 +66,7 @@ fn index_fields(ast: &Ast) -> Result<HashMap<Value, Literal<'_>>> {
 /// Mod data may contain shared references or mixed tables. Only the server
 /// and index version are needed to inherit missing dedicated-room settings.
 pub(crate) fn shard_server_settings(source: &str) -> Result<Value> {
-    let ast = parse_script(metadata_source(source)?)?;
+    let ast = parse_metadata(source, Grammar::Script)?;
     let fields = index_fields(&ast)?;
     let mut result = serde_json::Map::new();
     for key in ["version", "server"] {
@@ -80,7 +80,7 @@ pub(crate) fn shard_server_settings(source: &str) -> Result<Value> {
 }
 
 pub(crate) fn shard_session_id(source: &str) -> Result<Option<String>> {
-    let ast = parse_script(metadata_source(source)?)?;
+    let ast = parse_metadata(source, Grammar::Script)?;
     let fields = index_fields(&ast)?;
     ensure!(
         matches!(fields.get(&Value::from("server")), Some(Literal::Table(..))),
@@ -269,10 +269,26 @@ mod tests {
     }
 
     #[test]
+    fn compressed_index_cannot_exceed_the_lua_source_limit() -> anyhow::Result<()> {
+        use crate::saves::{KleiEncoding, encode_klei};
+
+        let mut source = b"return {server={}}".to_vec();
+        source.resize(crate::lua::MAX_SOURCE_BYTES + 1, b' ');
+        let encoded = encode_klei(&source, KleiEncoding::Klei1D)?;
+        let index = std::str::from_utf8(&encoded)?;
+        assert!(parse_return_table(index).is_err());
+        assert!(super::shard_session_id(index).is_err());
+        assert!(super::shard_server_settings(index).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn uncertain_identity_or_executable_index_reports_the_file() {
         let (root, room) = saved_room();
         let index = root.path().join("Forest/save/shardindex");
         for source in [
+            "KLEI 1 KLEI 1 return {server={},session_id='WORLD'}",
+            "KLEI 1 -- comment\nreturn {server={},session_id='WORLD'}",
             "return {session_id='WORLD'}",
             "return {server=1,session_id='WORLD'}",
             r#"return {server={},session_id=nil,["\115ession_id"]="WORLD"}"#,

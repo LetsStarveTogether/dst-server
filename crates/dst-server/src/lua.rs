@@ -41,10 +41,10 @@ pub fn parse_literal(source: &str) -> Result<Value> {
     returned_value(&parse(&format!("return {source}"), Grammar::Literal)?)
 }
 
-/// Read a returned object, an empty configuration, or KLEI 1 metadata.
+/// Read a returned object, an empty configuration, or KLEI 1 / 1D metadata.
 /// A single terminal NUL is accepted for native snapshot metadata.
 pub fn parse_return_table(source: &str) -> Result<Value> {
-    let ast = parse(metadata_source(source)?, Grammar::Literal)?;
+    let ast = parse_metadata(source, Grammar::Literal)?;
     if ast.nodes().stmts().next().is_none() && ast.nodes().last_stmt().is_none() {
         return Ok(Value::Object(Map::new()));
     }
@@ -56,29 +56,30 @@ pub fn parse_return_table(source: &str) -> Result<Value> {
     Ok(value)
 }
 
-fn metadata_source(source: &str) -> Result<&str> {
+fn parse_metadata(source: &str, grammar: Grammar) -> Result<Ast> {
     ensure!(
         source.len() <= MAX_SOURCE_BYTES,
         "Lua source exceeds the byte limit"
     );
     let source = source.trim();
-    let source = source.strip_suffix('\0').unwrap_or(source).trim_end();
-    if let Some(header) = source.strip_prefix("KLEI") {
-        ensure!(header.starts_with([' ', '\t']), "invalid KLEI header");
-        let header = header.trim_start_matches([' ', '\t']);
-        let header = header
-            .strip_prefix('1')
-            .context("unsupported KLEI version")?;
-        ensure!(header.starts_with([' ', '\t']), "invalid KLEI header");
-        let payload = header.trim_start_matches([' ', '\t']);
+    let (encoding, payload) =
+        crate::saves::klei::decode_bounded(source.as_bytes(), MAX_SOURCE_BYTES)?;
+    let payload = std::str::from_utf8(&payload)
+        .context("Lua metadata is not UTF-8")?
+        .trim_end();
+    let payload = payload.strip_suffix('\0').unwrap_or(payload).trim_end();
+    let payload = payload.trim_start_matches([' ', '\t']);
+    if source.starts_with("KLEI") {
+        ensure!(
+            encoding != crate::saves::KleiEncoding::Plain,
+            "invalid KLEI header"
+        );
         ensure!(
             payload.starts_with("return") || payload.starts_with("local"),
             "KLEI metadata requires a return table"
         );
-        Ok(payload)
-    } else {
-        Ok(source)
     }
+    parse(payload, grammar)
 }
 
 pub(crate) fn normalize_line_endings(source: &str) -> Cow<'_, str> {

@@ -4,8 +4,8 @@ use dst_server::{
     ErrorCode,
     archive::{self, ImportLevel},
     config::{ClusterConfig, ConfigFiles},
-    maps::MapFields,
-    saves::Save,
+    maps::{self, MapFields},
+    saves::{self, EntityFilter, KleiEncoding, PlayerSnapshotState, Save},
 };
 
 const SESSION: &str = "0123456789ABCDEF";
@@ -43,7 +43,7 @@ async fn reading_keeps_the_native_files_and_selects_only_complete_worlds() -> an
     let files = fixture();
     write_files(root.path(), &files)?;
     let directory = Save::open(root.path()).await?;
-    let memory = Save::from_files(&files)?;
+    let memory = Save::from_files(files.clone())?;
     assert_eq!(memory.config()?, directory.config()?);
     assert_eq!(memory.files(), Some(&files));
     assert!(!format!("{memory:?}").contains("local-token"));
@@ -65,17 +65,34 @@ async fn reading_keeps_the_native_files_and_selects_only_complete_worlds() -> an
         for secret in ["original-key", "private-password", "local-token"] {
             assert!(!display.contains(secret));
         }
-        assert_eq!(save.get_session("Upper")?.as_deref(), Some(SESSION));
+        assert_eq!(save.active_session("Upper")?.as_deref(), Some(SESSION));
         assert!(save.has_worlds()?);
         let snapshots = save.list_snapshots("Upper")?;
         assert_eq!(
             snapshots
                 .iter()
-                .map(|item| item.snapshot)
+                .map(|item| item.snapshot_id)
                 .collect::<Vec<_>>(),
             [2, 1]
         );
         assert_eq!(save.read_map("Upper").await?.origin.snapshot_id, Some(1));
+        let inspection = save.inspect().await?;
+        let upper = &inspection.shards["Upper"];
+        assert_eq!(upper.latest_snapshot_id, Some(2));
+        assert_eq!(upper.snapshot_count, 2);
+        assert_eq!(upper.world.as_ref().unwrap().snapshot_id, Some(1));
+        assert_eq!(save.inspect_world("Upper").await?.snapshot_id, Some(1));
+        assert!(save.inspect_shard("Upper", Some(2)).await.is_err());
+        let filter = EntityFilter::default();
+        assert_eq!(
+            save.query_entities("Upper", &filter).await?.total_matched,
+            0
+        );
+        assert!(
+            save.query_entities_with("Upper", Some(2), &filter)
+                .await
+                .is_err()
+        );
         assert!(
             save.read_map_with("Upper", Some(2), MapFields::default())
                 .await
@@ -138,6 +155,109 @@ async fn reading_keeps_the_native_files_and_selects_only_complete_worlds() -> an
 }
 
 #[tokio::test]
+async fn inspection_rejects_a_foreign_session_without_implicit_fallback() -> anyhow::Result<()> {
+    let mut files = fixture();
+    let foreign =
+        br#"return {meta={session_identifier="OTHER",mod=loadstring("unused")},map={},ents={}}"#;
+    files.insert(
+        format!("Upper/save/session/{SESSION}/0000000002").into(),
+        foreign.to_vec(),
+    );
+    let save = Save::from_files(files)?;
+    for error in [
+        save.inspect().await.unwrap_err(),
+        save.query_entities("Upper", &EntityFilter::default())
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(error.message.contains("disagrees"));
+    }
+    assert_eq!(
+        save.inspect_world_with("Upper", Some(1)).await?.snapshot_id,
+        Some(1)
+    );
+    assert_eq!(
+        saves::parse_world(foreign)?.session.as_deref(),
+        Some("OTHER")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_longer_identifier_cannot_trigger_incomplete_world_fallback() -> anyhow::Result<()> {
+    let mut files = fixture();
+    // Exercise the directory reader's 64-byte sample as well as full snapshot parsing.
+    files.insert(
+        format!("Upper/save/session/{SESSION}/0000000002").into(),
+        b"locally_corrupt".repeat(5),
+    );
+    let root = tempfile::tempdir()?;
+    write_files(root.path(), &files)?;
+    for save in [Save::open(root.path()).await?, Save::from_files(files)?] {
+        assert!(save.read_map("Upper").await.is_err());
+        assert!(save.inspect_world("Upper").await.is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn compressed_snapshots_keep_their_bytes_and_player_identity() -> anyhow::Result<()> {
+    let mut files = fixture();
+    let path = format!("Upper/save/session/{SESSION}/0000000002");
+    let wrapped = saves::encode_klei(WORLD, KleiEncoding::Klei1D)?;
+    files.insert(path.clone().into(), wrapped.clone());
+    // The writer can stop within a Base64 quartet or the compressed header.
+    let n = wrapped.len();
+    for (id, end) in (3..).zip([n - 4, n - 5, n - 6, n - 7, 31]) {
+        files.insert(
+            format!("Upper/save/session/{SESSION}/{id:010}").into(),
+            wrapped[..end].to_vec(),
+        );
+    }
+    files.insert(format!("{PLAYER}/0000000002").into(), Vec::new());
+    files.insert(
+        format!("Upper/save/session/{SESSION}/unused/note").into(),
+        Vec::new(),
+    );
+    let root = tempfile::tempdir()?;
+    write_files(root.path(), &files)?;
+    for save in [Save::open(root.path()).await?, Save::from_files(files)?] {
+        let inspection = save.inspect().await?;
+        let upper = &inspection.shards["Upper"];
+        assert_eq!(upper.player_count, 1);
+        assert_eq!(upper.latest_snapshot_id, Some(7));
+        assert!(save.inspect_world_with("Upper", Some(7)).await.is_err());
+        let world = upper.world.as_ref().unwrap();
+        assert_eq!(world.encoding, KleiEncoding::Klei1D);
+        assert_eq!(world.byte_size, wrapped.len() as u64);
+        assert_eq!(world.snapshot_id, Some(2));
+        let players = save.list_players().await?;
+        assert_eq!(players.len(), 1);
+        assert_eq!(players[0].userid, "KU_ABCDEFG_");
+        assert_eq!(players[0].snapshot_count, 2);
+        assert_eq!(players[0].player.state, PlayerSnapshotState::Despawned);
+        let map = save.read_map("Upper").await?;
+        assert_eq!(map.origin.snapshot_id, Some(2));
+        let output = tempfile::tempdir()?;
+        let selected = output.path().join("selected");
+        save.export_snapshots(&[(&map.origin).try_into()?], &selected)?;
+        assert_eq!(fs::read(selected.join(&path))?, wrapped);
+    }
+    assert_eq!(maps::decode(&wrapped)?, maps::decode(WORLD)?);
+    Ok(())
+}
+
+#[test]
+fn non_world_tables_and_invalid_clocks_cannot_report_progress() -> anyhow::Result<()> {
+    let index = br#"return {server={},session_id="SESSION"}"#;
+    assert!(saves::parse_world(index).is_err());
+    assert!(saves::parse_world_entities(index, &EntityFilter::default()).is_err());
+    let bad_clock = br#"return {map={},world_network={persistdata={clock={cycles="bad"}}}}"#;
+    assert!(saves::parse_world(bad_clock)?.clock.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn config_and_maps_do_not_read_unselected_player_files_or_lua() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     write_files(root.path(), &fixture())?;
@@ -153,7 +273,7 @@ async fn config_and_maps_do_not_read_unselected_player_files_or_lua() -> anyhow:
     assert!(archive::import_cluster(root.path()).await.is_err());
     let mut invalid = fixture();
     invalid.insert("../escape".into(), Vec::new());
-    assert!(Save::from_files(&invalid).is_err());
+    assert!(Save::from_files(invalid).is_err());
     Ok(())
 }
 
@@ -163,7 +283,7 @@ fn reading_keeps_the_native_path_defaults_for_client_and_dedicated_saves() -> an
         "Master/save/shardindex".into(),
         b"return {server={}}".to_vec(),
     )]);
-    let client = Save::from_files(&files)?;
+    let client = Save::from_files(files.clone())?;
     assert!(
         !client.config()?.shards["Master"]
             .settings
@@ -171,7 +291,7 @@ fn reading_keeps_the_native_path_defaults_for_client_and_dedicated_saves() -> an
     );
     files.insert("Master/server.ini".into(), Vec::new());
     files.insert("cluster.ini".into(), Vec::new());
-    let dedicated = Save::from_files(&files)?;
+    let dedicated = Save::from_files(files)?;
     assert!(
         dedicated.config()?.shards["Master"]
             .settings
@@ -192,7 +312,7 @@ fn client_indexes_with_only_a_location_preserve_the_world_type() -> anyhow::Resu
             b"return {server={},world={options={location='cave'}}}".to_vec(),
         ),
     ]);
-    let config = Save::from_files(&files)?.config()?;
+    let config = Save::from_files(files)?.config()?;
     for (name, preset) in [("Above", "SURVIVAL_TOGETHER"), ("Lower", "DST_CAVE")] {
         assert_eq!(
             config.shards[name]
@@ -214,8 +334,8 @@ async fn an_index_can_exist_before_the_first_world_file() -> anyhow::Result<()> 
         format!("return {{server={{}},session_id='{SESSION}'}}").into_bytes(),
     )]);
     write_files(root.path(), &files)?;
-    for save in [Save::open(root.path()).await?, Save::from_files(&files)?] {
-        assert_eq!(save.get_session("Master")?.as_deref(), Some(SESSION));
+    for save in [Save::open(root.path()).await?, Save::from_files(files)?] {
+        assert_eq!(save.active_session("Master")?.as_deref(), Some(SESSION));
         assert!(save.list_snapshots("Master")?.is_empty());
         assert!(save.read_map("Master").await.is_err());
     }
