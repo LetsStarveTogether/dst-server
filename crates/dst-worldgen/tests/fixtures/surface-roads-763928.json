@@ -1,0 +1,105 @@
+[
+  {
+    "seed": 12346,
+    "raw": {
+      "side": 441,
+      "roads": 101,
+      "points": 296,
+      "sha256": "d08e6ac88bf17d62a0a8f403a0b2e7fc6bcfeb75387a6b375ccc5ce7a4ea0b89"
+    },
+    "saved": {
+      "side": 441,
+      "roads": 18,
+      "points": 124,
+      "sha256": "48ef7e8f65d3b273edef306e85059b226ac7bcc3cfff116aa36908572ae76889",
+      "minimum": 4
+    },
+    "raster": {
+      "side": 441,
+      "force_tiles_sha256": "2b021733e9c46b3802c586d598be437f3ccda8a3d0cb6ab4ece0edefd7ccc630",
+      "before_tiles_sha256": "2b021733e9c46b3802c586d598be437f3ccda8a3d0cb6ab4ece0edefd7ccc630",
+      "after_tiles_sha256": "470e5741626ffe0a15f68e40e16177b8fc7d600b4eab45efa4aa2f92c99c4339",
+      "before_tiledata_sha256": "d614f4d6b43c8f89dba296cb80342e5b475089c03a0aad94ccd667edff9d9b9d",
+      "after_tiledata_sha256": "ef643db3fc6e781de0d93ae54d68da64bcf4eaa4b950459fde0747f79564541a",
+      "road_mask_sha256": "c93d7c9dbce09777bd567e43e2b971db018f83b4e1f85839a85580f7ac9d4dd9",
+      "road_tiles": 4651,
+      "changed_terrain_tiles": 1
+    }
+  },
+  {
+    "seed": 81731,
+    "raw": {
+      "side": 338,
+      "roads": 97,
+      "points": 277,
+      "sha256": "601fc705d2dbed9723ca868433191417f9acf8187439250537de0b0dd26c03e0"
+    },
+    "raster": {
+      "side": 338,
+      "force_tiles_sha256": "7ff087ece02d4346daef11743dde651e4363e93dd170df860b76d0dc1d967fb1",
+      "before_tiles_sha256": "7ff087ece02d4346daef11743dde651e4363e93dd170df860b76d0dc1d967fb1",
+      "after_tiles_sha256": "f78e6571485457a7c15129fe56e980a03b7aef0febaa8237abdd89b37dcd53e3",
+      "before_tiledata_sha256": "b387d6271b9326660e60c37ea4976979bd6f600e9acdd018657501e3548671bf",
+      "after_tiledata_sha256": "e9f9401f5dd162f6ecf640823c936451907333174a521fe3d11f0ba060270417",
+      "road_mask_sha256": "a77e98e18458115f44ae81c335d6952be70cb345a4a4e566bb57bc04676879e9",
+      "road_tiles": 4436,
+      "changed_terrain_tiles": 22
+    }
+  },
+  {
+    "seed": 580927,
+    "raw": {
+      "side": 379,
+      "roads": 111,
+      "points": 331,
+      "sha256": "c172c95539d885eb654ef7c3e2d38bb65e6df8c4a65ef45da74f5e4a44333982"
+    },
+    "raster": {
+      "side": 379,
+      "force_tiles_sha256": "3f963e8bceb15b8e4fffaff33cc4b70ee2c0a4f2e1b722e48b4eb65dd095e9ce",
+      "before_tiles_sha256": "3f963e8bceb15b8e4fffaff33cc4b70ee2c0a4f2e1b722e48b4eb65dd095e9ce",
+      "after_tiles_sha256": "af39defd3d69ac6ac6473ed9be5ef115bd30b3e906d6e34a464823eceab10c61",
+      "before_tiledata_sha256": "ca47b5f9e8d20cf0991c64824cd1920387ac25b592b6741ce4729f77561dc0e1",
+      "after_tiledata_sha256": "04492562239a59a3330cf151f113eb381ca4d99535ead583cf1811189c12dcf7",
+      "road_mask_sha256": "77c7f7e0311662bf7d774e99fbb2e7209886d71b7159e8122b244655d7687776",
+      "road_tiles": 5162,
+      "changed_terrain_tiles": 10
+    }
+  },
+  {
+    "seed": 240731,
+    "raw": {
+      "side": 414,
+      "roads": 102,
+      "points": 297,
+      "sha256": "8687b4103525b46613e4c9846954b60325f839536a1beb4579cb06bf3bc6d855"
+    }
+  },
+  {
+    "seed": 42,
+    "raw": {
+      "side": 355,
+      "roads": 117,
+      "points": 350,
+      "sha256": "e2cc3ac28b204cbea87095d18374cfd7dffd14bf1557d9517836fd2a4c368380"
+    }
+  },
+  {
+    "seed": 119,
+    "raw": {
+      "side": 438,
+      "roads": 111,
+      "points": 334,
+      "sha256": "da84690d9ec5336a3e5efa58392d5993bbec5f5c5723b0db34b4e7d3da37502b"
+    }
+  },
+  {
+    "seed": 93,
+    "raw": {
+      "side": 355,
+      "roads": 105,
+      "points": 333,
+      "sha256": "22d044f9b3a4db88cac3c7ca8b90f2000379bcd0f9f381c865d744f9f46ae9cd"
+    }
+  }
+]
