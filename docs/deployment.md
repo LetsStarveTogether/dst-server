@@ -55,6 +55,8 @@ The shared `dst-.container.d/30-configuration-exit.conf` applies the restart set
 Systemd restarts the room after 30 seconds and admits four starts in a 30 minute interval.
 A configuration failure exits with status 78 and stops the service.
 After fixing the reported path or a repeated failure, run `dst-server host restart --room N`.
+Host rejects new offline Mod updates while systemd reports `failed`.
+An explicit restart clears the service failure and lets the Agent resume pending maintenance.
 Use `--no-wait` to return when systemd accepts the job.
 To inspect effective settings for room 048, run the following command.
 
@@ -73,6 +75,8 @@ Changing policy times or timezone takes effect through the same scheduler.
 
 `host start` and `host restart` wait for all shards to be ready during opening hours.
 Outside opening hours they wait for an available Agent with stopped games.
+`host wait` checks that the service belongs to the selected room, then asks its current Agent about readiness.
+`host status` also shows configuration problems that could affect the next start.
 Use `host stop` to stop the container and suspend automatic operation.
 `call stop` also shuts down the Agent after stopping games, including when a scheduled closure shortens the countdown.
 These explicit stops exit with code `0`.

@@ -165,12 +165,17 @@ local function snapshot()
     }
 end
 
-observation = function()
+function connections.occupancy()
     local client_count = #GetPlayerClientTable()
     local player_count = 0
     for _, player in ipairs(AllPlayers) do
         if player:IsValid() and values.entity_userid(player) then player_count = player_count + 1 end
     end
+    return client_count, player_count
+end
+
+observation = function()
+    local client_count, player_count = connections.occupancy()
     local now = GetTimeReal() / 1000
     if not reliable then
         observation_epoch = observation_epoch + 1

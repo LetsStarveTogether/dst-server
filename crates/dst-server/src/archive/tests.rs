@@ -259,7 +259,7 @@ async fn apply_import_replaces_cumulative_layers_and_preserves_other_files() {
             state,
             serde_json::json!({"policy":{"idle_regeneration":true},"template":"custom"})
         );
-        let room = RoomLock::try_acquire(target.path()).unwrap();
+        let mut room = RoomLock::try_acquire(target.path()).unwrap();
         assert!(
             crate::policy::Policy::load(&room)
                 .unwrap()
@@ -269,7 +269,7 @@ async fn apply_import_replaces_cumulative_layers_and_preserves_other_files() {
             crate::policy::PolicyState::load(&room).unwrap(),
             Default::default()
         );
-        crate::recovery::live_start(&room).unwrap();
+        crate::recovery::live_start(&mut room).unwrap();
         assert!(crate::recovery::load(&room).unwrap() != crate::recovery::RecoveryState::Used {});
     }
 }
@@ -386,6 +386,180 @@ async fn incomplete_worlds_are_rejected_before_export_and_import() {
             assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
         assert!(!output.exists());
+    }
+}
+
+#[tokio::test]
+async fn malformed_source_directories_leave_the_destination_intact() {
+    let target = cluster();
+    add_secondary(target.path());
+    fs::write(
+        target
+            .path()
+            .join("forest/save/session/0123456789ABCDEF/0000000050"),
+        b"original 50",
+    )
+    .unwrap();
+    let before = tree(target.path());
+    for bad in [
+        "forest/save/session/0123456789ABCDEF/0000000054",
+        "forest/modoverrides.lua",
+        "underground/server.ini",
+    ] {
+        let source = cluster();
+        add_secondary(source.path());
+        let path = source.path().join(bad);
+        if path.exists() {
+            fs::remove_file(&path).unwrap();
+        }
+        fs::create_dir(&path).unwrap();
+        let reader = RoomReader::open(source.path()).unwrap();
+        let error = prepare(&reader, 1, &options()).err().unwrap();
+        assert!(format!("{error:#}").contains(bad), "{error:#}");
+
+        // Both an explicit empty directory and a child's implicit parent occupy this name.
+        let entries = tree(source.path());
+        let mut zip = ZipWriter::new(memory_file().unwrap());
+        zip.add_directory(bad, SimpleFileOptions::default())
+            .unwrap();
+        for (name, bytes) in &entries {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        fs::write(path.join("child"), b"extra").unwrap();
+        for input in [
+            ImportSource::Path(source.path().into()),
+            ImportSource::Archive(zip.finish().unwrap()),
+            ImportSource::Archive(zip_archive(&tree(source.path()))),
+        ] {
+            let error = import_cluster(input)
+                .await
+                .and_then(|source| source.apply(target.path(), ImportLevel::Runtime))
+                .err()
+                .unwrap();
+            assert!(format!("{error:#}").contains(bad), "{error:#}");
+            assert_eq!(tree(target.path()), before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_progress_markers_and_local_world_history_prevent_empty_exports() {
+    let source = cluster();
+    let save = source.path().join("forest/save");
+    fs::remove_dir_all(&save).unwrap();
+    fs::create_dir(&save).unwrap();
+    let reader = RoomReader::open(source.path()).unwrap();
+    for name in ["shardindex_time", "saveindex"] {
+        fs::write(save.join(name), b"native").unwrap();
+        let export = prepare(&reader, 1, &options()).err().unwrap();
+        assert!(format!("{export:#}").contains(name), "{export:#}");
+        for input in [
+            ImportSource::Path(source.path().into()),
+            ImportSource::Archive(zip_archive(&tree(source.path()))),
+        ] {
+            let error = import_cluster(input).await.err().unwrap();
+            assert!(format!("{error:#}").contains(name), "{error:#}");
+        }
+        fs::remove_file(save.join(name)).unwrap();
+    }
+    let mut state = serde_json::to_value(crate::policy::PolicyState::default()).unwrap();
+    state["activity"] = serde_json::json!({"sessions":{"forest":"PREVIOUS"}});
+    fs::write(
+        source.path().join(crate::files::STATE_FILE),
+        serde_json::json!({"policy_state":state}).to_string(),
+    )
+    .unwrap();
+    let error = prepare(&reader, 1, &options()).err().unwrap();
+    assert!(
+        format!("{error:#}").contains("previously observed world PREVIOUS"),
+        "{error:#}"
+    );
+    let error = import_cluster(ImportSource::Path(source.path().into()))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("previously observed world PREVIOUS"),
+        "{error:#}"
+    );
+}
+
+#[tokio::test]
+async fn a_local_recovery_record_remembers_a_missing_or_newer_world() {
+    let source = cluster();
+    let reader = RoomReader::open(source.path()).unwrap();
+    let save = source.path().join("forest/save");
+    let session = "0123456789ABCDEF";
+    let directory = save.join("session").join(session);
+    fs::rename(directory.join("0000000001"), directory.join("0000000052")).unwrap();
+    let saved = |id: u64| {
+        serde_json::json!({"session_id":session,"snapshot_id":id,
+        "world_file":format!("session/{session}/{id:010}")})
+    };
+    let recorded = serde_json::json!({"session_id":session, "world_file":saved(54)["world_file"]});
+    let state = source.path().join(crate::files::STATE_FILE);
+    let pinned = serde_json::json!({"phase":"pinned","target":{"snapshot_id":52,"shards":{"forest":{
+        "original":saved(54),"target":saved(52),"before":"1".repeat(64),"after":"2".repeat(64)
+    }}}});
+    for phase in ["observed", "confirmed"] {
+        let recovery = serde_json::json!({"phase":phase,"files":{"forest":recorded}});
+        fs::write(
+            &state,
+            serde_json::json!({"recovery":recovery,"policy_state":{"mods":"unrelated damage"}})
+                .to_string(),
+        )
+        .unwrap();
+        let export = prepare(&reader, 1, &options()).err().unwrap();
+        let import = import_cluster(ImportSource::Path(source.path().into()))
+            .await
+            .err()
+            .unwrap();
+        for error in [export, import] {
+            assert!(format!("{error:#}").contains("0000000054"), "{error:#}");
+            assert!(format!("{error:#}").contains("0000000052"), "{error:#}");
+        }
+    }
+    // The sidecar belongs to the source host. A portable archive can legitimately contain only 52.
+    let portable = import_cluster(ImportSource::Archive(zip_archive(&tree(source.path()))))
+        .await
+        .unwrap();
+    assert!(
+        portable
+            .files()
+            .contains_key(Path::new("forest/save/session/0123456789ABCDEF/0000000052"))
+    );
+    fs::write(&state, serde_json::json!({"recovery":pinned}).to_string()).unwrap();
+    assert!(prepare(&reader, 1, &options()).is_ok());
+    fs::remove_dir_all(&save).unwrap();
+    let error = prepare(&reader, 1, &options()).err().unwrap();
+    assert!(
+        format!("{error:#}").contains("previously observed world 0123456789ABCDEF"),
+        "{error:#}"
+    );
+}
+
+#[tokio::test]
+async fn configured_shards_keep_names_used_by_archive_metadata() {
+    for name in ["__MACOSX", "Thumbs.db"] {
+        let source = cluster();
+        add_secondary(source.path());
+        fs::rename(source.path().join("underground"), source.path().join(name)).unwrap();
+        let archive = prepare(&RoomReader::open(source.path()).unwrap(), 1, &options())
+            .unwrap()
+            .compress(1)
+            .await
+            .unwrap();
+        for input in [
+            ImportSource::Path(source.path().into()),
+            ImportSource::Archive(zip_archive(&tree(source.path()))),
+            ImportSource::Archive(archive.into_file()),
+        ] {
+            let imported = import_cluster(input).await.unwrap();
+            assert_eq!(imported.configuration().data().shards.len(), 2);
+            let world = Path::new(name).join("save/session/FEDCBA9876543210/0000000002");
+            assert_eq!(imported.files()[&world], b"cave-world\0\xff");
+        }
     }
 }
 

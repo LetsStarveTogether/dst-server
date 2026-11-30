@@ -21,6 +21,11 @@ use types::Resolve;
 
 pub const PERMISSION_FIELDS: [&str; 3] = ["adminlist", "whitelist", "blocklist"];
 
+enum WorkshopRead {
+    CheckScript,
+    DownloadList,
+}
+
 /// A file and a diagnostic that can be shown without exposing native configuration values.
 #[derive(Debug, thiserror::Error)]
 #[error("{path}: {message}")]
@@ -695,6 +700,7 @@ impl ClusterConfig {
             directories,
             &BTreeMap::new(),
             &BTreeMap::new(),
+            WorkshopRead::DownloadList,
         )
     }
 
@@ -706,12 +712,32 @@ impl ClusterConfig {
         world_kinds: &BTreeMap<String, String>,
         level_kinds: &BTreeMap<String, String>,
     ) -> Result<Self> {
+        Self::read_native(room, world_kinds, level_kinds, WorkshopRead::DownloadList)
+    }
+
+    pub(crate) fn check_native_files(room: &files::RoomReader) -> Result<()> {
+        Self::read_native(
+            room,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            WorkshopRead::CheckScript,
+        )?;
+        Ok(())
+    }
+
+    fn read_native(
+        room: &files::RoomReader,
+        world_kinds: &BTreeMap<String, String>,
+        level_kinds: &BTreeMap<String, String>,
+        workshop: WorkshopRead,
+    ) -> Result<Self> {
         Self::from_value(load_cluster(
             &|path| room.read_optional_text(path),
             &|path| room.read_optional_bytes(path),
             room.shard_directories()?,
             world_kinds,
             level_kinds,
+            workshop,
         )?)
     }
     pub fn files(&self) -> Result<FileChanges> {
@@ -974,6 +1000,7 @@ fn load_cluster(
     directories: Vec<String>,
     world_kinds: &BTreeMap<String, String>,
     level_kinds: &BTreeMap<String, String>,
+    workshop: WorkshopRead,
 ) -> Result<Value> {
     let read = |path: &Path| {
         read(path).with_context(|| NativeFileIssue::new(path, "cannot read native settings"))
@@ -1059,15 +1086,25 @@ fn load_cluster(
         enabled_items.extend(settings.workshop_items());
         cluster["mod_settings"] = settings.into_value();
     }
-    if let Some(source) = read(Path::new("mods/dedicated_server_mods_setup.lua"))? {
-        let mut downloads = WorkshopDownloads::parse(&source).with_context(|| {
-            NativeFileIssue::new(
-                "mods/dedicated_server_mods_setup.lua",
-                "invalid Workshop downloads",
-            )
-        })?;
-        downloads.exclude_enabled(&enabled_items);
-        cluster["downloads"] = downloads.into_value();
+    let setup_path = Path::new(crate::mods::SETUP);
+    if let Some(source) = read(setup_path)? {
+        match workshop {
+            WorkshopRead::CheckScript => {
+                crate::mods::scan_setup(&source).with_context(|| {
+                    NativeFileIssue::new(setup_path, "invalid Workshop downloads")
+                })?;
+            }
+            WorkshopRead::DownloadList => {
+                let mut downloads = WorkshopDownloads::parse(&source).with_context(|| {
+                    NativeFileIssue::new(
+                        setup_path,
+                        "cannot read Workshop setup as a download list. Edit this file directly",
+                    )
+                })?;
+                downloads.exclude_enabled(&enabled_items);
+                cluster["downloads"] = downloads.into_value();
+            }
+        }
     }
     Ok(cluster)
 }

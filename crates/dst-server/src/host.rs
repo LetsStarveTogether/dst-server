@@ -12,12 +12,12 @@ use tokio::process::Command;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use crate::{
-    deployment::{ContainerUnit, PortAllocation},
+    deployment::{ContainerUnit, PortAllocation, ServiceCheck},
     files::{self, PermissionFiles, RoomLock, RoomReader},
     logs::{JournalLogs, JournalQuery, JournalResult, JournalStream, JournalUnits},
-    model::{Envelope, Request, Target},
+    model::{self, Envelope, ErrorCode, Request, Target},
     permissions::OfflinePermission,
-    policy::{ModPhase, Policy, PolicyState},
+    policy::{ModMaintenance, ModPhase, Policy},
     rooms::{Room, RoomStore},
     rpc::Client,
     settings::ClusterConfig,
@@ -48,6 +48,16 @@ impl UnitStatus {
     pub fn running(&self) -> bool {
         self.job_id != 0 || !matches!(self.active.as_str(), "inactive" | "failed")
     }
+
+    fn require_startable(&self) -> Result<()> {
+        ensure!(
+            self.active != "failed",
+            "{} failed ({}). Repair the room and use host restart",
+            self.name,
+            self.result
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -75,14 +85,18 @@ impl Systemd {
         command
             .kill_on_drop(true)
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .env("LC_ALL", "C")
             .arg("--no-pager");
         if self.user {
             command.arg("--user");
         }
-        let output = timeout(self.command_timeout, command.args(arguments).output())
+        let child = command.args(arguments).spawn()?;
+        let output = timeout(self.command_timeout, child.wait_with_output())
             .await
-            .context("systemd command timed out")??;
+            .map_err(|_| model::Error::new(ErrorCode::Timeout, "systemd command timed out"))?
+            .map_err(|error| model::Error::new(ErrorCode::Transport, error.to_string()))?;
         ensure!(
             output.stdout.len() + output.stderr.len() <= 1024 * 1024,
             "systemd output exceeded limit"
@@ -174,6 +188,9 @@ impl Systemd {
     pub async fn reload(&self) -> Result<()> {
         self.checked(&["daemon-reload"]).await
     }
+    pub(crate) async fn reload_for_jobs(&self) -> model::Result<()> {
+        self.reload().await.map_err(systemd_error)
+    }
     pub async fn reset_failed(&self, unit: &str) -> Result<()> {
         validate_service(unit)?;
         self.checked(&["reset-failed", "--", unit]).await
@@ -199,7 +216,7 @@ impl Systemd {
         ensure!(!duration.is_zero(), "systemd wait timeout must be positive");
         timeout(duration, async {
             loop {
-                let states = self.list_units(units).await?;
+                let states = self.list_units(units).await.map_err(systemd_error)?;
                 if states.values().all(|state| {
                     state.job_id == 0
                         && !matches!(
@@ -213,8 +230,18 @@ impl Systemd {
             }
         })
         .await
-        .context("systemd job did not finish before timeout")?
+        .map_err(|_| {
+            model::Error::new(
+                ErrorCode::Timeout,
+                "systemd job did not finish before timeout",
+            )
+        })?
     }
+}
+fn systemd_error(error: anyhow::Error) -> model::Error {
+    error
+        .downcast::<model::Error>()
+        .unwrap_or_else(|error| model::Error::new(ErrorCode::Transport, error.to_string()))
 }
 fn validate_service(unit: &str) -> Result<()> {
     ensure!(
@@ -239,6 +266,62 @@ pub(crate) fn applied_error(
     )
     .with_details(json!({"number":number, "applied":true, "stage":stage}))
     .into()
+}
+
+#[derive(Clone, Copy)]
+enum JobStage {
+    Preparing,
+    Submitting,
+    Submitted,
+}
+
+impl JobStage {
+    fn unconfirmed(self, number: u16, action: &str, cause: &model::Error) -> model::Error {
+        let (code, stage, submitted, message) = match self {
+            Self::Preparing => (cause.code, "prepare", Some(false), "was not submitted"),
+            Self::Submitting => (
+                ErrorCode::Unknown,
+                "submit",
+                None,
+                "could not confirm whether systemd accepted the job",
+            ),
+            Self::Submitted => (
+                ErrorCode::Unknown,
+                "wait",
+                Some(true),
+                "was accepted by systemd, but its final state could not be confirmed",
+            ),
+        };
+        let mut details = json!({"number":number,"action":action,"stage":stage});
+        if let Some(submitted) = submitted {
+            details["submitted"] = submitted.into();
+        }
+        model::Error::new(
+            code,
+            format!("room {number:03} {action} {message}: {cause}"),
+        )
+        .with_details(details)
+    }
+}
+
+struct InactiveRoom {
+    lock: RoomLock,
+    unit_path: PathBuf,
+    service: UnitStatus,
+}
+
+impl InactiveRoom {
+    fn deployment(&self) -> Result<ContainerUnit> {
+        ContainerUnit::load_for_room(&self.unit_path, self.lock.directory())
+    }
+
+    fn check_binding(&self) -> Result<()> {
+        ContainerUnit::check_service(
+            &self.unit_path,
+            self.lock.directory(),
+            ServiceCheck::Binding,
+        )
+    }
 }
 
 pub struct Host {
@@ -272,10 +355,6 @@ impl Host {
 
     /// Discover managed services even when their native room files need repair.
     pub fn managed_numbers(&self) -> Result<Vec<u16>> {
-        self.discover_services(true)
-    }
-
-    pub(crate) fn discover_services(&self, validate: bool) -> Result<Vec<u16>> {
         if !self.quadlet_dir.try_exists()? {
             return Ok(Vec::new());
         }
@@ -294,13 +373,7 @@ impl Host {
                 continue;
             }
             let number: u16 = digits.parse()?;
-            if number <= crate::rooms::MAX_ROOM_SLOT
-                && if validate {
-                    self.managed_unit(number).is_ok()
-                } else {
-                    self.is_managed(number).unwrap_or(false)
-                }
-            {
+            if number <= crate::rooms::MAX_ROOM_SLOT && self.is_managed(number)? {
                 numbers.push(number);
             }
         }
@@ -312,6 +385,10 @@ impl Host {
         self.units_for(&[number])
     }
     pub async fn connect(&self, number: u16) -> Result<Client> {
+        self.check_service(number, ServiceCheck::Binding)?;
+        self.connect_agent(number).await
+    }
+    async fn connect_agent(&self, number: u16) -> Result<Client> {
         Ok(Client::connect(self.rooms.path(number)?.join(AGENT_SOCKET)).await?)
     }
     pub async fn call(&self, number: u16, request: Request) -> Result<Value> {
@@ -325,29 +402,28 @@ impl Host {
                     query.read(&reader)
                 }
                 OfflinePermission::Edit(edit) => {
-                    let mut lock = self.lock_inactive(number).await?;
-                    edit.apply(&mut lock.while_stopped())
+                    let mut room = self.lock_inactive(number).await?;
+                    room.check_binding()?;
+                    edit.apply(&mut room.lock.while_stopped())
                 }
             };
         }
         if matches!(
             request,
-            Request::Restart { .. } | Request::UpdateMods { .. }
+            Request::Start {} | Request::Restart { .. } | Request::UpdateMods { .. }
         ) {
             self.managed_unit(number)?.check_native_ports()?;
+        } else if request.mutating() {
+            self.check_service(number, ServiceCheck::Binding)?;
         }
-        let client = self.connect(number).await?;
-        let mutating = request.mutating();
+        self.call_agent(number, request).await
+    }
+
+    async fn call_agent(&self, number: u16, request: Request) -> Result<Value> {
+        let client = self.connect_agent(number).await?;
         let result = client.call(Envelope::new(Target::Room, request)?).await;
-        let closed = client.close().await;
-        let value = result?;
-        if let Err(error) = closed {
-            if mutating {
-                return Err(applied_error(number, "connection_close", error));
-            }
-            return Err(error.into());
-        }
-        Ok(value)
+        let _ = client.close().await;
+        Ok(result?)
     }
     pub async fn load(&self, number: u16) -> Result<Room> {
         let state = self.systemd.status(&Self::unit(number)).await?;
@@ -357,15 +433,32 @@ impl Host {
         self.load_online(number, &self.managed_unit(number)?).await
     }
 
+    fn managed_path(&self, number: u16) -> Result<PathBuf> {
+        let path = self.quadlet_dir.join(format!("dst-{number:03}.container"));
+        if !path.try_exists()? {
+            return Err(self.missing_unit(number).into());
+        }
+        Ok(path)
+    }
+
+    fn missing_unit(&self, number: u16) -> model::Error {
+        model::Error::new(
+            ErrorCode::NotFound,
+            format!(
+                "no managed Quadlet for room {number:03} in {}",
+                self.quadlet_dir.display()
+            ),
+        )
+    }
+
     fn managed_unit(&self, number: u16) -> Result<ContainerUnit> {
         let directory = self.rooms.path(number)?;
-        let path = self.quadlet_dir.join(format!("dst-{number:03}.container"));
-        ensure!(
-            path.try_exists()?,
-            "no managed Quadlet for room {number:03} in {}",
-            self.quadlet_dir.display()
-        );
-        ContainerUnit::load_for_room(path, &directory)
+        ContainerUnit::load_for_room(self.managed_path(number)?, &directory)
+    }
+
+    fn check_service(&self, number: u16, check: ServiceCheck) -> Result<()> {
+        let directory = self.rooms.path(number)?;
+        ContainerUnit::check_service(&self.managed_path(number)?, &directory, check)
     }
 
     async fn load_online(&self, number: u16, unit: &ContainerUnit) -> Result<Room> {
@@ -497,12 +590,13 @@ impl Host {
             }
             return self.edit_online(number, &unit, changes, Vec::new()).await;
         }
-        let lock = self.lock_inactive(number).await?;
+        let room = self.lock_inactive(number).await?;
+        let unit = room.deployment()?;
         ensure!(
-            lock.read_optional_text("cluster.ini")?.is_some(),
+            room.lock.read_optional_text("cluster.ini")?.is_some(),
             "room does not exist"
         );
-        self.finish_offline_edit(definition.clone(), lock, false)
+        self.finish_offline_edit(definition.clone(), room.lock, &unit, false)
             .await
     }
     pub async fn edit_fields(
@@ -522,11 +616,10 @@ impl Host {
                 )
                 .await;
         }
-        let lock = self.lock_inactive(number).await?;
-        let definition = self
-            .rooms
-            .load_for_edit(number, &lock)?
-            .edited(changes, unset)?;
+        let room = self.lock_inactive(number).await?;
+        let unit = room.deployment()?;
+        let definition =
+            Room::read(number, &room.lock, unit.options.clone())?.edited(changes, unset)?;
         let explicit_ports = changes
             .iter()
             .map(|(path, _)| path)
@@ -535,7 +628,7 @@ impl Host {
                 matches!(path.as_str(), "/deployment" | "/deployment/ports")
                     || path.starts_with("/deployment/ports/")
             });
-        self.finish_offline_edit(definition, lock, explicit_ports)
+        self.finish_offline_edit(definition, room.lock, &unit, explicit_ports)
             .await
     }
 
@@ -546,7 +639,7 @@ impl Host {
         changes: Vec<(String, Value)>,
         unset: Vec<String>,
     ) -> Result<Room> {
-        self.call(number, Request::EditConfiguration { changes, unset })
+        self.call_agent(number, Request::EditConfiguration { changes, unset })
             .await?;
         self.load_online(number, unit)
             .await
@@ -557,10 +650,10 @@ impl Host {
         &self,
         mut definition: Room,
         mut lock: RoomLock,
+        unit: &ContainerUnit,
         explicit_ports: bool,
     ) -> Result<Room> {
         if !explicit_ports
-            && let Some(unit) = self.rooms.deployment(definition.number, lock.directory())?
             && (definition.deployment.ports.is_empty()
                 || definition.deployment.ports == unit.options.ports)
         {
@@ -627,72 +720,81 @@ impl Host {
         drop(allocation);
         Ok(())
     }
-    async fn lock_inactive(&self, number: u16) -> Result<RoomLock> {
+    async fn lock_inactive(&self, number: u16) -> Result<InactiveRoom> {
+        let unit_path = self.managed_path(number)?;
         let lock = RoomLock::try_acquire(self.rooms.path(number)?)?;
-        self.require_inactive(number).await?;
-        Ok(lock)
+        let service = self.require_inactive(number).await?;
+        Ok(InactiveRoom {
+            lock,
+            unit_path,
+            service,
+        })
     }
-    async fn require_inactive(&self, number: u16) -> Result<()> {
+    async fn require_inactive(&self, number: u16) -> Result<UnitStatus> {
+        let state = self.systemd.status(&Self::unit(number)).await?;
         ensure!(
-            !self.systemd.status(&Self::unit(number)).await?.running(),
+            !state.running(),
             "offline changes require an inactive room service"
         );
-        Ok(())
+        Ok(state)
     }
     pub async fn start(&self, number: u16, wait: bool, duration: Duration) -> Result<Value> {
-        self.transition(number, "start", wait, duration).await
+        let reload = self.systemd.reload_for_jobs();
+        self.transition(number, "start", wait, duration, reload)
+            .await
     }
     pub async fn stop(&self, number: u16, wait: bool, duration: Duration) -> Result<Value> {
-        self.transition(number, "stop", wait, duration).await
+        self.transition(number, "stop", wait, duration, async { Ok(()) })
+            .await
     }
     pub async fn restart(&self, number: u16, wait: bool, duration: Duration) -> Result<Value> {
-        self.transition(number, "restart", wait, duration).await
+        let reload = self.systemd.reload_for_jobs();
+        self.transition(number, "restart", wait, duration, reload)
+            .await
     }
-    async fn transition(
+    pub(crate) async fn transition(
         &self,
         number: u16,
         action: &str,
         wait: bool,
         duration: Duration,
+        reload: impl Future<Output = model::Result<()>>,
     ) -> Result<Value> {
         self.rooms.path(number)?;
         ensure!(!duration.is_zero(), "lifecycle timeout must be positive");
         let deadline = Instant::now()
             .checked_add(duration)
             .context("lifecycle timeout is out of range")?;
-        timeout_at(deadline, async {
+        let mut stage = JobStage::Preparing;
+        let timed_out = || model::Error::new(ErrorCode::Timeout, "lifecycle deadline exceeded");
+        let result = timeout_at(deadline, async {
             let unit = Self::unit(number);
-            let deployment = self.managed_unit(number)?;
-            if action != "stop" {
-                deployment.check_native_ports()?;
-                self.systemd.reload().await?;
+            if action == "stop" {
+                self.check_service(number, ServiceCheck::Stop)?;
+            } else {
+                self.managed_unit(number)?.check_native_ports()?;
+                reload.await?;
                 let state = self.systemd.status(&unit).await?;
-                if state.active == "failed" {
-                    ensure!(
-                        action == "restart",
-                        "{unit} failed ({}). Repair the room and use host restart",
-                        state.result
-                    );
+                if action == "start" {
+                    state.require_startable()?;
+                } else if state.active == "failed" {
                     self.systemd.reset_failed(&unit).await?;
                 }
             }
-            match action {
-                "start" => self.systemd.start(&unit).await?,
-                "stop" => self.systemd.stop(&unit).await?,
-                "restart" => self.systemd.restart(&unit).await?,
-                _ => unreachable!(),
+            if Instant::now() >= deadline {
+                return Err(timed_out().into());
             }
+            stage = JobStage::Submitting;
+            self.systemd.submit(action, &unit).await?;
+            stage = JobStage::Submitted;
             if !wait {
                 return Ok(json!({"number":number,"action":action,"waiting":true}));
             }
-            let states = self
+            let mut states = self
                 .systemd
-                .wait_idle(
-                    std::slice::from_ref(&unit),
-                    deadline.saturating_duration_since(Instant::now()),
-                )
+                .wait_idle(std::slice::from_ref(&unit), duration)
                 .await?;
-            let state = &states[&unit];
+            let state = states.remove(&unit).expect("one requested service");
             if action == "stop" {
                 ensure!(
                     state.active == "inactive" && state.result == "success",
@@ -700,21 +802,41 @@ impl Host {
                     state.active,
                     state.result
                 );
-                return self.status(number, false).await;
+                let status = self.observe_service(number, false, state).await?;
+                return Ok(self.report_status(status));
             }
-            self.wait_ready(number, deadline.saturating_duration_since(Instant::now()))
-                .await
+            self.wait_agent_ready(number, duration, Some(state)).await
         })
         .await
-        .context(
-            "room lifecycle operation timed out; the submitted systemd job may still complete",
-        )?
+        .unwrap_or_else(|_| Err(timed_out().into()));
+        result.map_err(|error| {
+            if let Some(cause) = error.downcast_ref::<model::Error>()
+                && matches!(cause.code, ErrorCode::Timeout | ErrorCode::Transport)
+            {
+                return stage.unconfirmed(number, action, cause).into();
+            }
+            error
+        })
     }
     pub async fn wait_ready(&self, number: u16, duration: Duration) -> Result<Value> {
         ensure!(!duration.is_zero(), "readiness timeout must be positive");
+        self.check_service(number, ServiceCheck::Binding)?;
+        self.wait_agent_ready(number, duration, None).await
+    }
+
+    async fn wait_agent_ready(
+        &self,
+        number: u16,
+        duration: Duration,
+        mut initial: Option<UnitStatus>,
+    ) -> Result<Value> {
         timeout(duration, async {
             loop {
-                let status = self.observe(number, true).await?;
+                let status = match initial.take() {
+                    Some(service) => self.observe_service(number, true, service).await,
+                    None => self.observe(number, true).await,
+                }
+                .map_err(systemd_error)?;
                 if status.ready()? {
                     return Ok(status.report());
                 }
@@ -722,7 +844,12 @@ impl Host {
             }
         })
         .await
-        .context("room Agent did not become available before timeout")?
+        .map_err(|_| {
+            model::Error::new(
+                ErrorCode::Timeout,
+                "room Agent did not become available before timeout",
+            )
+        })?
     }
     pub async fn announce(
         &self,
@@ -754,22 +881,16 @@ impl Host {
             let unit = Self::unit(number);
             let state = self.systemd.status(&unit).await?;
             if state.running() {
+                state.require_startable()?;
                 self.call(number, request).await?;
             } else {
-                self.managed_unit(number)?.check_native_ports()?;
                 {
-                    let mut lock = self.lock_inactive(number).await?;
-                    let mut policy_state = PolicyState::load(&lock)?;
-                    policy_state.queue_mod_update(restart)?;
-                    policy_state.save(&mut lock)?;
+                    let mut room = self.lock_inactive(number).await?;
+                    room.service.require_startable()?;
+                    room.deployment()?.check_native_ports()?;
+                    ModMaintenance::queue_offline(&mut room.lock, restart)?;
                 }
                 self.reload_after_write(number).await?;
-                if state.active == "failed" {
-                    self.systemd
-                        .reset_failed(&unit)
-                        .await
-                        .map_err(|e| applied_error(number, "reset_failed", e))?;
-                }
                 self.systemd
                     .start(&unit)
                     .await
@@ -797,8 +918,9 @@ impl Host {
             )
             .await?;
         } else {
-            let mut lock = self.lock_inactive(number).await?;
-            policy.save(&mut lock)?;
+            let mut room = self.lock_inactive(number).await?;
+            room.check_binding()?;
+            policy.save(&mut room.lock)?;
         }
         Ok(())
     }
@@ -807,6 +929,7 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::PolicyState;
     use chrono::Timelike;
     use std::os::unix::fs::PermissionsExt;
 
@@ -824,6 +947,199 @@ mod tests {
             crate::rooms::build_template("pure_survival", 1, "token", None, None).unwrap();
         host.create(&Room::new(1, cluster).unwrap()).await.unwrap();
         (temporary, host)
+    }
+
+    fn trace_jobs(host: &Host) {
+        std::fs::write(
+            &host.systemd.executable,
+            r#"#!/bin/sh
+base=${0%/*}
+read -r mode < "$base/mode"
+for action in "$@"; do
+    case "$action" in daemon-reload|show|start|stop|restart) break;; esac
+done
+echo "$action" >> "$base/calls"
+case "$action" in restart|stop) : > "$base/submitted";; esac
+if [ "$action:$mode" = show:missing-reply ] && [ -f "$base/submitted" ]; then
+    echo 'system manager unavailable' >&2
+    exit 1
+fi
+if [ "$action" = show ] && [ -f "$base/submitted" ]; then
+    case "$mode" in
+        stopped) echo 'LoadState=loaded
+ActiveState=inactive
+Job=0
+Result=success'; exit 0;;
+        failed) echo 'LoadState=loaded
+ActiveState=failed
+Job=0
+Result=exit-code
+ExecMainCode=1
+ExecMainStatus=78'; exit 0;;
+    esac
+fi
+case "$action:$mode" in
+    daemon-reload:prepare|restart:submit) exec sleep 30;;
+    restart:reject|daemon-reload:reject-reload) echo 'fixture rejected job' >&2; exit 1;;
+    show:*) echo 'LoadState=loaded
+ActiveState=active
+SubState=running
+Job=0
+Result=success';;
+esac
+"#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_timeouts_report_whether_systemd_accepted_the_job() {
+        let (temporary, mut host) = offline_host().await;
+        trace_jobs(&host);
+        let calls = temporary.path().join("calls");
+        let mode = temporary.path().join("mode");
+        for (phase, code, submitted) in [
+            ("prepare", ErrorCode::Timeout, Some(false)),
+            ("submit", ErrorCode::Unknown, None),
+            ("wait", ErrorCode::Unknown, Some(true)),
+        ] {
+            std::fs::write(&calls, "").unwrap();
+            std::fs::write(&mode, phase).unwrap();
+            // Exercise both the systemctl command timeout and the caller's overall deadline.
+            host.systemd.command_timeout = if phase == "submit" {
+                Duration::from_millis(150)
+            } else {
+                Duration::from_secs(10)
+            };
+            let error = host
+                .restart(1, true, Duration::from_millis(700))
+                .await
+                .unwrap_err();
+            let error = error.downcast_ref::<model::Error>().unwrap();
+            assert_eq!(error.code, code);
+            assert_eq!(error.details["stage"], phase);
+            assert_eq!(
+                error.details.get("submitted").and_then(Value::as_bool),
+                submitted
+            );
+            let trace = std::fs::read_to_string(&calls).unwrap();
+            assert_eq!(
+                trace.lines().any(|line| line == "restart"),
+                phase != "prepare"
+            );
+        }
+        std::fs::write(&mode, "reject").unwrap();
+        let error = host
+            .restart(1, false, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("fixture rejected job"));
+        std::fs::remove_file(temporary.path().join("submitted")).unwrap();
+        std::fs::write(&mode, "missing-reply").unwrap();
+        let error = host
+            .restart(1, true, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        let error = error.downcast_ref::<model::Error>().unwrap();
+        assert_eq!(error.code, ErrorCode::Unknown);
+        assert_eq!(error.details["submitted"], true);
+        assert!(error.message.contains("system manager unavailable"));
+    }
+
+    #[tokio::test]
+    async fn lifecycle_uses_the_terminal_service_sample_for_its_result() {
+        let (temporary, host) = offline_host().await;
+        trace_jobs(&host);
+        let mode = temporary.path().join("mode");
+        let calls = temporary.path().join("calls");
+        std::fs::write(&mode, "stopped").unwrap();
+        let stopped = host.stop(1, true, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(stopped["active"], "inactive");
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "stop\nshow\n");
+        std::fs::remove_file(temporary.path().join("submitted")).unwrap();
+        std::fs::write(&calls, "").unwrap();
+        std::fs::write(&mode, "failed").unwrap();
+        let failed = host
+            .restart(1, true, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(failed.to_string().contains("exit status 78"));
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap(),
+            "daemon-reload\nshow\nrestart\nshow\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_jobs_reload_once_after_a_selected_room_passes_preflight() {
+        use crate::host_operations::HostOperation;
+        let (temporary, host) = offline_host().await;
+        let cluster =
+            crate::rooms::build_template("pure_survival", 2, "fixture", None, None).unwrap();
+        host.create(&Room::new(2, cluster).unwrap()).await.unwrap();
+        trace_jobs(&host);
+        let calls = temporary.path().join("calls");
+        let mode = temporary.path().join("mode");
+        std::fs::write(&mode, "").unwrap();
+        let start = HostOperation::Start {
+            wait: false,
+            timeout: 3.0,
+        };
+        for (operation, reloads) in [
+            (&start, 1),
+            (
+                &HostOperation::Restart {
+                    wait: false,
+                    timeout: 3.0,
+                },
+                1,
+            ),
+            (
+                &HostOperation::Stop {
+                    wait: false,
+                    timeout: 3.0,
+                },
+                0,
+            ),
+        ] {
+            std::fs::write(&calls, "").unwrap();
+            let rows = host.batch(&[2, 3, 1], operation).await.unwrap();
+            assert_eq!(
+                rows.iter()
+                    .map(|row| row["result"]["ok"].as_bool().unwrap())
+                    .collect::<Vec<_>>(),
+                [true, false, true]
+            );
+            let trace = std::fs::read_to_string(&calls).unwrap();
+            assert_eq!(
+                trace
+                    .lines()
+                    .filter(|line| *line == "daemon-reload")
+                    .count(),
+                reloads
+            );
+        }
+        std::fs::write(&calls, "").unwrap();
+        assert!(
+            host.batch_matching(&[2, 1], &start, Some("other"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            host.batch(&[3], &start).await.unwrap()[0]["result"]["ok"],
+            false
+        );
+        assert!(std::fs::read_to_string(&calls).unwrap().is_empty());
+        std::fs::write(&mode, "reject-reload").unwrap();
+        let rows = host.batch(&[1, 2], &start).await.unwrap();
+        assert!(rows.iter().all(|row| {
+            row["result"]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("fixture rejected job")
+        }));
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "daemon-reload\n");
     }
 
     fn closed_policy() -> Policy {
@@ -1154,7 +1470,7 @@ mod tests {
             "{}: Container.Volume must mount the selected room directory",
             path.display()
         );
-        assert!(host.managed_numbers().unwrap().is_empty());
+        assert_eq!(host.managed_numbers().unwrap(), [1]);
         assert_eq!(
             host.stop(1, false, Duration::from_secs(2))
                 .await
@@ -1170,6 +1486,28 @@ mod tests {
             std::fs::write(&host.systemd.executable, format!(
                 "#!/bin/sh\ncase \"$*\" in *show*) printf 'Id=dst-001.service\\nLoadState=loaded\\nActiveState={active}\\nSubState={sub}\\nJob=0\\nResult=success\\n';; *) exit 1;; esac\n"
             )).unwrap();
+            assert_eq!(
+                host.wait_ready(1, Duration::from_secs(1))
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+            assert_eq!(
+                host.set_policy(1, &closed_policy())
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+            let change = Request::SetAdmin {
+                userid: "KU_test".into(),
+                enabled: true,
+            };
+            assert_eq!(
+                host.call(1, change).await.unwrap_err().to_string(),
+                expected
+            );
             assert_eq!(
                 host.start(1, false, Duration::from_secs(2))
                     .await
@@ -1195,6 +1533,7 @@ mod tests {
             }
         }
         for request in [
+            Request::Start {},
             Request::Restart { notice: None },
             Request::UpdateMods {
                 restart: false,
@@ -1225,6 +1564,48 @@ mod tests {
         assert_eq!(
             std::fs::read(directory.join(crate::files::STATE_FILE)).unwrap(),
             before
+        );
+    }
+
+    #[tokio::test]
+    async fn host_edits_do_not_deploy_a_standalone_room() {
+        let (_temporary, host) = offline_host().await;
+        let room = host.rooms.path(1).unwrap();
+        let unit = host.quadlet_dir.join("dst-001.container");
+        let lock = room.join(files::ROOM_LOCK_FILE);
+        std::fs::remove_file(&unit).unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        let standalone = RoomStore::new(host.rooms.root());
+        let definition = standalone.load(1).unwrap();
+        let state = std::fs::read(room.join(files::STATE_FILE)).unwrap();
+        for result in [
+            host.edit(&definition).await,
+            host.edit_fields(1, &[("/policy/timezone".into(), json!("UTC"))], &[])
+                .await,
+        ] {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("no managed Quadlet")
+            );
+        }
+        assert_eq!(std::fs::read(room.join(files::STATE_FILE)).unwrap(), state);
+        assert!(!unit.exists());
+        assert!(!lock.exists());
+        standalone.save_policy(&definition).unwrap();
+    }
+
+    #[test]
+    fn discovery_reports_an_unreadable_ownership_marker() {
+        let directory = tempfile::tempdir().unwrap();
+        let host = Host::new(directory.path().join("rooms"), directory.path());
+        let malformed = directory.path().join("dst-002.container");
+        std::fs::create_dir(&malformed).unwrap();
+        let error = host.managed_numbers().unwrap_err();
+        assert!(
+            error.to_string().contains(malformed.to_str().unwrap()),
+            "{error}"
         );
     }
 
@@ -1299,6 +1680,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn offline_status_checks_native_workshop_scripts_without_requiring_a_download_list() {
+        let (_temporary, host) = offline_host().await;
+        let directory = host.rooms.path(1).unwrap();
+        let setup = directory.join(crate::mods::SETUP);
+        let script = "local id = '42'\nServerModSetup(id)\n";
+        std::fs::write(&setup, script).unwrap();
+        assert!(host.status(1, false).await.unwrap()["configuration_error"].is_null());
+        let view = host.load(1).await.unwrap_err();
+        let edit = host
+            .edit_fields(1, &[("/cluster/downloads/items".into(), json!([7]))], &[])
+            .await
+            .unwrap_err();
+        for error in [view, edit] {
+            assert!(error.to_string().contains("Edit this file directly"));
+        }
+        assert_eq!(std::fs::read_to_string(&setup).unwrap(), script);
+
+        let overrides = directory.join("forest/modoverrides.lua");
+        let original = std::fs::read(&overrides).unwrap();
+        std::fs::write(&overrides, "PRIVATE_VALUE has invalid syntax").unwrap();
+        assert_eq!(
+            host.status(1, false).await.unwrap()["configuration_error"],
+            format!("{}: invalid shard mods configuration", overrides.display())
+        );
+        std::fs::write(&overrides, original).unwrap();
+        std::fs::write(&setup, "ServerModSetup('PRIVATE_VALUE'").unwrap();
+        assert_eq!(
+            host.status(1, false).await.unwrap()["configuration_error"],
+            format!("{}: invalid Workshop downloads", setup.display())
+        );
+    }
+
+    #[tokio::test]
     async fn status_rechecks_the_service_after_an_offline_read_error() {
         let (temporary, host) = offline_host().await;
         let marker = temporary.path().join("starting");
@@ -1336,9 +1750,15 @@ mod tests {
                 .read_state()
                 .unwrap();
             for action in ["start", "restart"] {
-                host.transition(1, action, false, Duration::from_secs(2))
-                    .await
-                    .unwrap();
+                host.transition(
+                    1,
+                    action,
+                    false,
+                    Duration::from_secs(2),
+                    host.systemd.reload_for_jobs(),
+                )
+                .await
+                .unwrap();
                 assert_eq!(
                     RoomLock::try_acquire(&directory)
                         .unwrap()
@@ -1400,8 +1820,10 @@ mod tests {
         let targets = json!({"42":{"version":"2","shards":["Master"]}});
         maintenance.mods.targets = serde_json::from_value(targets.clone()).unwrap();
         maintenance.save(&mut lock).unwrap();
+        let legacy = json!({"sessions":{"forest":"SURFACE","cave":"CAVES"},"last_active_at":70});
         lock.update_state(|document| {
             document.insert("recovery".into(), json!({"used":true}));
+            document.get_mut("policy_state").unwrap()["activity"] = legacy.clone();
             Ok(())
         })
         .unwrap();
@@ -1441,6 +1863,8 @@ if 'show' in sys.argv:
             json!({"number":1, "stage":"daemon_reload", "applied":true})
         );
         let state: Value = serde_json::from_slice(&std::fs::read(&control).unwrap()).unwrap();
+        assert_eq!(state["policy_state"]["activity"], legacy);
+        assert_eq!(state["recovery"], json!({"used":true}));
         let pending = &state["policy_state"]["mods"];
         assert!(pending["origin"]["operation_id"].is_string());
         assert_eq!(pending["origin"]["source"], "manual");
@@ -1473,6 +1897,21 @@ if 'show' in sys.argv:
             if !restart {
                 assert_eq!(&intent, pending);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_maintenance_preserves_failed_services_until_an_explicit_restart() {
+        let (_temporary, host) = offline_host().await;
+        let control = host.rooms.path(1).unwrap().join(files::STATE_FILE);
+        let before = std::fs::read(&control).unwrap();
+        for result in ["exit-code", "start-limit-hit"] {
+            std::fs::write(&host.systemd.executable, format!(
+                "#!/bin/sh\ncase \"$*\" in *show*) printf 'Id=dst-001.service\\nLoadState=loaded\\nActiveState=failed\\nJob=0\\nResult={result}\\n';; *) exit 1;; esac\n"
+            )).unwrap();
+            let error = host.update_mods(1, false, None).await.unwrap_err();
+            assert!(error.to_string().contains("use host restart"), "{error}");
+            assert_eq!(std::fs::read(&control).unwrap(), before);
         }
     }
 
@@ -1708,11 +2147,9 @@ if 'show' in sys.argv:
             .replace("TimeoutStopSec=600", "TimeoutStopSec=420");
         std::fs::write(&unit_path, &old).unwrap();
         assert!(
-            host.edit(&changed)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("unsupported or inconsistent managed Quadlet fields")
+            host.edit(&changed).await.unwrap_err().to_string().contains(
+                "unsupported or inconsistent managed Quadlet field: Container.StopSignal"
+            )
         );
         assert_eq!(std::fs::read(root.join("001/cluster.ini")).unwrap(), native);
         assert_eq!(std::fs::read_to_string(&unit_path).unwrap(), old);
@@ -1739,10 +2176,23 @@ if 'show' in sys.argv:
         let status = host.status(1, true).await.unwrap();
         assert!(status["configuration_error"].is_string());
         assert_eq!(status["active"], "inactive");
+        let dropin = host.quadlet_dir.join("dst-001.container.d");
+        std::fs::create_dir(&dropin).unwrap();
+        let settings = dropin.join("service.conf");
+        std::fs::write(&settings, "[Service]\nRestart=always\n").unwrap();
         host.stop(1, true, Duration::from_secs(2)).await.unwrap();
-        let calls = std::fs::read_to_string(trace).unwrap();
+        let calls = std::fs::read_to_string(&trace).unwrap();
         assert!(calls.contains("--no-block stop -- dst-001.service"));
         assert!(!calls.contains("daemon-reload"));
         assert!(!calls.contains("start --"));
+        std::fs::write(settings, "[Container]\nStopSignal=SIGKILL\n").unwrap();
+        assert!(
+            host.stop(1, false, Duration::from_secs(2))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("Container.StopSignal")
+        );
+        assert_eq!(std::fs::read_to_string(trace).unwrap(), calls);
     }
 }

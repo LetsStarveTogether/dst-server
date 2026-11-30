@@ -38,16 +38,10 @@ impl StopReservation {
             Envelope::new(Target::Room, Request::Stop { notice })?,
             true,
             Some(parent),
-            Some(self),
+            Some(PreparedMutation::ReservedStop(self)),
         )
         .await
-        .map_err(|error| {
-            if error.is_shutdown() {
-                Error::shutdown(ErrorCode::Unknown)
-            } else {
-                error
-            }
-        })
+        .map_err(interrupted_by_shutdown)
     }
 
     pub(super) fn handoff(

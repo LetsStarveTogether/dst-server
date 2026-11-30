@@ -3,6 +3,7 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use anyhow::{Result, ensure};
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -138,19 +139,32 @@ pub fn outcome(number: u16, result: Result<Value>) -> Value {
 
 impl Host {
     pub async fn operate(&self, number: u16, operation: &HostOperation) -> Result<Value> {
+        self.operate_with_reload(number, operation, self.systemd.reload_for_jobs())
+            .await
+    }
+
+    async fn operate_with_reload(
+        &self,
+        number: u16,
+        operation: &HostOperation,
+        reload: impl Future<Output = crate::model::Result<()>>,
+    ) -> Result<Value> {
         operation.validate()?;
         self.rooms.path(number)?;
         match operation {
             HostOperation::Status { game } => self.status(number, *game).await,
             HostOperation::Diagnose => self.diagnose(number).await,
             HostOperation::Start { wait, timeout } => {
-                self.start(number, *wait, duration(*timeout)?).await
+                self.transition(number, "start", *wait, duration(*timeout)?, reload)
+                    .await
             }
             HostOperation::Stop { wait, timeout } => {
-                self.stop(number, *wait, duration(*timeout)?).await
+                self.transition(number, "stop", *wait, duration(*timeout)?, reload)
+                    .await
             }
             HostOperation::Restart { wait, timeout } => {
-                self.restart(number, *wait, duration(*timeout)?).await
+                self.transition(number, "restart", *wait, duration(*timeout)?, reload)
+                    .await
             }
             HostOperation::WaitReady { timeout } => {
                 self.wait_ready(number, duration(*timeout)?).await
@@ -189,7 +203,7 @@ impl Host {
 
     pub async fn list(&self) -> Result<Vec<Value>> {
         self.batch(
-            &self.discover_services(false)?,
+            &self.managed_numbers()?,
             &HostOperation::Status { game: false },
         )
         .await
@@ -207,16 +221,24 @@ impl Host {
     ) -> Result<Vec<Value>> {
         self.validate_batch(numbers)?;
         operation.validate()?;
+        // Only rooms that pass their own start checks poll this shared reload.
+        let reload = self.systemd.reload_for_jobs().shared();
         Ok(crate::batch::collect(
-            numbers.iter().copied().map(|number| async move {
-                if let Some(template) = template {
-                    match self.rooms.template(number) {
-                        Ok(saved) if saved.as_deref() != Some(template) => return None,
-                        Err(error) => return Some(outcome(number, Err(error))),
-                        Ok(_) => {}
+            numbers.iter().copied().map(|number| {
+                let reload = reload.clone();
+                async move {
+                    if let Some(template) = template {
+                        match self.rooms.template(number) {
+                            Ok(saved) if saved.as_deref() != Some(template) => return None,
+                            Err(error) => return Some(outcome(number, Err(error))),
+                            Ok(_) => {}
+                        }
                     }
+                    Some(outcome(
+                        number,
+                        self.operate_with_reload(number, operation, reload).await,
+                    ))
                 }
-                Some(outcome(number, self.operate(number, operation).await))
             }),
             8,
         )

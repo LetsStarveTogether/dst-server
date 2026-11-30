@@ -137,20 +137,13 @@ pub(super) fn numbers(values: &[String]) -> Result<Vec<u16>> {
     Ok(result.into_iter().collect())
 }
 
-fn select(host: &Host, selection: &Selection, operation: &HostOperation) -> Result<Vec<u16>> {
+fn select(host: &Host, selection: &Selection) -> Result<Vec<u16>> {
     ensure!(
         selection.all || !selection.rooms.is_empty() || selection.template.is_some(),
         "select --room, --template or --all explicitly"
     );
     if selection.rooms.is_empty() {
-        let query = match operation {
-            HostOperation::Status { .. }
-            | HostOperation::Diagnose
-            | HostOperation::WaitReady { .. } => true,
-            HostOperation::Call { request } => !request.mutating(),
-            _ => false,
-        };
-        host.discover_services(!query)
+        host.managed_numbers()
     } else {
         numbers(&selection.rooms)
     }
@@ -293,7 +286,7 @@ pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
         }
     };
     operation.validate()?;
-    let selected = select(&host, &selection, &operation)?;
+    let selected = select(&host, &selection)?;
     let results = host
         .batch_matching(&selected, &operation, selection.template.as_deref())
         .await?;

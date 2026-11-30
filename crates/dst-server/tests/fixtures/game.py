@@ -281,9 +281,13 @@ while True:
             data = json.loads(response.read_text())
     if method == "presence":
         data = {**presence(), "day": 3, "outdated_mods": []}
+        source = root / name / "presence.json"
+        if source.exists():
+            data.update(json.loads(source.read_text()))
     if method == "list_snapshots":
+        base = "save/session" if name == "Master" else "session"
         snapshots = [
-            {"snapshot_id": i, "world_file": f"session/{session}/{i:010}"}
+            {"snapshot_id": i, "world_file": f"{base}/{session}/{i:010}"}
             for i in range(snapshot - 1, 0, -1)
             if params.get("before") is None or i < params["before"]
         ]
@@ -330,6 +334,8 @@ while True:
             )
             time.sleep(0.2)
         data = {"output": "captured", "values": [], "error": None, "truncated": False}
+    if method == "despawn":
+        (root / "player-loading").touch()
     if method == "locate_player":
         location = (
             (root / "player-location").read_text()

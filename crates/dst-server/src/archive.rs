@@ -374,7 +374,12 @@ pub fn prepare(room: &RoomReader, number: u16, options: &ExportOptions) -> Resul
     };
     let files = native::NativeFiles::read_directory(room, conversion)?;
     let configuration = files.configuration()?;
-    let files = files.normalize(configuration, options.configuration.as_ref(), conversion)?;
+    let files = files.normalize(
+        configuration,
+        options.configuration.as_ref(),
+        conversion,
+        Some(room),
+    )?;
     Ok(PreparedArchive {
         filename: format!("DST-{room_id}-{}.7z", ulid::Ulid::generate()),
         room_id,

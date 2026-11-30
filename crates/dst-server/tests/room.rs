@@ -705,6 +705,43 @@ async fn native_optionals_and_permissions_use_the_master_authority() {
 }
 
 #[tokio::test]
+async fn despawn_distinguishes_failed_routing_from_failed_confirmation() {
+    let (temp, room) = room();
+    let root = temp.path().join("cluster");
+    invoke(&room, Request::Start {}).await.unwrap();
+    let despawn = || Request::Despawn {
+        userid: "KU_ABC".into(),
+    };
+    let lookup = root.join("Caves/locate_player-response.json");
+    let failed_lookup = r#"{"ok":false,"error":"lua_error"}"#;
+    fs::write(&lookup, failed_lookup).unwrap();
+    let error = invoke(&room, despawn()).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Lua);
+    assert!(!root.join("player-loading").exists());
+    fs::remove_file(&lookup).unwrap();
+
+    let hold = root.join("Master/hold-despawn");
+    fs::write(&hold, "").unwrap();
+    let request = {
+        let room = room.clone();
+        tokio::spawn(async move { invoke(&room, despawn()).await })
+    };
+    until(&room, || root.join("Master/despawn-waiting").exists()).await;
+    fs::write(&lookup, failed_lookup).unwrap();
+    fs::remove_file(hold).unwrap();
+    let error = request.await.unwrap().unwrap_err();
+    assert!(root.join("player-loading").exists());
+    assert_eq!(error.code, ErrorCode::Unknown);
+    assert_eq!(error.details["cause"]["code"], "lua");
+    assert_eq!(error.details["shard"], "Master");
+
+    fs::remove_file(lookup).unwrap();
+    fs::remove_file(root.join("player-loading")).unwrap();
+    assert_eq!(invoke(&room, despawn()).await.unwrap(), true);
+    room.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn kick_handles_loading_and_migrating_connections_and_reports_partial_failures() {
     for (scenario, state, shard) in [
         ("lobby", "loading", None),
@@ -1250,6 +1287,10 @@ async fn rollback_uses_clock_metadata_only_to_match_days() {
     .await
     .unwrap();
     assert_eq!(catalog["snapshots"][0]["snapshot_id"], 4);
+    assert_eq!(
+        catalog["snapshots"][0]["world_file"],
+        "save/session/S_Master/0000000004"
+    );
     assert_eq!(catalog["snapshots"][0]["metadata"], Value::Null);
     assert_eq!(catalog["snapshots"][1]["metadata"]["day"], 3);
     assert_eq!(catalog["snapshots"][3]["metadata"], Value::Null);
@@ -1375,6 +1416,30 @@ async fn regeneration_reports_unknown_when_the_reloaded_shards_cannot_be_confirm
 async fn health_checks_each_native_self_id_and_waits_for_its_ready_peers() {
     let (temp, room) = room();
     invoke(&room, Request::Start {}).await.unwrap();
+    for caves_method in ["connected_shards", "health"] {
+        let checks =
+            [("Master", "connected_shards"), ("Caves", caves_method)].map(|(name, method)| {
+                let shard = temp.path().join("cluster").join(name);
+                (
+                    shard.join(format!("hold-{method}")),
+                    shard.join(format!("{method}-waiting")),
+                )
+            });
+        for (hold, _) in &checks {
+            fs::write(hold, "").unwrap();
+        }
+        let probe = {
+            let room = room.clone();
+            tokio::spawn(async move { room.refresh_health().await })
+        };
+        until(&room, || checks.iter().all(|(_, waiting)| waiting.exists())).await;
+        for (hold, waiting) in checks {
+            fs::remove_file(hold).unwrap();
+            fs::remove_file(waiting).unwrap();
+        }
+        probe.await.unwrap().unwrap();
+    }
+
     let caves = temp.path().join("cluster/Caves");
     let runtime = caves.join("reload-during-runtime");
     fs::write(&runtime, "").unwrap();
@@ -1421,6 +1486,9 @@ async fn health_checks_each_native_self_id_and_waits_for_its_ready_peers() {
     assert_eq!(error.code, ErrorCode::Timeout);
     assert_eq!(error.details["shards"], json!(["Caves"]));
     assert_eq!(error.details["command"], "connected_shards");
+    assert!(error.details["cause"]["request_id"].is_string());
+    assert_eq!(error.details["cause"]["written"], true);
+    assert_eq!(error.details["cause"]["accepted"], true);
     fs::remove_file(held).unwrap();
     assert!(
         runtime.exists(),

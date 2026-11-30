@@ -66,7 +66,7 @@ pub(crate) fn lock_for_launch(directory: &Path) -> crate::model::Result<files::R
         .map_err(launch_error)
 }
 
-pub(crate) fn launch_topology(room: &files::RoomLock) -> crate::model::Result<Cluster> {
+pub(crate) fn launch_topology(room: &RoomReader) -> crate::model::Result<Cluster> {
     let inspect = || -> Result<Cluster> {
         ensure!(
             room.directory().parent().is_some(),
@@ -207,17 +207,6 @@ pub(crate) fn is_game_storage_directory(name: &str) -> bool {
 
 pub(crate) fn reserved_game_storage(name: &str) -> bool {
     is_game_storage_directory(name) || name.eq_ignore_ascii_case("banned_mods.txt")
-}
-
-pub(crate) fn check_storage_marker(path: &Path) -> Result<()> {
-    let mut parts = path.iter();
-    if let Some(name) = parts.next().and_then(|part| part.to_str())
-        && reserved_game_storage(name)
-        && parts.next().is_some_and(|part| part == "server.ini")
-    {
-        validate_configured_shard_name(name)?;
-    }
-    Ok(())
 }
 
 pub(crate) fn validate_configured_shard_name(name: &str) -> Result<()> {
@@ -434,7 +423,8 @@ mod tests {
     }
 
     fn discover_for_launch(directory: &Path) -> crate::model::Result<Cluster> {
-        launch_topology(&lock_for_launch(directory)?)
+        let room = lock_for_launch(directory)?;
+        launch_topology(&room)
     }
 
     #[test]

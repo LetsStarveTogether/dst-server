@@ -54,7 +54,11 @@ def check_save(binary: Path, fixture: Path, state: dict, report: dict) -> None:
                 catalog = call(binary, fixture, report, "list_snapshots", shard=name)
                 assert catalog["session_id"] == runtime["session_id"], catalog
                 worlds = (
-                    fixture / "cluster" / name / "save" / entry["world_file"]
+                    fixture
+                    / "cluster"
+                    / name
+                    / "save"
+                    / entry["world_file"].removeprefix("save/")
                     for entry in catalog["snapshots"]
                     if entry["world_file"]
                     and entry["snapshot_id"] >= before[name]["snapshot"]

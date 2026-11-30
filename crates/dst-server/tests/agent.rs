@@ -426,8 +426,30 @@ async fn online_edit_distinguishes_preflight_from_failed_readback() {
     let contents = fs::read(&unit).unwrap();
     fs::remove_file(&unit).unwrap();
     assert!(host.edit_fields(1, &append, &[]).await.is_err());
+    assert!(host.connect(1).await.is_err());
+    assert!(host.wait_ready(1, Duration::from_secs(1)).await.is_err());
     assert_eq!(call(&client, Request::ReadConfiguration {}).await, original);
     fs::write(&unit, contents).unwrap();
+
+    let dropins = host.quadlet_dir.join("dst-001.container.d");
+    fs::create_dir(&dropins).unwrap();
+    let override_file = dropins.join("service.conf");
+    fs::write(&override_file, "[Service]\nRestart=always\n").unwrap();
+    assert!(host.status(1, false).await.unwrap()["configuration_error"].is_string());
+    assert_eq!(
+        host.wait_ready(1, Duration::from_secs(1)).await.unwrap()["desired"],
+        false
+    );
+    fs::write(&override_file, "[Container]\nServiceName=another-room\n").unwrap();
+    assert!(
+        host.wait_ready(1, Duration::from_secs(1))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Container.ServiceName")
+    );
+    assert!(host.connect(1).await.is_err());
+    fs::remove_file(override_file).unwrap();
 
     // The Agent can still edit policy when the native configuration is unreadable.
     let ini = agent.root.join("cluster.ini");
@@ -731,13 +753,7 @@ async fn closed_start_clears_finished_legacy_recovery_without_starting_games() {
 
 #[tokio::test]
 async fn policy_changes_open_and_close_games_repeatedly_in_the_same_agent() {
-    let mut agent = Agent::spawn(true, false);
-    let client = agent.client_in_phase("stopped").await;
-    let mut host =
-        dst_server::host::Host::new(agent.directory.path(), agent.directory.path().join("units"));
-    host.systemd.executable = agent.directory.path().join("systemctl");
-    fs::write(&host.systemd.executable, "#!/bin/sh\nprintf 'Id=dst-001.service\\nLoadState=loaded\\nActiveState=active\\nSubState=running\\nJob=0\\nResult=success\\n'\n").unwrap();
-    fs::set_permissions(&host.systemd.executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let (mut agent, client, host) = online_host().await;
     assert_eq!(
         host.wait_ready(1, Duration::from_secs(2)).await.unwrap()["desired"],
         false

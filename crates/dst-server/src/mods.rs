@@ -56,7 +56,7 @@ pub const EXECUTABLE: &str = "bin64/dontstarve_dedicated_server_nullrenderer_x64
 pub const UPDATE_PROCESS_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const UPDATE_COMPLETE: &str =
     "FinishDownloadingServerMods Complete! Process trying to quit nicely..";
-const SETUP: &str = "mods/dedicated_server_mods_setup.lua";
+pub(crate) const SETUP: &str = "mods/dedicated_server_mods_setup.lua";
 const SETTINGS: &str = "mods/modsettings.lua";
 const SETUP_FAILURE: &str = "#ERROR: Failure to load dedicated_server_mods_setup.lua:";
 const DOWNLOAD_TIMEOUT: &str = "DownloadServerMods timed out with no response from Workshop...";

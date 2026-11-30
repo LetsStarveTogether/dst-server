@@ -9,20 +9,18 @@ struct SnapshotPage {
     has_more: bool,
 }
 
-fn world_file(session: &str, id: u64) -> String {
-    format!("session/{session}/{id:010}")
-}
-
-fn world_path(shard: &str, file: &str) -> PathBuf {
-    Path::new(shard).join("save").join(file)
-}
-
 fn clock_day(metadata: &Value) -> Option<u64> {
     metadata["clock"]["cycles"].as_u64()?.checked_add(1)
 }
 
-fn snapshot_metadata(room: &RoomReader, shard: &str, snapshot: &Snapshot) -> Option<Value> {
-    let path = world_path(shard, snapshot.world_file.as_deref()?);
+fn snapshot_metadata(
+    room: &RoomReader,
+    shard: &str,
+    session: &str,
+    snapshot: &Snapshot,
+) -> Option<Value> {
+    let (_, path) =
+        crate::saves::snapshot_file(shard, session, snapshot.world_file.as_deref()?).ok()?;
     if !recovery::nonempty_world_file(room, &path) {
         return None;
     }
@@ -109,8 +107,8 @@ impl Room {
                 ));
             }
             if let Some(file) = &snapshot.world_file
-                && (*file != world_file(&page.session_id, snapshot.snapshot_id)
-                    || recovery::native_path(shard, &page.session_id, file).is_err())
+                && !crate::saves::snapshot_file(shard, &page.session_id, file)
+                    .is_ok_and(|(id, _)| id == snapshot.snapshot_id)
             {
                 return Err(Error::new(
                     ErrorCode::Protocol,
@@ -134,7 +132,10 @@ impl Room {
             .snapshots
             .iter()
             .map(|snapshot| {
-                snapshot_record(snapshot, snapshot_metadata(self.reader(), shard, snapshot))
+                snapshot_record(
+                    snapshot,
+                    snapshot_metadata(self.reader(), shard, &page.session_id, snapshot),
+                )
             })
             .collect();
         if identity(&driver.snapshot())? != initial {
@@ -166,28 +167,24 @@ impl Room {
                 return Ok(false);
             };
             if let Some(day) = day
-                && self.with_lock(|lock| {
-                    Ok(snapshot_metadata(lock, name, snapshot)
-                        .as_ref()
-                        .and_then(clock_day))
-                })? != Some(day)
+                && snapshot_metadata(self.reader(), name, &identity.session_id, snapshot)
+                    .as_ref()
+                    .and_then(clock_day)
+                    != Some(day)
             {
                 return Ok(false);
             }
         }
-        self.has_snapshot_files(id, sessions)
+        Ok(self.has_snapshot_files(id, sessions))
     }
 
-    fn has_snapshot_files(
-        &self,
-        id: u64,
-        sessions: &BTreeMap<String, SessionIdentity>,
-    ) -> Result<bool> {
-        self.with_lock(|lock| {
-            Ok(sessions.iter().all(|(name, identity)| {
-                let file = world_file(&identity.session_id, id);
-                recovery::nonempty_world_file(lock, &world_path(name, &file))
-            }))
+    fn has_snapshot_files(&self, id: u64, sessions: &BTreeMap<String, SessionIdentity>) -> bool {
+        sessions.iter().all(|(name, identity)| {
+            let file = Path::new(name)
+                .join("save/session")
+                .join(&identity.session_id)
+                .join(format!("{id:010}"));
+            recovery::nonempty_world_file(self.reader(), &file)
         })
     }
     async fn select_snapshot(
@@ -211,7 +208,7 @@ impl Room {
                 // Each native page is newest first. Keep only its earliest complete match.
                 for snapshot in candidates.rev() {
                     let metadata =
-                        self.with_lock(|lock| Ok(snapshot_metadata(lock, &master, snapshot)))?;
+                        snapshot_metadata(self.reader(), &master, &page.session_id, snapshot);
                     if metadata.as_ref().and_then(clock_day) == Some(day)
                         && self
                             .complete_snapshot(snapshot.snapshot_id, sessions, Some(day))
@@ -236,12 +233,10 @@ impl Room {
                             "requested snapshot is missing from a configured shard",
                         ));
                     }
-                    return self.with_lock(|lock| {
-                        Ok(snapshot_record(
-                            snapshot,
-                            snapshot_metadata(lock, &master, snapshot),
-                        ))
-                    });
+                    return Ok(snapshot_record(
+                        snapshot,
+                        snapshot_metadata(self.reader(), &master, &page.session_id, snapshot),
+                    ));
                 }
             }
             if !page.has_more {
@@ -279,7 +274,54 @@ impl Room {
             .collect()
     }
 
-    pub(super) async fn reload(&self, target: &Target, request: &Request) -> Result<Value> {
+    async fn confirm_empty_for_regeneration(
+        &self,
+        master: &str,
+        worlds: &BTreeMap<String, SessionIdentity>,
+        idle: Option<&IdleRegeneration>,
+    ) -> Result<bool> {
+        let mut inputs = crate::policy::Inputs {
+            game_running: true,
+            expected_shards: worlds.keys().cloned().collect(),
+            ..Default::default()
+        };
+        for (name, identity) in worlds {
+            let value = self.native(name, "presence", json!({})).await?;
+            inputs
+                .record_presence(name, &identity.session_id, name == master, value)
+                .map_err(|error| {
+                    Error::new(
+                        ErrorCode::Protocol,
+                        format!("invalid {name} presence: {error}"),
+                    )
+                })?;
+        }
+        // A shard may reload after it answers while the next shard is still being sampled.
+        inputs.all_ready = self.identities()? == *worlds;
+        if let Some(idle) = idle {
+            return idle
+                .clock
+                .lock()
+                .unwrap()
+                .commit_regeneration(chrono::Utc::now(), &inputs, &idle.expected_sessions)
+                .map_err(|error| Error::new(ErrorCode::Protocol, error.to_string()));
+        }
+        if inputs.reliable_empty() {
+            Ok(true)
+        } else {
+            Err(Error::new(
+                ErrorCode::Conflict,
+                "regeneration requires a current empty observation from every shard",
+            ))
+        }
+    }
+
+    pub(super) async fn reload(
+        &self,
+        target: &Target,
+        request: &Request,
+        idle: Option<&IdleRegeneration>,
+    ) -> Result<Value> {
         self.require_ready()?;
         let initial = self.identities()?;
         let mut shard = self.master();
@@ -327,17 +369,11 @@ impl Room {
                 require_empty: Some(true),
                 ..
             } => {
-                for name in initial.keys() {
-                    let presence = self.native(name, "presence", json!({})).await?;
-                    if presence["reliable"] != true
-                        || presence["client_count"] != 0
-                        || presence["player_count"] != 0
-                    {
-                        return Err(Error::new(
-                            ErrorCode::Conflict,
-                            "regeneration requires every shard to be empty",
-                        ));
-                    }
+                if !self
+                    .confirm_empty_for_regeneration(&shard, &initial, idle)
+                    .await?
+                {
+                    return Ok(Value::Bool(false));
                 }
             }
             Request::RegenerateShard { .. } => {
@@ -354,7 +390,7 @@ impl Room {
                     "world changed during snapshot selection",
                 ));
             }
-            if !self.has_snapshot_files(id, &initial)? {
+            if !self.has_snapshot_files(id, &initial) {
                 return Err(Error::new(
                     ErrorCode::NotFound,
                     "rollback target is incomplete",
@@ -386,15 +422,11 @@ impl Room {
         self.confirm_reload(request, &shard, &initial, snapshot_id, deadline)
             .await
             .map_err(|cause| {
-                let mut details = json!({"command":method, "shard":shard, "cause":cause});
-                if let Some(error) = dispatch_error {
-                    details["dispatch"] = json!(error);
+                let mut error = unconfirmed(method, &shard, cause);
+                if let Some(dispatch) = dispatch_error {
+                    error.details["dispatch"] = json!(dispatch);
                 }
-                Error::new(
-                    ErrorCode::Unknown,
-                    format!("cannot confirm {method}: {cause}"),
-                )
-                .with_details(details)
+                error
             })?;
         self.set_phase(Phase::Running, None);
         Ok(selected.unwrap_or(Value::Null))

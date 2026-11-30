@@ -53,7 +53,7 @@ struct Controller {
     operations: Mutex<OperationHistory>,
     stable: Mutex<Option<(Vec<model::SessionIdentity>, Instant)>>,
     unhealthy: Mutex<Option<(ShardGenerations, Instant)>>,
-    idle_clock: Mutex<policy::IdleClock>,
+    idle_clock: Arc<Mutex<policy::IdleClock>>,
     error: Mutex<Option<String>>,
     mod_check: Mutex<crate::mods::monitor::Check>,
     mod_check_requested: Notify,
@@ -709,13 +709,15 @@ impl Controller {
                     request: Request::Presence {},
                     timeout: Some(5.0),
                 };
-                if let Ok(value) = self.room.invoke_until_complete(request).await {
-                    if shard.is_master {
-                        inputs.master_day = value["day"].as_u64().filter(|day| *day > 0);
-                    }
-                    if let Ok(presence) = serde_json::from_value(value) {
-                        inputs.presence.insert(shard.name.clone(), presence);
-                    }
+                if let Some(identity) = &shard.identity
+                    && let Ok(value) = self.room.invoke_until_complete(request).await
+                {
+                    let _ = inputs.record_presence(
+                        &shard.name,
+                        &identity.session_id,
+                        shard.is_master,
+                        value,
+                    );
                 }
                 self.room
                     .observe_presence(shard, inputs.presence.get(&shard.name));
@@ -1238,35 +1240,13 @@ impl Controller {
             policy::Action::Regenerate {
                 expected_sessions, ..
             } => {
-                let status = self.room.status();
-                let sessions: BTreeMap<_, _> = status
-                    .shards
-                    .iter()
-                    .filter_map(|shard| {
-                        shard
-                            .identity
-                            .as_ref()
-                            .map(|identity| (shard.name.clone(), identity.session_id.clone()))
-                    })
-                    .collect();
-                if sessions != expected_sessions {
-                    return Err(Error::new(
-                        ErrorCode::StaleReference,
-                        "world changed before idle regeneration",
-                    ));
-                }
-                self.room
-                    .invoke_in_context(
-                        Envelope::new(
-                            Target::Room,
-                            Request::Regenerate {
-                                expected_session_id: sessions.get(&status.master).cloned(),
-                                require_empty: Some(true),
-                            },
-                        )?,
-                        context,
-                    )
+                let regenerated = self
+                    .room
+                    .regenerate_if_idle(expected_sessions, self.idle_clock.clone(), context)
                     .await?;
+                if !regenerated {
+                    return Ok("skipped");
+                }
             }
         }
         Ok("completed")
@@ -1421,7 +1401,7 @@ pub async fn run(options: Options) -> Result<u8> {
         operations: Mutex::new(OperationHistory::default()),
         stable: Mutex::new(None),
         unhealthy: Mutex::new(None),
-        idle_clock: Mutex::default(),
+        idle_clock: Arc::default(),
         error: Mutex::new(None),
         mod_check: Mutex::new(Default::default()),
         mod_check_requested: Notify::new(),
@@ -1929,23 +1909,12 @@ mod tests {
     #[tokio::test]
     async fn policy_interruption_finishes_its_parent_before_the_retained_room_result() {
         let (_directory, _cluster, controller) = running_controller().await;
+        let action = enable_idle_regeneration(&controller).await;
         let mut events = controller
             .room
             .local_log()
             .events
             .subscribe_for_test(crate::rpc::StreamKind::Lifecycle);
-        let action = policy::Action::Regenerate {
-            expected_sessions: controller
-                .room
-                .status()
-                .shards
-                .into_iter()
-                .map(|shard| (shard.name, shard.identity.unwrap().session_id))
-                .collect(),
-            idle_since: Utc::now(),
-            world_day: 3,
-            retention_seconds: 3600,
-        };
         let running = controller.clone();
         let interrupted = controller.interrupted.subscribe();
         let task = tokio::spawn(async move { running.action(action, interrupted).await });
@@ -2366,12 +2335,13 @@ mod tests {
             .with_lock(|lock| one_hour_window(-30).save(lock))
             .unwrap();
         controller.tick().await.unwrap();
-        wait_for(|| controller.exit.borrow().is_some()).await;
-        assert_eq!(*controller.exit.borrow(), Some(CONFIG_EXIT_STATUS));
-        assert!(!matches!(
+        wait_for(|| controller.room.status().phase == Phase::Running).await;
+        assert_eq!(*controller.exit.borrow(), None);
+        assert_eq!(
             controller.recovery().unwrap(),
-            recovery::RecoveryState::Pinned { .. }
-        ));
+            recovery::RecoveryState::Clear {}
+        );
+        assert!(!cluster.join("Master/catalog-calls").exists());
         assert!(
             cluster
                 .join("Master/save/session/S_Master/0000000055")
@@ -3372,7 +3342,7 @@ if '-only_update_server_mods' in sys.argv:
             operations: Mutex::new(OperationHistory::default()),
             stable: Mutex::new(None),
             unhealthy: Mutex::new(None),
-            idle_clock: Mutex::default(),
+            idle_clock: Arc::default(),
             error: Mutex::new(None),
             mod_check: Mutex::new(Default::default()),
             mod_check_requested: Notify::new(),
@@ -4469,7 +4439,7 @@ if '-only_update_server_mods' in sys.argv:
         assert!(controller.policy_state().unwrap().closed_activity.is_none());
     }
 
-    async fn enable_idle_regeneration(controller: &Controller) {
+    async fn enable_idle_regeneration(controller: &Controller) -> policy::Action {
         let inputs = controller
             .inputs(&controller.room.status(), false)
             .await
@@ -4488,7 +4458,127 @@ if '-only_update_server_mods' in sys.argv:
                 &inputs,
             )
             .unwrap();
+        let candidate = policy
+            .plan(&mut state, Utc::now(), &inputs)
+            .unwrap()
+            .action
+            .unwrap();
         *controller.idle_clock.lock().unwrap() = state.clock;
+        candidate
+    }
+
+    #[tokio::test]
+    async fn automatic_regeneration_rechecks_recent_visits_observation_and_current_day() {
+        for (shard, observation) in [
+            ("Caves", json!({"idle_seconds":0.25, "observed_seconds":30})),
+            ("Caves", json!({"observation_epoch":1})),
+            ("Master", json!({"day":9})),
+        ] {
+            let (_dir, cluster, controller) = running_controller().await;
+            let candidate = enable_idle_regeneration(&controller).await;
+            let previous = controller.idle_clock.lock().unwrap().last.clone().unwrap();
+            fs::write(
+                cluster.join(shard).join("presence.json"),
+                observation.to_string(),
+            )
+            .unwrap();
+            let context = OperationContext::new(Source::IdleRegeneration, Layer::Policy, None);
+            let before = Utc::now() - chrono::TimeDelta::seconds(1);
+            assert_eq!(
+                controller
+                    .perform_action(candidate, &context)
+                    .await
+                    .unwrap(),
+                "skipped"
+            );
+            assert!(!cluster.join("reload-request").exists());
+            let last = controller.idle_clock.lock().unwrap().last.clone().unwrap();
+            if observation.get("day").is_some() {
+                assert_eq!(last, previous);
+            } else {
+                assert!(last.last_active_at >= before);
+            }
+
+            // An administrator asking for an empty room may regenerate immediately.
+            controller
+                .invoke(
+                    Envelope::new(
+                        Target::Room,
+                        Request::Regenerate {
+                            expected_session_id: Some("S_Master".into()),
+                            require_empty: Some(true),
+                        },
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let submitted: Value =
+                serde_json::from_slice(&fs::read(cluster.join("reload-request")).unwrap()).unwrap();
+            assert_eq!(submitted["id"], 1);
+            controller.room.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_tick_during_a_stop_notice_preserves_idle_until_the_final_receipts() {
+        let (_dir, cluster, controller) = running_controller().await;
+        enable_idle_regeneration(&controller).await;
+        let previous = controller.idle_clock.lock().unwrap().last.clone();
+        let stopping = {
+            let controller = controller.clone();
+            tokio::spawn(async move {
+                let request = Request::Stop {
+                    notice: Some(model::Countdown {
+                        template: "Closing in {remaining}".into(),
+                        delay: 35.0,
+                        interval: 30.0,
+                        parameters: Default::default(),
+                    }),
+                };
+                controller
+                    .invoke(Envelope::new(Target::Room, request).unwrap())
+                    .await
+            })
+        };
+        wait_for(|| cluster.join("announcements").exists()).await;
+        controller.tick().await.unwrap();
+        assert!(controller.room.finish_stop_notice());
+        stopping.await.unwrap().unwrap();
+        assert_eq!(controller.policy_state().unwrap().closed_activity, previous);
+        controller.room.close_telemetry().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn regeneration_requires_observations_from_the_current_worlds() {
+        let (_dir, cluster, controller) = running_controller().await;
+        let candidate = enable_idle_regeneration(&controller).await;
+        let stale = cluster.join("Caves/presence.json");
+        fs::write(&stale, r#"{"session_id":"old-world"}"#).unwrap();
+        let inputs = controller
+            .inputs(&controller.room.status(), false)
+            .await
+            .unwrap();
+        assert!(!inputs.presence.contains_key("Caves"));
+        fs::remove_file(stale).unwrap();
+
+        let hold = cluster.join("Master/hold-presence");
+        fs::write(&hold, "").unwrap();
+        let running = controller.clone();
+        let task = tokio::spawn(async move {
+            let context = OperationContext::new(Source::IdleRegeneration, Layer::Policy, None);
+            running.perform_action(candidate, &context).await
+        });
+        // Caves already answered. Its Lua runtime now reloads during the Master read.
+        wait_for(|| cluster.join("Master/presence-waiting").exists()).await;
+        fs::write(cluster.join("Caves/reload-during-runtime"), "").unwrap();
+        let request = Envelope::new(Target::Shard("Caves".into()), Request::Runtime {}).unwrap();
+        assert!(controller.invoke(request).await.is_err());
+        wait_for(|| controller.room.driver_states()["Caves"].generation == Some(2)).await;
+        fs::remove_file(hold).unwrap();
+        assert_eq!(task.await.unwrap().unwrap(), "skipped");
+        assert!(!cluster.join("reload-request").exists());
+        controller.room.shutdown().await.unwrap();
     }
 
     async fn wait_for(condition: impl Fn() -> bool) {
@@ -4511,6 +4601,7 @@ if '-only_update_server_mods' in sys.argv:
     async fn policy_queries_allow_mutations_and_discard_the_earlier_idle_observation() {
         let (_directory, cluster, controller) = running_controller().await;
         enable_idle_regeneration(&controller).await;
+        let previous = controller.idle_clock.lock().unwrap().clone();
         let hold = cluster.join("Caves/hold-presence");
         fs::write(&hold, "").unwrap();
         let tick = {
@@ -4537,14 +4628,24 @@ if '-only_update_server_mods' in sys.argv:
         fs::remove_file(hold).unwrap();
         tick.await.unwrap().unwrap();
         assert!(!cluster.join("reload-request").exists());
-        assert!(controller.idle_clock.lock().unwrap().last.is_none());
+        assert_eq!(*controller.idle_clock.lock().unwrap(), previous);
 
         // Current observations still trigger the intended idle policy.
-        enable_idle_regeneration(&controller).await;
         let hold = cluster.join("Master/hold-regenerate");
         fs::write(&hold, "").unwrap();
         controller.tick().await.unwrap();
         wait_for(|| cluster.join("Master/regenerate-waiting").exists()).await;
+        assert!(
+            controller
+                .idle_clock
+                .lock()
+                .unwrap()
+                .last
+                .as_ref()
+                .unwrap()
+                .last_active_at
+                > previous.last.unwrap().last_active_at
+        );
         let current = controller.status().unwrap()["operations"]["current"].clone();
         assert_eq!(current["method"], "regenerate");
         fs::remove_file(hold).unwrap();
@@ -4584,6 +4685,7 @@ if '-only_update_server_mods' in sys.argv:
             })
             .unwrap();
         enable_idle_regeneration(&controller).await;
+        let previous = controller.idle_clock.lock().unwrap().clone();
         advance(recovery::STABLE_RESET - Duration::from_secs(60)).await;
         let hold = cluster.join("Master/hold-presence");
         fs::write(&hold, "").unwrap();
@@ -4616,9 +4718,20 @@ if '-only_update_server_mods' in sys.argv:
                 .unwrap(),
             reload
         );
-        assert!(controller.idle_clock.lock().unwrap().last.is_none());
+        assert_eq!(*controller.idle_clock.lock().unwrap(), previous);
         advance(Duration::from_secs(61)).await;
         controller.tick().await.unwrap();
+        assert!(
+            controller
+                .idle_clock
+                .lock()
+                .unwrap()
+                .last
+                .as_ref()
+                .unwrap()
+                .last_active_at
+                > previous.last.unwrap().last_active_at
+        );
         assert_eq!(
             controller.recovery().unwrap(),
             recovery::RecoveryState::Used {}

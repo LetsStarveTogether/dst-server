@@ -292,6 +292,17 @@ def main() -> None:
                 == "agent_interrupted"
             )
         assert asyncio.run(host.status(2, game=False)) == damaged_status
+        result = subprocess.run(
+            [*command, "stop", "--all", "--no-wait"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        assert result.returncode == 1
+        assert [
+            (row["number"], row["result"]["ok"]) for row in json.loads(result.stdout)
+        ] == [(1, True), (2, False)]
         override.unlink()
         damaged.rmdir()
         damaged.write_bytes(original_ini)

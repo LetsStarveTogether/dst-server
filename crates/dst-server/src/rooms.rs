@@ -135,6 +135,23 @@ impl<'de> Deserialize<'de> for Room {
 }
 
 impl Room {
+    pub(crate) fn read(
+        number: u16,
+        reader: &RoomReader,
+        deployment: DeploymentOptions,
+    ) -> Result<Self> {
+        let state = reader.read_state()?;
+        let room = Self {
+            number,
+            template: saved_template(&state)?,
+            cluster: ClusterConfig::load(reader)?,
+            deployment,
+            policy: Policy::from_document(&state)?,
+        };
+        room.validate()?;
+        Ok(room)
+    }
+
     pub fn new(number: u16, cluster: ClusterConfig) -> Result<Self> {
         let room = Self {
             number,
@@ -179,12 +196,7 @@ impl Room {
 
     pub fn validate(&self) -> Result<()> {
         validate_number(self.number)?;
-        ensure!(
-            self.template
-                .as_ref()
-                .is_none_or(|label| label.len() <= 256),
-            "room template label exceeds 256 UTF-8 bytes"
-        );
+        validate_template(self.template.as_deref())?;
         self.deployment.validate()?;
         self.policy.validate()?;
         Ok(())
@@ -409,10 +421,21 @@ pub struct RoomStore {
     quadlet_dir: Option<PathBuf>,
 }
 
-fn saved_template(state: &serde_json::Map<String, Value>) -> Result<Option<String>> {
-    Ok(serde_json::from_value(
-        state.get("template").cloned().unwrap_or(Value::Null),
-    )?)
+fn validate_template(template: Option<&str>) -> Result<()> {
+    ensure!(
+        template.is_none_or(|label| label.len() <= 256),
+        "room template label exceeds 256 UTF-8 bytes"
+    );
+    Ok(())
+}
+
+pub(crate) fn saved_template(state: &serde_json::Map<String, Value>) -> Result<Option<String>> {
+    let invalid = || settings::NativeFileIssue::new(files::STATE_FILE, "invalid template");
+    let template: Option<String> =
+        serde_json::from_value(state.get("template").cloned().unwrap_or(Value::Null))
+            .with_context(invalid)?;
+    validate_template(template.as_deref()).with_context(invalid)?;
+    Ok(template)
 }
 
 impl RoomStore {
@@ -470,48 +493,15 @@ impl RoomStore {
     }
 
     pub(crate) fn load_from(&self, number: u16, reader: &RoomReader) -> Result<Room> {
-        self.load_from_state(number, reader, &reader.read_state()?)
-    }
-
-    pub(crate) fn load_from_state(
-        &self,
-        number: u16,
-        reader: &RoomReader,
-        control: &serde_json::Map<String, Value>,
-    ) -> Result<Room> {
-        self.read_room(number, reader, control, true)
-    }
-
-    pub(crate) fn load_for_edit(&self, number: u16, guard: &RoomLock) -> Result<Room> {
-        self.read_room(number, guard, &guard.read_state()?, false)
-    }
-
-    fn read_room(
-        &self,
-        number: u16,
-        reader: &RoomReader,
-        control: &serde_json::Map<String, Value>,
-        check_ports: bool,
-    ) -> Result<Room> {
-        let mut room = Room {
-            number,
-            template: saved_template(control).with_context(|| {
-                settings::NativeFileIssue::new(files::STATE_FILE, "invalid template")
-            })?,
-            cluster: ClusterConfig::load(reader)?,
-            deployment: DeploymentOptions::default(),
-            policy: serde_json::from_value(
-                control.get("policy").cloned().unwrap_or_else(|| json!({})),
-            )
-            .with_context(|| settings::NativeFileIssue::new(files::STATE_FILE, "invalid policy"))?,
-        };
-        if let Some(unit) = self.deployment(number, reader.directory())? {
-            if check_ports {
-                unit.check_ports(configured_ports(&room.cluster)?)?;
-            }
-            room.deployment = unit.options;
+        let unit = self.deployment(number, reader.directory())?;
+        let deployment = unit
+            .as_ref()
+            .map(|unit| unit.options.clone())
+            .unwrap_or_default();
+        let room = Room::read(number, reader, deployment)?;
+        if let Some(unit) = unit {
+            unit.check_ports(configured_ports(&room.cluster)?)?;
         }
-        room.validate()?;
         Ok(room)
     }
 

@@ -13,6 +13,9 @@ use full_moon::{
 };
 use serde_json::{Map, Number, Value};
 
+mod shard_index;
+pub(crate) use shard_index::shard_session_id;
+
 pub const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 pub const MAX_NESTING: usize = 64;
 pub const MAX_TOKENS: usize = 65_536;
@@ -30,29 +33,7 @@ pub fn parse_literal(source: &str) -> Result<Value> {
 /// Read a returned object, an empty configuration, or KLEI 1 metadata.
 /// A single terminal NUL is accepted for native snapshot metadata.
 pub fn parse_return_table(source: &str) -> Result<Value> {
-    ensure!(
-        source.len() <= MAX_SOURCE_BYTES,
-        "Lua source exceeds the byte limit"
-    );
-    let source = source.trim();
-    let source = source.strip_suffix('\0').unwrap_or(source).trim_end();
-    let source = if let Some(header) = source.strip_prefix("KLEI") {
-        ensure!(header.starts_with([' ', '\t']), "invalid KLEI header");
-        let header = header.trim_start_matches([' ', '\t']);
-        let header = header
-            .strip_prefix('1')
-            .context("unsupported KLEI version")?;
-        ensure!(header.starts_with([' ', '\t']), "invalid KLEI header");
-        let payload = header.trim_start_matches([' ', '\t']);
-        ensure!(
-            payload.starts_with("return"),
-            "KLEI metadata requires a return table"
-        );
-        payload
-    } else {
-        source
-    };
-    let ast = parse(source, false)?;
+    let ast = parse(metadata_source(source)?, false)?;
     if ast.nodes().stmts().next().is_none() && ast.nodes().last_stmt().is_none() {
         return Ok(Value::Object(Map::new()));
     }
@@ -62,6 +43,31 @@ pub fn parse_return_table(source: &str) -> Result<Value> {
         "Lua return value must be a table with string keys"
     );
     Ok(value)
+}
+
+fn metadata_source(source: &str) -> Result<&str> {
+    ensure!(
+        source.len() <= MAX_SOURCE_BYTES,
+        "Lua source exceeds the byte limit"
+    );
+    let source = source.trim();
+    let source = source.strip_suffix('\0').unwrap_or(source).trim_end();
+    if let Some(header) = source.strip_prefix("KLEI") {
+        ensure!(header.starts_with([' ', '\t']), "invalid KLEI header");
+        let header = header.trim_start_matches([' ', '\t']);
+        let header = header
+            .strip_prefix('1')
+            .context("unsupported KLEI version")?;
+        ensure!(header.starts_with([' ', '\t']), "invalid KLEI header");
+        let payload = header.trim_start_matches([' ', '\t']);
+        ensure!(
+            payload.starts_with("return") || payload.starts_with("local"),
+            "KLEI metadata requires a return table"
+        );
+        Ok(payload)
+    } else {
+        Ok(source)
+    }
 }
 
 pub(crate) fn normalize_line_endings(source: &str) -> Cow<'_, str> {
@@ -382,13 +388,21 @@ fn number(token: &TokenReference, negative: bool) -> Result<Value> {
 }
 
 fn string(token: &TokenReference) -> Result<String> {
+    String::from_utf8(string_bytes(token)?).context("Lua string must contain valid UTF-8")
+}
+
+fn string_bytes(token: &TokenReference) -> Result<Vec<u8>> {
     if let TokenType::StringLiteral {
         literal,
         quote_type: StringLiteralQuoteType::Brackets,
         ..
     } = token.token_type()
     {
-        return Ok(literal.strip_prefix('\n').unwrap_or(literal).to_string());
+        return Ok(literal
+            .strip_prefix('\n')
+            .unwrap_or(literal)
+            .as_bytes()
+            .to_vec());
     }
     let TokenType::StringLiteral {
         literal,
@@ -433,7 +447,7 @@ fn string(token: &TokenReference) -> Result<String> {
             _ => bail!("unsupported Lua string escape"),
         }
     }
-    String::from_utf8(decoded).context("Lua string must contain valid UTF-8")
+    Ok(decoded)
 }
 
 /// Parse Lua 5.1 without evaluating it, checking depth before building its recursive AST.

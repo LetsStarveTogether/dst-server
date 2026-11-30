@@ -1,6 +1,6 @@
 //! Fingerprint the latest retained save and everything native truncation can remove.
 use std::{
-    fs::FileType,
+    fs::{File, FileType},
     io::{BufReader, Read},
     path::Path,
 };
@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    files::RoomLock,
+    files::RoomReader,
     saves::{checked_snapshot_id, snapshot_id},
 };
 
@@ -21,7 +21,7 @@ pub(super) struct Progress {
 }
 
 impl Progress {
-    pub fn read(room: &RoomLock, shard: &str, session: &str, target: u64) -> Result<Self> {
+    pub fn read(room: &RoomReader, shard: &str, session: &str, target: u64) -> Result<Self> {
         super::require_session(room, shard, session)?;
         let directory = Path::new(shard).join("save/session").join(session);
         let entries = room.list_directory(&directory)?;
@@ -54,8 +54,12 @@ impl Progress {
                     continue;
                 }
                 let path = owner.join(name);
-                let fingerprint = file_digest(room, &directory, &path)
-                    .with_context(|| format!("read snapshot {}", path.display()))?;
+                let fingerprint = file_digest(
+                    room.open_regular(directory.join(&path))?,
+                    path_digest(&path),
+                )
+                .with_context(|| format!("read snapshot {}", path.display()))?
+                .finalize();
                 before.update(fingerprint);
                 if id <= target {
                     after.update(fingerprint);
@@ -91,13 +95,6 @@ impl Progress {
                 highest = highest.max(measure(Path::new(name), &files)?);
             }
         }
-        let hex = |digest: Sha256| {
-            digest
-                .finalize()
-                .iter()
-                .map(|v| format!("{v:02x}"))
-                .collect()
-        };
         Ok(Self {
             before: hex(before),
             after: hex(after),
@@ -115,7 +112,7 @@ fn path_digest(path: &Path) -> Sha256 {
 
 /// Native truncation keeps the location header and moves through the target snapshot.
 fn location_digests(
-    room: &RoomLock,
+    room: &RoomReader,
     directory: &Path,
     path: &Path,
     target: u64,
@@ -145,9 +142,22 @@ fn location_digests(
     Ok((latest, before.finalize().into(), after.finalize().into()))
 }
 
-fn file_digest(room: &RoomLock, directory: &Path, path: &Path) -> Result<[u8; 32]> {
-    let mut file = room.open_regular(directory.join(path))?;
-    let mut digest = path_digest(path);
+pub(super) fn world_digest(room: &RoomReader, path: &Path) -> Result<String> {
+    let file = room.open_regular(path)?;
+    let digest = file_digest(file, Sha256::new())
+        .with_context(|| format!("read {}", room.directory().join(path).display()))?;
+    Ok(hex(digest))
+}
+
+fn hex(digest: Sha256) -> String {
+    digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn file_digest(mut file: File, mut digest: Sha256) -> Result<Sha256> {
     let mut buffer = [0; 32768];
     loop {
         let n = file.read(&mut buffer)?;
@@ -156,5 +166,5 @@ fn file_digest(room: &RoomLock, directory: &Path, path: &Path) -> Result<[u8; 32
         }
         digest.update(&buffer[..n]);
     }
-    Ok(digest.finalize().into())
+    Ok(digest)
 }

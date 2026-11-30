@@ -28,7 +28,8 @@ local function emit(record) records[#records + 1] = record end
 assert(recovery.run(index, { mode = "catalog" }, emit))
 assert(records[1].event == "recovery_catalog" and records[1].latest_world_file == path(3))
 assert(#truncations == 0 and shutdowns == 1 and records[1].snapshots[2].snapshot_id == 2)
-local request = { mode = "apply", session_id = "SESSION", snapshot_id = 2, world_file = path(2) }
+local request = { mode = "apply", session_id = "SESSION", snapshot_id = 2, world_file = path(2):sub(6) }
+latest = path(3):sub(6)
 assert(recovery.run(index, request, emit))
 assert(#truncations == 1 and records[#records].changed and latest == path(2))
 assert(recovery.run(index, request, emit))

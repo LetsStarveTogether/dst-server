@@ -131,8 +131,10 @@ impl Policy {
     }
 
     pub(crate) fn from_document(document: &serde_json::Map<String, Value>) -> Result<Self> {
-        let policy = state_section(document, "policy")?;
-        Self::validate(&policy)?;
+        let invalid =
+            || crate::settings::NativeFileIssue::new(crate::files::STATE_FILE, "invalid policy");
+        let policy = state_section(document, "policy").with_context(invalid)?;
+        Self::validate(&policy).with_context(invalid)?;
         Ok(policy)
     }
 
@@ -332,18 +334,11 @@ impl Policy {
         }
 
         if state.mods.phase == ModPhase::Idle
-            && inputs.all_ready
-            && let Some(day) = inputs.master_day
-            && let Some(activity) = &mut state.clock.last
-            && inputs.reliable_empty()
-            && now.signed_duration_since(activity.last_active_at) > retention(day)
+            && let Some((activity, day)) = state.clock.regeneration_due(now, inputs)
         {
-            // Renew before dispatch, including a later unknown regeneration result.
-            let idle_since = activity.last_active_at;
-            activity.last_active_at = now;
             plan.action = Some(Action::Regenerate {
                 expected_sessions: activity.sessions.clone(),
-                idle_since,
+                idle_since: activity.last_active_at,
                 world_day: day,
                 retention_seconds: retention(day).num_seconds(),
             });
@@ -482,6 +477,25 @@ pub struct Presence {
 }
 
 impl Inputs {
+    pub(crate) fn record_presence(
+        &mut self,
+        name: &str,
+        session: &str,
+        master: bool,
+        value: Value,
+    ) -> Result<()> {
+        let day = value["day"].as_u64().filter(|day| *day > 0);
+        let presence: Presence = serde_json::from_value(value)?;
+        if presence.session_id != session {
+            return Ok(());
+        }
+        self.presence.insert(name.to_owned(), presence);
+        if master {
+            self.master_day = day;
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<()> {
         crate::mods::validate_targets(&self.mod_targets)?;
         ensure!(
@@ -514,16 +528,16 @@ impl Inputs {
             })
     }
 
-    fn reliable_empty(&self) -> bool {
-        self.reliable()
-            && self
-                .presence
-                .values()
-                .all(|presence| presence.client_count == 0 && presence.player_count == 0)
+    pub(crate) fn reliable_empty(&self) -> bool {
+        self.reliable() && self.presence.values().all(Presence::empty)
     }
 }
 
 impl Presence {
+    fn empty(&self) -> bool {
+        self.client_count == 0 && self.player_count == 0
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             !self.session_id.is_empty() && !self.observation.is_empty(),
@@ -542,7 +556,7 @@ impl Presence {
     }
 
     fn last_activity(&self, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        if self.client_count > 0 || self.player_count > 0 {
+        if !self.empty() {
             return Some(at);
         }
         if self.idle_seconds == self.observed_seconds {
@@ -589,7 +603,9 @@ impl IdleClock {
 
     fn observe(&mut self, now: DateTime<Utc>, inputs: &Inputs) {
         if !inputs.reliable() {
+            // Busy ticks skip sampling. The next observation checks continuity.
             if inputs.game_running
+                && !inputs.busy
                 && !inputs.clean_stop_in_progress
                 && !self.observations.is_empty()
             {
@@ -625,6 +641,36 @@ impl IdleClock {
             .iter()
             .map(|(name, p)| (name.clone(), (p.observation.clone(), p.observed_seconds)))
             .collect();
+    }
+
+    fn regeneration_due(
+        &mut self,
+        now: DateTime<Utc>,
+        inputs: &Inputs,
+    ) -> Option<(&mut ClosedActivity, u64)> {
+        let day = inputs.master_day?;
+        let activity = self.last.as_mut()?;
+        (inputs.reliable_empty() && now - activity.last_active_at > retention(day))
+            .then_some((activity, day))
+    }
+
+    pub(crate) fn commit_regeneration(
+        &mut self,
+        now: DateTime<Utc>,
+        inputs: &Inputs,
+        expected_sessions: &BTreeMap<String, String>,
+    ) -> Result<bool> {
+        inputs.validate()?;
+        self.observe(now, inputs);
+        let Some((activity, _)) = self.regeneration_due(now, inputs) else {
+            return Ok(false);
+        };
+        if &activity.sessions != expected_sessions {
+            return Ok(false);
+        }
+        // The command may take effect even if its reply is lost.
+        activity.last_active_at = now;
+        Ok(true)
     }
 
     pub(crate) fn close(
@@ -908,6 +954,22 @@ pub enum ModPhase {
 }
 
 impl ModMaintenance {
+    pub(crate) fn queue_offline(room: &mut RoomLock, resume_game: bool) -> Result<()> {
+        room.update_state(|document| {
+            // The Agent still needs any previous version's activity record to check the worlds on startup.
+            let policy_state = document
+                .entry("policy_state")
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+                .context("invalid policy_state")?;
+            let mut mods: Self = state_section(policy_state, "mods")?;
+            mods.validate()?;
+            mods.request(resume_game, None)?;
+            policy_state.insert("mods".into(), serde_json::to_value(mods)?);
+            Ok(())
+        })
+    }
+
     pub(crate) fn require_game_start(&self) -> crate::model::Result<()> {
         use crate::model::{Error, ErrorCode};
         match self.phase {

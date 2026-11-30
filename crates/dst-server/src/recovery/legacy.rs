@@ -97,7 +97,10 @@ pub(super) fn decode(value: &Value) -> Result<RecoveryState> {
             } else if failed.is_empty() {
                 RecoveryState::Clear {}
             } else if confirmed && failed.len() == 1 {
-                RecoveryState::Confirmed { files: failed }
+                RecoveryState::Confirmed {
+                    files: failed,
+                    rollback_before: None,
+                }
             } else {
                 // The candidate only recorded whether any shard repeated its failed load.
                 RecoveryState::Observed { files: failed }

@@ -131,7 +131,10 @@ impl Room {
         if matches!(request, Request::Despawn { .. }) && result == true {
             let deadline = Instant::now() + COMMAND;
             loop {
-                let (observed, observed_guid) = self.locate(userid, None, false).await?;
+                let (observed, observed_guid) = self
+                    .locate(userid, None, false)
+                    .await
+                    .map_err(|cause| unconfirmed("despawn", name, cause))?;
                 let completed =
                     observed_guid != guid || observed.identity.as_ref() != Some(current);
                 if completed {

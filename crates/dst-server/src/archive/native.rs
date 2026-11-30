@@ -1,7 +1,6 @@
 //! The native files and transformations shared by import and export.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::FileType;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -26,6 +25,7 @@ pub(super) enum Conversion {
 pub(super) enum Kind {
     Directory,
     Configuration,
+    Marker,
     Progress,
 }
 
@@ -35,7 +35,7 @@ pub(super) fn kind(path: &Path) -> Option<Kind> {
         .iter()
         .map(|name| name.to_str())
         .collect::<Option<_>>()?;
-    if parts.iter().any(|name| noise(name))
+    if parts.iter().skip(1).any(|name| noise(name))
         || parts.first().is_some_and(|name| name.starts_with('.'))
     {
         return None;
@@ -59,6 +59,7 @@ pub(super) fn kind(path: &Path) -> Option<Kind> {
         ] => Some(Configuration),
         [_, "save"] | [_, "save", "session" | "mod_config_data"] => Some(Directory),
         [_, "save", "shardindex" | "saveindex"] => Some(Configuration),
+        [_, "save", "shardindex_time"] => Some(Kind::Marker),
         [
             _,
             "save",
@@ -78,51 +79,41 @@ pub(super) fn noise(name: &str) -> bool {
         || name.starts_with("._")
 }
 
-pub(super) fn shard_directory(name: impl AsRef<Path>) -> bool {
-    let name = name.as_ref();
-    !name.as_os_str().is_empty() && name != Path::new("mods") && kind(name) == Some(Kind::Directory)
+pub(super) fn selected(path: &Path, shards: &BTreeSet<String>) -> bool {
+    path.iter()
+        .next()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| matches!(name, "cluster.ini" | "mods") || shards.contains(name))
 }
 
-pub(super) fn select_shards(
+pub(super) fn select_shards<'a>(
     conversion: Conversion,
-    mut with_file: impl FnMut(&Path) -> Result<BTreeSet<String>>,
+    directories: impl Iterator<Item = &'a str> + Clone,
+    mut entry_type: impl FnMut(&Path) -> Result<Option<libc::mode_t>>,
 ) -> Result<BTreeSet<String>> {
-    let mut shards = with_file(Path::new("server.ini"))?;
+    let mut shards = BTreeSet::new();
     // Dedicated rooms retain saves after a shard is removed. Client slots can have only indexes.
-    if shards.is_empty() && conversion == Conversion::Import {
-        shards = with_file(Path::new("save/shardindex"))?;
-    }
-    for name in &shards {
-        configuration::validate_configured_shard_name(name)?;
+    for marker in ["server.ini", "save/shardindex"] {
+        for name in directories
+            .clone()
+            .filter(|name| !name.starts_with('.') && *name != "mods")
+        {
+            let path = Path::new(name).join(marker);
+            if let Some(mode) = entry_type(&path)? {
+                configuration::validate_configured_shard_name(name)?;
+                ensure!(
+                    mode == libc::S_IFREG,
+                    "{} must be a regular file",
+                    path.display()
+                );
+                shards.insert(name.to_owned());
+            }
+        }
+        if !shards.is_empty() || conversion != Conversion::Import {
+            break;
+        }
     }
     Ok(shards)
-}
-
-pub(super) fn directory_shards(
-    room: &RoomReader,
-    entries: &[(String, FileType)],
-    conversion: Conversion,
-) -> Result<BTreeSet<String>> {
-    for (name, entry) in entries {
-        if entry.is_dir() && configuration::reserved_game_storage(name) {
-            let marker = Path::new(name).join("server.ini");
-            if room.entry_type(&marker)?.is_some() {
-                configuration::check_storage_marker(&marker)?;
-            }
-        }
-    }
-    select_shards(conversion, |marker| {
-        let mut shards = BTreeSet::new();
-        for (name, entry) in entries {
-            if entry.is_dir()
-                && shard_directory(name)
-                && room.has_file(&Path::new(name).join(marker))?
-            {
-                shards.insert(name.clone());
-            }
-        }
-        Ok(shards)
-    })
 }
 
 /// Include directory prefixes; raw Klei player IDs retain their significant case.
@@ -130,6 +121,36 @@ pub(super) fn directory_shards(
 pub(super) struct Paths(BTreeMap<PathBuf, (PathBuf, bool)>);
 
 impl Paths {
+    pub(super) fn entries(&self) -> impl Iterator<Item = (&Path, bool)> {
+        self.0
+            .values()
+            .map(|(path, directory)| (path.as_path(), *directory))
+    }
+
+    // Room, shard and session paths are indexed by their folded names. Their children
+    // retain the original spelling, including case-sensitive Klei player IDs.
+    pub(super) fn children<'a>(
+        &'a self,
+        directory: &'a Path,
+    ) -> impl Iterator<Item = (&'a Path, bool)> {
+        let key = PathBuf::from(directory.to_str().unwrap().to_lowercase());
+        self.0
+            .range(key.clone()..)
+            .take_while(move |(path, _)| path.starts_with(&key))
+            .map(|(_, (path, directory))| (path.as_path(), *directory))
+            .filter(move |(path, _)| path.parent() == Some(directory))
+    }
+
+    pub(super) fn entry_type(&self, path: &Path) -> Option<libc::mode_t> {
+        let key = PathBuf::from(path.to_str()?.to_lowercase());
+        let (actual, directory) = self.0.get(&key)?;
+        (actual == path).then_some(if *directory {
+            libc::S_IFDIR
+        } else {
+            libc::S_IFREG
+        })
+    }
+
     pub(super) fn insert(&mut self, path: &Path, directory: bool) -> Result<()> {
         let mut prefix = PathBuf::new();
         let mut folded = PathBuf::new();
@@ -175,36 +196,65 @@ pub(super) struct NativeFiles {
 impl NativeFiles {
     pub(super) fn read_directory(room: &RoomReader, conversion: Conversion) -> Result<Self> {
         let entries = room.list_directory("")?;
-        let shards = directory_shards(room, &entries, conversion)?;
+        let directories = entries
+            .iter()
+            .filter(|(_, kind)| kind.is_dir())
+            .map(|(name, _)| name.as_str());
+        let shards = select_shards(conversion, directories, |path| room.entry_type(path))?;
         let mut files = Self::default();
         for (name, entry) in entries {
-            if entry.is_dir() && shard_directory(&name) && !shards.contains(&name) {
-                continue;
+            if selected(Path::new(&name), &shards) || !(entry.is_file() || entry.is_dir()) {
+                files.visit(room, Path::new(&name), entry)?;
             }
-            files.visit(room, Path::new(&name), entry)?;
         }
         Ok(files)
     }
 
-    fn visit(&mut self, room: &RoomReader, path: &Path, entry: FileType) -> Result<()> {
+    pub(super) fn observe(&mut self, path: &Path, directory: bool) -> Result<Option<Kind>> {
         let Some(kind) = kind(path) else {
+            // Even an ignored child proves an unindexed session directory was in use.
+            if path
+                .parent()
+                .is_some_and(|parent| parent.ends_with("save/session"))
+            {
+                self.paths.insert(path, directory)?;
+            }
+            return Ok(None);
+        };
+        ensure!(
+            kind != Kind::Configuration || !directory,
+            "{} must be a regular file",
+            path.display()
+        );
+        ensure!(
+            kind != Kind::Directory || directory,
+            "{} must be a directory",
+            path.display()
+        );
+        if directory || kind == Kind::Marker {
+            self.paths.insert(path, directory)?;
+        }
+        Ok(Some(kind))
+    }
+
+    fn visit(&mut self, room: &RoomReader, path: &Path, entry: std::fs::FileType) -> Result<()> {
+        let Some(kind) = self.observe(path, entry.is_dir())? else {
             return Ok(());
         };
         validate_path(path)?;
         ensure!(
             !entry.is_symlink() && (entry.is_dir() || entry.is_file()),
-            "save entry must be a regular file or directory"
+            "save entry {} must be a regular file or directory",
+            path.display()
         );
+        if kind == Kind::Marker {
+            return Ok(());
+        }
         if entry.is_dir() {
-            ensure!(
-                kind != Kind::Configuration,
-                "native configuration must be a regular file"
-            );
-            self.paths.insert(path, true)?;
             for (name, child) in room.list_directory(path)? {
                 self.visit(room, &path.join(name), child)?;
             }
-        } else if kind != Kind::Directory {
+        } else {
             let mut file = room.open_regular(path)?;
             self.read(path, file.metadata()?.len(), &mut file)?;
         }
@@ -267,61 +317,45 @@ impl NativeFiles {
         shard: &str,
         encode: bool,
         conversion: Conversion,
+        history: &crate::saves::WorldHistory,
     ) -> Result<Option<Vec<u8>>> {
         let save = Path::new(shard).join("save");
-        let index = self.entries.get(&save.join("shardindex"));
-        ensure!(
-            index.is_some() || !self.entries.contains_key(&save.join("saveindex")),
-            "legacy saveindex must be migrated by the game before transfer"
-        );
-        let index = index
+        let path = save.join("shardindex");
+        let index = self
+            .entries
+            .get(&path)
             .map(|bytes| lua::parse_return_table(std::str::from_utf8(bytes)?))
-            .transpose()?;
-        if let Some(session) = index
+            .transpose()
+            .with_context(|| format!("read {}", path.display()))?;
+        let session = index
             .as_ref()
             .map(crate::saves::indexed_session)
-            .transpose()?
-            .flatten()
-        {
-            self.validate_snapshot(shard, session)?;
-        } else {
-            ensure!(
-                !has_session_files(&self.entries, shard),
-                "shard {shard} has session files but no active session in shardindex"
-            );
-        }
+            .transpose()
+            .with_context(|| format!("read {}", path.display()))?
+            .flatten();
+        history.check_shard(
+            shard,
+            session,
+            |directory| {
+                let names = self
+                    .paths
+                    .children(directory)
+                    .map(|(path, _)| path.file_name().unwrap().to_str().unwrap());
+                crate::saves::latest_snapshot(directory, names, |name| {
+                    let bytes = self
+                        .entries
+                        .get(&directory.join(name))
+                        .context("world snapshot must be a regular file")?;
+                    Ok(bytes.len() as u64)
+                })
+            },
+            |directory| Ok(self.paths.children(directory).next().is_some()),
+            |path| Ok(self.paths.entry_type(path).is_some()),
+        )?;
         index
             .map(|index| sanitize_shard_index(index, encode, conversion))
             .transpose()
-    }
-
-    fn validate_snapshot(&self, shard: &str, session: &str) -> Result<()> {
-        let directory = Path::new(shard).join("save/session").join(session);
-        let mut latest: Option<(u64, &[u8])> = None;
-        for (path, bytes) in self
-            .entries
-            .range(directory.clone()..)
-            .take_while(|(path, _)| path.starts_with(&directory))
-        {
-            if path.parent() != Some(directory.as_path()) {
-                continue;
-            }
-            let name = path.file_name().unwrap().to_str().unwrap();
-            if let Some(id) = crate::saves::checked_snapshot_id(name)
-                .with_context(|| format!("inspect {}", path.display()))?
-            {
-                // Fixed-width snapshot names sort by sequence in the file map.
-                latest = Some((id, bytes));
-            }
-        }
-        let (id, bytes) = latest.with_context(|| {
-            format!("shard {shard} has no world snapshot for its indexed session")
-        })?;
-        ensure!(
-            !bytes.is_empty(),
-            "shard {shard} has an empty latest world snapshot: {id:010}"
-        );
-        Ok(())
+            .with_context(|| format!("convert {}", path.display()))
     }
 
     pub(super) fn normalize(
@@ -329,7 +363,11 @@ impl NativeFiles {
         source: ClusterConfig,
         replacement: Option<&ClusterConfig>,
         conversion: Conversion,
+        local: Option<&RoomReader>,
     ) -> Result<Self> {
+        let history = local
+            .map(crate::saves::WorldHistory::read)
+            .unwrap_or_default();
         let configuration = replacement.unwrap_or(&source);
         let shards = &source.data().shards;
         let configured = &configuration.data().shards;
@@ -382,7 +420,7 @@ impl NativeFiles {
                 ),
                 Conversion::Import => (name.as_str(), false),
             };
-            if let Some(index) = self.normalized_index(name, target.1, conversion)? {
+            if let Some(index) = self.normalized_index(name, target.1, conversion, &history)? {
                 output.insert(Path::new(target.0).join("save/shardindex"), index)?;
             }
             targets.insert(name.as_str(), target);

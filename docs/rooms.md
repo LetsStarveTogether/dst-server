@@ -40,6 +40,11 @@ Use `DST_SERVER_MOD_PROXY` to route version checks and native downloads through 
 ## Edit an Existing Room
 
 Use `Host.edit_fields()` or `host edit` to change named fields on a managed room.
+Host verifies that the service mounts the selected room before it changes configuration or permissions.
+Use `RoomStore` to edit a standalone native directory.
+Bulk Host commands select every Quadlet with the ownership marker.
+Each selected room gets a result, including rooms whose service configuration needs repair.
+If Host cannot read a candidate's ownership marker, it reports the path before submitting the batch.
 Policy edits can run while players are connected.
 Stop the games before changing cluster settings.
 Stop the whole service to change deployment, published ports, shard names or the template.

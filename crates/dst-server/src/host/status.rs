@@ -17,17 +17,14 @@ pub(super) struct HostStatus {
 impl Host {
     pub async fn status(&self, number: u16, game: bool) -> Result<Value> {
         if !self.is_managed(number)? {
-            return Err(crate::model::Error::new(
-                crate::model::ErrorCode::NotFound,
-                format!(
-                    "no managed Quadlet for room {number:03} in {}",
-                    self.quadlet_dir.display()
-                ),
-            )
-            .into());
+            return Err(self.missing_unit(number).into());
         }
-        let mut status = self.observe(number, game).await?;
-        match self.managed_unit(number) {
+        let status = self.observe(number, game).await?;
+        Ok(self.report_status(status))
+    }
+
+    pub(super) fn report_status(&self, mut status: HostStatus) -> Value {
+        match self.managed_unit(status.number) {
             Err(error) => status.configuration_error = Some(error.to_string()),
             Ok(unit) => {
                 if let Err(error) = unit.check_native_ports() {
@@ -36,63 +33,78 @@ impl Host {
                 }
             }
         }
-        Ok(status.report())
+        status.report()
     }
 
     pub(super) async fn observe(&self, number: u16, game: bool) -> Result<HostStatus> {
+        let unit = Self::unit(number);
+        let service = self.systemd.status(&unit).await?;
+        let status = self.observe_service(number, game, service).await?;
+        if !status.service.running() && status.configuration_error.is_some() {
+            let current = self.systemd.status(&unit).await?;
+            if current.running() {
+                return self.observe_service(number, game, current).await;
+            }
+        }
+        Ok(status)
+    }
+
+    pub(super) async fn observe_service(
+        &self,
+        number: u16,
+        game: bool,
+        service: UnitStatus,
+    ) -> Result<HostStatus> {
         let directory = self.rooms.path(number)?;
         let unit = Self::unit(number);
         let mut status = HostStatus {
             number,
-            service: self.systemd.status(&unit).await?,
+            service,
             saved: None,
             game: None,
             configuration_error: None,
             error: None,
         };
         if !status.service.running() {
+            let diagnostic = |error: anyhow::Error, fallback: String| {
+                error
+                    .downcast_ref::<crate::settings::NativeFileIssue>()
+                    .map_or(fallback, |issue| {
+                        format!(
+                            "{}: {}",
+                            directory.join(&issue.path).display(),
+                            issue.message
+                        )
+                    })
+            };
             let saved = (|| -> Result<ControlStatus> {
                 let reader = RoomReader::open(&directory)?;
                 let state = reader.read_state()?;
-                if let Err(error) = self.rooms.load_from_state(number, &reader, &state) {
-                    status.configuration_error = Some(
-                        if let Some(issue) =
-                            error.downcast_ref::<crate::settings::NativeFileIssue>()
-                        {
-                            format!(
-                                "{}: {}",
-                                directory.join(&issue.path).display(),
-                                issue.message
-                            )
-                        } else if error.is::<crate::deployment::PublishedPortMismatch>() {
-                            error.to_string()
-                        } else {
-                            format!(
-                                "room configuration could not be loaded from {}",
-                                directory.display()
-                            )
-                        },
-                    );
+                let configuration = crate::rooms::saved_template(&state)
+                    .and_then(|_| ClusterConfig::check_native_files(&reader));
+                if let Err(error) = configuration {
+                    status.configuration_error = Some(diagnostic(
+                        error,
+                        format!(
+                            "room configuration could not be loaded from {}",
+                            directory.display()
+                        ),
+                    ));
                 }
                 ControlStatus::from_document(state)
             })();
             match saved {
                 Ok(control) => status.saved = Some(control),
-                Err(_) if status.configuration_error.is_none() => {
-                    status.configuration_error = Some(format!(
-                        "room control state could not be loaded from {}",
-                        directory.join(crate::files::STATE_FILE).display()
+                Err(error) if status.configuration_error.is_none() => {
+                    status.configuration_error = Some(diagnostic(
+                        error,
+                        format!(
+                            "room control state could not be loaded from {}",
+                            directory.join(crate::files::STATE_FILE).display()
+                        ),
                     ));
                 }
                 Err(_) => {}
-            }
-            if status.configuration_error.is_some() {
-                let current = self.systemd.status(&unit).await?;
-                if current.running() {
-                    status.service = current;
-                    status.configuration_error = None;
-                    status.saved = None;
-                }
             }
         }
         if game && status.service.running() {

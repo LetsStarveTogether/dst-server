@@ -13,12 +13,12 @@ use crate::operation::OperationContext;
 
 use crate::configuration::{self, Cluster};
 use crate::driver::{DriverOptions, DriverState, TelemetryProfile};
-use crate::files::RoomLock;
+use crate::files::RoomReader;
 use crate::model::{Error, ErrorCode, Result};
 use crate::recovery::{
-    self, Catalog, Catalogs, FixedTarget, RecoveryErrorReason as Reason, Snapshot, native_path,
+    self, Catalog, Catalogs, FixedTarget, RecoveryErrorReason as Reason, Snapshot,
 };
-use crate::room::{Room, StoppedOperation};
+use crate::room::{Room, StoppedOperation, file_error};
 
 /// The worker keeps the room stopped until every native child has been reaped,
 /// including when its caller drops the future.
@@ -40,7 +40,7 @@ async fn while_stopped<T: Send + 'static, F: Future<Output = Result<T>> + Send +
 
 pub async fn catalog(room: Arc<Room>, duration: Duration) -> Result<Catalogs> {
     while_stopped(room, move |stopped, mut cancelled| async move {
-        let cluster = stopped.with_lock(|lock| Ok(configuration::launch_topology(lock)?))?;
+        let cluster = configuration::launch_topology(stopped.reader())?;
         catalog_stopped(&stopped, &cluster, duration, &mut cancelled).await
     })
     .await
@@ -52,15 +52,19 @@ pub(crate) async fn recover(
     context: Option<OperationContext>,
 ) -> Result<()> {
     while_stopped(room, move |stopped, mut cancelled| async move {
-        let cluster = stopped.with_lock(|lock| Ok(configuration::launch_topology(lock)?))?;
+        let cluster = configuration::launch_topology(stopped.reader())?;
         let required: BTreeSet<_> = cluster
             .shards
             .iter()
             .map(|shard| shard.name.clone())
             .collect();
-        let pinned = match stopped.with_lock(|lock| recovery::load(lock))? {
+        let pinned = match stopped
+            .with_lock(|lock| Ok(recovery::for_start(lock).map_err(configuration::launch_error)?))?
+        {
             recovery::RecoveryState::Pinned { target } => {
-                stopped.with_lock(|lock| target.check_files(lock, &required))?;
+                target
+                    .check_files(stopped.reader(), &required)
+                    .map_err(file_error)?;
                 Some(target)
             }
             recovery::RecoveryState::Confirmed { .. } => None,
@@ -68,27 +72,33 @@ pub(crate) async fn recover(
         };
         let catalogs = catalog_stopped(&stopped, &cluster, duration, &mut cancelled).await?;
         stopped.check_interrupted()?;
-        let (target, pending) = stopped.with_lock(|lock| match pinned {
+        let (target, pending) = match pinned {
             Some(target) => {
-                let pending = recovery::replay_shards(lock, &target, &catalogs)
+                let pending = recovery::replay_shards(stopped.reader(), &target, &catalogs)
                     .map_err(configuration::launch_error)?;
-                Ok((target, pending))
+                (target, pending)
             }
             None => {
-                let target = recovery::select_target(lock, &required, &catalogs)
-                    .map_err(configuration::launch_error)?;
+                let Some(target) = stopped.with_lock(|lock| {
+                    Ok(recovery::select_target(lock, &required, &catalogs)
+                        .map_err(configuration::launch_error)?)
+                })?
+                else {
+                    return Ok(());
+                };
                 // The room stayed stopped since both signatures were measured.
                 let pending = target
                     .shards
                     .iter()
                     .filter(|(_, shard)| {
-                        shard.original != shard.target || shard.before != shard.after
+                        shard.original.snapshot_id != target.snapshot_id
+                            || shard.before != shard.after
                     })
                     .map(|(name, _)| name.clone())
                     .collect();
-                Ok((target, pending))
+                (target, pending)
             }
-        })?;
+        };
         stopped.record_target(&target, context.as_ref());
         apply_stopped(
             &stopped,
@@ -120,7 +130,7 @@ async fn catalog_stopped(
             cancelled,
         )
         .await?;
-        let catalog = stopped.with_lock(|lock| parse_catalog(lock, &shard.name, &record))?;
+        let catalog = parse_catalog(stopped.reader(), &shard.name, &record).map_err(file_error)?;
         catalogs.insert(shard.name.clone(), catalog);
     }
     Ok(catalogs)
@@ -154,10 +164,15 @@ async fn apply_stopped(
             cancelled,
         )
         .await?;
+        let file_id = record["world_file"].as_str().and_then(|file| {
+            crate::saves::snapshot_file(&shard.name, &saved.session_id, file)
+                .ok()
+                .map(|(id, _)| id)
+        });
         if record["event"] != "recovery_applied"
             || record["session_id"].as_str() != Some(&saved.session_id)
             || record["snapshot_id"].as_u64() != Some(saved.snapshot_id)
-            || record["world_file"].as_str() != Some(&saved.world_file)
+            || file_id != Some(saved.snapshot_id)
             || !record["changed"].is_boolean()
         {
             return Err(Error::new(
@@ -166,10 +181,8 @@ async fn apply_stopped(
             )
             .with_details(json!({"shard":shard.name, "reason":Reason::InvalidEvidence})));
         }
-        stopped.with_lock(|lock| {
-            Ok(recovery::verify_applied(lock, &shard.name, plan)
-                .map_err(configuration::launch_error)?)
-        })?;
+        recovery::verify_applied(stopped.reader(), &shard.name, plan)
+            .map_err(configuration::launch_error)?;
     }
     stopped.record_prepared(&target)
 }
@@ -294,7 +307,7 @@ fn native_error(code: ErrorCode, message: &str, shard: &str, reason: Reason) -> 
     }
 }
 
-fn parse_catalog(lock: &RoomLock, shard: &str, record: &Value) -> anyhow::Result<Catalog> {
+fn parse_catalog(room: &RoomReader, shard: &str, record: &Value) -> anyhow::Result<Catalog> {
     let invalid =
         |reason: Reason, message: &str| native_error(ErrorCode::Protocol, message, shard, reason);
     ensure!(
@@ -320,15 +333,14 @@ fn parse_catalog(lock: &RoomLock, shard: &str, record: &Value) -> anyhow::Result
         )
     })?;
     let path = |file: &str| {
-        native_path(shard, session, file)
+        crate::saves::snapshot_file(shard, session, file)
             .map_err(|error| invalid(Reason::InvalidPath, &error.to_string()))
     };
-    path(latest)?;
+    let (latest_id, _) = path(latest)?;
     let mut has_latest = false;
     let mut snapshots: Vec<Snapshot> = serde_json::from_value(record["snapshots"].clone())
         .map_err(|_| invalid(Reason::InvalidCatalog, "invalid native snapshot entries"))?;
     let mut ids = BTreeSet::new();
-    let mut paths = BTreeSet::new();
     for snapshot in &mut snapshots {
         ensure!(
             snapshot.snapshot_id > 0
@@ -340,21 +352,16 @@ fn parse_catalog(lock: &RoomLock, shard: &str, record: &Value) -> anyhow::Result
             )
         );
         if let Some(file) = &snapshot.world_file {
-            let world = path(file)?;
+            let (id, world) = path(file)?;
             ensure!(
-                file.rsplit('/').next().and_then(crate::saves::snapshot_id)
-                    == Some(snapshot.snapshot_id),
+                id == snapshot.snapshot_id,
                 invalid(
                     Reason::InvalidCatalog,
                     "native world file and snapshot number disagree"
                 )
             );
-            let usable = recovery::nonempty_world_file(lock, &world);
-            ensure!(
-                paths.insert(world),
-                invalid(Reason::InvalidCatalog, "duplicate native world file")
-            );
-            if file == latest {
+            let usable = recovery::nonempty_world_file(room, &world);
+            if id == latest_id {
                 ensure!(
                     usable,
                     invalid(
@@ -365,6 +372,14 @@ fn parse_catalog(lock: &RoomLock, shard: &str, record: &Value) -> anyhow::Result
                 has_latest = true;
             } else if !usable {
                 snapshot.world_file = None;
+            } else {
+                ensure!(
+                    id < latest_id,
+                    invalid(
+                        Reason::InvalidCatalog,
+                        "native catalog has world files newer than the selected snapshot"
+                    )
+                );
             }
         }
     }
@@ -512,21 +527,35 @@ if scenario == 'ready': os.write(5, b'DST_Master_Ready\n')
             fs::write(self.root.join(name).join("scenario"), scenario).unwrap();
         }
 
-        fn confirm(&self) {
+        fn fail_load(&self, names: &[&str]) {
             let failure = recovery::Failure::LoadFailure {
-                shards: [(
-                    "Master".into(),
-                    recovery::FailedLoad {
-                        session_id: "SESSION0".into(),
-                        world_file: "session/SESSION0/0000000003".into(),
-                    },
-                )]
-                .into(),
+                shards: names
+                    .iter()
+                    .map(|name| {
+                        let catalog: Value = serde_json::from_slice(
+                            &fs::read(self.root.join(name).join("catalog")).unwrap(),
+                        )
+                        .unwrap();
+                        (
+                            name.to_string(),
+                            recovery::FailedLoad {
+                                session_id: catalog["session_id"].as_str().unwrap().into(),
+                                world_file: catalog["latest_world_file"].as_str().unwrap().into(),
+                            },
+                        )
+                    })
+                    .collect(),
             };
             self.room
+                .with_lock(|lock| recovery::observe_failure(lock, &failure))
+                .unwrap();
+        }
+
+        fn confirm(&self) {
+            self.fail_load(&["Master"]);
+            self.fail_load(&["Master"]);
+            self.room
                 .with_lock(|lock| {
-                    recovery::observe_failure(lock, &failure)?;
-                    recovery::observe_failure(lock, &failure)?;
                     lock.update_state(|state| {
                         state.insert("policy_fixture".into(), json!({"retained":true}));
                         Ok(())
@@ -541,6 +570,100 @@ if scenario == 'ready': os.write(5, b'DST_Master_Ready\n')
 
         fn state(&self) -> RecoveryState {
             self.room.with_lock(|lock| recovery::load(lock)).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn replacing_one_failed_world_invalidates_both_before_any_rollback() {
+        let fixture = Fixture::new(&["Master", "Caves"]);
+        let caves = fixture.root.join("Caves/save/session/SESSION1/0000000003");
+        let master = fixture.root.join("Master/save/session/SESSION0/0000000003");
+        fixture.fail_load(&["Master", "Caves"]);
+        fs::write(&caves, b"fixed world!").unwrap(); // Same name and size as "native world".
+        fixture.fail_load(&["Master", "Caves"]);
+        assert!(matches!(fixture.state(), RecoveryState::Observed { files } if files.len() == 2));
+        fixture.fail_load(&["Master", "Caves"]);
+        assert!(
+            matches!(fixture.state(), RecoveryState::Confirmed { files, .. } if files.len() == 2)
+        );
+
+        fs::write(&caves, b"other world!").unwrap();
+        fs::remove_file(&master).unwrap();
+        let error = fixture.recover().await.unwrap_err();
+        assert!(error.message.contains(master.to_str().unwrap()), "{error}");
+        assert!(matches!(fixture.state(), RecoveryState::Confirmed { .. }));
+        fs::write(&master, b"native world").unwrap();
+        fixture.recover().await.unwrap();
+        assert_eq!(fixture.state(), RecoveryState::Clear {});
+        assert_eq!(fs::read(&caves).unwrap(), b"other world!");
+        assert_eq!(fs::read(&master).unwrap(), b"native world");
+        for name in ["Master", "Caves"] {
+            assert!(!fixture.root.join(name).join("calls").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn replacement_after_catalog_must_still_cancel_before_pinning() {
+        let fixture = Fixture::new(&["Master", "Caves"]);
+        fixture.confirm();
+        let catalogs = catalog(fixture.room.clone(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        let world = fixture.root.join("Master/save/session/SESSION0/0000000003");
+        fs::write(&world, b"fixed world!").unwrap();
+        let target = fixture
+            .room
+            .with_lock(|lock| {
+                recovery::select_target(lock, &catalogs.keys().cloned().collect(), &catalogs)
+            })
+            .unwrap();
+        assert!(target.is_none());
+        assert_eq!(fixture.state(), RecoveryState::Clear {});
+        assert_eq!(fs::read(&world).unwrap(), b"fixed world!");
+    }
+
+    #[tokio::test]
+    async fn a_shard_that_failed_once_protects_its_file_without_choosing_an_older_target() {
+        for (both_first, repaired) in [(false, true), (true, true), (false, false)] {
+            let fixture = Fixture::new(&["Master", "Caves"]);
+            let caves = fixture.root.join("Caves/save/session/SESSION1");
+            for suffix in ["", ".meta"] {
+                fs::remove_file(caves.join(format!("0000000003{suffix}"))).unwrap();
+            }
+            let cave_catalog = fixture.root.join("Caves/catalog");
+            let mut catalog: Value =
+                serde_json::from_slice(&fs::read(&cave_catalog).unwrap()).unwrap();
+            catalog["snapshots"].as_array_mut().unwrap().pop();
+            catalog["latest_world_file"] = catalog["snapshots"][1]["world_file"].clone();
+            fs::write(cave_catalog, catalog.to_string()).unwrap();
+
+            let single = ["Master"].as_slice();
+            let both = ["Master", "Caves"].as_slice();
+            fixture.fail_load(if both_first { both } else { single });
+            let master_catalog = fixture.root.join("Master/catalog");
+            let mut catalog: Value =
+                serde_json::from_slice(&fs::read(&master_catalog).unwrap()).unwrap();
+            catalog["latest_world_file"] = json!("save/session/SESSION0/0000000003");
+            fs::write(master_catalog, catalog.to_string()).unwrap();
+            fixture.fail_load(if both_first { single } else { both });
+            assert!(
+                matches!(fixture.state(), RecoveryState::Confirmed {files, rollback_before: Some(3)} if files.len() == 2)
+            );
+
+            let cave_world = caves.join("0000000002");
+            if repaired {
+                fs::write(&cave_world, b"fixed world!").unwrap();
+            }
+            fixture.recover().await.unwrap();
+            if repaired {
+                assert_eq!(fixture.state(), RecoveryState::Clear {});
+                assert_eq!(fs::read(cave_world).unwrap(), b"fixed world!");
+                assert!(!fixture.root.join("Master/calls").exists());
+            } else {
+                assert_eq!(fixture.state(), RecoveryState::Used {});
+                assert_eq!(fs::read(fixture.root.join("Master/applied")).unwrap(), b"2");
+                assert!(!fixture.root.join("Caves/applied").exists());
+            }
         }
     }
 
@@ -626,6 +749,7 @@ if scenario == 'ready': os.write(5, b'DST_Master_Ready\n')
             .with_lock(|lock| {
                 recovery::select_target(lock, &catalogs.keys().cloned().collect(), &catalogs)
             })
+            .unwrap()
             .unwrap();
         let cave_file = fixture.root.join("Caves/save/session/SESSION1/0000000002");
         for missing in [false, true] {

@@ -38,10 +38,11 @@ pub(super) fn configuration(files: &NativeFiles) -> Result<ClusterConfig> {
         let mut shard = json!({"settings": settings});
         let index = base.join("save/shardindex");
         if files.entries.contains_key(&index) {
-            let data = lua::parse_return_table(files.text(&index)?)?;
+            let data = lua::parse_return_table(files.text(&index)?)
+                .with_context(|| format!("read {}", index.display()))?;
             let server = data["server"]
                 .as_object()
-                .context("shard index must contain a server table")?;
+                .with_context(|| format!("{} must contain a server table", index.display()))?;
             ensure!(
                 server.get("use_legacy_session_path") != Some(&json!(true)),
                 "legacy client sessions must be migrated by the game before import"

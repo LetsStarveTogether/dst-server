@@ -3,6 +3,13 @@ local wire = require("dst_server.wire")
 local commands = {}
 local MAX_GIVE_ITEMS = 64
 
+-- Native writes can take effect before a Mod callback raises an error.
+local function apply_change(change, ...)
+    local ok, result = pcall(change, ...)
+    if not ok then wire.indeterminate() end
+    return result
+end
+
 function commands.announce(args)
     local message = values.required_string(args, "message")
     local count = args.count == nil and 1 or values.required_integer(args, "count", 1)
@@ -27,7 +34,7 @@ function commands.save(args)
         or TheNet:GetCurrentSnapshot() ~= args.snapshot_id) then
         wire.stale_reference()
     end
-    c_save()
+    apply_change(c_save)
     return true
 end
 
@@ -49,11 +56,11 @@ function commands.regenerate(args)
             wire.reject()
         end
     end
-    if args.require_empty ~= nil and values.required_boolean(args, "require_empty")
-        and #GetPlayerClientTable() > 0 then
-        wire.reject()
+    if args.require_empty ~= nil and values.required_boolean(args, "require_empty") then
+        local clients, players = require("dst_server.connections").occupancy()
+        if clients > 0 or players > 0 then wire.reject() end
     end
-    if not pcall(c_regenerateworld) then wire.indeterminate() end
+    apply_change(c_regenerateworld)
     return true
 end
 
@@ -102,7 +109,7 @@ function commands.rollback_to_snapshot(args)
     local ok = pcall(function()
         -- The live API resolves a negative argument relative to the current snapshot.
         TheNet:TruncateSnapshots(session_id, snapshot_id - current_snapshot)
-        if TheNet:GetWorldSessionFile(session_id) ~= target then
+        if not values.same_world_file(TheNet:GetWorldSessionFile(session_id), target) then
             error("snapshot truncation did not select the requested world file")
         end
         WorldRollbackFromSim(0)
@@ -350,17 +357,19 @@ function commands.give(args)
     if not PrefabExists(prefab) then
         return 0
     end
-    local created = 0
-    for _ = 1, count do
-        local item = SpawnPrefab(prefab)
-        if item ~= nil and item.components.inventoryitem ~= nil then
-            player.components.inventory:GiveItem(item)
-            created = created + 1
-        elseif item ~= nil then
-            item:Remove()
+    return apply_change(function()
+        local created = 0
+        for _ = 1, count do
+            local item = SpawnPrefab(prefab)
+            if item ~= nil and item.components.inventoryitem ~= nil then
+                player.components.inventory:GiveItem(item)
+                created = created + 1
+            elseif item ~= nil then
+                item:Remove()
+            end
         end
-    end
-    return created
+        return created
+    end)
 end
 
 local function consume(storage, prefab, count, readonly_overflow)

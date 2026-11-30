@@ -1,13 +1,15 @@
 //! Native load evidence and the single automatic rollback for a room.
 
+mod evidence;
 mod legacy;
 mod progress;
 
+pub use evidence::RecordedLoad;
 pub(crate) use legacy::{legacy_status, upgrade};
 use progress::Progress;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -272,8 +274,7 @@ impl FailureRecord {
                     ShardCause::LoadFailure { file } => {
                         source.generation == shard.generation
                             && verified_load_failure(source).is_some_and(|latest| {
-                                latest.session_id == file.session_id
-                                    && latest.world_file == file.world_file
+                                file.same_world(name, &latest).unwrap_or(false)
                             })
                     }
                     ShardCause::Unknown => false,
@@ -374,7 +375,7 @@ pub(crate) fn verified_load_failure(state: &DriverState) -> Option<FailedLoad> {
             record["reason"].as_str(),
             Some("parse_failed" | "decoded_nil" | "decoded_empty")
         )
-        || native_path(&state.shard, session, file).is_err()
+        || crate::saves::snapshot_file(&state.shard, session, file).is_err()
     {
         return None;
     }
@@ -430,32 +431,12 @@ fn classify(shards: &BTreeMap<String, ShardFailure>, trigger: &FailureTrigger) -
     }
 }
 
-pub(crate) fn native_path(shard: &str, session: &str, file: &str) -> Result<PathBuf> {
-    ensure!(
-        valid_text(session, 128) && valid_text(file, 4096) && !file.contains('\\'),
-        "invalid native world path"
-    );
-    let relative = file.strip_prefix("save/").unwrap_or(file);
-    let parts: Vec<_> = relative.split('/').collect();
-    ensure!(
-        parts.len() == 3
-            && parts[0] == "session"
-            && parts[1] == session
-            && crate::saves::snapshot_id(parts[2]).is_some()
-            && parts
-                .iter()
-                .all(|part| !part.is_empty() && !matches!(*part, "." | "..")),
-        "native world path does not belong to its session"
-    );
-    Ok(Path::new(shard).join("save").join(relative))
-}
-
 pub(crate) fn nonempty_world_file(room: &RoomReader, path: &Path) -> bool {
     room.open_regular(path)
         .is_ok_and(|file| file.metadata().is_ok_and(|metadata| metadata.len() > 0))
 }
 
-fn require_session(room: &RoomLock, shard: &str, session: &str) -> Result<()> {
+fn require_session(room: &RoomReader, shard: &str, session: &str) -> Result<()> {
     ensure!(
         crate::saves::read_indexed_session(room, shard)?.as_deref() == Some(session),
         "{} selects a different session than the recorded world",
@@ -468,12 +449,12 @@ fn require_session(room: &RoomLock, shard: &str, session: &str) -> Result<()> {
 }
 
 pub(crate) fn require_target_file(
-    room: &RoomLock,
+    room: &RoomReader,
     shard: &str,
     session: &str,
     file: &str,
 ) -> Result<()> {
-    let path = native_path(shard, session, file).map_err(|error| {
+    let (_, path) = crate::saves::snapshot_file(shard, session, file).map_err(|error| {
         Error::new(ErrorCode::Protocol, error.to_string())
             .with_details(serde_json::json!({
                 "shard": shard, "reason": RecoveryErrorReason::InvalidPath,
@@ -532,15 +513,23 @@ pub struct FixedTarget {
     pub shards: BTreeMap<String, ShardPlan>,
 }
 
-pub type FailedFiles = BTreeMap<String, FailedLoad>;
+pub type FailedFiles = BTreeMap<String, RecordedLoad>;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RecoveryState {
     Clear {},
-    Observed { files: FailedFiles },
-    Confirmed { files: FailedFiles },
-    Pinned { target: FixedTarget },
+    Observed {
+        files: FailedFiles,
+    },
+    Confirmed {
+        files: FailedFiles,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rollback_before: Option<u64>,
+    },
+    Pinned {
+        target: FixedTarget,
+    },
     Used {},
 }
 
@@ -626,11 +615,26 @@ pub(crate) fn decode(
         legacy::decode(value)?
     };
     match &state {
-        RecoveryState::Observed { files } | RecoveryState::Confirmed { files } => {
+        RecoveryState::Observed { files } | RecoveryState::Confirmed { files, .. } => {
             ensure!(!files.is_empty(), "no failed world in recovery evidence");
-            for (shard, file) in files {
+            let mut ids = BTreeSet::new();
+            for (shard, record) in files {
                 crate::configuration::validate_configured_shard_name(shard)?;
-                native_path(shard, &file.session_id, &file.world_file)?;
+                ids.insert(record.file.snapshot(shard)?.0);
+                ensure!(
+                    record.sha256.as_deref().is_none_or(valid_digest),
+                    "invalid failed world fingerprint on {shard}"
+                );
+            }
+            if let RecoveryState::Confirmed {
+                rollback_before: Some(id),
+                ..
+            } = &state
+            {
+                ensure!(
+                    ids.contains(id),
+                    "rollback bound does not match a recorded failure"
+                );
             }
         }
         RecoveryState::Pinned { target } => target.validate()?,
@@ -640,6 +644,26 @@ pub(crate) fn decode(
 }
 
 impl RecoveryState {
+    fn failed_files(&self) -> Option<&FailedFiles> {
+        match self {
+            Self::Observed { files } | Self::Confirmed { files, .. } => Some(files),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn world_evidence(&self, shard: &str) -> Result<Option<(&str, Option<u64>)>> {
+        if let Some(record) = self.failed_files().and_then(|files| files.get(shard)) {
+            let (id, _) = record.file.snapshot(shard)?;
+            return Ok(Some((&record.file.session_id, Some(id))));
+        }
+        if let Self::Pinned { target } = self
+            && let Some(plan) = target.shards.get(shard)
+        {
+            return Ok(Some((&plan.original.session_id, None)));
+        }
+        Ok(None)
+    }
+
     fn save(&self, room: &mut RoomLock) -> Result<()> {
         room.update_state(|document| {
             document.insert("recovery".into(), serde_json::to_value(self)?);
@@ -668,21 +692,7 @@ pub(crate) fn observe_failure(room: &mut RoomLock, failure: &Failure) -> Result<
     }
     let next = match failure {
         Failure::LoadFailure { shards } if !shards.is_empty() => {
-            let repeated: FailedFiles = match &previous {
-                RecoveryState::Observed { files } | RecoveryState::Confirmed { files } => shards
-                    .iter()
-                    .filter(|(name, file)| files.get(*name) == Some(file))
-                    .map(|(name, file)| (name.clone(), file.clone()))
-                    .collect(),
-                _ => FailedFiles::new(),
-            };
-            if repeated.is_empty() {
-                RecoveryState::Observed {
-                    files: shards.clone(),
-                }
-            } else {
-                RecoveryState::Confirmed { files: repeated }
-            }
+            evidence::record(room, shards, previous.failed_files())?
         }
         _ => RecoveryState::Clear {},
     };
@@ -692,18 +702,23 @@ pub(crate) fn observe_failure(room: &mut RoomLock, failure: &Failure) -> Result<
     Ok(())
 }
 
-pub(crate) fn live_start(room: &RoomLock) -> Result<()> {
+pub(crate) fn for_start(room: &mut RoomLock) -> Result<RecoveryState> {
     let state = load(room)?;
+    if let Some(files) = state.failed_files()
+        && !evidence::still_current(room, files)?
+    {
+        let clear = RecoveryState::Clear {};
+        clear.save(room)?;
+        return Ok(clear);
+    }
+    Ok(state)
+}
+
+pub(crate) fn live_start(room: &mut RoomLock) -> Result<()> {
     ensure!(
-        !state.pending(),
+        !for_start(room)?.pending(),
         "finish the pending save recovery before starting the room"
     );
-    if let RecoveryState::Observed { files } = state {
-        for (shard, failed) in files {
-            require_session(room, &shard, &failed.session_id)?;
-            require_target_file(room, &shard, &failed.session_id, &failed.world_file)?;
-        }
-    }
     Ok(())
 }
 
@@ -730,7 +745,7 @@ pub(crate) fn reset_after_stable(room: &mut RoomLock, continuous: Duration) -> R
 }
 
 impl FixedTarget {
-    pub(crate) fn check_files(&self, room: &RoomLock, required: &BTreeSet<String>) -> Result<()> {
+    pub(crate) fn check_files(&self, room: &RoomReader, required: &BTreeSet<String>) -> Result<()> {
         ensure!(
             self.shards.keys().eq(required.iter()),
             Error::configuration(
@@ -759,12 +774,10 @@ impl FixedTarget {
             crate::configuration::validate_configured_shard_name(name)?;
             for file in [&shard.original, &shard.target] {
                 verify_saved(file)?;
-                let path = native_path(name, &file.session_id, &file.world_file)?;
+                let (id, _) =
+                    crate::saves::snapshot_file(name, &file.session_id, &file.world_file)?;
                 ensure!(
-                    path.file_name()
-                        .and_then(|part| part.to_str())
-                        .and_then(crate::saves::snapshot_id)
-                        == Some(file.snapshot_id),
+                    id == file.snapshot_id,
                     "world file and snapshot number disagree on {name}"
                 );
             }
@@ -780,7 +793,7 @@ impl FixedTarget {
             );
             for digest in [&shard.before, &shard.after] {
                 ensure!(
-                    digest.len() == 64 && digest.bytes().all(|ch| ch.is_ascii_hexdigit()),
+                    valid_digest(digest),
                     "invalid rollback fingerprint on {name}"
                 );
             }
@@ -789,29 +802,36 @@ impl FixedTarget {
     }
 }
 
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|ch| ch.is_ascii_hexdigit())
+}
+
 pub(crate) fn select_target(
     room: &mut RoomLock,
     required: &BTreeSet<String>,
     catalogs: &Catalogs,
-) -> Result<FixedTarget> {
-    let RecoveryState::Confirmed { files } = load(room)? else {
-        anyhow::bail!("automatic rollback requires repeated native load evidence");
+) -> Result<Option<FixedTarget>> {
+    let (files, failed) = match for_start(room)? {
+        RecoveryState::Confirmed {
+            files,
+            rollback_before,
+        } => (
+            files,
+            rollback_before
+                .context("confirmed recovery is missing its repeated snapshot number")?,
+        ),
+        RecoveryState::Clear {} => return Ok(None),
+        _ => anyhow::bail!("automatic rollback requires repeated native load evidence"),
     };
     let latest = latest_room(required, catalogs)?;
-    let failed = files
-        .iter()
-        .map(|(name, file)| {
-            let current = latest.get(name).context("failed shard is missing")?;
-            ensure!(
-                file.session_id == current.session_id && file.world_file == current.world_file,
-                "native world changed on {name}"
-            );
-            Ok(current.snapshot_id)
-        })
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .min()
-        .context("no failed world")?;
+    for (name, record) in files {
+        let current = latest.get(&name).context("failed shard is missing")?;
+        ensure!(
+            record.file.session_id == current.session_id
+                && record.file.snapshot(&name)?.0 == current.snapshot_id,
+            "native world changed on {name}"
+        );
+    }
     let snapshot_id = previous_target(&latest, catalogs, failed)
         .context("no earlier complete snapshot shared by all shards")?;
     let mut shards = BTreeMap::new();
@@ -852,11 +872,11 @@ pub(crate) fn select_target(
         target: target.clone(),
     }
     .save(room)?;
-    Ok(target)
+    Ok(Some(target))
 }
 
 pub(crate) fn replay_shards(
-    room: &RoomLock,
+    room: &RoomReader,
     target: &FixedTarget,
     catalogs: &Catalogs,
 ) -> Result<BTreeSet<String>> {
@@ -873,11 +893,11 @@ pub(crate) fn replay_shards(
             disk.world == current.snapshot_id,
             "native and on-disk world progress disagree on {name}"
         );
-        if current == shard.target && disk.before == shard.after {
+        if current.snapshot_id == shard.target.snapshot_id && disk.before == shard.after {
             continue;
         }
         ensure!(
-            current == shard.original && disk.before == shard.before,
+            current.snapshot_id == shard.original.snapshot_id && disk.before == shard.before,
             "world or player progress on {name} differs from the recorded rollback"
         );
         pending.insert(name);
@@ -885,7 +905,7 @@ pub(crate) fn replay_shards(
     Ok(pending)
 }
 
-pub(crate) fn verify_applied(room: &RoomLock, name: &str, shard: &ShardPlan) -> Result<()> {
+pub(crate) fn verify_applied(room: &RoomReader, name: &str, shard: &ShardPlan) -> Result<()> {
     let saved = &shard.target;
     let disk = Progress::read(room, name, &saved.session_id, saved.snapshot_id)?;
     ensure!(
@@ -917,28 +937,16 @@ fn latest_room(required: &BTreeSet<String>, catalogs: &Catalogs) -> Result<Saved
         .iter()
         .map(|name| {
             let catalog = &catalogs[name];
-            let mut ids = BTreeSet::new();
-            ensure!(
-                catalog
-                    .snapshots
-                    .iter()
-                    .all(|snapshot| ids.insert(snapshot.snapshot_id)),
-                "duplicate snapshot identity"
-            );
-            let latest = catalog
-                .snapshots
-                .iter()
-                .find(|snapshot| snapshot.world_file.as_deref() == Some(&catalog.latest_world_file))
-                .context("latest snapshot is absent from its catalog")?;
-            ensure!(
-                !catalog
-                    .snapshots
-                    .iter()
-                    .any(|other| other.world_file.is_some()
-                        && other.snapshot_id > latest.snapshot_id),
-                "native catalog has world files newer than the selected snapshot on {name}"
-            );
-            Ok((name.clone(), saved(catalog, latest)?))
+            let (latest_id, _) =
+                crate::saves::snapshot_file(name, &catalog.session_id, &catalog.latest_world_file)?;
+            Ok((
+                name.clone(),
+                SavedShard {
+                    session_id: catalog.session_id.clone(),
+                    snapshot_id: latest_id,
+                    world_file: catalog.latest_world_file.clone(),
+                },
+            ))
         })
         .collect()
 }
@@ -1017,6 +1025,73 @@ mod tests {
     }
 
     #[test]
+    fn older_records_and_new_evidence_both_preserve_the_last_known_world_number() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut room = RoomLock::try_acquire(temp.path()).unwrap();
+        let save = temp.path().join("Master/save");
+        let session = save.join("session/SESSION");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(
+            save.join("shardindex"),
+            r#"return {session_id="SESSION",server={}}"#,
+        )
+        .unwrap();
+        std::fs::write(session.join("0000000052"), b"older").unwrap();
+        let world = session.join("0000000054");
+        let newer = session.join("0000000055");
+        std::fs::write(&world, b"failed").unwrap();
+        let failure = FailedLoad {
+            session_id: "SESSION".into(),
+            world_file: path("SESSION", 54),
+        };
+        let legacy = serde_json::to_value(&failure).unwrap();
+        observe_failure(
+            &mut room,
+            &Failure::LoadFailure {
+                shards: [("Master".into(), failure)].into(),
+            },
+        )
+        .unwrap();
+        let measured = room.read_state().unwrap()["recovery"]["files"]["Master"].clone();
+        for phase in ["observed", "confirmed"] {
+            for entry in [&legacy, &measured] {
+                let mut record = json!({"phase":phase, "files":{"Master":entry}});
+                if phase == "confirmed" && entry.get("sha256").is_some() {
+                    record["rollback_before"] = json!(54);
+                }
+                let seed = |room: &mut RoomLock| {
+                    room.update_state(|doc| {
+                        doc.insert("recovery".into(), record.clone());
+                        Ok(())
+                    })
+                    .unwrap();
+                };
+                std::fs::write(&world, b"failed").unwrap();
+                seed(&mut room);
+                assert_eq!(
+                    matches!(for_start(&mut room).unwrap(), RecoveryState::Clear {}),
+                    entry == &legacy
+                );
+                std::fs::write(&newer, b"new progress").unwrap();
+                seed(&mut room);
+                assert_eq!(for_start(&mut room).unwrap(), RecoveryState::Clear {});
+                std::fs::remove_file(&world).unwrap();
+                seed(&mut room);
+                assert_eq!(for_start(&mut room).unwrap(), RecoveryState::Clear {});
+                assert_eq!(std::fs::read(&newer).unwrap(), b"new progress");
+                std::fs::remove_file(&newer).unwrap();
+                seed(&mut room);
+                let error = for_start(&mut room).unwrap_err();
+                assert!(
+                    format!("{error:#}").contains(world.to_str().unwrap()),
+                    "{error:#}"
+                );
+                assert_eq!(room.read_state().unwrap()["recovery"], record);
+            }
+        }
+    }
+
+    #[test]
     fn repeated_decode_pins_the_nearest_common_save_and_resumes_only_old_shards() {
         let dir = tempfile::tempdir().unwrap();
         let mut room = RoomLock::try_acquire(dir.path()).unwrap();
@@ -1063,9 +1138,9 @@ mod tests {
         let index = dir.path().join("Master/save/shardindex");
         let correct = std::fs::read(&index).unwrap();
         std::fs::write(&index, r#"return {session_id="OTHER",server={}}"#).unwrap();
-        assert!(live_start(&room).is_err());
+        assert!(live_start(&mut room).is_err());
         std::fs::write(&index, correct).unwrap();
-        live_start(&room).unwrap();
+        live_start(&mut room).unwrap();
         assert!(select_target(&mut room, &required, &catalogs).is_err());
         observe_failure(&mut room, &Failure::Retryable).unwrap();
         assert_eq!(load(&room).unwrap(), RecoveryState::Clear {});
@@ -1079,7 +1154,7 @@ mod tests {
         };
         observe_failure(&mut room, &both).unwrap();
         assert!(
-            matches!(load(&room).unwrap(), RecoveryState::Confirmed { files } if files.len() == 1 && files.contains_key("Master"))
+            matches!(load(&room).unwrap(), RecoveryState::Confirmed { files, rollback_before: Some(54) } if files.len() == 2)
         );
         let mut gap = catalogs.clone();
         gap.get_mut("Caves")
@@ -1116,7 +1191,9 @@ mod tests {
                 .contains("56 to 52")
         );
         std::fs::write(&location, &original_location).unwrap();
-        let target = select_target(&mut room, &required, &catalogs).unwrap();
+        let target = select_target(&mut room, &required, &catalogs)
+            .unwrap()
+            .unwrap();
         assert_eq!(target.snapshot_id, 52);
         drop(room);
         let mut room = RoomLock::try_acquire(dir.path()).unwrap();

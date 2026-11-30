@@ -16,7 +16,7 @@ use super::{
     reader::Reader,
 };
 use crate::{
-    configuration::{check_storage_marker, reserved_game_storage},
+    configuration::{reserved_game_storage, validate_shard_name},
     files::{self, RoomLock, RoomReader},
     lua,
     settings::{ClusterConfig, PERMISSION_FIELDS, event_game_mode},
@@ -290,10 +290,15 @@ pub enum ImportSource {
 /// Detect the layout, rebuild configuration and normalize saves entirely in memory.
 pub async fn import_cluster(source: ImportSource) -> Result<ImportedCluster> {
     compression_worker(move || {
-        let files = match source {
+        let directory;
+        let (files, local) = match source {
             ImportSource::Path(path) if std::fs::symlink_metadata(&path)?.is_dir() => {
                 let root = directory_root(&path)?;
-                NativeFiles::read_directory(&RoomReader::open(root)?, native::Conversion::Import)?
+                directory = RoomReader::open(root)?;
+                (
+                    NativeFiles::read_directory(&directory, native::Conversion::Import)?,
+                    Some(&directory),
+                )
             }
             ImportSource::Path(path) => {
                 let parent = RoomReader::open(
@@ -301,14 +306,17 @@ pub async fn import_cluster(source: ImportSource) -> Result<ImportedCluster> {
                         .filter(|path| !path.as_os_str().is_empty())
                         .unwrap_or(Path::new(".")),
                 )?;
-                read_archive(parent.open_regular(Path::new(
-                    path.file_name().context("archive path has no filename")?,
-                ))?)?
+                (
+                    read_archive(parent.open_regular(Path::new(
+                        path.file_name().context("archive path has no filename")?,
+                    ))?)?,
+                    None,
+                )
             }
-            ImportSource::Archive(file) => read_archive(file)?,
+            ImportSource::Archive(file) => (read_archive(file)?, None),
         };
         let configuration = configuration::configuration(&files)?;
-        let mut files = files.normalize(configuration, None, native::Conversion::Import)?;
+        let mut files = files.normalize(configuration, None, native::Conversion::Import, local)?;
         let configuration = files.configuration()?;
         files.entries.extend(
             configuration
@@ -328,43 +336,69 @@ fn wrapper_directory(name: &str) -> bool {
     !name.starts_with('.') && !native::noise(name)
 }
 
-fn directory_root(path: &Path) -> Result<PathBuf> {
-    let reader = RoomReader::open(path)?;
-    let is_root = |reader: &RoomReader, inside_shard: bool| -> Result<bool> {
-        if reader.has_file(Path::new("cluster.ini"))? {
-            return Ok(true);
-        }
-        let mut children = reader.list_directory("")?;
-        if inside_shard {
-            // A shard's save tree holds game and Mod data, including after retirement.
-            children.retain(|(name, _)| name != "save");
-        }
-        Ok(!native::directory_shards(reader, &children, native::Conversion::Import)?.is_empty())
-    };
+fn room_root(
+    directories: &[String],
+    mut is_room: impl FnMut(&Path, bool) -> Result<bool>,
+) -> Result<PathBuf> {
+    let root = Path::new("");
+    let direct = is_room(root, false)?;
     let mut roots = Vec::new();
-    let direct = is_root(&reader, false)?;
     if direct {
-        roots.push(path.to_owned());
+        roots.push(root.to_owned());
     }
-    for (name, kind) in reader.list_directory("")? {
-        if kind.is_dir()
-            && wrapper_directory(&name)
-            && !(direct && (name == "mods" || reserved_game_storage(&name)))
+    for name in directories {
+        if wrapper_directory(name)
+            && !(direct && (name == "mods" || reserved_game_storage(name)))
+            && is_room(Path::new(name), direct && validate_shard_name(name).is_ok())?
         {
-            let child = path.join(&name);
-            if is_root(
-                &RoomReader::open(&child)?,
-                direct && native::shard_directory(name),
-            )? {
-                roots.push(child);
-            }
+            roots.push(PathBuf::from(name));
         }
     }
     ensure!(
         roots.len() == 1,
         "import requires exactly one room at the root or one directory below it"
     );
-    Ok(roots.remove(0))
+    Ok(roots.pop().unwrap())
+}
+
+fn is_room(
+    directories: &[String],
+    inside_shard: bool,
+    mut entry_type: impl FnMut(&Path) -> Result<Option<libc::mode_t>>,
+) -> Result<bool> {
+    if let Some(mode) = entry_type(Path::new("cluster.ini"))? {
+        ensure!(mode == libc::S_IFREG, "cluster.ini must be a regular file");
+        return Ok(true);
+    }
+    // A shard's save tree holds game and Mod data, including after retirement.
+    let children = directories
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !inside_shard || *name != "save");
+    Ok(!native::select_shards(native::Conversion::Import, children, entry_type)?.is_empty())
+}
+
+fn directory_root(path: &Path) -> Result<PathBuf> {
+    fn directories(room: &RoomReader) -> Result<Vec<String>> {
+        Ok(room
+            .list_directory("")?
+            .into_iter()
+            .filter(|(_, kind)| kind.is_dir())
+            .map(|(name, _)| name)
+            .collect())
+    }
+    let room = RoomReader::open(path)?;
+    let children = directories(&room)?;
+    let root = room_root(&children, |relative, inside_shard| {
+        if relative.as_os_str().is_empty() {
+            return is_room(&children, false, |marker| room.entry_type(marker));
+        }
+        let child = RoomReader::open(path.join(relative))?;
+        is_room(&directories(&child)?, inside_shard, |marker| {
+            child.entry_type(marker)
+        })
+    })?;
+    Ok(path.join(root))
 }
 
 #[derive(PartialEq, Eq)]
@@ -441,88 +475,6 @@ impl Entry {
     }
 }
 
-fn archive_root(entries: &[Entry]) -> Result<PathBuf> {
-    let mut paths = Paths::default();
-    let mut roots = BTreeSet::new();
-    let mut beneath_save = BTreeSet::new();
-    for entry in entries {
-        if entry.path.as_os_str().is_empty() {
-            continue;
-        }
-        paths.insert(&entry.path, entry.directory)?;
-        if !entry.directory {
-            let depth = if entry
-                .path
-                .file_name()
-                .is_some_and(|name| name == "cluster.ini")
-            {
-                Some(1)
-            } else if entry
-                .path
-                .file_name()
-                .is_some_and(|name| name == "server.ini")
-            {
-                Some(2)
-            } else if entry.path.ends_with("save/shardindex") {
-                Some(3)
-            } else {
-                None
-            };
-            if let Some(depth) = depth {
-                let count = entry.path.components().count();
-                if (depth..=depth + 1).contains(&count) {
-                    let root = entry.path.iter().take(count - depth).collect::<PathBuf>();
-                    let relative = entry.path.strip_prefix(&root)?;
-                    if wrapper_directory(root.to_str().unwrap())
-                        && native::kind(relative) == Some(Kind::Configuration)
-                        && (depth == 1 || native::shard_directory(relative.iter().next().unwrap()))
-                    {
-                        if native::shard_directory(&root) && relative.starts_with("save") {
-                            beneath_save.insert(root);
-                        } else {
-                            roots.insert(root);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if roots.contains(Path::new("")) {
-        roots.retain(|root| {
-            root != Path::new("mods") && !reserved_game_storage(root.to_str().unwrap())
-        });
-    } else {
-        // A wrapped room can itself have a shard named "save".
-        roots.append(&mut beneath_save);
-    }
-    ensure!(
-        roots.len() == 1,
-        "import requires exactly one room at the root or one directory below it"
-    );
-    let root = roots.pop_first().unwrap();
-    for entry in entries {
-        if let Ok(path) = entry.path.strip_prefix(&root)
-            && !path.as_os_str().is_empty()
-        {
-            native::validate_path(path)?;
-        }
-    }
-    Ok(root)
-}
-
-fn selected<'a>(entry: &'a Entry, root: &Path, shards: &BTreeSet<String>) -> Option<&'a Path> {
-    let path = entry.path.strip_prefix(root).ok()?;
-    (!entry.directory
-        && (path == Path::new("cluster.ini")
-            || path.starts_with("mods")
-            || shards.contains(path.iter().next()?.to_str()?))
-        && matches!(
-            native::kind(path),
-            Some(Kind::Configuration | Kind::Progress)
-        ))
-    .then_some(path)
-}
-
 fn read_archive(mut file: File) -> Result<NativeFiles> {
     ensure!(
         file.metadata()?.is_file(),
@@ -592,26 +544,41 @@ fn read_archive(mut file: File) -> Result<NativeFiles> {
             entries.push(entry);
         }
     }
-    let root = archive_root(&entries)?;
+    let mut paths = Paths::default();
     for entry in &entries {
-        if let Ok(relative) = entry.path.strip_prefix(&root) {
-            check_storage_marker(relative)?;
+        paths.insert(&entry.path, entry.directory)?;
+    }
+    let directories = |directory: &Path| -> Vec<String> {
+        paths
+            .children(directory)
+            .filter(|(_, is_directory)| *is_directory)
+            .map(|(path, _)| path.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect()
+    };
+    let root = room_root(&directories(Path::new("")), |base, inside_shard| {
+        is_room(&directories(base), inside_shard, |marker| {
+            Ok(paths.entry_type(&base.join(marker)))
+        })
+    })?;
+    let children = directories(&root);
+    let shards = native::select_shards(
+        native::Conversion::Import,
+        children.iter().map(String::as_str),
+        |marker| Ok(paths.entry_type(&root.join(marker))),
+    )?;
+    let mut files = NativeFiles::default();
+    for (path, directory) in paths.entries() {
+        if let Ok(relative) = path.strip_prefix(&root)
+            && !relative.as_os_str().is_empty()
+        {
+            native::validate_path(relative)?;
+            if native::selected(relative, &shards) {
+                files.observe(relative, directory)?;
+            }
         }
     }
-    let shards = native::select_shards(native::Conversion::Import, |marker| {
-        Ok(entries
-            .iter()
-            .filter(|entry| !entry.directory)
-            .filter_map(|entry| {
-                let mut parts = entry.path.strip_prefix(&root).ok()?.iter();
-                let name = parts.next()?.to_str()?;
-                (parts.as_path() == marker && native::shard_directory(name))
-                    .then(|| name.to_owned())
-            })
-            .collect())
-    })?;
+    drop(paths);
     file.rewind()?;
-    let mut files = NativeFiles::default();
     let mut reader = Reader::open(&mut file, &magic)?;
     for entry in entries {
         ensure!(
@@ -621,7 +588,13 @@ fn read_archive(mut file: File) -> Result<NativeFiles> {
         if entry.directory {
             continue;
         }
-        if let Some(path) = selected(&entry, &root, &shards) {
+        if let Ok(path) = entry.path.strip_prefix(&root)
+            && native::selected(path, &shards)
+            && matches!(
+                native::kind(path),
+                Some(Kind::Configuration | Kind::Progress)
+            )
+        {
             read_file(&mut files, path, entry.size, &mut reader)?;
         } else {
             ensure!(

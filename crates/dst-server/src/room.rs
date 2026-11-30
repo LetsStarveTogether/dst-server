@@ -35,12 +35,31 @@ const COMMAND: Duration = Duration::from_secs(120);
 
 mod configuration_edits;
 mod players;
+mod readiness;
 mod telemetry;
 use self::telemetry::RoomTelemetry;
 mod shutdown;
 mod worlds;
 use shutdown::StopIntent;
 pub(crate) use shutdown::{ShutdownDeadlines, StopReservation};
+
+struct IdleRegeneration {
+    expected_sessions: BTreeMap<String, String>,
+    clock: Arc<Mutex<crate::policy::IdleClock>>,
+}
+
+enum PreparedMutation {
+    ReservedStop(StopReservation),
+    IdleRegeneration(IdleRegeneration),
+}
+
+fn interrupted_by_shutdown(error: Error) -> Error {
+    if error.is_shutdown() {
+        Error::shutdown(ErrorCode::Unknown)
+    } else {
+        error
+    }
+}
 
 pub(crate) fn mod_download_outcome(result: &Result<Value>) -> &'static str {
     match result {
@@ -68,6 +87,10 @@ pub struct StoppedOperation {
 }
 
 impl StoppedOperation {
+    pub(crate) fn reader(&self) -> &RoomReader {
+        self.room.reader()
+    }
+
     pub fn directory(&self) -> &Path {
         &self.room.directory
     }
@@ -771,13 +794,32 @@ impl Room {
     ) -> Result<Value> {
         self.invoke_inner(envelope, true, Some(context), None)
             .await
-            .map_err(|error| {
-                if error.is_shutdown() {
-                    Error::shutdown(ErrorCode::Unknown)
-                } else {
-                    error
-                }
-            })
+            .map_err(interrupted_by_shutdown)
+    }
+
+    pub(crate) async fn regenerate_if_idle(
+        self: &Arc<Self>,
+        expected_sessions: BTreeMap<String, String>,
+        clock: Arc<Mutex<crate::policy::IdleClock>>,
+        context: &OperationContext,
+    ) -> Result<bool> {
+        let request = Request::Regenerate {
+            expected_session_id: expected_sessions.get(&self.master()).cloned(),
+            require_empty: Some(true),
+        };
+        let idle = IdleRegeneration {
+            expected_sessions,
+            clock,
+        };
+        self.invoke_inner(
+            Envelope::new(Target::Room, request)?,
+            true,
+            Some(context),
+            Some(PreparedMutation::IdleRegeneration(idle)),
+        )
+        .await
+        .map(|result| result != Value::Bool(false))
+        .map_err(interrupted_by_shutdown)
     }
 
     async fn invoke_inner(
@@ -785,7 +827,7 @@ impl Room {
         envelope: Envelope,
         wait_for_completion: bool,
         parent: Option<&OperationContext>,
-        mut reservation: Option<StopReservation>,
+        prepared: Option<PreparedMutation>,
     ) -> Result<Value> {
         envelope.validate()?;
         if let Target::Shard(name) = &envelope.target
@@ -801,6 +843,11 @@ impl Room {
         }
         let wait = envelope.timeout()?;
         let deadline = envelope.request.completion_timeout()?;
+        let (mut reservation, idle) = match prepared {
+            Some(PreparedMutation::ReservedStop(stop)) => (Some(stop), None),
+            Some(PreparedMutation::IdleRegeneration(idle)) => (None, Some(idle)),
+            None => (None, None),
+        };
         let mut interrupted = reservation.as_ref().map_or_else(
             || self.interrupted.subscribe(),
             |reservation| reservation.interrupted.clone(),
@@ -810,7 +857,7 @@ impl Room {
             .map_or_else(|| *interrupted.borrow(), |reservation| reservation.revision);
         if matches!(envelope.request, Request::Status {}) {
             return self
-                .dispatch(&envelope.target, &envelope.request, None)
+                .dispatch(&envelope.target, &envelope.request, None, None)
                 .await;
         }
         if !matches!(envelope.request, Request::Kill {}) {
@@ -830,7 +877,7 @@ impl Room {
             return tokio::select! {
                 biased;
                 _ = sleep(wait) => Err(Error::new(ErrorCode::Timeout, "query wait timed out")),
-                result = self.dispatch(&envelope.target, &envelope.request, None) => result,
+                result = self.dispatch(&envelope.target, &envelope.request, None, None) => result,
             };
         }
         let mut context = parent
@@ -917,12 +964,18 @@ impl Room {
                 room.update_mods(notice, *restart, interrupted.clone(), &context, deadline)
                     .await
             } else {
+                let dispatch = room.dispatch(
+                    &envelope.target,
+                    &envelope.request,
+                    Some(&context),
+                    idle.as_ref(),
+                );
                 tokio::select! {
                     result=async {
                         if matches!(envelope.request, Request::Start {}) {
-                            room.dispatch(&envelope.target,&envelope.request, Some(&context)).await
+                            dispatch.await
                         } else {
-                            timeout(deadline,room.dispatch(&envelope.target,&envelope.request, Some(&context))).await.unwrap_or_else(|_|Err(Error::new(ErrorCode::Unknown,"operation deadline expired; the world outcome may be unknown")))
+                            timeout(deadline,dispatch).await.unwrap_or_else(|_|Err(Error::new(ErrorCode::Unknown,"operation deadline expired; the world outcome may be unknown")))
                         }
                     }=>result,
                     _=interrupted.changed(),if !killing=>Err(Error::new(ErrorCode::Unknown,"operation interrupted by room shutdown")),
@@ -956,9 +1009,10 @@ impl Room {
                 &operation,
                 &context,
                 observation,
-                result.as_ref().map(|_| match &envelope.request {
+                result.as_ref().map(|value| match &envelope.request {
                     Request::Start {} => "ready",
                     Request::UpdateMods { .. } => mod_download_outcome(&result),
+                    Request::Regenerate { .. } if value == &Value::Bool(false) => "skipped",
                     _ => "completed",
                 }),
             );
@@ -1052,52 +1106,6 @@ impl Room {
             .await?;
         serde_json::from_value(value).map_err(internal)
     }
-    pub async fn refresh_health(self: &Arc<Self>) -> Result<Value> {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let health = join_all(
-            self.drivers()
-                .into_iter()
-                .map(|(shard, driver)| async move {
-                    let result = driver
-                        .read_until("health", json!({}), deadline)
-                        .await
-                        .map_err(driver_error)
-                        .and_then(|value| {
-                            if control_ready(&value) {
-                                Ok(value)
-                            } else {
-                                Err(Error::new(
-                                    ErrorCode::NotReady,
-                                    "shard control is unhealthy",
-                                ))
-                            }
-                        });
-                    ShardResult {
-                        shard,
-                        result: result.into(),
-                    }
-                }),
-        )
-        .await;
-        let failures: BTreeMap<_, _> = health
-            .iter()
-            .filter_map(|shard| match &shard.result {
-                Outcome::Failure { error } => Some((&shard.shard, error)),
-                Outcome::Success { .. } => None,
-            })
-            .collect();
-        if health.is_empty() || !failures.is_empty() {
-            let code = failures
-                .values()
-                .next()
-                .map_or(ErrorCode::NotReady, |error| error.code);
-            return Err(Error::new(code, "required shard health check failed")
-                .with_details(json!({"command":"health", "shards":failures.keys().collect::<Vec<_>>(), "failures":failures})));
-        }
-        self.wait_ready(deadline.min(Instant::now() + Duration::from_secs(4)), false)
-            .await?;
-        value(health)
-    }
 
     pub(crate) fn missing_world_file(&self, state: &DriverState) -> Option<Error> {
         let event = state.load_failure.as_ref()?;
@@ -1188,7 +1196,7 @@ impl Room {
     }
 
     pub(crate) fn launch_topology(&self) -> Result<Cluster> {
-        self.with_lock(|lock| Ok(configuration::launch_topology(lock)?))
+        configuration::launch_topology(self.reader())
     }
 
     async fn start_inner(self: &Arc<Self>, context: Option<&OperationContext>) -> Result<Value> {
@@ -1327,154 +1335,6 @@ impl Room {
         self.wait_ready(Instant::now() + duration, false)
             .await
             .map(|()| StartOutcome::Ready)
-    }
-
-    async fn wait_ready(&self, deadline: Instant, verify_snapshot: bool) -> Result<()> {
-        let drivers = self.drivers();
-        let command_deadline = || deadline.min(Instant::now() + COMMAND);
-        loop {
-            for (name, driver) in &drivers {
-                driver
-                    .ready_after(None, deadline)
-                    .await
-                    .map_err(|error| shard_check(name, "ready", driver_error(error)))?;
-            }
-            let generations: Vec<_> = drivers
-                .values()
-                .map(|driver| driver.snapshot().generation)
-                .collect();
-            let connected = async {
-                for (name, driver) in &drivers {
-                    // Recovery needs runtime evidence for this generation; reload also verifies its snapshot.
-                    let state = driver.snapshot();
-                    let session = state
-                        .runtime
-                        .as_ref()
-                        .and_then(|runtime| runtime["session_id"].as_str())
-                        .filter(|session| !session.is_empty());
-                    if verify_snapshot
-                        || session.is_none()
-                        || session != state.session_id.as_deref()
-                    {
-                        let runtime = driver
-                            .read_until("runtime", json!({}), command_deadline())
-                            .await
-                            .map_err(|error| shard_check(name, "runtime", driver_error(error)))?;
-                        if runtime["session_id"].as_str().is_none_or(str::is_empty) {
-                            return Err(shard_check(
-                                name,
-                                "runtime",
-                                Error::new(ErrorCode::Protocol, "runtime has no world session"),
-                            ));
-                        }
-                    }
-                }
-                let mut ids = BTreeMap::new();
-                let mut connections = Vec::with_capacity(drivers.len());
-                for (name, driver) in &drivers {
-                    let peers = driver
-                        .read_until(
-                            "connected_shards",
-                            json!({"current_name":name}),
-                            command_deadline(),
-                        )
-                        .await
-                        .map_err(|error| {
-                            shard_check(name, "connected_shards", driver_error(error))
-                        })?;
-                    let peers = peers.as_array().ok_or_else(|| {
-                        shard_check(
-                            name,
-                            "connected_shards",
-                            Error::new(ErrorCode::Protocol, "invalid native shard connections"),
-                        )
-                    })?;
-                    let mut current = peers.iter().filter(|peer| peer["is_current"] == true);
-                    let id = current
-                        .next()
-                        .filter(|peer| peer["name"] == name.as_str())
-                        .and_then(|peer| peer["id"].as_str())
-                        .filter(|id| !id.is_empty() && current.next().is_none())
-                        .ok_or_else(|| {
-                            shard_check(
-                                name,
-                                "connected_shards",
-                                Error::new(
-                                    ErrorCode::Protocol,
-                                    "invalid current shard in native connections",
-                                ),
-                            )
-                        })?;
-                    if ids.insert(id.to_owned(), name.clone()).is_some() {
-                        return Err(shard_check(
-                            name,
-                            "connected_shards",
-                            Error::new(
-                                ErrorCode::Conflict,
-                                "shards report duplicate native identities",
-                            ),
-                        ));
-                    }
-                    let ready: BTreeSet<_> = peers
-                        .iter()
-                        .filter(|peer| peer["ready"] == true)
-                        .filter_map(|peer| peer["id"].as_str().map(str::to_owned))
-                        .collect();
-                    connections.push((name, driver, ready));
-                }
-                let mut connected = true;
-                for (name, driver, ready) in connections {
-                    let missing: Vec<_> = ids
-                        .iter()
-                        .filter(|(id, _)| !ready.contains(id.as_str()))
-                        .map(|(_, name)| name.clone())
-                        .collect();
-                    connected &= missing.is_empty();
-                    self.refresh_shard(&driver.snapshot());
-                    self.status.send_modify(|status| {
-                        if let Some(shard) =
-                            status.shards.iter_mut().find(|shard| &shard.name == name)
-                        {
-                            shard.readiness.missing_shards = missing;
-                        }
-                    });
-                }
-                Ok(connected)
-            }
-            .await;
-            let stable = drivers
-                .values()
-                .zip(generations)
-                .all(|(driver, generation)| {
-                    let state = driver.snapshot();
-                    state.ready && state.generation == generation
-                });
-            match connected {
-                Ok(true) if stable => return Ok(()),
-                // Native snapshot synchronization can reload a shard during these read-only checks.
-                Err(error)
-                    if error.code == ErrorCode::NotReady
-                        || error.code == ErrorCode::Unknown && !stable => {}
-                Err(error) => return Err(error),
-                _ => {}
-            }
-            tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(250)))
-                .await;
-            if Instant::now() >= deadline {
-                let shards: Vec<_> = self
-                    .status()
-                    .shards
-                    .into_iter()
-                    .filter(|shard| !shard.readiness.ready())
-                    .map(|shard| shard.name)
-                    .collect();
-                return Err(Error::new(
-                    ErrorCode::Timeout,
-                    "configured shard connections did not become ready",
-                )
-                .with_details(json!({"command":"connected_shards", "shards":shards})));
-            }
-        }
     }
 
     async fn stop_inner(
@@ -1759,6 +1619,7 @@ impl Room {
         target: &Target,
         request: &Request,
         context: Option<&OperationContext>,
+        idle: Option<&IdleRegeneration>,
     ) -> Result<Value> {
         if let Some(permission) = OfflinePermission::from_request(request)
             && self.require_stopped().is_ok()
@@ -1849,7 +1710,7 @@ impl Room {
             | Request::RollbackToDay { .. }
             | Request::RollbackToSnapshot { .. }
             | Request::Regenerate { .. }
-            | Request::RegenerateShard { .. } => self.reload(target, request).await,
+            | Request::RegenerateShard { .. } => self.reload(target, request, idle).await,
             Request::Snapshots { limit, before } => {
                 let name = match target {
                     Target::Shard(name) => name.clone(),
@@ -2032,6 +1893,14 @@ fn driver_error(error: DriverError) -> Error {
 fn shard_check(shard: &str, command: &str, mut error: Error) -> Error {
     error.details = json!({"command":command,"shards":[shard],"cause":error.details});
     error
+}
+
+fn unconfirmed(command: &str, shard: &str, cause: Error) -> Error {
+    Error::new(
+        ErrorCode::Unknown,
+        format!("cannot confirm {command}: {cause}"),
+    )
+    .with_details(json!({"command":command,"shard":shard,"cause":cause}))
 }
 
 fn record_cleanup(error: &mut Error, cleanup: Result<StopResult>) {

@@ -1,4 +1,5 @@
 local json = require("json")
+local same_world_file = require("dst_server.values").same_world_file
 local recovery = {}
 local known_errors = {}
 
@@ -57,7 +58,7 @@ function recovery.run(index, request, emit, truncate)
                     fail("invalid_catalog")
                 end
                 values[#values + 1] = { snapshot_id = snapshot.snapshot_id, world_file = snapshot.world_file or json.null }
-                if snapshot.world_file ~= nil and snapshot.world_file == latest then current = snapshot end
+                if same_world_file(snapshot.world_file, latest) then current = snapshot end
                 if snapshot.snapshot_id == request.snapshot_id then target = snapshot end
             end
             if request.mode == "catalog" then
@@ -71,24 +72,24 @@ function recovery.run(index, request, emit, truncate)
             fetch = fetch * 2
         until false
         if target == nil then fail("target_not_found") end
-        if target.world_file ~= request.world_file then fail("target_path_mismatch") end
+        if not same_world_file(target.world_file, request.world_file) then fail("target_path_mismatch") end
         if current == nil then fail("current_not_found") end
         if current.snapshot_id < request.snapshot_id then fail("target_is_newer") end
         if request.original_id ~= nil and
-            (current.snapshot_id ~= request.original_id or latest ~= request.original_file) then
+            (current.snapshot_id ~= request.original_id or not same_world_file(latest, request.original_file)) then
             fail("current_save_changed")
         end
-        if current.snapshot_id == request.snapshot_id and latest ~= request.world_file then
+        if current.snapshot_id == request.snapshot_id and not same_world_file(latest, request.world_file) then
             fail("target_path_mismatch")
         end
         -- A pinned request can truncate newer player saves with the world already at target.
-        local changed = latest ~= request.world_file or request.original_id ~= nil
+        local changed = not same_world_file(latest, request.world_file) or request.original_id ~= nil
         if changed then
             if truncate ~= nil then truncate(session_id, request.snapshot_id)
             else TheNet:TruncateSnapshots(session_id, request.snapshot_id) end
         end
         if index:GetSession() ~= session_id then fail("session_changed") end
-        if TheNet:GetWorldSessionFile(session_id) ~= request.world_file then fail("target_not_selected") end
+        if not same_world_file(TheNet:GetWorldSessionFile(session_id), request.world_file) then fail("target_not_selected") end
         return {
             event = "recovery_applied", session_id = session_id, snapshot_id = request.snapshot_id,
             world_file = request.world_file, changed = changed,

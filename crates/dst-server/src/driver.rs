@@ -745,10 +745,11 @@ impl Driver {
         let result = self.request_until(method, arguments, deadline).await;
         match result {
             Err(error) if error.code == DriverErrorCode::Unknown && Instant::now() >= deadline => {
-                Err(DriverError::new(
-                    DriverErrorCode::Timeout,
-                    format!("{method} deadline exceeded"),
-                ))
+                Err(DriverError {
+                    code: DriverErrorCode::Timeout,
+                    message: format!("{method} deadline exceeded"),
+                    ..error
+                })
             }
             result => result,
         }

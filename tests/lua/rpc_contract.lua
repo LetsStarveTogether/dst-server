@@ -378,6 +378,23 @@ assert(observed.snapshot_rollback == 0)
 assert(observed.paused == true)
 assert(observed.regenerated_shard == false)
 local native_regenerate = c_regenerateworld
+do
+    local calls = 0
+    c_regenerateworld = function() calls = calls + 1 end
+    local function request_empty_room()
+        return json.decode(require("dst_server.wire").response(function()
+            return driver.call("regenerate", { require_empty = true })
+        end))
+    end
+    GetPlayerClientTable = function() return {} end
+    assert(request_empty_room().error == "rejected" and calls == 0)
+    AllPlayers = {}
+    GetPlayerClientTable = native_clients
+    assert(request_empty_room().error == "rejected" and calls == 0)
+    GetPlayerClientTable = function() return {} end
+    assert(request_empty_room().ok and calls == 1)
+    AllPlayers, GetPlayerClientTable = original_players, native_clients
+end
 c_regenerateworld = function() error("lost result after regeneration began") end
 local regeneration = json.decode(require("dst_server.wire").response(function()
     return driver.call("regenerate", {})
@@ -486,3 +503,29 @@ local accepted = pcall(driver.call, "give", {
     count = 65,
 })
 assert(not accepted and observed.spawned == spawned + 64)
+
+local function reply(method, args)
+    return json.decode(require("dst_server.wire").response(function()
+        return driver.call(method, args)
+    end))
+end
+
+local saves = 0
+c_save = function()
+    saves = saves + 1
+    error("Mod callback after scheduling save")
+end
+assert(reply("save", {}).error == "rejected" and saves == 0)
+observed.paused = false
+assert(reply("save", {session_id = "previous", snapshot_id = snapshot}).error == "stale_reference" and saves == 0)
+assert(reply("save", {}).error == "indeterminate" and saves == 1)
+
+local items = #inventory.itemslots
+function inventory:GiveItem(value)
+    table.insert(self.itemslots, value)
+    error("Mod callback after the inventory slot was filled")
+end
+assert(reply("give", {userid = "KU_TEST", item = "twigs", count = 0}).error == "lua_error")
+assert(#inventory.itemslots == items)
+assert(reply("give", {userid = "KU_TEST", item = "twigs", count = 2}).error == "indeterminate")
+assert(#inventory.itemslots == items + 1)
