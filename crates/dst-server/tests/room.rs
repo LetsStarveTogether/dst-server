@@ -1488,6 +1488,12 @@ async fn health_checks_each_native_self_id_and_waits_for_its_ready_peers() {
             tokio::spawn(async move { room.refresh_health().await })
         };
         until(&room, || checks.iter().all(|(_, waiting)| waiting.exists())).await;
+        if caves_method == "health" {
+            // Both replies still fit within the same five-second room check.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_millis(4100)).await;
+            tokio::time::resume();
+        }
         for (hold, waiting) in checks {
             fs::remove_file(hold).unwrap();
             fs::remove_file(waiting).unwrap();

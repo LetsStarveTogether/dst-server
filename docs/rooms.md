@@ -151,7 +151,7 @@ dst-server archive import room-299.7z --into /srv/dst/299 --level data
 Applying requires matching shard counts and a complete indexed world snapshot in each source shard.
 When a dedicated server archive sets `shard_enabled = true`, each shard's `server.ini` must declare `is_master`.
 Local import and export require every shard in a fixed rollback plan to have its nonempty target snapshot.
-If a local room still records a load failure on a retired shard, its indexed world must retain the recorded snapshot or a newer one.
+A retired shard with a recorded load failure must retain that world at the recorded snapshot or a newer one.
 At `data` and `runtime`, the destination keeps its shard settings and must match explicit source shard IDs.
 When a source omits a secondary shard ID, the importer uses its directory name or its unique role.
 Before applying that archive to a room with custom IDs, confirm the original assignment or restore to a new directory.
