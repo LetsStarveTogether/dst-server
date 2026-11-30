@@ -2,10 +2,16 @@
 
 from typing import Any, TypedDict, cast
 
-lazy from ._native import event_names
+lazy from ._native import event_names, validate_coverage
 lazy from ._native import validate_event as _validate_event
 
-__all__ = ["GameEvent", "SubscriptionBatch", "event_names", "validate_event"]
+__all__ = [
+    "GameEvent",
+    "SubscriptionBatch",
+    "event_names",
+    "validate_coverage",
+    "validate_event",
+]
 
 
 class SubscriptionBatch(TypedDict, closed=True):

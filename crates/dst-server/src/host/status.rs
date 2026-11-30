@@ -171,9 +171,6 @@ impl HostStatus {
     }
 
     fn check_failures(&self) -> Result<()> {
-        if let Some(error) = &self.configuration_error {
-            bail!("{error}");
-        }
         ensure!(
             self.service.active != "failed",
             "{}",
@@ -188,6 +185,9 @@ impl HostStatus {
     }
 
     pub(super) fn ready(&self) -> Result<bool> {
+        if let Some(error) = &self.configuration_error {
+            bail!("{error}");
+        }
         self.check_failures()?;
         if let Some(reason) = self.control().and_then(|c| c.recovery.closed) {
             bail!("room recovery is exhausted or unsafe: {}", json!(reason));
@@ -205,6 +205,12 @@ impl HostStatus {
 
     pub(super) fn completed_mod_update(&self, restart: bool) -> Result<Option<Value>> {
         self.check_failures()?;
+        if let Some(error) = &self.configuration_error {
+            let cause = model::Error::new(ErrorCode::Invalid, error);
+            return Err(JobStage::Submitted
+                .unconfirmed(self.number, "update_mods", &cause)
+                .into());
+        }
         let Some(control) = self.control() else {
             return Ok(None);
         };

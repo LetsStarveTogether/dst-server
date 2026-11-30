@@ -703,22 +703,8 @@ impl Controller {
         let mut inputs = self.base_inputs(status, busy)?;
         if inputs.all_ready {
             inputs.mod_targets = self.mod_check.lock().unwrap().targets.clone();
+            let _ = self.room.sample_presence(status, &mut inputs).await;
             for shard in &status.shards {
-                let request = Envelope {
-                    target: Target::Shard(shard.name.clone()),
-                    request: Request::Presence {},
-                    timeout: Some(5.0),
-                };
-                if let Some(identity) = &shard.identity
-                    && let Ok(value) = self.room.invoke_until_complete(request).await
-                {
-                    let _ = inputs.record_presence(
-                        &shard.name,
-                        &identity.session_id,
-                        shard.is_master,
-                        value,
-                    );
-                }
                 self.room
                     .observe_presence(shard, inputs.presence.get(&shard.name));
             }
@@ -2081,10 +2067,10 @@ mod tests {
             if scenario != "runtime" {
                 assert!(matches!(failure.classification, recovery::Failure::Unknown));
             }
-            assert_ne!(
+            assert!(!matches!(
                 controller.recovery().unwrap(),
-                recovery::RecoveryState::Used {}
-            );
+                recovery::RecoveryState::Used { .. }
+            ));
             assert!(
                 controller
                     .room
@@ -2294,10 +2280,10 @@ mod tests {
                 result.unwrap();
             }
             assert_eq!(cluster.join("Master/catalog-calls").exists(), repeat);
-            assert_ne!(
+            assert!(!matches!(
                 controller.recovery().unwrap(),
-                recovery::RecoveryState::Used {}
-            );
+                recovery::RecoveryState::Used { .. }
+            ));
         }
     }
 
@@ -2408,10 +2394,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(controller.room.status().phase, Phase::Starting);
-        assert_eq!(
+        assert!(matches!(
             controller.recovery().unwrap(),
-            recovery::RecoveryState::Used {}
-        );
+            recovery::RecoveryState::Used { .. }
+        ));
         let mut deadlines = ShutdownDeadlines::new(Instant::now());
         deadlines.handoff = Instant::now() + Duration::from_millis(80);
         controller.closing.store(true, Ordering::Release);
@@ -2435,10 +2421,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!controller.room.requires_container_restart());
-        assert_eq!(
+        assert!(matches!(
             controller.recovery().unwrap(),
-            recovery::RecoveryState::Used {}
-        );
+            recovery::RecoveryState::Used { .. }
+        ));
         controller.room.close_telemetry().await.unwrap();
         drop(controller);
         wait_for(|| crate::files::RoomLock::try_acquire(&cluster).is_ok()).await;
@@ -2452,10 +2438,10 @@ mod tests {
         .unwrap();
         let controller = test_controller(room);
         controller.recover(None).await.unwrap();
-        assert_eq!(
+        assert!(matches!(
             controller.recovery().unwrap(),
-            recovery::RecoveryState::Used {}
-        );
+            recovery::RecoveryState::Used { .. }
+        ));
         assert!(!cluster.join("Master/catalog-calls").exists());
         controller.room.close_telemetry().await.unwrap();
     }
@@ -3766,10 +3752,10 @@ if '-only_update_server_mods' in sys.argv:
                 saved.metadata().unwrap().ino()
             );
         }
-        assert_eq!(
+        assert!(matches!(
             controller.recovery().unwrap(),
-            recovery::RecoveryState::Used {}
-        );
+            recovery::RecoveryState::Used { .. }
+        ));
         controller
             .room
             .with_lock(|lock| one_hour_window(-30).save(lock))
@@ -3784,10 +3770,10 @@ if '-only_update_server_mods' in sys.argv:
                 && controller.room.status().phase == Phase::Running
         })
         .await;
-        assert_eq!(
+        assert!(matches!(
             controller.recovery().unwrap(),
-            recovery::RecoveryState::Used {}
-        );
+            recovery::RecoveryState::Used { .. }
+        ));
         controller.room.shutdown_priority().await.unwrap();
     }
 
@@ -4581,6 +4567,39 @@ if '-only_update_server_mods' in sys.argv:
         controller.room.shutdown().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn busy_master_keeps_the_last_idle_observation_for_a_fresh_attempt() {
+        let (_dir, cluster, controller) = running_controller().await;
+        let candidate = enable_idle_regeneration(&controller).await;
+        let previous = controller.idle_clock.lock().unwrap().last.clone();
+        let hold = cluster.join("Master/hold-presence");
+        fs::write(&hold, "").unwrap();
+        let context = OperationContext::new(Source::IdleRegeneration, Layer::Policy, None);
+        let attempt = {
+            let controller = controller.clone();
+            let context = context.clone();
+            let candidate = candidate.clone();
+            tokio::spawn(async move { controller.perform_action(candidate, &context).await })
+        };
+        wait_for(|| cluster.join("Master/presence-waiting").exists()).await;
+        let mut query = Box::pin(
+            controller
+                .invoke(Envelope::new(Target::Shard("Master".into()), Request::World {}).unwrap()),
+        );
+        assert!(futures::poll!(&mut query).is_pending());
+        fs::remove_file(hold).unwrap();
+        assert_eq!(attempt.await.unwrap().unwrap_err().code, ErrorCode::Busy);
+        assert!(!cluster.join("reload-request").exists());
+        assert_eq!(controller.idle_clock.lock().unwrap().last, previous);
+        query.await.unwrap();
+        controller
+            .perform_action(candidate, &context)
+            .await
+            .unwrap();
+        assert!(cluster.join("reload-request").exists());
+        controller.room.shutdown().await.unwrap();
+    }
+
     async fn wait_for(condition: impl Fn() -> bool) {
         tokio::time::timeout(Duration::from_secs(5), async {
             while !condition() {
@@ -4732,16 +4751,16 @@ if '-only_update_server_mods' in sys.argv:
                 .last_active_at
                 > previous.last.unwrap().last_active_at
         );
-        assert_eq!(
+        assert!(matches!(
             controller.recovery().unwrap(),
-            recovery::RecoveryState::Used {}
-        );
+            recovery::RecoveryState::Used { .. }
+        ));
         advance(recovery::STABLE_RESET).await;
         controller.tick().await.unwrap();
-        assert_ne!(
+        assert!(!matches!(
             controller.recovery().unwrap(),
-            recovery::RecoveryState::Used {}
-        );
+            recovery::RecoveryState::Used { .. }
+        ));
         controller.room.shutdown().await.unwrap();
     }
 

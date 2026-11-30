@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
 
-use crate::{configuration, lua};
+use crate::{configuration, lua, policy};
 
 pub const ROOM_LOCK_FILE: &str = ".dst-room.lock";
 pub const STATE_FILE: &str = ".dst-server.json";
@@ -666,12 +666,23 @@ fn reconcile_mod_configuration(
     room: &mut RoomLock,
     before: &BTreeMap<String, Option<ConfiguredMods>>,
 ) -> Result<()> {
-    let mut state = crate::policy::PolicyState::load(room)?;
-    if state.mods.targets.is_empty() || state.mods.phase == crate::policy::ModPhase::Updating {
+    let maintenance = policy::PolicyState::load(room)?.mods;
+    if maintenance.targets.is_empty() || maintenance.phase == policy::ModPhase::Updating {
         return Ok(());
     }
     let after = configured_mods(room)?;
-    for (id, target) in &mut state.mods.targets {
+    policy::ModMaintenance::update_offline(room, |mods| {
+        reconcile_mod_targets(mods, before, &after);
+        Ok(())
+    })
+}
+
+fn reconcile_mod_targets(
+    mods: &mut policy::ModMaintenance,
+    before: &BTreeMap<String, Option<ConfiguredMods>>,
+    after: &BTreeMap<String, Option<ConfiguredMods>>,
+) {
+    for (id, target) in &mut mods.targets {
         target
             .shards
             .retain(|shard| match (before.get(shard), after.get(shard)) {
@@ -681,7 +692,7 @@ fn reconcile_mod_configuration(
                 }
                 _ => true,
             });
-        for (shard, current) in &after {
+        for (shard, current) in after {
             let Some(current) = current else { continue };
             let newly_enabled = match before.get(shard) {
                 None => true,
@@ -693,14 +704,10 @@ fn reconcile_mod_configuration(
             }
         }
     }
-    state
-        .mods
-        .targets
-        .retain(|_, target| !target.shards.is_empty());
-    if state.mods.targets.is_empty() {
-        state.mods = Default::default();
+    mods.targets.retain(|_, target| !target.shards.is_empty());
+    if mods.targets.is_empty() {
+        *mods = Default::default();
     }
-    state.save(room)
 }
 
 fn validate_changes(

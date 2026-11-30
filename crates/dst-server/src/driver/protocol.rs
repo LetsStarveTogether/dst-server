@@ -81,8 +81,8 @@ fn advance_generation(shared: &mut Shared, generation: u64) -> bool {
     if let Some(active) = &mut shared.active
         && active.record.generation != generation
     {
-        active.deliver(Err(active.error(
-            DriverErrorCode::Unknown,
+        active.deliver(Err(active.record.interrupted(
+            DriverErrorCode::StaleReference,
             "world generation changed while the command was pending",
         )));
         shared.state.recent_request = Some(active.record.clone());
@@ -214,7 +214,7 @@ fn rpc(inner: &Inner, payload: &[u8]) -> DriverResult<()> {
                     }
                     _ => return Err(Reason::Rpc.error("unknown RPC error code")),
                 };
-                active.result = Some(Err(active.error(code, error)));
+                active.result = Some(Err(active.record.error(code, error)));
             } else {
                 return Err(Reason::Rpc.error("invalid RPC result"));
             }
@@ -243,14 +243,14 @@ fn native_barrier(inner: &Inner, line: &[u8]) {
                 shared.active = Some(active);
                 return;
             }
-            active.deliver(Err(active.error(
+            active.deliver(Err(active.record.error(
                 DriverErrorCode::Busy,
                 "native Lua rejected the request before acceptance",
             )));
         } else {
             let result = active.result.take().unwrap_or_else(|| {
-                Err(active.error(
-                    DriverErrorCode::Unknown,
+                Err(active.record.interrupted(
+                    DriverErrorCode::Protocol,
                     "native command completed without a structured result",
                 ))
             });

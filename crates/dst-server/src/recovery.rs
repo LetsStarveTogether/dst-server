@@ -449,10 +449,11 @@ fn require_session(room: &RoomReader, shard: &str, session: &str) -> Result<()> 
 }
 
 pub(crate) fn require_target_file(
-    room: &RoomReader,
+    root: &Path,
     shard: &str,
     session: &str,
     file: &str,
+    nonempty: impl FnOnce(&Path) -> bool,
 ) -> Result<()> {
     let (_, path) = crate::saves::snapshot_file(shard, session, file).map_err(|error| {
         Error::new(ErrorCode::Protocol, error.to_string())
@@ -462,12 +463,12 @@ pub(crate) fn require_target_file(
             .requiring_repair()
     })?;
     ensure!(
-        nonempty_world_file(room, &path),
+        nonempty(&path),
         Error::new(
             ErrorCode::Protocol,
             format!(
                 "world file is missing, unreadable or empty: {}",
-                room.directory().join(&path).display()
+                root.join(&path).display()
             )
         )
         .with_details(
@@ -530,7 +531,10 @@ pub enum RecoveryState {
     Pinned {
         target: FixedTarget,
     },
-    Used {},
+    Used {
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        shards: BTreeSet<String>,
+    },
 }
 
 impl Default for RecoveryState {
@@ -638,7 +642,12 @@ pub(crate) fn decode(
             }
         }
         RecoveryState::Pinned { target } => target.validate()?,
-        _ => {}
+        RecoveryState::Used { shards } => {
+            for name in shards {
+                crate::configuration::validate_configured_shard_name(name)?;
+            }
+        }
+        RecoveryState::Clear {} => {}
     }
     Ok(state)
 }
@@ -649,6 +658,54 @@ impl RecoveryState {
             Self::Observed { files } | Self::Confirmed { files, .. } => Some(files),
             _ => None,
         }
+    }
+
+    pub(crate) fn check_source<'a>(
+        &self,
+        room: &RoomReader,
+        shards: impl Iterator<Item = &'a str>,
+        nonempty: impl Fn(&Path) -> bool,
+    ) -> Result<()> {
+        let configured: BTreeSet<_> = shards.collect();
+        match self {
+            Self::Observed { files } | Self::Confirmed { files, .. } => {
+                for (name, record) in files {
+                    // A retired shard may keep its saves outside the active topology.
+                    if !configured.contains(name.as_str()) {
+                        record.file.current_file(room, name)?;
+                    }
+                }
+            }
+            Self::Pinned { target } => {
+                ensure!(
+                    target
+                        .shards
+                        .keys()
+                        .map(String::as_str)
+                        .eq(configured.iter().copied()),
+                    Error::configuration(
+                        "recovery",
+                        format!(
+                            "persisted recovery target in {} differs from native shard topology (recorded {:?}, configured {configured:?})",
+                            room.directory().join(crate::files::STATE_FILE).display(),
+                            target.shards.keys()
+                        )
+                    )
+                );
+                for (name, plan) in &target.shards {
+                    let saved = &plan.target;
+                    require_target_file(
+                        room.directory(),
+                        name,
+                        &saved.session_id,
+                        &saved.world_file,
+                        &nonempty,
+                    )?;
+                }
+            }
+            Self::Used { .. } | Self::Clear {} => {}
+        }
+        Ok(())
     }
 
     pub(crate) fn world_evidence(&self, shard: &str) -> Result<Option<(&str, Option<u64>)>> {
@@ -686,7 +743,7 @@ pub(crate) fn observe_failure(room: &mut RoomLock, failure: &Failure) -> Result<
     let previous = load(room)?;
     if matches!(
         previous,
-        RecoveryState::Used {} | RecoveryState::Pinned { .. }
+        RecoveryState::Used { .. } | RecoveryState::Pinned { .. }
     ) {
         return Ok(());
     }
@@ -734,35 +791,20 @@ pub(crate) fn mark_prepared(room: &mut RoomLock, expected: &FixedTarget) -> Resu
         matches!(load(room)?, RecoveryState::Pinned { target } if target == *expected),
         "persisted rollback target changed during recovery"
     );
-    RecoveryState::Used {}.save(room)
+    RecoveryState::Used {
+        shards: expected.shards.keys().cloned().collect(),
+    }
+    .save(room)
 }
 
 pub(crate) fn reset_after_stable(room: &mut RoomLock, continuous: Duration) -> Result<()> {
-    if continuous >= STABLE_RESET && matches!(load(room)?, RecoveryState::Used {}) {
+    if continuous >= STABLE_RESET && matches!(load(room)?, RecoveryState::Used { .. }) {
         RecoveryState::Clear {}.save(room)?;
     }
     Ok(())
 }
 
 impl FixedTarget {
-    pub(crate) fn check_files(&self, room: &RoomReader, required: &BTreeSet<String>) -> Result<()> {
-        ensure!(
-            self.shards.keys().eq(required.iter()),
-            Error::configuration(
-                "recovery",
-                format!(
-                    "persisted recovery target in {} differs from native shard topology",
-                    room.directory().join(crate::files::STATE_FILE).display()
-                )
-            )
-        );
-        for (name, shard) in &self.shards {
-            let saved = &shard.target;
-            require_target_file(room, name, &saved.session_id, &saved.world_file)?;
-        }
-        Ok(())
-    }
-
     fn validate(&self) -> Result<()> {
         ensure!(
             self.shards
@@ -824,16 +866,21 @@ pub(crate) fn select_target(
         _ => anyhow::bail!("automatic rollback requires repeated native load evidence"),
     };
     let latest = latest_room(required, catalogs)?;
-    for (name, record) in files {
-        let current = latest.get(&name).context("failed shard is missing")?;
-        ensure!(
-            record.file.session_id == current.session_id
-                && record.file.snapshot(&name)?.0 == current.snapshot_id,
-            "native world changed on {name}"
-        );
-    }
     let snapshot_id = previous_target(&latest, catalogs, failed)
         .context("no earlier complete snapshot shared by all shards")?;
+    for (name, record) in files {
+        let current = latest.get(&name).context("failed shard is missing")?;
+        let (failed_id, path) = record.file.snapshot(&name)?;
+        ensure!(
+            record.file.session_id == current.session_id && failed_id == current.snapshot_id,
+            "native world changed on {name}"
+        );
+        ensure!(
+            failed_id != snapshot_id,
+            "selected rollback target already failed to decode: {}",
+            room.directory().join(path).display()
+        );
+    }
     let mut shards = BTreeMap::new();
     for (name, original) in latest {
         let catalog = &catalogs[&name];
@@ -1226,7 +1273,12 @@ mod tests {
         mark_prepared(&mut room, &target).unwrap();
         observe_failure(&mut room, &failure).unwrap();
         reset_after_stable(&mut room, STABLE_RESET - Duration::from_secs(1)).unwrap();
-        assert_eq!(load(&room).unwrap(), RecoveryState::Used {});
+        assert_eq!(
+            load(&room).unwrap(),
+            RecoveryState::Used {
+                shards: required.clone()
+            }
+        );
         assert!(select_target(&mut room, &required, &catalogs).is_err());
         reset_after_stable(&mut room, STABLE_RESET).unwrap();
         assert_eq!(load(&room).unwrap(), RecoveryState::Clear {});

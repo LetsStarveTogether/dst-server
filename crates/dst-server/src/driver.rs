@@ -15,6 +15,7 @@ use std::{
 };
 
 use anyhow::{Context, Result as SetupResult, ensure};
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
@@ -222,6 +223,15 @@ pub struct RequestRecord {
     pub error: Option<DriverError>,
 }
 
+pub(crate) fn native_query(method: &str) -> bool {
+    matches!(
+        method,
+        "locate_player" | "is_connected" | "check_vote_access"
+    ) || crate::model::METHODS
+        .iter()
+        .any(|entry| entry.name == method && !entry.mutation)
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct DriverState {
     pub shard: String,
@@ -365,18 +375,35 @@ struct Pending {
     synchronized: bool,
 }
 
-impl Pending {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Wait,
+    Immediate,
+}
+
+impl RequestRecord {
     fn error(&self, code: DriverErrorCode, message: &str) -> DriverError {
         DriverError {
             code,
             reason: None,
             message: message.into(),
-            request_id: Some(self.record.id.clone()),
-            written: self.record.written,
-            accepted: self.record.accepted,
+            request_id: Some(self.id.clone()),
+            written: self.written,
+            accepted: self.accepted,
         }
     }
 
+    fn interrupted(&self, read_error: DriverErrorCode, message: &str) -> DriverError {
+        let code = if native_query(&self.method) {
+            read_error
+        } else {
+            DriverErrorCode::Unknown
+        };
+        self.error(code, message)
+    }
+}
+
+impl Pending {
     fn deliver(&mut self, result: DriverResult<Value>) {
         self.record.completed = true;
         self.record.error = result.as_ref().err().cloned();
@@ -448,13 +475,13 @@ impl Inner {
 
     fn fail(&self, error: DriverError) {
         self.change(|shared| {
+            let code = error.code;
             shared.state.failure.get_or_insert(error);
             shared.state.ready = false;
             if let Some(active) = &mut shared.active {
-                active.deliver(Err(active.error(
-                    DriverErrorCode::Unknown,
-                    "control failed after command dispatch began",
-                )));
+                active.deliver(Err(active
+                    .record
+                    .interrupted(code, "control failed after command dispatch began")));
                 shared.state.recent_request = Some(active.record.clone());
             }
         });
@@ -735,32 +762,35 @@ impl Driver {
             .await
     }
 
-    /// A read can report its timeout even when the native reply arrives later.
-    pub(crate) async fn read_until(
+    pub(crate) async fn request_until(
         &self,
         method: &str,
         arguments: Value,
         deadline: Instant,
     ) -> DriverResult<Value> {
-        let result = self.request_until(method, arguments, deadline).await;
-        match result {
-            Err(error) if error.code == DriverErrorCode::Unknown && Instant::now() >= deadline => {
-                Err(DriverError {
-                    code: DriverErrorCode::Timeout,
-                    message: format!("{method} deadline exceeded"),
-                    ..error
-                })
-            }
-            result => result,
-        }
+        self.submit(method, arguments, deadline, Admission::Wait)
+            .await?
+            .await
     }
 
-    async fn request_until(
+    /// A room-wide precondition is valid only for immediate dispatch.
+    pub(crate) async fn submit_now(
+        &self,
+        method: &str,
+        arguments: Value,
+        duration: Duration,
+    ) -> DriverResult<impl Future<Output = DriverResult<Value>> + use<>> {
+        self.submit(method, arguments, deadline(duration)?, Admission::Immediate)
+            .await
+    }
+
+    async fn submit(
         &self,
         method: &str,
         arguments: Value,
         deadline: Instant,
-    ) -> DriverResult<Value> {
+        admission: Admission,
+    ) -> DriverResult<impl Future<Output = DriverResult<Value>> + use<>> {
         if !valid_method(method) || !arguments.is_object() {
             return Err(DriverError::new(
                 DriverErrorCode::InvalidRequest,
@@ -812,21 +842,41 @@ impl Driver {
             error: None,
         };
         let inner = self.handle.inner.clone();
-        let native = timeout_at(deadline, inner.native_command.clone().lock_owned())
-            .await
-            .map_err(|_| {
-                DriverError::new(DriverErrorCode::Timeout, "request expired before dispatch")
-            })?;
-        let pending = dispatch(&inner, &record, &frame, deadline).await?;
+        let send = async {
+            let native = timeout_at(deadline, inner.native_command.clone().lock_owned())
+                .await
+                .map_err(|_| {
+                    record.error(DriverErrorCode::Timeout, "request expired before dispatch")
+                })?;
+            let pending = dispatch(&inner, &record, &frame, deadline).await?;
+            Ok((native, pending))
+        };
+        let (native, pending) = match admission {
+            Admission::Wait => send.await,
+            Admission::Immediate => send.now_or_never().ok_or_else(|| {
+                record.error(DriverErrorCode::Busy, "shard command channel is busy")
+            })?,
+        }?;
         let (mut response, receive) = oneshot::channel();
         tokio::spawn(async move {
-            let _permits = (permit, native);
-            let result = finish(&inner, &record, &frame, deadline, pending, &mut response).await;
+            let result = finish(
+                &inner,
+                &record,
+                &frame,
+                deadline,
+                pending,
+                &mut response,
+                admission,
+            )
+            .await;
+            drop((permit, native));
             let _ = response.send(result);
         });
-        receive
-            .await
-            .map_err(|_| DriverError::new(DriverErrorCode::Transport, "request worker stopped"))?
+        Ok(async move {
+            receive.await.map_err(|_| {
+                DriverError::new(DriverErrorCode::Transport, "request worker stopped")
+            })?
+        })
     }
 
     pub async fn wait(&self) -> DriverResult<ExitReport> {
@@ -977,7 +1027,7 @@ async fn dispatch(
     frame: &[u8],
     deadline: Instant,
 ) -> DriverResult<oneshot::Receiver<DriverResult<Value>>> {
-    let expired = || DriverError::new(DriverErrorCode::Timeout, "request expired before dispatch");
+    let expired = || record.error(DriverErrorCode::Timeout, "request expired before dispatch");
     let send = inner.process.with_writable_input(|input| {
         inner.change(|shared| {
             if Instant::now() >= deadline {
@@ -1031,10 +1081,15 @@ async fn finish(
     deadline: Instant,
     mut pending: oneshot::Receiver<DriverResult<Value>>,
     caller: &mut oneshot::Sender<DriverResult<Value>>,
+    admission: Admission,
 ) -> DriverResult<Value> {
     loop {
         match timeout_at(deadline, pending).await {
-            Ok(Ok(Err(error))) if error.code == DriverErrorCode::Busy && !error.accepted => {
+            Ok(Ok(Err(error)))
+                if admission == Admission::Wait
+                    && error.code == DriverErrorCode::Busy
+                    && !error.accepted =>
+            {
                 let retry = async {
                     timeout_at(deadline, sleep(Duration::from_millis(100)))
                         .await
@@ -1056,7 +1111,7 @@ async fn finish(
             _ => {
                 return expire(
                     inner,
-                    &record.id,
+                    record,
                     "native request result could not be confirmed before its deadline",
                 );
             }
@@ -1064,21 +1119,21 @@ async fn finish(
     }
 }
 
-fn expire(inner: &Inner, id: &str, message: &str) -> DriverResult<Value> {
+fn expire(inner: &Inner, record: &RequestRecord, message: &str) -> DriverResult<Value> {
     inner.change(|shared| {
         let Some(active) = shared
             .active
             .as_mut()
-            .filter(|active| active.record.id == id)
+            .filter(|active| active.record.id == record.id)
         else {
-            return Err(DriverError::new(DriverErrorCode::Unknown, message));
+            return Err(record.interrupted(DriverErrorCode::Timeout, message));
         };
         // Retain the old frame until Done or until another correlated request
         // supersedes it. Uncorrelated Busy/Done cannot reject that newer request.
         let result = active
             .result
             .clone()
-            .unwrap_or_else(|| Err(active.error(DriverErrorCode::Unknown, message)));
+            .unwrap_or_else(|| Err(active.record.interrupted(DriverErrorCode::Timeout, message)));
         active.deliver(result.clone());
         shared.state.recent_request = Some(active.record.clone());
         result
@@ -1216,8 +1271,8 @@ impl Pump {
             }
             if let Some(mut active) = shared.active.take() {
                 let result = active.result.take().unwrap_or_else(|| {
-                    Err(active.error(
-                        DriverErrorCode::Unknown,
+                    Err(active.record.interrupted(
+                        DriverErrorCode::NotReady,
                         "game exited before command completion",
                     ))
                 });

@@ -87,9 +87,12 @@ mod tests {
             "Master":{"session_id":"D6BBA545D6BBA545","snapshot_id":52,
                 "world_file":"session/D6BBA545D6BBA545/0000000052"}
         }});
-        for record in [
-            json!({"restarts_used":2,"target":old_target,"last_failure":{"attempt_id":"old"}}),
-            json!({"used":true}),
+        for (record, upgraded_recovery) in [
+            (
+                json!({"restarts_used":2,"target":old_target,"last_failure":{"attempt_id":"old"}}),
+                json!({"phase":"used", "shards":["Master"]}),
+            ),
+            (json!({"used":true}), json!({"phase":"used"})),
         ] {
             let mut document = Map::from_iter([
                 ("recovery".into(), record.clone()),
@@ -102,7 +105,7 @@ mod tests {
                 assert_eq!(&public[key], value);
             }
             recovery::upgrade(&mut document).unwrap();
-            assert_eq!(document["recovery"], json!({"phase":"used"}));
+            assert_eq!(document["recovery"], upgraded_recovery);
             assert_eq!(document["room_name"], "001");
             assert!(!document.contains_key("agent_run"));
             let upgraded = document.clone();

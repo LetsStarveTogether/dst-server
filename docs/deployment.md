@@ -37,6 +37,8 @@ Enable `podman-auto-update.timer` if you want systemd to update these tagged ima
    Complete the operation or inspect a copy before upgrading.
    On its first locked startup, 0.7 removes completed 0.6 fault records and preserves a consumed rollback allowance.
    An earlier 0.7 candidate's pinned rollback lacks the original player file evidence and requires operator review.
+   After a rollback, wait until the room clears its used allowance before reverting to an earlier 0.7 candidate.
+   Older candidates reject the saved list of participating shards.
 3. Upgrade the Host, Python clients and bot first.
    Test a release and a beta room on private copies with separate sockets, ports, credentials and Mod data.
    Check both shards can load, save, regenerate and move their previous session directories into that room's trash.
@@ -85,6 +87,7 @@ Abnormal game exits, forced termination and persistent control faults exit with 
 `call restart` normally waits for replacement games to become ready within the same Agent.
 If the schedule closes during its countdown, the Agent stops the shards and returns `restart: false`.
 `call update_mods` persists the maintenance request and replies with `queued: true`.
+If Host loses contact while waiting for queued maintenance, it reports `unknown` with `stage: wait` and `submitted: true`.
 The current Agent runs the updater and then starts games if requested and permitted by the schedule.
 With `restart: false`, it exits after completing maintenance.
 A manual update can take over automatic maintenance queued during a scheduled closure.
@@ -199,6 +202,8 @@ On startup, the shard index must identify a session with a world file whenever t
 A missing or damaged index stops the room with the path to inspect.
 Two independent starts that fail to decode the same world file in the same session trigger snapshot inspection.
 Recovery selects the newest common snapshot earlier than the damaged file.
+If a shard already failed to decode its copy of that snapshot, recovery checks whether the file has changed.
+An unchanged bad target stops recovery before it alters any shard or uses the rollback allowance.
 Each shard can move back at most three numbers from its highest world or player snapshot.
 For example, a world at 54 with a player at 55 can return to 52, while a shared target of 51 stops the room for review.
 Before truncation, the Agent records both the original and expected file digests for every shard in `.dst-server.json`.
@@ -207,6 +212,7 @@ After interruption it verifies the entire room before changing a file.
 It skips shards already at the target and applies the saved plan to shards still at their original state.
 A different world, a new player save or a rewrite under the same number requires operator review.
 After all receipts agree it records that the rollback was used and opens the room.
+Until that record expires, startup reports a missing world for any configured shard that participated in the rollback.
 A further automatic rollback requires 30 minutes of uninterrupted health across the same shards and world generations.
 
 Normal closure preserves the last player activity time when every shard reports its final observation and exits cleanly.

@@ -19,9 +19,11 @@ from pathlib import Path
 
 from dst_server import RoomStream
 from dst_server.history import (
+    CoverageChange,
     EventFilter,
     HistoryRecord,
     count_by,
+    observation_from_journal,
     read_history,
     replay_by_run,
 )
@@ -439,6 +441,12 @@ async def check_user_history(
     assert prior.rejected == len(invalid)
     assert prior.next_cursor == str(len(rows) - 1)
     assert prior.records == ()
+    direct = observation_from_journal(
+        replace(coverage, fields=user_fields | {"MESSAGE": coverage.message}),
+        user=True,
+    )
+    assert isinstance(direct, CoverageChange)
+    assert RoomStream.from_journal(direct) == RoomStream.from_journal(prior.coverage[0])
     user_gameplay = replace(public, fields=user_fields | {"MESSAGE": public.message})
     assert HistoryRecord.from_journal(user_gameplay) is None
     record = HistoryRecord.from_journal(user_gameplay, user=True)

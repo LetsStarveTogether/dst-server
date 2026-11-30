@@ -29,7 +29,7 @@ impl FailedLoad {
     }
 
     /// A newer world supersedes this failure. Going backwards needs an operator.
-    fn current_file(&self, room: &RoomReader, shard: &str) -> Result<Option<PathBuf>> {
+    pub(super) fn current_file(&self, room: &RoomReader, shard: &str) -> Result<Option<PathBuf>> {
         let (id, path) = self.snapshot(shard)?;
         require_session(room, shard, &self.session_id)?;
         let latest = saves::latest_world(room, path.parent().expect("validated snapshot path"))?;

@@ -92,6 +92,41 @@ fn configured_maintenance() -> (tempfile::TempDir, RoomLock) {
 }
 
 #[test]
+fn offline_edits_preserve_legacy_world_records() {
+    use dst_server::{files::PermissionFiles, settings::ClusterConfig};
+
+    let (_directory, mut lock) = configured_maintenance();
+    lock.update_state(|document| {
+        document.get_mut("policy_state").unwrap()["activity"] = json!({
+            "sessions": {"Master": "SURFACE", "Caves": "CAVES"},
+            "observations": {"Master": "poll1", "Caves": "poll2"},
+            "observed_seconds": {"Master": 45.5, "Caves": 45.5},
+            "last_active_at": "2026-11-01T19:00:00Z", "clean_shutdown": false, "interrupted": false,
+        });
+        Ok(())
+    })
+    .unwrap();
+    let mut expected = lock.read_state().unwrap();
+    let mut config = ClusterConfig::load(&lock).unwrap().into_value();
+    config["shards"]["Master"]["settings"]["server_port"] = json!(19003);
+    let changed = ClusterConfig::from_value(config.clone())
+        .unwrap()
+        .save(&mut lock.while_stopped(), PermissionFiles::Preserve)
+        .unwrap();
+    assert_eq!(changed, [PathBuf::from("Master/server.ini")]);
+    assert_eq!(lock.read_state().unwrap(), expected);
+
+    config["shards"]["Caves"]["mods"] = json!({});
+    ClusterConfig::from_value(config)
+        .unwrap()
+        .save(&mut lock.while_stopped(), PermissionFiles::Preserve)
+        .unwrap();
+    expected.get_mut("policy_state").unwrap()["mods"]["targets"]["42"]["shards"] =
+        json!(["Master"]);
+    assert_eq!(lock.read_state().unwrap(), expected);
+}
+
+#[test]
 fn structured_and_raw_saves_reconcile_active_shards_and_shared_enablement() {
     use dst_server::{files::PermissionFiles, policy::PolicyState, settings::ClusterConfig};
     let (directory, mut lock) = configured_maintenance();

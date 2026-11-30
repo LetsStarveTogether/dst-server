@@ -270,7 +270,10 @@ async fn apply_import_replaces_cumulative_layers_and_preserves_other_files() {
             Default::default()
         );
         crate::recovery::live_start(&mut room).unwrap();
-        assert!(crate::recovery::load(&room).unwrap() != crate::recovery::RecoveryState::Used {});
+        assert!(!matches!(
+            crate::recovery::load(&room).unwrap(),
+            crate::recovery::RecoveryState::Used { .. }
+        ));
     }
 }
 
@@ -531,12 +534,67 @@ async fn a_local_recovery_record_remembers_a_missing_or_newer_world() {
     );
     fs::write(&state, serde_json::json!({"recovery":pinned}).to_string()).unwrap();
     assert!(prepare(&reader, 1, &options()).is_ok());
-    fs::remove_dir_all(&save).unwrap();
-    let error = prepare(&reader, 1, &options()).err().unwrap();
-    assert!(
-        format!("{error:#}").contains("previously observed world 0123456789ABCDEF"),
-        "{error:#}"
-    );
+    let mut extra_shard = pinned.clone();
+    extra_shard["target"]["shards"]["underground"] = pinned["target"]["shards"]["forest"].clone();
+    fs::write(
+        &state,
+        serde_json::json!({"recovery":extra_shard}).to_string(),
+    )
+    .unwrap();
+    let export = prepare(&reader, 1, &options()).err().unwrap();
+    let import = import_cluster(ImportSource::Path(source.path().into()))
+        .await
+        .err()
+        .unwrap();
+    for error in [export, import] {
+        assert!(format!("{error:#}").contains("shard topology"), "{error:#}");
+    }
+    fs::write(&state, serde_json::json!({"recovery":pinned}).to_string()).unwrap();
+    fs::rename(directory.join("0000000052"), directory.join("0000000054")).unwrap();
+    let export = prepare(&reader, 1, &options()).err().unwrap();
+    let import = import_cluster(ImportSource::Path(source.path().into()))
+        .await
+        .err()
+        .unwrap();
+    for error in [export, import] {
+        assert!(
+            format!("{error:#}").contains("0123456789ABCDEF/0000000052"),
+            "{error:#}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn retiring_a_failed_shard_keeps_its_saved_world_accounted_for() {
+    let source = cluster();
+    add_secondary(source.path());
+    let cave = source.path().join("underground");
+    fs::remove_file(cave.join("server.ini")).unwrap();
+    let session = "FEDCBA9876543210";
+    let directory = cave.join("save/session").join(session);
+    fs::write(directory.join("0000000001"), b"older").unwrap();
+    fs::write(
+        source.path().join(crate::files::STATE_FILE),
+        serde_json::json!({"recovery":{"phase":"observed","files":{"underground":{
+            "session_id":session, "world_file":format!("session/{session}/0000000002")
+        }}}})
+        .to_string(),
+    )
+    .unwrap();
+    let reader = RoomReader::open(source.path()).unwrap();
+    prepare(&reader, 1, &options()).unwrap();
+    fs::remove_file(directory.join("0000000002")).unwrap();
+    let export = prepare(&reader, 1, &options()).err().unwrap();
+    let import = import_cluster(ImportSource::Path(source.path().into()))
+        .await
+        .err()
+        .unwrap();
+    for error in [export, import] {
+        assert!(
+            format!("{error:#}").contains("FEDCBA9876543210/0000000002"),
+            "{error:#}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -946,19 +1004,30 @@ async fn import_is_in_memory_and_each_parse_gets_a_fresh_shared_key() {
 }
 
 #[tokio::test]
-async fn native_import_respects_an_explicitly_disabled_shard_network() {
+async fn native_import_checks_explicit_shard_topology_before_inferring_roles() {
     let source = cluster();
     add_secondary(source.path());
-    fs::write(
-        source.path().join("cluster.ini"),
-        "[SHARD]\nshard_enabled = false\n",
+    fs::rename(
+        source.path().join("underground"),
+        source.path().join("Master"),
     )
     .unwrap();
-    let error = import_cluster(ImportSource::Path(source.path().into()))
-        .await
-        .err()
+    fs::write(source.path().join("Master/server.ini"), "").unwrap();
+    fs::write(source.path().join("forest/server.ini"), "").unwrap();
+    for (enabled, expected) in [(false, "shard_enabled"), (true, "is_master")] {
+        fs::write(
+            source.path().join("cluster.ini"),
+            format!("[SHARD]\nshard_enabled = {enabled}\n"),
+        )
         .unwrap();
-    assert!(format!("{error:#}").contains("shard_enabled"), "{error:#}");
+        for input in [
+            ImportSource::Path(source.path().into()),
+            ImportSource::Archive(zip_archive(&tree(source.path()))),
+        ] {
+            let error = import_cluster(input).await.err().unwrap();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+    }
 }
 
 #[tokio::test]

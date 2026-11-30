@@ -8,29 +8,20 @@ impl Room {
         requested: Option<&str>,
         include_details: bool,
     ) -> Result<(PlayerLocation, Option<u64>)> {
-        self.require_ready()?;
-        let names: Vec<_> = self
-            .cluster
-            .lock()
-            .unwrap()
-            .shards
-            .iter()
-            .filter(|shard| requested.is_none_or(|name| shard.name == name))
-            .map(|shard| shard.name.clone())
-            .collect();
         let mut observations = Vec::new();
-        for name in names {
-            let driver = self.driver(&name)?;
-            let initial = identity(&driver.snapshot())?;
-            let observed = driver
-                .request(
+        for (name, initial) in self
+            .ready_worlds()?
+            .into_iter()
+            .filter(|(name, _)| requested.is_none_or(|target| name == target))
+        {
+            let observed = self
+                .native(
+                    &name,
                     "locate_player",
                     json!({"userid":userid, "include_details":include_details}),
-                    COMMAND,
                 )
-                .await
-                .map_err(driver_error)?;
-            if identity(&driver.snapshot())? != initial
+                .await?;
+            if identity(&self.driver(&name)?.snapshot())? != initial
                 || observed["session_id"] != initial.session_id
             {
                 return Err(Error::new(
@@ -105,11 +96,8 @@ impl Room {
         let args = player_arguments(request.arguments()?, current, guid)?;
         if let Request::Migrate { shard_id, .. } = request {
             let mut destination = None;
-            for (candidate, driver) in self.drivers() {
-                let runtime = driver
-                    .request("runtime", json!({}), COMMAND)
-                    .await
-                    .map_err(driver_error)?;
+            for candidate in self.drivers().into_keys() {
+                let runtime = self.native(&candidate, "runtime", json!({})).await?;
                 if runtime["shard_id"] == *shard_id {
                     destination = Some(candidate);
                 }

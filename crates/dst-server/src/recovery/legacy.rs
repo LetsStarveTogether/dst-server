@@ -72,8 +72,10 @@ pub(super) fn decode(value: &Value) -> Result<RecoveryState> {
                     && target.as_ref().is_none_or(ServiceTarget::completed),
                 "unfinished 0.6 recovery requires the previous Agent or operator review"
             );
-            Ok(if target.is_some() {
-                RecoveryState::Used {}
+            Ok(if let Some(target) = target {
+                RecoveryState::Used {
+                    shards: target.shards.into_keys().collect(),
+                }
             } else {
                 RecoveryState::Clear {}
             })
@@ -93,7 +95,9 @@ pub(super) fn decode(value: &Value) -> Result<RecoveryState> {
                 "inconsistent legacy recovery evidence"
             );
             Ok(if used {
-                RecoveryState::Used {}
+                RecoveryState::Used {
+                    shards: Default::default(),
+                }
             } else if failed.is_empty() {
                 RecoveryState::Clear {}
             } else if confirmed && failed.len() == 1 {

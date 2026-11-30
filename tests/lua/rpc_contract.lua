@@ -529,3 +529,35 @@ assert(reply("give", {userid = "KU_TEST", item = "twigs", count = 0}).error == "
 assert(#inventory.itemslots == items)
 assert(reply("give", {userid = "KU_TEST", item = "twigs", count = 2}).error == "indeterminate")
 assert(#inventory.itemslots == items + 1)
+
+require("class")
+MAXUINT = 4294967295
+local twigs = { prefab = "twigs", components = {}, Remove = function() end }
+local stack = setmetatable({ inst = twigs, stacksize = 10 }, { __index = require("components/stackable") })
+twigs.components.stackable = stack
+local carried = setmetatable({
+    maxslots = 1,
+    itemslots = { twigs },
+    GetOverflowContainer = function() return nil end,
+    GetSpecializedContainers = function() error("Mod failed to list pouches") end,
+    RemoveItem = function(self, used)
+        self.itemslots[1] = nil
+        return used
+    end,
+}, { __index = require("components/inventory") })
+player.components.inventory = carried
+local remove_twigs = { userid = "KU_TEST", item = "twigs", count = 2 }
+carried.Has = function() error("Mod failed to count items") end
+assert(reply("remove", remove_twigs).error == "lua_error" and stack:StackSize() == 10)
+carried.Has = nil
+function twigs:PushEvent(event)
+    assert(event == "stacksizechange")
+    error("Mod failed after the stack changed")
+end
+assert(reply("remove", remove_twigs).error == "indeterminate" and stack:StackSize() == 8)
+twigs.PushEvent = function() end
+assert(reply("remove", remove_twigs).data == 2 and stack:StackSize() == 6)
+
+remove_twigs.count = 7
+assert(reply("remove", remove_twigs).error == "indeterminate" and carried.itemslots[1] == nil)
+assert(reply("remove", remove_twigs).error == "lua_error")

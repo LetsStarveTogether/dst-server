@@ -61,12 +61,7 @@ pub(crate) async fn recover(
         let pinned = match stopped
             .with_lock(|lock| Ok(recovery::for_start(lock).map_err(configuration::launch_error)?))?
         {
-            recovery::RecoveryState::Pinned { target } => {
-                target
-                    .check_files(stopped.reader(), &required)
-                    .map_err(file_error)?;
-                Some(target)
-            }
+            recovery::RecoveryState::Pinned { target } => Some(target),
             recovery::RecoveryState::Confirmed { .. } => None,
             _ => return Ok(()),
         };
@@ -623,8 +618,8 @@ if scenario == 'ready': os.write(5, b'DST_Master_Ready\n')
     }
 
     #[tokio::test]
-    async fn a_shard_that_failed_once_protects_its_file_without_choosing_an_older_target() {
-        for (both_first, repaired) in [(false, true), (true, true), (false, false)] {
+    async fn a_shard_that_failed_once_cannot_supply_the_selected_rollback_target() {
+        for (both_first, repaired) in [(false, true), (true, true), (false, false), (true, false)] {
             let fixture = Fixture::new(&["Master", "Caves"]);
             let caves = fixture.root.join("Caves/save/session/SESSION1");
             for suffix in ["", ".meta"] {
@@ -653,15 +648,18 @@ if scenario == 'ready': os.write(5, b'DST_Master_Ready\n')
             let cave_world = caves.join("0000000002");
             if repaired {
                 fs::write(&cave_world, b"fixed world!").unwrap();
-            }
-            fixture.recover().await.unwrap();
-            if repaired {
+                fixture.recover().await.unwrap();
                 assert_eq!(fixture.state(), RecoveryState::Clear {});
                 assert_eq!(fs::read(cave_world).unwrap(), b"fixed world!");
                 assert!(!fixture.root.join("Master/calls").exists());
             } else {
-                assert_eq!(fixture.state(), RecoveryState::Used {});
-                assert_eq!(fs::read(fixture.root.join("Master/applied")).unwrap(), b"2");
+                let error = fixture.recover().await.unwrap_err();
+                assert!(
+                    error.message.contains(cave_world.to_str().unwrap()),
+                    "{error}"
+                );
+                assert!(matches!(fixture.state(), RecoveryState::Confirmed { .. }));
+                assert!(!fixture.root.join("Master/applied").exists());
                 assert!(!fixture.root.join("Caves/applied").exists());
             }
         }
@@ -793,7 +791,12 @@ if scenario == 'ready': os.write(5, b'DST_Master_Ready\n')
         assert_eq!(fixture.state(), RecoveryState::Pinned { target });
         fixture.scenario("Caves", "ok");
         fixture.recover().await.unwrap();
-        assert_eq!(fixture.state(), RecoveryState::Used {});
+        assert_eq!(
+            fixture.state(),
+            RecoveryState::Used {
+                shards: BTreeSet::from(["Master".into(), "Caves".into()])
+            }
+        );
         let calls = fs::read_to_string(fixture.root.join("Master/calls")).unwrap();
         assert_eq!(calls.lines().filter(|&mode| mode == "apply").count(), 1);
         fixture

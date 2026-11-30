@@ -276,6 +276,15 @@ enum JobStage {
 }
 
 impl JobStage {
+    fn classify(self, number: u16, action: &str, error: anyhow::Error) -> anyhow::Error {
+        if let Some(cause) = error.downcast_ref::<model::Error>()
+            && matches!(cause.code, ErrorCode::Timeout | ErrorCode::Transport)
+        {
+            return self.unconfirmed(number, action, cause).into();
+        }
+        error
+    }
+
     fn unconfirmed(self, number: u16, action: &str, cause: &model::Error) -> model::Error {
         let (code, stage, submitted, message) = match self {
             Self::Preparing => (cause.code, "prepare", Some(false), "was not submitted"),
@@ -283,13 +292,13 @@ impl JobStage {
                 ErrorCode::Unknown,
                 "submit",
                 None,
-                "could not confirm whether systemd accepted the job",
+                "could not confirm whether the request was accepted",
             ),
             Self::Submitted => (
                 ErrorCode::Unknown,
                 "wait",
                 Some(true),
-                "was accepted by systemd, but its final state could not be confirmed",
+                "was accepted, but its final state could not be confirmed",
             ),
         };
         let mut details = json!({"number":number,"action":action,"stage":stage});
@@ -809,14 +818,7 @@ impl Host {
         })
         .await
         .unwrap_or_else(|_| Err(timed_out().into()));
-        result.map_err(|error| {
-            if let Some(cause) = error.downcast_ref::<model::Error>()
-                && matches!(cause.code, ErrorCode::Timeout | ErrorCode::Transport)
-            {
-                return stage.unconfirmed(number, action, cause).into();
-            }
-            error
-        })
+        result.map_err(|error| stage.classify(number, action, error))
     }
     pub async fn wait_ready(&self, number: u16, duration: Duration) -> Result<Value> {
         ensure!(!duration.is_zero(), "readiness timeout must be positive");
@@ -828,21 +830,14 @@ impl Host {
         &self,
         number: u16,
         duration: Duration,
-        mut initial: Option<UnitStatus>,
+        initial: Option<UnitStatus>,
     ) -> Result<Value> {
-        timeout(duration, async {
-            loop {
-                let status = match initial.take() {
-                    Some(service) => self.observe_service(number, true, service).await,
-                    None => self.observe(number, true).await,
-                }
-                .map_err(systemd_error)?;
-                if status.ready()? {
-                    return Ok(status.report());
-                }
-                sleep(Duration::from_millis(200)).await;
-            }
-        })
+        timeout(
+            duration,
+            self.wait_for_status(number, initial, |status| {
+                Ok(status.ready()?.then(|| status.report()))
+            }),
+        )
         .await
         .map_err(|_| {
             model::Error::new(
@@ -850,6 +845,25 @@ impl Host {
                 "room Agent did not become available before timeout",
             )
         })?
+    }
+
+    async fn wait_for_status(
+        &self,
+        number: u16,
+        mut initial: Option<UnitStatus>,
+        completed: impl Fn(&status::HostStatus) -> Result<Option<Value>>,
+    ) -> Result<Value> {
+        loop {
+            let status = match initial.take() {
+                Some(service) => self.observe_service(number, true, service).await,
+                None => self.observe(number, true).await,
+            }
+            .map_err(systemd_error)?;
+            if let Some(value) = completed(&status)? {
+                return Ok(value);
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
     }
     pub async fn announce(
         &self,
@@ -877,12 +891,16 @@ impl Host {
         self.rooms.path(number)?;
         let request = Request::UpdateMods { restart, notice };
         request.validate()?;
+        let action = request.method();
+        let mut stage = JobStage::Preparing;
         timeout(request.completion_timeout()?, async {
             let unit = Self::unit(number);
             let state = self.systemd.status(&unit).await?;
             if state.running() {
                 state.require_startable()?;
+                stage = JobStage::Submitting;
                 self.call(number, request).await?;
+                stage = JobStage::Submitted;
             } else {
                 {
                     let mut room = self.lock_inactive(number).await?;
@@ -890,22 +908,25 @@ impl Host {
                     room.deployment()?.check_native_ports()?;
                     ModMaintenance::queue_offline(&mut room.lock, restart)?;
                 }
+                stage = JobStage::Submitted;
                 self.reload_after_write(number).await?;
                 self.systemd
                     .start(&unit)
                     .await
                     .map_err(|e| applied_error(number, "start", e))?;
             }
-            loop {
-                let status = self.observe(number, true).await?;
-                if let Some(result) = status.completed_mod_update(restart)? {
-                    return Ok(result);
-                }
-                sleep(Duration::from_millis(200)).await;
-            }
+            self.wait_for_status(number, None, |status| status.completed_mod_update(restart))
+                .await
+                .map_err(|error| stage.classify(number, action, error))
         })
         .await
-        .context("Mod maintenance wait timed out; the accepted update may still complete")?
+        .map_err(|_| {
+            stage.unconfirmed(
+                number,
+                action,
+                &model::Error::new(ErrorCode::Timeout, "Mod maintenance deadline exceeded"),
+            )
+        })?
     }
     pub async fn set_policy(&self, number: u16, policy: &Policy) -> Result<()> {
         policy.validate()?;
@@ -1844,7 +1865,11 @@ if 'start' in sys.argv:
     observed.write_text(json.dumps(mods))
     state['policy_state']['mods'] = json.loads({idle_mods:?})
     control.write_text(json.dumps(state))
+    if observed.with_name('unreadable-state').exists():
+        control.write_text('{{')
 if 'show' in sys.argv:
+    if observed.exists() and observed.with_name('fail-observation').exists():
+        sys.exit('status unavailable')
     print('Id=dst-001.service\nLoadState=loaded\nActiveState=inactive\nSubState=dead\nJob=0\nResult=success')
 "#,
                 serde_json::to_string(&control).unwrap(),
@@ -1897,6 +1922,24 @@ if 'show' in sys.argv:
             if !restart {
                 assert_eq!(&intent, pending);
             }
+        }
+        for (fault, message) in [
+            ("fail-observation", "status unavailable"),
+            ("unreadable-state", files::STATE_FILE),
+        ] {
+            std::fs::remove_file(&observed).unwrap();
+            let flag = temporary.path().join(fault);
+            std::fs::write(&flag, "").unwrap();
+            let error = host.update_mods(1, false, None).await.unwrap_err();
+            let error = error.downcast_ref::<model::Error>().unwrap();
+            assert!(observed.is_file());
+            assert_eq!(error.code, ErrorCode::Unknown);
+            assert_eq!(
+                error.details,
+                json!({"number":1, "action":"update_mods", "stage":"wait", "submitted":true})
+            );
+            assert!(error.message.contains(message));
+            std::fs::remove_file(flag).unwrap();
         }
     }
 

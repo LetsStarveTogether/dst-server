@@ -372,16 +372,20 @@ function commands.give(args)
     end)
 end
 
-local function consume(storage, prefab, count, readonly_overflow)
-    local _, found = storage:Has(prefab, count)
-    if readonly_overflow then
-        -- Inventory:Has counts read-only backpack slots that ConsumeByName skips.
-        local _, locked = readonly_overflow:Has(prefab, count)
-        found = found - locked
+local function visit_carried(inventory, consume)
+    local overflow = inventory:GetOverflowContainer()
+    local readonly = overflow and overflow.readonlycontainer
+    if consume(inventory, readonly and overflow) then return end
+    -- Native inventory consumption includes loose backpack contents. GiveItem also uses its pouches.
+    local carried = { inventory, not readonly and overflow or nil }
+    for _, storage in ipairs(carried) do
+        for _, pouch in ipairs(storage:GetSpecializedContainers() or {}) do
+            if not pouch.readonlycontainer then
+                if consume(pouch) then return end
+                carried[#carried + 1] = pouch
+            end
+        end
     end
-    local removed = math.min(found, count)
-    storage:ConsumeByName(prefab, removed)
-    return removed
 end
 
 function commands.remove(args)
@@ -391,21 +395,27 @@ function commands.remove(args)
     end
     local prefab = string.lower(values.required_string(args, "item"))
     local count = values.required_integer(args, "count", 1)
-    local inventory = player.components.inventory
-    local overflow = inventory:GetOverflowContainer()
-    local readonly = overflow and overflow.readonlycontainer
-    local removed = consume(inventory, prefab, count, readonly and overflow)
-    if removed == count then return removed end
-    -- Native inventory consumption includes loose backpack contents. GiveItem also uses its pouches.
-    local carried = { inventory, not readonly and overflow or nil }
-    for _, storage in ipairs(carried) do
-        for _, pouch in ipairs(storage:GetSpecializedContainers() or {}) do
-            if not pouch.readonlycontainer then
-                removed = removed + consume(pouch, prefab, count - removed)
-                if removed == count then return removed end
-                carried[#carried + 1] = pouch
-            end
+    local removed = 0
+    local function consume(storage, readonly_overflow)
+        local needed = count - removed
+        local _, found = storage:Has(prefab, needed)
+        if readonly_overflow then
+            -- Inventory:Has counts read-only backpack slots that ConsumeByName skips.
+            local _, locked = readonly_overflow:Has(prefab, needed)
+            found = found - locked
         end
+        local amount = math.min(found, needed)
+        if amount > 0 then
+            -- A Mod can raise after changing the stack inside ConsumeByName.
+            removed = removed + amount
+            storage:ConsumeByName(prefab, amount)
+        end
+        return removed == count
+    end
+    local ok, err = pcall(visit_carried, player.components.inventory, consume)
+    if not ok then
+        if removed > 0 then wire.indeterminate() end
+        error(err, 0)
     end
     return removed
 end

@@ -28,18 +28,6 @@ pub(crate) enum ServiceCheck {
     Stop,
 }
 
-impl ServiceCheck {
-    fn includes(self, section: &str, field: &str) -> bool {
-        match (section, field) {
-            ("Container", "ServiceName" | "Volume") => true,
-            ("Container", "StopSignal" | "StopTimeout") | ("Service", "TimeoutStopSec") => {
-                self == Self::Stop
-            }
-            _ => false,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortMapping {
@@ -302,21 +290,6 @@ impl ContainerUnit {
         let (cluster, _) =
             room_mounts(&fields).map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
         check_room_directory(&cluster, directory, path)?;
-        if check == ServiceCheck::Stop {
-            for (section, field, required) in [
-                ("Container", "StopSignal", STOP_SIGNAL),
-                ("Container", "StopTimeout", STOP_TIMEOUT),
-                ("Service", "TimeoutStopSec", SERVICE_STOP_TIMEOUT),
-            ] {
-                ensure!(
-                    fields
-                        .get(&(section.into(), field.into()))
-                        .is_some_and(|values| values == &[required]),
-                    "{}: unsupported or inconsistent managed Quadlet field: {section}.{field}",
-                    path.display()
-                );
-            }
-        }
         Self::validate_dropins(&name, path, Some(&fields), &fields, Some(check))
     }
 
@@ -429,11 +402,28 @@ impl ContainerUnit {
             .map(|v| (v, main.to_owned()))
             .collect();
         let mut fixed = BTreeMap::new();
-        let mut exits = BTreeMap::new();
-        let service_name = ("Container".into(), "ServiceName".into());
-        if let Some(value) = updated.get(&service_name).and_then(|values| values.last()) {
-            fixed.insert(service_name, (value.clone(), main.to_owned()));
+        let mut require = |section: &str, field: &str, expected: &str, default: &str| {
+            let key = (section.to_owned(), field.to_owned());
+            let actual = updated.get(&key).and_then(|values| values.last());
+            fixed.insert(
+                key,
+                (
+                    actual.map_or(default, String::as_str).to_owned(),
+                    main.to_owned(),
+                    expected.to_owned(),
+                ),
+            );
+        };
+        require("Container", "ServiceName", name, name);
+        if check != Some(ServiceCheck::Binding) {
+            require("Container", "StopSignal", STOP_SIGNAL, "");
+            require("Container", "StopTimeout", STOP_TIMEOUT, "");
+            require("Service", "TimeoutStopSec", SERVICE_STOP_TIMEOUT, "");
         }
+        if check.is_none() {
+            require("Service", "Restart", "on-failure", "");
+        }
+        let mut exits = BTreeMap::new();
         for path in dropins(
             main.parent().context("unit needs parent")?,
             name,
@@ -441,9 +431,7 @@ impl ContainerUnit {
         )? {
             let fields = parse_sections(&read_regular(&path)?)
                 .with_context(|| format!("invalid Quadlet syntax in {}", path.display()))?;
-            for (key, mut values) in fields.into_iter().filter(|((section, field), _)| {
-                check.is_none_or(|check| check.includes(section, field))
-            }) {
+            for (key, mut values) in fields {
                 if key == volume {
                     for value in values {
                         if value.is_empty() {
@@ -453,6 +441,14 @@ impl ContainerUnit {
                             volumes.push((value, path.clone()));
                         }
                     }
+                    continue;
+                }
+                if let Some((actual, source, _)) = fixed.get_mut(&key) {
+                    *actual = values.pop().expect("parsed assignment");
+                    source.clone_from(&path);
+                    continue;
+                }
+                if check.is_some() {
                     continue;
                 }
                 if key.0 == "Service"
@@ -489,17 +485,6 @@ impl ContainerUnit {
                 {
                     continue;
                 }
-                if matches!(
-                    (key.0.as_str(), key.1.as_str()),
-                    ("Container", "ServiceName" | "StopSignal" | "StopTimeout")
-                        | ("Service", "Restart" | "TimeoutStopSec")
-                ) {
-                    fixed.insert(
-                        key,
-                        (values.pop().expect("parsed assignment"), path.clone()),
-                    );
-                    continue;
-                }
                 if key.0 == "Container" && key.1 == "PublishPort" {
                     bail!(
                         "drop-in overrides managed ports (Container.PublishPort): {}",
@@ -533,20 +518,17 @@ impl ContainerUnit {
                 bail!("drop-in overrides Service.{key}: {}", reset.display());
             }
         }
-        for (key, (actual, path)) in fixed {
-            let (actual, required) = if key.1 == "ServiceName" {
-                // Quadlet uses the last value, including an explicit empty name.
-                let value = actual.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
-                (value.unwrap_or(&actual), name)
+        for (key, (actual, path, required)) in fixed {
+            let value = if key.1 == "ServiceName" {
+                actual
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .unwrap_or(&actual)
             } else {
-                let required = updated
-                    .get(&key)
-                    .and_then(|values| values.last())
-                    .map_or("", String::as_str);
-                (actual.as_str(), required)
+                &actual
             };
             ensure!(
-                actual == required,
+                value == required,
                 "{} overrides {}.{}: {}",
                 if path == main { "Quadlet" } else { "drop-in" },
                 key.0,
@@ -1671,7 +1653,19 @@ mod tests {
             ContainerUnit::load_for_room(&path, root.path()).unwrap(),
             unit
         );
-        assert_eq!(fs::read_to_string(path).unwrap(), current);
+        assert_eq!(fs::read_to_string(&path).unwrap(), current);
+        fs::write(
+            &path,
+            current.replace("TimeoutStopSec=600", "TimeoutStopSec=30"),
+        )
+        .unwrap();
+        ContainerUnit::check_service(&path, root.path(), ServiceCheck::Stop).unwrap();
+        let last = units.path().join("dst-001.container.d/40-timeout.conf");
+        fs::write(&last, "[Service]\nTimeoutSec=30\n").unwrap();
+        let error =
+            ContainerUnit::check_service(&path, root.path(), ServiceCheck::Stop).unwrap_err();
+        assert!(error.to_string().contains("Service.TimeoutStopSec"));
+        assert!(error.to_string().contains(last.to_str().unwrap()));
     }
 
     #[test]

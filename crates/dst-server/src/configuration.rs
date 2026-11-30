@@ -84,6 +84,9 @@ pub(crate) fn launch_topology(room: &RoomReader) -> crate::model::Result<Cluster
 
 pub(crate) fn launch_error(error: anyhow::Error) -> crate::model::Error {
     use std::io::ErrorKind;
+    if let Some(cause) = error.downcast_ref::<crate::model::Error>() {
+        return cause.clone();
+    }
     let requires_repair = error.downcast_ref::<std::io::Error>().is_none_or(|cause| {
         matches!(
             cause.kind(),
@@ -489,6 +492,35 @@ mod tests {
             );
         }
         assert!(!root.path().join("Z主世界/save").exists());
+    }
+
+    #[test]
+    fn only_still_configured_participants_require_a_world_after_recovery() {
+        let root = cluster(2);
+        let state = root.path().join(files::STATE_FILE);
+        fs::write(
+            &state,
+            r#"{"recovery":{"phase":"used","shards":["Z主世界","retired"]}}"#,
+        )
+        .unwrap();
+        let error = discover_for_launch(root.path()).unwrap_err();
+        assert!(error.message.contains("Z主世界/save/shardindex"), "{error}");
+
+        let save = root.path().join("Z主世界/save");
+        let new_session = save.join("session/REGENERATED");
+        fs::create_dir_all(&new_session).unwrap();
+        fs::write(
+            save.join("shardindex"),
+            r#"return {server={},session_id="REGENERATED"}"#,
+        )
+        .unwrap();
+        fs::write(new_session.join("0000000001"), b"new world").unwrap();
+        discover_for_launch(root.path()).unwrap();
+        assert!(!root.path().join("world-1/save").exists());
+
+        fs::remove_dir_all(save).unwrap();
+        fs::write(&state, r#"{"recovery":{"used":true}}"#).unwrap();
+        discover_for_launch(root.path()).unwrap();
     }
 
     #[test]

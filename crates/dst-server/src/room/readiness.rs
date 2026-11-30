@@ -23,7 +23,7 @@ impl ShardConnections {
             .filter(|session| !session.is_empty());
         if verify_snapshot || session.is_none() || session != state.session_id.as_deref() {
             let runtime = driver
-                .read_until("runtime", json!({}), command_deadline())
+                .request_until("runtime", json!({}), command_deadline())
                 .await
                 .map_err(|error| shard_check(name, "runtime", driver_error(error)))?;
             if runtime["session_id"].as_str().is_none_or(str::is_empty) {
@@ -36,7 +36,7 @@ impl ShardConnections {
         }
 
         let peers = driver
-            .read_until(
+            .request_until(
                 "connected_shards",
                 json!({"current_name":name}),
                 command_deadline(),
@@ -111,12 +111,11 @@ impl ConnectionProbe {
 
 impl Room {
     pub async fn refresh_health(self: &Arc<Self>) -> Result<Value> {
-        let started = Instant::now();
-        let deadline = started + Duration::from_secs(5);
+        let deadline = Instant::now() + SAMPLE_TIMEOUT;
         let drivers = self.drivers();
         let checks = join_all(drivers.iter().map(|(name, driver)| async move {
             let health = driver
-                .read_until("health", json!({}), deadline)
+                .request_until("health", json!({}), deadline)
                 .await
                 .map_err(driver_error)?;
             if !control_ready(&health) {
@@ -125,24 +124,21 @@ impl Room {
                     "shard control is unhealthy",
                 ));
             }
-            let peer_deadline = deadline.min(Instant::now() + Duration::from_secs(4));
-            let probe = ConnectionProbe::read(name, driver, false, peer_deadline).await;
-            Ok((health, peer_deadline, probe))
+            let probe = ConnectionProbe::read(name, driver, false, deadline).await;
+            Ok((health, probe))
         }))
         .await;
 
         let mut health = Vec::new();
         let mut failures = BTreeMap::new();
         let mut probes = Vec::new();
-        let mut peer_deadline = started;
         for (shard, check) in drivers.keys().zip(checks) {
             match check {
-                Ok((value, until, probe)) => {
+                Ok((value, probe)) => {
                     health.push(ShardResult {
                         shard: shard.clone(),
                         result: Outcome::Success { value },
                     });
-                    peer_deadline = peer_deadline.max(until);
                     probes.push(probe);
                 }
                 Err(error) => {
@@ -159,7 +155,7 @@ impl Room {
                 .with_details(json!({"command":"health", "shards":failures.keys().collect::<Vec<_>>(), "failures":failures})));
         }
         let probes = probes.into_iter().collect::<Result<Vec<_>>>()?;
-        self.wait_for_connections(&drivers, peer_deadline, false, probes)
+        self.wait_for_connections(&drivers, deadline, false, probes)
             .await?;
         value(health)
     }
@@ -192,7 +188,7 @@ impl Room {
                 // Synchronizing snapshots can reload a shard during these reads.
                 Err(error)
                     if error.code == ErrorCode::NotReady
-                        || error.code == ErrorCode::Unknown && !stable => {}
+                        || error.code == ErrorCode::StaleReference && !stable => {}
                 Err(error) => return Err(error),
                 _ => {}
             }

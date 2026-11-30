@@ -720,6 +720,15 @@ async fn despawn_distinguishes_failed_routing_from_failed_confirmation() {
     assert!(!root.join("player-loading").exists());
     fs::remove_file(&lookup).unwrap();
 
+    fs::write(root.join("Master/reload-during-locate_player"), "").unwrap();
+    let error = invoke(&room, despawn()).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::StaleReference);
+    assert_eq!(error.details["command"], "locate_player");
+    assert!(error.details["cause"]["request_id"].is_string());
+    assert!(error.details["accepted"].is_null());
+    assert!(!root.join("player-loading").exists());
+    until(&room, || room.driver_states()["Master"].ready).await;
+
     let hold = root.join("Master/hold-despawn");
     fs::write(&hold, "").unwrap();
     let request = {
@@ -1376,6 +1385,52 @@ async fn reload_confirms_every_generation_session_and_selected_snapshot() {
         assert_eq!(state.generation, Some(3));
     }
     room.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn progress_commands_recheck_every_shard_after_their_last_query() {
+    for (query, request, marker) in [
+        (
+            "list_snapshots",
+            Request::RollbackToSnapshot {
+                session_id: "S_Master".into(),
+                snapshot_id: 4,
+            },
+            "reload-request",
+        ),
+        (
+            "presence",
+            Request::Regenerate {
+                expected_session_id: None,
+                require_empty: Some(true),
+            },
+            "reload-request",
+        ),
+        ("runtime", Request::Save {}, "save-request"),
+    ] {
+        let (temp, room) = room();
+        let root = temp.path().join("cluster");
+        invoke(&room, Request::Start {}).await.unwrap();
+        let hold = root.join(format!("Master/hold-{query}"));
+        fs::write(&hold, "").unwrap();
+        let task = {
+            let room = room.clone();
+            tokio::spawn(async move { invoke(&room, request).await })
+        };
+        until(&room, || {
+            root.join(format!("Master/{query}-waiting")).exists()
+        })
+        .await;
+        fs::write(root.join("unhealthy"), "").unwrap();
+        room.invoke(Envelope::new(Target::Shard("Caves".into()), Request::Health {}).unwrap())
+            .await
+            .unwrap();
+        assert!(!room.driver_states()["Caves"].ready);
+        fs::remove_file(hold).unwrap();
+        assert_eq!(task.await.unwrap().unwrap_err().code, ErrorCode::NotReady);
+        assert!(!root.join(marker).exists());
+        room.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]

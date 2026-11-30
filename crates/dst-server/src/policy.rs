@@ -654,7 +654,7 @@ impl IdleClock {
             .then_some((activity, day))
     }
 
-    pub(crate) fn commit_regeneration(
+    pub(crate) fn confirm_regeneration(
         &mut self,
         now: DateTime<Utc>,
         inputs: &Inputs,
@@ -665,12 +665,7 @@ impl IdleClock {
         let Some((activity, _)) = self.regeneration_due(now, inputs) else {
             return Ok(false);
         };
-        if &activity.sessions != expected_sessions {
-            return Ok(false);
-        }
-        // The command may take effect even if its reply is lost.
-        activity.last_active_at = now;
-        Ok(true)
+        Ok(&activity.sessions == expected_sessions)
     }
 
     pub(crate) fn close(
@@ -955,8 +950,15 @@ pub enum ModPhase {
 
 impl ModMaintenance {
     pub(crate) fn queue_offline(room: &mut RoomLock, resume_game: bool) -> Result<()> {
+        Self::update_offline(room, |mods| mods.request(resume_game, None))
+    }
+
+    /// Offline writers own only the Mod section. The Agent still needs the old world identities.
+    pub(crate) fn update_offline(
+        room: &mut RoomLock,
+        update: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
         room.update_state(|document| {
-            // The Agent still needs any previous version's activity record to check the worlds on startup.
             let policy_state = document
                 .entry("policy_state")
                 .or_insert_with(|| serde_json::json!({}))
@@ -964,7 +966,8 @@ impl ModMaintenance {
                 .context("invalid policy_state")?;
             let mut mods: Self = state_section(policy_state, "mods")?;
             mods.validate()?;
-            mods.request(resume_game, None)?;
+            update(&mut mods)?;
+            mods.validate()?;
             policy_state.insert("mods".into(), serde_json::to_value(mods)?);
             Ok(())
         })

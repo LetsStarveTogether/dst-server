@@ -146,7 +146,11 @@ pub(crate) struct WorldHistory {
 }
 
 impl WorldHistory {
-    pub(crate) fn read(room: &RoomReader) -> Self {
+    pub(crate) fn read<'a>(
+        room: &RoomReader,
+        shards: impl Iterator<Item = &'a str>,
+        nonempty: impl Fn(&Path) -> bool,
+    ) -> Result<Self> {
         let mut history = Self {
             root: room.directory().to_owned(),
             ..Self::default()
@@ -157,7 +161,8 @@ impl WorldHistory {
             history.recovery = crate::recovery::decode(&document)?;
             Ok(document)
         }));
-        history
+        history.recovery.check_source(room, shards, nonempty)?;
+        Ok(history)
     }
 
     fn activity_session(&self, shard: &str) -> Result<Option<String>> {
@@ -229,12 +234,21 @@ impl WorldHistory {
                 index.display()
             );
         }
+        ensure!(
+            !matches!(&self.recovery, RecoveryState::Used { shards } if shards.contains(shard)),
+            "{} selects no session for a previously recovered shard",
+            index.display()
+        );
         Ok(())
     }
 }
 
 pub(crate) fn check_worlds(room: &RoomReader, cluster: &Cluster) -> Result<()> {
-    let history = WorldHistory::read(room);
+    let history = WorldHistory::read(
+        room,
+        cluster.shards.iter().map(|shard| shard.name.as_str()),
+        |path| crate::recovery::nonempty_world_file(room, path),
+    )?;
     for shard in &cluster.shards {
         let session = read_indexed_session(room, &shard.name)?;
         history.check_shard(

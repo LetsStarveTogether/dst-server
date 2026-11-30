@@ -365,11 +365,17 @@ impl NativeFiles {
         conversion: Conversion,
         local: Option<&RoomReader>,
     ) -> Result<Self> {
-        let history = local
-            .map(crate::saves::WorldHistory::read)
-            .unwrap_or_default();
         let configuration = replacement.unwrap_or(&source);
         let shards = &source.data().shards;
+        let history = if let Some(room) = local {
+            crate::saves::WorldHistory::read(room, shards.keys().map(String::as_str), |path| {
+                self.entries
+                    .get(path)
+                    .is_some_and(|bytes| !bytes.is_empty())
+            })?
+        } else {
+            crate::saves::WorldHistory::default()
+        };
         let configured = &configuration.data().shards;
         ensure!(
             shards.len() == configured.len()

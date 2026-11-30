@@ -32,6 +32,7 @@ use tokio::{
 };
 
 const COMMAND: Duration = Duration::from_secs(120);
+const SAMPLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 mod configuration_edits;
 mod players;
@@ -750,10 +751,7 @@ impl Room {
             {
                 shard.pid = state.running.then_some(state.pid);
                 shard.identity = identity(state).ok();
-                shard.readiness.process_running = state.running;
-                shard.readiness.world_loaded =
-                    state.running && state.native_ready && state.session_id.is_some();
-                shard.readiness.control_ready = state.ready;
+                shard.readiness.observe(state);
                 shard.error = state
                     .failure
                     .as_ref()
@@ -1452,21 +1450,42 @@ impl Room {
             Ok(result)
         }
     }
-    fn require_ready(&self) -> Result<()> {
+    fn ready_worlds(&self) -> Result<BTreeMap<String, SessionIdentity>> {
         let status = self.status();
         if status.phase != Phase::Running {
             return Err(Error::new(ErrorCode::NotReady, "room is not running"));
         }
-        for shard in &status.shards {
+        let mut worlds = BTreeMap::new();
+        for mut shard in status.shards {
+            let state = self.driver(&shard.name)?.snapshot();
+            shard.readiness.observe(&state);
             shard.readiness.require(&shard.name)?;
+            worlds.insert(shard.name, identity(&state)?);
         }
-        Ok(())
+        Ok(worlds)
     }
     async fn native(&self, shard: &str, method: &str, args: Value) -> Result<Value> {
-        self.driver(shard)?
-            .request(method, native_arguments(args), COMMAND)
+        self.native_until(shard, method, args, Instant::now() + COMMAND)
             .await
-            .map_err(driver_error)
+    }
+    async fn native_until(
+        &self,
+        shard: &str,
+        method: &str,
+        args: Value,
+        deadline: Instant,
+    ) -> Result<Value> {
+        self.driver(shard)?
+            .request_until(method, native_arguments(args), deadline)
+            .await
+            .map_err(|error| {
+                let error = driver_error(error);
+                if crate::driver::native_query(method) {
+                    shard_check(shard, method, error)
+                } else {
+                    error
+                }
+            })
     }
     async fn all(&self, method: &str, args: Value) -> Vec<ShardResult> {
         let names: Vec<_> = self
@@ -1594,7 +1613,7 @@ impl Room {
     }
 
     async fn set_admin(&self, userid: &str, enabled: bool) -> Result<Value> {
-        self.require_ready()?;
+        self.ready_worlds()?;
         let users = self.with_lock(|lock| crate::permissions::set_admin(lock, userid, enabled))?;
         let shards = self.all("reload_permissions", json!({})).await;
         if !shards.iter().all(|shard| {
@@ -1645,7 +1664,7 @@ impl Room {
                     | Request::SetAdmin { .. }
             )
         {
-            self.require_ready()?;
+            self.ready_worlds()?;
         }
         match request {
             Request::Status {} => {
@@ -1802,6 +1821,14 @@ impl Room {
                 }
             },
         }
+    }
+}
+
+impl Readiness {
+    fn observe(&mut self, state: &DriverState) {
+        self.process_running = state.running;
+        self.world_loaded = state.running && state.native_ready && state.session_id.is_some();
+        self.control_ready = state.ready;
     }
 }
 

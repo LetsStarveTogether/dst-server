@@ -301,7 +301,9 @@ fn recovery_requests(
                     .is_some_and(|id| (1..=9_007_199_254_740_991).contains(&id)),
                 "recovery snapshot_id must be a positive Lua-safe integer"
             );
-            crate::recovery::require_target_file(lock, name, session, file)?;
+            crate::recovery::require_target_file(lock.directory(), name, session, file, |path| {
+                crate::recovery::nonempty_world_file(lock, path)
+            })?;
             let mut target = target.clone();
             target["mode"] = json!("apply");
             requests.insert(name.clone(), target);

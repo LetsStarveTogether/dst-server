@@ -25,12 +25,18 @@ pub(super) fn configuration(files: &NativeFiles) -> Result<ClusterConfig> {
         })
         .collect();
     ensure!(!names.is_empty(), "import contains no shards");
+    // Shard selection uses server.ini for dedicated rooms and shardindex for client slots.
+    let dedicated = names.iter().any(|name| {
+        files
+            .entries
+            .contains_key(&Path::new(name).join("server.ini"))
+    });
     let mut shards = BTreeMap::new();
     let mut indexes = BTreeMap::new();
     for name in &names {
         let base = Path::new(name);
         let ini = base.join("server.ini");
-        let settings = if files.entries.contains_key(&ini) {
+        let settings = if dedicated {
             settings::parse_ini("ShardSettings", files.text(&ini)?)?
         } else {
             json!({})
@@ -50,7 +56,7 @@ pub(super) fn configuration(files: &NativeFiles) -> Result<ClusterConfig> {
             indexes.insert(*name, data);
         }
         ensure!(
-            files.entries.contains_key(&ini) || indexes.contains_key(name),
+            dedicated || indexes.contains_key(name),
             "shard {name} has neither server.ini nor shardindex"
         );
         for (field, filename) in [
@@ -84,6 +90,19 @@ pub(super) fn configuration(files: &NativeFiles) -> Result<ClusterConfig> {
             .into_value();
         }
         shards.insert(*name, shard);
+    }
+    let mut settings = if files.entries.contains_key(Path::new("cluster.ini")) {
+        settings::parse_ini("ClusterSettings", files.text(Path::new("cluster.ini"))?)?
+    } else {
+        json!({})
+    };
+    if dedicated && let Some(enabled) = settings["shard_enabled"].as_bool() {
+        crate::configuration::check_native_roles(
+            enabled,
+            shards
+                .values()
+                .map(|shard| shard["settings"]["is_master"].as_bool()),
+        )?;
     }
     let explicit: Vec<_> = shards
         .iter()
@@ -131,11 +150,6 @@ pub(super) fn configuration(files: &NativeFiles) -> Result<ClusterConfig> {
             "cannot identify exactly one master shard; provide SHARD.is_master in server.ini"
         );
         candidates[0]
-    };
-    let mut settings = if files.entries.contains_key(Path::new("cluster.ini")) {
-        settings::parse_ini("ClusterSettings", files.text(Path::new("cluster.ini"))?)?
-    } else {
-        json!({})
     };
     let settings = settings.as_object_mut().unwrap();
     if let Some(index) = indexes.get(master) {
@@ -211,15 +225,12 @@ pub(super) fn configuration(files: &NativeFiles) -> Result<ClusterConfig> {
         settings.insert("encode_user_path".into(), json!(false));
         settings.remove("cluster_key");
         if shard["mods"].is_null() {
-            let native = files
-                .entries
-                .contains_key(&Path::new(name).join("server.ini"));
             let mods = indexes
                 .get(name)
                 .and_then(|index| index.get("enabled_mods"))
-                .filter(|mods| native || mods.as_object().is_some_and(|mods| !mods.is_empty()))
+                .filter(|mods| dedicated || mods.as_object().is_some_and(|mods| !mods.is_empty()))
                 .or_else(|| {
-                    if native {
+                    if dedicated {
                         None
                     } else {
                         indexes
