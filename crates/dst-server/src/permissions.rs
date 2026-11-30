@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::Result;
 use serde_json::{Value, json};
 
 use crate::{
@@ -6,38 +6,83 @@ use crate::{
     model::Request,
 };
 
-pub(crate) fn supports_offline(request: &Request) -> bool {
-    matches!(
-        request,
-        Request::Ban { seconds: None, .. }
-            | Request::Unban { .. }
-            | Request::Blocklist {}
-            | Request::IsBlocked { .. }
-            | Request::ReadPermissions {}
-            | Request::IsAdmin { .. }
-            | Request::SetAdmin { .. }
-            | Request::IsWhitelisted { .. }
-            | Request::Whitelist { .. }
-            | Request::Unwhitelist { .. }
-    )
+pub(crate) enum OfflinePermission<'a> {
+    Read(PermissionQuery<'a>),
+    Edit(PermissionEdit<'a>),
+}
+
+pub(crate) enum PermissionQuery<'a> {
+    All,
+    Blocklist,
+    Contains(&'static str, &'a str),
+}
+
+pub(crate) struct PermissionEdit<'a> {
+    file: &'static str,
+    userid: &'a str,
+    remove: bool,
+}
+
+impl<'a> OfflinePermission<'a> {
+    pub(crate) fn from_request(request: &'a Request) -> Option<Self> {
+        use PermissionQuery::{All, Blocklist, Contains};
+        let edit = |file, userid, remove| {
+            Self::Edit(PermissionEdit {
+                file,
+                userid,
+                remove,
+            })
+        };
+        Some(match request {
+            Request::ReadPermissions {} => Self::Read(All),
+            Request::Blocklist {} => Self::Read(Blocklist),
+            Request::IsBlocked { userid } => Self::Read(Contains("blocklist.txt", userid)),
+            Request::IsAdmin { userid } => Self::Read(Contains("adminlist.txt", userid)),
+            Request::IsWhitelisted { userid } => Self::Read(Contains("whitelist.txt", userid)),
+            Request::Ban {
+                userid,
+                seconds: None,
+            } => edit("blocklist.txt", userid, false),
+            Request::Unban { userid } => edit("blocklist.txt", userid, true),
+            Request::SetAdmin { userid, enabled } => edit("adminlist.txt", userid, !enabled),
+            Request::Whitelist { userid } => edit("whitelist.txt", userid, false),
+            Request::Unwhitelist { userid } => edit("whitelist.txt", userid, true),
+            _ => return None,
+        })
+    }
+}
+
+impl PermissionQuery<'_> {
+    pub(crate) fn read(self, room: &RoomReader) -> Result<Value> {
+        match self {
+            Self::All => read(room),
+            Self::Blocklist => {
+                let mut users = users(room, "blocklist.txt")?;
+                users.sort();
+                users.dedup();
+                Ok(json!(users))
+            }
+            Self::Contains(file, userid) => Ok(json!(contains(room, file, userid)?)),
+        }
+    }
+}
+
+fn users(room: &RoomReader, file: &str) -> Result<Vec<String>> {
+    Ok(permission_users(
+        &room.read_optional_bytes(file)?.unwrap_or_default(),
+    ))
 }
 
 pub(crate) fn read(room: &RoomReader) -> Result<Value> {
     let mut result = serde_json::Map::new();
     for field in crate::settings::PERMISSION_FIELDS {
-        let source = room
-            .read_optional_bytes(format!("{field}.txt"))?
-            .unwrap_or_default();
-        result.insert(field.into(), json!(permission_users(&source)));
+        result.insert(field.into(), json!(users(room, &format!("{field}.txt"))?));
     }
     Ok(Value::Object(result))
 }
 
 pub(crate) fn contains(room: &RoomReader, file: &str, userid: &str) -> Result<bool> {
-    let source = room.read_optional_bytes(file)?.unwrap_or_default();
-    Ok(permission_users(&source)
-        .iter()
-        .any(|entry| entry == userid))
+    Ok(users(room, file)?.iter().any(|entry| entry == userid))
 }
 
 pub(crate) fn set_admin(lock: &mut RoomLock, userid: &str, enabled: bool) -> Result<Vec<String>> {
@@ -51,48 +96,13 @@ pub(crate) fn set_admin(lock: &mut RoomLock, userid: &str, enabled: bool) -> Res
     Ok(permission_users(&updated))
 }
 
-pub(crate) fn apply(stopped: &mut StoppedRoom<'_>, request: &Request) -> Result<Value> {
-    if matches!(request, Request::ReadPermissions {}) {
-        return read(stopped);
-    }
-    let file = match request {
-        Request::Ban { seconds: None, .. }
-        | Request::Unban { .. }
-        | Request::Blocklist {}
-        | Request::IsBlocked { .. } => "blocklist.txt",
-        Request::IsAdmin { .. } | Request::SetAdmin { .. } => "adminlist.txt",
-        Request::IsWhitelisted { .. } | Request::Whitelist { .. } | Request::Unwhitelist { .. } => {
-            "whitelist.txt"
+impl PermissionEdit<'_> {
+    pub(crate) fn apply(self, stopped: &mut StoppedRoom<'_>) -> Result<Value> {
+        let source = stopped.read_optional_bytes(self.file)?.unwrap_or_default();
+        let updated = edit_permission(&source, self.userid, self.remove);
+        if updated != source {
+            stopped.replace_permission(self.file, &updated)?;
         }
-        _ => bail!("operation requires a running game"),
-    };
-    if matches!(
-        request,
-        Request::IsBlocked { .. } | Request::IsAdmin { .. } | Request::IsWhitelisted { .. }
-    ) {
-        return Ok(json!(contains(
-            stopped,
-            file,
-            request.userid().expect("membership query has a userid")
-        )?));
+        Ok(Value::Null)
     }
-    let source = stopped.read_optional_bytes(file)?.unwrap_or_default();
-    if matches!(request, Request::Blocklist {}) {
-        let mut users = permission_users(&source);
-        users.sort();
-        users.dedup();
-        return Ok(json!(users));
-    }
-    let userid = request.userid().expect("permission request has a userid");
-    let remove = matches!(
-        request,
-        Request::Unban { .. }
-            | Request::Unwhitelist { .. }
-            | Request::SetAdmin { enabled: false, .. }
-    );
-    let updated = edit_permission(&source, userid, remove);
-    if updated != source {
-        stopped.replace_permission(file, &updated)?;
-    }
-    Ok(Value::Null)
 }

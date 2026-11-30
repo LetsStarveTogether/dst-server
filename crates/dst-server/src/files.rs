@@ -107,6 +107,13 @@ impl RoomReader {
         &self.directory
     }
 
+    pub(crate) fn try_clone(&self) -> Result<Self> {
+        Ok(Self {
+            directory: self.directory.clone(),
+            root: self.root.duplicate()?,
+        })
+    }
+
     fn check_current_directory(&self) -> Result<()> {
         let opened = self.root.0.metadata()?;
         let current = match Directory::open(self.directory()) {

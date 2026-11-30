@@ -3,15 +3,13 @@ use crate::{files::PermissionFiles, policy::Policy, settings::ClusterConfig};
 
 impl Room {
     pub(super) fn read_configuration(&self) -> Result<Value> {
-        self.with_lock(|lock| {
-            let cluster = ClusterConfig::load(lock)?;
-            let mut state = lock.read_state()?;
-            Ok(json!({
-                "cluster": cluster.into_value(),
-                "policy": state.remove("policy").unwrap_or_else(|| json!({})),
-                "template": state.remove("template"),
-            }))
-        })
+        let cluster = ClusterConfig::load(self.reader()).map_err(file_error)?;
+        let mut state = self.reader().read_state().map_err(file_error)?;
+        Ok(json!({
+            "cluster": cluster.into_value(),
+            "policy": state.remove("policy").unwrap_or_else(|| json!({})),
+            "template": state.remove("template"),
+        }))
     }
 
     pub(super) fn edit_configuration(

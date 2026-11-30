@@ -48,8 +48,11 @@ Stop the whole service to change deployment, published ports, shard names or the
 dst-server host edit --room 299 --set '/cluster/settings/max_players=9'
 ```
 
-For direct file access, stop the Agent and game processes first.
-`RoomStore` reads and writes native settings and policy under the room lock.
+`host status` reads an offline room without creating or acquiring its lock.
+`RoomStore.load()`, `load_configuration()` and offline permission queries use the same read access.
+A query that spans several files can see a concurrent edit between reads.
+Stop the Agent and game processes before editing files directly.
+`RoomStore.save()` and `RoomStore.save_policy()` take the exclusive room lock.
 
 ```python
 from dst_server.settings import RoomStore
@@ -70,6 +73,7 @@ Using any of these names for a shard stops room startup with a configuration err
 Use Host to update the managed Quadlet when changing port mappings or deployment settings.
 Changing a shard's internal game or query port offline through Host preserves its host port unless you supply a new mapping.
 Keep the room lock file and `.dst-server.json` across service replacements to preserve lock ownership and recovery state.
+If an older root query created the lock, stop the service and set the existing file's owner to the service user.
 
 ## Find a Player and Manage Access
 

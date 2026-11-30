@@ -6,9 +6,10 @@ use crate::{
         Driver, DriverError, DriverErrorCode, DriverEvents, DriverOptions, DriverState,
         control_ready,
     },
-    files::RoomLock,
+    files::{RoomLock, RoomReader},
     model::*,
     operation::{Layer, OperationCompletion, OperationContext, Source, timestamp},
+    permissions::OfflinePermission,
     recovery::{self, FailureStage, FailureTrigger, FailureTriggerKind},
     rpc::{EventHub, StreamKind},
     telemetry::{LogEvent, TelemetryConfig},
@@ -147,6 +148,7 @@ pub struct Room {
     cluster_name: String,
     executable: PathBuf,
     runtime: Mutex<Option<tokio::runtime::Handle>>,
+    reader: RoomReader,
     lock: Mutex<Option<RoomLock>>,
     cluster: Mutex<Cluster>,
     options: DriverOptions,
@@ -213,6 +215,7 @@ impl Room {
             directory: cluster.directory.clone(),
             executable: executable.as_ref().to_owned(),
             runtime: Mutex::new(tokio::runtime::Handle::try_current().ok()),
+            reader: RoomReader::try_clone(&lock).map_err(configuration::launch_error)?,
             lock: Mutex::new(Some(lock)),
             cluster: Mutex::new(cluster),
             options,
@@ -564,6 +567,10 @@ impl Room {
     pub fn requires_container_restart(&self) -> bool {
         self.restart_required.load(Ordering::Acquire)
     }
+    /// Read files from the directory opened for this room.
+    pub fn reader(&self) -> &RoomReader {
+        &self.reader
+    }
     pub fn with_lock<T>(
         &self,
         callback: impl FnOnce(&mut RoomLock) -> anyhow::Result<T>,
@@ -573,7 +580,7 @@ impl Room {
             lock.as_mut()
                 .expect("room lock is held while the room exists"),
         )
-        .map_err(|error| error.downcast::<Error>().unwrap_or_else(internal))
+        .map_err(file_error)
     }
     pub fn set_external_ports(&self, ports: BTreeMap<String, u16>) -> Result<()> {
         self.require_stopped()?;
@@ -1753,9 +1760,15 @@ impl Room {
         request: &Request,
         context: Option<&OperationContext>,
     ) -> Result<Value> {
-        if crate::permissions::supports_offline(request) && self.require_stopped().is_ok() {
-            return self
-                .with_lock(|lock| crate::permissions::apply(&mut lock.while_stopped(), request));
+        if let Some(permission) = OfflinePermission::from_request(request)
+            && self.require_stopped().is_ok()
+        {
+            return match permission {
+                OfflinePermission::Read(query) => query.read(self.reader()).map_err(file_error),
+                OfflinePermission::Edit(edit) => {
+                    self.with_lock(|lock| edit.apply(&mut lock.while_stopped()))
+                }
+            };
         }
         if request.mutating()
             && !matches!(
@@ -1799,14 +1812,14 @@ impl Room {
                 self.start_inner(context).await
             }
             Request::ReadConfiguration {} => self.read_configuration(),
-            Request::ReadPermissions {} => self.with_lock(|lock| crate::permissions::read(lock)),
-            Request::IsAdmin { userid } => self.with_lock(|lock| {
-                Ok(json!(crate::permissions::contains(
-                    lock,
-                    "adminlist.txt",
-                    userid
-                )?))
-            }),
+            Request::ReadPermissions {} => {
+                crate::permissions::read(self.reader()).map_err(file_error)
+            }
+            Request::IsAdmin { userid } => {
+                crate::permissions::contains(self.reader(), "adminlist.txt", userid)
+                    .map(Value::Bool)
+                    .map_err(file_error)
+            }
             Request::SetAdmin { userid, enabled } => self.set_admin(userid, *enabled).await,
             Request::Configure {
                 configuration,
@@ -1995,6 +2008,9 @@ fn native_arguments(mut arguments: Value) -> Value {
 }
 fn internal(error: impl std::fmt::Display) -> Error {
     Error::new(ErrorCode::Internal, error.to_string())
+}
+pub(crate) fn file_error(error: anyhow::Error) -> Error {
+    error.downcast::<Error>().unwrap_or_else(internal)
 }
 fn driver_error(error: DriverError) -> Error {
     let code = match error.code {

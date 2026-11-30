@@ -13,9 +13,10 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use crate::{
     deployment::{ContainerUnit, PortAllocation},
-    files::{self, PermissionFiles, RoomLock},
+    files::{self, PermissionFiles, RoomLock, RoomReader},
     logs::{JournalLogs, JournalQuery, JournalResult, JournalStream, JournalUnits},
     model::{Envelope, Request, Target},
+    permissions::OfflinePermission,
     policy::{ModPhase, Policy, PolicyState},
     rooms::{Room, RoomStore},
     rpc::Client,
@@ -315,11 +316,19 @@ impl Host {
     }
     pub async fn call(&self, number: u16, request: Request) -> Result<Value> {
         request.validate()?;
-        if crate::permissions::supports_offline(&request)
+        if let Some(permission) = OfflinePermission::from_request(&request)
             && !self.systemd.status(&Self::unit(number)).await?.running()
         {
-            let mut lock = self.lock_inactive(number).await?;
-            return crate::permissions::apply(&mut lock.while_stopped(), &request);
+            return match permission {
+                OfflinePermission::Read(query) => {
+                    let reader = RoomReader::open(self.rooms.path(number)?)?;
+                    query.read(&reader)
+                }
+                OfflinePermission::Edit(edit) => {
+                    let mut lock = self.lock_inactive(number).await?;
+                    edit.apply(&mut lock.while_stopped())
+                }
+            };
         }
         if matches!(
             request,
@@ -565,7 +574,7 @@ impl Host {
         )?;
         let saved = self
             .rooms
-            .load_locked(definition.number, &lock)
+            .load_from(definition.number, &lock)
             .map_err(|e| applied_error(definition.number, "readback", e));
         drop(lock);
         self.reload_after_write(definition.number).await?;
@@ -1256,7 +1265,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn starting_agent_lock_is_not_reported_as_corrupt_configuration() {
+    async fn offline_queries_work_without_creating_or_acquiring_the_room_lock() {
+        let (_temporary, host) = offline_host().await;
+        let directory = host.rooms.path(1).unwrap();
+        let lock_path = directory.join(files::ROOM_LOCK_FILE);
+        std::fs::remove_file(&lock_path).unwrap();
+        std::fs::write(directory.join("blocklist.txt"), "KU_test\n").unwrap();
+
+        let check_queries = async || {
+            let status = host.status(1, true).await.unwrap();
+            assert_eq!(status["running"], false);
+            assert!(status["configuration_error"].is_null());
+            assert!(status["policy"].is_object());
+            assert_eq!(host.load(1).await.unwrap().number, 1);
+            assert_eq!(
+                host.call(1, Request::Blocklist {}).await.unwrap(),
+                json!(["KU_test"])
+            );
+        };
+        check_queries().await;
+        assert!(!lock_path.exists());
+
+        let _writer = RoomLock::try_acquire(&directory).unwrap();
+        check_queries().await;
+        let unban = Request::Unban {
+            userid: "KU_test".into(),
+        };
+        let error = host.call(1, unban).await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn status_rechecks_the_service_after_an_offline_read_error() {
         let (temporary, host) = offline_host().await;
         let marker = temporary.path().join("starting");
         std::fs::write(
@@ -1267,7 +1310,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let _agent = RoomLock::try_acquire(host.rooms.path(1).unwrap()).unwrap();
+        std::fs::write(host.rooms.path(1).unwrap().join(files::STATE_FILE), "{").unwrap();
         let status = host.status(1, false).await.unwrap();
         assert_eq!(status["running"], true);
         assert!(status["configuration_error"].is_null());

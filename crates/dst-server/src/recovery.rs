@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     driver::{DriverErrorCode, DriverState},
-    files::RoomLock,
+    files::{RoomLock, RoomReader},
     lua,
     model::{Error, ErrorCode, SessionIdentity},
     process::{ExitSummary, NativeDiagnostics},
@@ -450,7 +450,7 @@ pub(crate) fn native_path(shard: &str, session: &str, file: &str) -> Result<Path
     Ok(Path::new(shard).join("save").join(relative))
 }
 
-pub(crate) fn nonempty_world_file(room: &RoomLock, path: &Path) -> bool {
+pub(crate) fn nonempty_world_file(room: &RoomReader, path: &Path) -> bool {
     room.open_regular(path)
         .is_ok_and(|file| file.metadata().is_ok_and(|metadata| metadata.len() > 0))
 }
@@ -605,7 +605,7 @@ impl FailureRecord {
     }
 }
 
-pub fn load(room: &RoomLock) -> Result<RecoveryState> {
+pub fn load(room: &RoomReader) -> Result<RecoveryState> {
     decode(&room.read_state()?).with_context(|| {
         format!(
             "read {} recovery",

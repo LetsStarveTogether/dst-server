@@ -52,9 +52,9 @@ impl Host {
         };
         if !status.service.running() {
             let saved = (|| -> Result<ControlStatus> {
-                let lock = RoomLock::try_acquire(&directory)?;
-                let state = lock.read_state()?;
-                if let Err(error) = self.rooms.load_from_state(number, &lock, &state) {
+                let reader = RoomReader::open(&directory)?;
+                let state = reader.read_state()?;
+                if let Err(error) = self.rooms.load_from_state(number, &reader, &state) {
                     status.configuration_error = Some(
                         if let Some(issue) =
                             error.downcast_ref::<crate::settings::NativeFileIssue>()

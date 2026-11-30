@@ -25,7 +25,7 @@ use crate::{
     operation::{Layer, OperationContext, Source},
     policy::{self, ModPhase, Policy, PolicyState},
     preloader, recovery,
-    room::{Room, ShutdownDeadlines, StopReservation, mod_download_outcome},
+    room::{Room, ShutdownDeadlines, StopReservation, file_error, mod_download_outcome},
     rpc::{self, EventHub},
     status::{AgentStatus, ControlStatus, GameStatus},
 };
@@ -140,13 +140,13 @@ impl Controller {
     }
 
     fn policy(&self) -> model::Result<Policy> {
-        self.room.with_lock(|lock| Policy::load(lock))
+        Policy::load(self.room.reader()).map_err(file_error)
     }
     fn policy_state(&self) -> model::Result<PolicyState> {
-        self.room.with_lock(|lock| PolicyState::load(lock))
+        PolicyState::load(self.room.reader()).map_err(file_error)
     }
     fn recovery(&self) -> model::Result<recovery::RecoveryState> {
-        self.room.with_lock(|lock| recovery::load(lock))
+        recovery::load(self.room.reader()).map_err(file_error)
     }
     fn request_exit(&self, code: u8) {
         self.closing.store(true, Ordering::Release);
@@ -233,7 +233,10 @@ impl Controller {
             .max_by_key(|operation| operation.completed_at_ns);
         let control = self
             .room
-            .with_lock(|lock| ControlStatus::from_document(lock.read_state()?))?;
+            .reader()
+            .read_state()
+            .and_then(ControlStatus::from_document)
+            .map_err(file_error)?;
         if status.phase == Phase::Stopped
             && (control.recovery.closed.is_some() || control.maintenance.phase == ModPhase::Failed)
         {
@@ -1647,6 +1650,76 @@ mod tests {
         fs,
         os::unix::fs::{MetadataExt, PermissionsExt},
     };
+
+    #[tokio::test]
+    async fn queries_read_the_open_room_while_a_writer_holds_its_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let cluster = directory.path().join("cluster");
+        fs::create_dir_all(cluster.join("Master")).unwrap();
+        fs::write(cluster.join("cluster.ini"), "").unwrap();
+        fs::write(
+            cluster.join("Master/server.ini"),
+            "[SHARD]\nis_master=true\n",
+        )
+        .unwrap();
+        fs::write(cluster.join("adminlist.txt"), "KU_ADMIN\n").unwrap();
+        fs::write(
+            cluster.join(crate::files::STATE_FILE),
+            r#"{"template":"original"}"#,
+        )
+        .unwrap();
+        let room = Room::open(
+            &cluster,
+            "game",
+            DriverOptions::default(),
+            EventHub::default(),
+            Default::default(),
+        )
+        .unwrap();
+        let controller = test_controller(room.clone());
+        fs::rename(&cluster, directory.path().join("moved")).unwrap();
+
+        let (locked, wait_for_lock) = oneshot::channel();
+        let (done, wait_for_queries) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            room.with_lock(|_| {
+                locked.send(()).unwrap();
+                wait_for_queries
+                    .recv_timeout(Duration::from_secs(5))
+                    .context("a query waited for the room writer")
+            })
+        });
+        wait_for_lock.await.unwrap();
+        for (request, pointer, expected) in [
+            (Request::Status {}, "/phase", json!("stopped")),
+            (
+                Request::ReadConfiguration {},
+                "/template",
+                json!("original"),
+            ),
+            (
+                Request::ReadPermissions {},
+                "/adminlist",
+                json!(["KU_ADMIN"]),
+            ),
+            (
+                Request::IsAdmin {
+                    userid: "KU_ADMIN".into(),
+                },
+                "",
+                json!(true),
+            ),
+            (Request::Blocklist {}, "", json!([])),
+        ] {
+            let response = controller
+                .invoke(Envelope::new(Target::Room, request).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.pointer(pointer), Some(&expected));
+        }
+        let _ = done.send(());
+        writer.join().unwrap().unwrap();
+    }
 
     #[tokio::test]
     async fn request_history_survives_wait_timeout_and_keeps_start_parent_and_privacy() {

@@ -21,12 +21,12 @@ fn clock_day(metadata: &Value) -> Option<u64> {
     metadata["clock"]["cycles"].as_u64()?.checked_add(1)
 }
 
-fn snapshot_metadata(lock: &RoomLock, shard: &str, snapshot: &Snapshot) -> Option<Value> {
+fn snapshot_metadata(room: &RoomReader, shard: &str, snapshot: &Snapshot) -> Option<Value> {
     let path = world_path(shard, snapshot.world_file.as_deref()?);
-    if !recovery::nonempty_world_file(lock, &path) {
+    if !recovery::nonempty_world_file(room, &path) {
         return None;
     }
-    let source = lock
+    let source = room
         .read_optional_text(path.with_extension("meta"))
         .ok()??;
     let mut metadata = crate::lua::parse_return_table(&source).ok()?;
@@ -130,13 +130,13 @@ impl Room {
         let driver = self.driver(shard)?;
         let initial = identity(&driver.snapshot())?;
         let page = self.snapshot_page(shard, &initial, limit, before).await?;
-        let snapshots: Vec<_> = self.with_lock(|lock| {
-            Ok(page
-                .snapshots
-                .iter()
-                .map(|snapshot| snapshot_record(snapshot, snapshot_metadata(lock, shard, snapshot)))
-                .collect())
-        })?;
+        let snapshots: Vec<_> = page
+            .snapshots
+            .iter()
+            .map(|snapshot| {
+                snapshot_record(snapshot, snapshot_metadata(self.reader(), shard, snapshot))
+            })
+            .collect();
         if identity(&driver.snapshot())? != initial {
             return Err(Error::new(
                 ErrorCode::StaleReference,

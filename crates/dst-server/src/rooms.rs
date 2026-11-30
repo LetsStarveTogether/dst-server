@@ -465,21 +465,21 @@ impl RoomStore {
     }
 
     pub fn load(&self, number: u16) -> Result<Room> {
-        let guard = RoomLock::try_acquire(self.path(number)?)?;
-        self.load_locked(number, &guard)
+        let reader = RoomReader::open(self.path(number)?)?;
+        self.load_from(number, &reader)
     }
 
-    pub(crate) fn load_locked(&self, number: u16, guard: &RoomLock) -> Result<Room> {
-        self.load_from_state(number, guard, &guard.read_state()?)
+    pub(crate) fn load_from(&self, number: u16, reader: &RoomReader) -> Result<Room> {
+        self.load_from_state(number, reader, &reader.read_state()?)
     }
 
     pub(crate) fn load_from_state(
         &self,
         number: u16,
-        guard: &RoomLock,
+        reader: &RoomReader,
         control: &serde_json::Map<String, Value>,
     ) -> Result<Room> {
-        self.read_room(number, guard, control, true)
+        self.read_room(number, reader, control, true)
     }
 
     pub(crate) fn load_for_edit(&self, number: u16, guard: &RoomLock) -> Result<Room> {
@@ -489,7 +489,7 @@ impl RoomStore {
     fn read_room(
         &self,
         number: u16,
-        guard: &RoomLock,
+        reader: &RoomReader,
         control: &serde_json::Map<String, Value>,
         check_ports: bool,
     ) -> Result<Room> {
@@ -498,14 +498,14 @@ impl RoomStore {
             template: saved_template(control).with_context(|| {
                 settings::NativeFileIssue::new(files::STATE_FILE, "invalid template")
             })?,
-            cluster: ClusterConfig::load(guard)?,
+            cluster: ClusterConfig::load(reader)?,
             deployment: DeploymentOptions::default(),
             policy: serde_json::from_value(
                 control.get("policy").cloned().unwrap_or_else(|| json!({})),
             )
             .with_context(|| settings::NativeFileIssue::new(files::STATE_FILE, "invalid policy"))?,
         };
-        if let Some(unit) = self.deployment(number, guard.directory())? {
+        if let Some(unit) = self.deployment(number, reader.directory())? {
             if check_ports {
                 unit.check_ports(configured_ports(&room.cluster)?)?;
             }

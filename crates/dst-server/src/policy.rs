@@ -17,7 +17,7 @@ use serde_json::Value;
 use tokio::time::Instant;
 
 use crate::{
-    files::{RoomLock, state_section},
+    files::{RoomLock, RoomReader, state_section},
     model::Countdown,
 };
 
@@ -126,7 +126,7 @@ impl Policy {
         Ok(())
     }
 
-    pub fn load(room: &RoomLock) -> Result<Self> {
+    pub fn load(room: &RoomReader) -> Result<Self> {
         Self::from_document(&room.read_state()?)
     }
 
@@ -700,7 +700,7 @@ impl PolicyState {
         Ok(())
     }
 
-    pub fn load(room: &RoomLock) -> Result<Self> {
+    pub fn load(room: &RoomReader) -> Result<Self> {
         Self::from_document(&room.read_state()?)
     }
 
