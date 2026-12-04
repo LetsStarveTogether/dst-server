@@ -1,0 +1,162 @@
+//! Offline projections of Don't Starve Together world snapshots.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+mod codec;
+mod decode;
+mod diff;
+mod render;
+pub mod vanilla;
+
+pub use codec::{decode, grid_bytes};
+pub use decode::{
+    GeneratedWorld, GenerationDifference, MAX_SAVE_BYTES, WorldKey, WorldTable, WorldValue,
+    compare_generated, decode as decode_world,
+};
+pub use diff::{CellDifference, FieldDifference, MapDifference, TerrainRegion};
+pub use render::{ImageFormat, ImageOrigin, PatchTiles, RenderOptions, TilePatch};
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MapFields {
+    pub roads: bool,
+    pub grids: BTreeSet<GridLayer>,
+    pub topology: bool,
+    pub adjacency: bool,
+    pub prefabs: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+pub enum GridLayer {
+    #[serde(rename = "tiledata")]
+    TileData,
+    #[serde(rename = "nav")]
+    Nav,
+    #[serde(rename = "nodeidtilemap")]
+    NodeIdTileMap,
+}
+
+impl GridLayer {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TileData => "tiledata",
+            Self::Nav => "nav",
+            Self::NodeIdTileMap => "nodeidtilemap",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(tag = "status", content = "value", rename_all = "snake_case")]
+pub enum Layer<T> {
+    #[default]
+    NotRequested,
+    Missing,
+    Present(T),
+}
+
+impl<T> Layer<T> {
+    fn map_ref<'a, U>(&'a self, f: impl FnOnce(&'a T) -> U) -> Layer<U> {
+        match self {
+            Self::NotRequested => Layer::NotRequested,
+            Self::Missing => Layer::Missing,
+            Self::Present(value) => Layer::Present(f(value)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MapStage {
+    #[default]
+    Saved,
+    AfterTileConversion,
+    AfterIslandSeparation,
+    AfterConnectivity,
+    AfterGroundLayouts,
+    AfterRoomPopulation,
+    AfterOceanPopulation,
+    AtGeneration,
+    AfterStartup,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MapOrigin {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_version: Option<String>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "codec::json_option"
+    )]
+    pub seed: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shard: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<u64>,
+    pub stage: MapStage,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct Road {
+    pub weight: f64,
+    pub points: Vec<[f64; 2]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct MapEntity {
+    pub x: f64,
+    pub z: f64,
+    pub id: Option<u64>,
+    pub target: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct MapView {
+    pub width: u32,
+    pub height: u32,
+    #[serde(with = "codec::cells")]
+    pub tiles: Vec<u16>,
+    pub tile_names: BTreeMap<u16, String>,
+    pub origin: MapOrigin,
+    pub roads: Layer<BTreeMap<u32, Road>>,
+    #[serde(with = "codec::grids")]
+    pub grids: BTreeMap<GridLayer, Layer<Vec<u16>>>,
+    /// Native topology.ids in save order, retained for comparing node grids without the full topology.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "codec::json_option"
+    )]
+    pub grid_node_ids: Option<Value>,
+    #[serde(serialize_with = "codec::json_layer")]
+    pub topology: Layer<Value>,
+    #[serde(serialize_with = "codec::json_layer")]
+    pub adjacency: Layer<Value>,
+    pub entities: BTreeMap<String, Layer<Vec<MapEntity>>>,
+}
+
+impl MapView {
+    pub fn world_to_image(&self, x: f64, z: f64) -> [f64; 2] {
+        [
+            x / 4.0 + f64::from(self.width) / 2.0,
+            z / 4.0 + f64::from(self.height) / 2.0,
+        ]
+    }
+
+    fn validate_terrain(&self) -> Result<()> {
+        ensure!(
+            self.width > 0 && self.height > 0,
+            "map dimensions must be positive"
+        );
+        ensure!(
+            u64::from(self.width) * u64::from(self.height) == self.tiles.len() as u64,
+            "terrain length does not match map dimensions"
+        );
+        Ok(())
+    }
+}

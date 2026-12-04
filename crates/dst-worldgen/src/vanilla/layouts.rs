@@ -1,0 +1,146 @@
+use anyhow::{Result, ensure};
+use serde::Serialize;
+
+use super::layout_rules::{self, BOONS, POINTS_OF_INTEREST, PROTECTED, Pool, RANDOM, TRAPS};
+use super::table::LuaTable;
+use super::{PrefabSwaps, StartingVariety, TaskSet, WorldRng, select_tasks};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LayoutSelection {
+    pub seed: u32,
+    pub prefab_swaps: PrefabSwaps,
+    pub tasks: Vec<TaskLayouts>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TaskLayouts {
+    pub id: &'static str,
+    /// Layouts drawn from the level's required and random lists.
+    pub random_set_pieces: Vec<&'static str>,
+    /// Layouts assigned by the task set, traps, points of interest and boons.
+    pub set_pieces: Vec<&'static str>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Area {
+    Any,
+    Rare,
+    Tile(u16),
+}
+
+struct Piece {
+    count: usize,
+    candidates: Vec<usize>,
+}
+
+/// Assign layouts to the tasks of a standard survival surface or cave with default layout settings.
+/// Terrain coordinates and the contents of these layouts are determined by later stages.
+pub fn choose_layouts(
+    seed: u32,
+    task_set: TaskSet,
+    variety: StartingVariety,
+) -> Result<LayoutSelection> {
+    let mut rng = WorldRng::for_world(seed);
+    select_layouts(seed, task_set, variety, &mut rng)
+}
+
+pub(super) fn select_layouts(
+    seed: u32,
+    task_set: TaskSet,
+    variety: StartingVariety,
+    rng: &mut WorldRng,
+) -> Result<LayoutSelection> {
+    let selection = select_tasks(seed, task_set, variety, rng)?;
+    let mut tasks: Vec<_> = selection
+        .tasks
+        .into_iter()
+        .map(|id| TaskLayouts {
+            id,
+            random_set_pieces: Vec::new(),
+            set_pieces: Vec::new(),
+        })
+        .collect();
+    let open_tasks: Vec<_> = tasks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, task)| layout_rules::background(task.id).map(|tile| (index, tile)))
+        .collect();
+    let mut pieces = LuaTable::new();
+    for &(name, count, allowed) in layout_rules::fixed(task_set) {
+        let candidates = allowed
+            .iter()
+            .filter_map(|&id| tasks.iter().position(|task| task.id == id))
+            .collect();
+        pieces.insert_new(name, Piece { count, candidates });
+    }
+    for pool in [TRAPS, POINTS_OF_INTEREST, PROTECTED] {
+        add_from_pool(rng, pool, &open_tasks, &mut pieces)?;
+    }
+    let boons = 3 + rng.index(6)?;
+    for _ in 0..boons {
+        add_from_pool(rng, BOONS, &open_tasks, &mut pieces)?;
+    }
+    if task_set != TaskSet::Cave {
+        let mut random = layout_rules::REQUIRED.to_vec();
+        for _ in 0..layout_rules::RANDOM_COUNT {
+            random.push(RANDOM[rng.index(RANDOM.len())?]);
+        }
+        for name in random {
+            let (index, _) = open_tasks[rng.index(open_tasks.len())?];
+            tasks[index].random_set_pieces.push(name);
+        }
+    }
+    for (name, mut piece) in pieces.entries() {
+        ensure!(!piece.candidates.is_empty(), "no task accepts {name}");
+        for _ in 0..piece.count.min(piece.candidates.len()) {
+            let index = piece.candidates.remove(rng.index(piece.candidates.len())?);
+            tasks[index].set_pieces.push(name);
+        }
+    }
+    Ok(LayoutSelection {
+        seed,
+        prefab_swaps: selection.prefab_swaps,
+        tasks,
+    })
+}
+
+fn add_from_pool(
+    rng: &mut WorldRng,
+    pool: Pool,
+    tasks: &[(usize, u16)],
+    pieces: &mut LuaTable<&'static str, Piece>,
+) -> Result<()> {
+    let first = rng.index(pool.len())?;
+    let (mut area, mut layouts) = pool[first];
+    if (area == Area::Rare && rng.unit() < 0.98) || layouts.is_empty() {
+        let pick = rng.index(pool.len() - 1)?;
+        (area, layouts) = pool[pick + usize::from(pick >= first)];
+    }
+    if layouts.is_empty() {
+        return Ok(());
+    }
+    // GetRandomKey walks pairs and retains the last key when random() is exactly one.
+    let pos = ((rng.unit() * layouts.len() as f64) as usize).min(layouts.len() - 1);
+    let name = layouts[pos];
+    let candidates: Vec<_> = tasks
+        .iter()
+        .filter_map(|&(index, tile)| {
+            (matches!(area, Area::Any | Area::Rare) || area == Area::Tile(tile)).then_some(index)
+        })
+        .collect();
+    if !candidates.is_empty() {
+        if let Some(piece) = pieces.get_mut(name) {
+            piece.count += 1;
+            piece.candidates = candidates;
+        } else {
+            pieces.insert_new(
+                name,
+                Piece {
+                    count: 1,
+                    candidates,
+                },
+            );
+        }
+    }
+    Ok(())
+}

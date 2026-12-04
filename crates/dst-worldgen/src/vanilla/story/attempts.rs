@@ -1,0 +1,185 @@
+use std::fmt;
+
+use anyhow::{Context, Result};
+
+use crate::vanilla::{
+    LayoutSelection, StartingVariety, TaskSet, WorldRng, layouts::select_layouts,
+};
+
+/// Level is emitted once per seed, before its first story graph. Progress runs between
+/// expensive phases and retries. Returning an error stops the entire seed.
+#[derive(Clone, Copy, Debug)]
+pub enum GenerationCheckpoint<'a> {
+    Level(&'a LayoutSelection),
+    Progress,
+}
+
+/// A vanilla check explicitly rejected this attempt and returned `nil` to GenerateNew.
+#[derive(Debug)]
+pub(in crate::vanilla) struct AttemptRejected(pub(in crate::vanilla) String);
+
+impl fmt::Display for AttemptRejected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AttemptRejected {}
+
+#[derive(Debug)]
+struct CheckpointError(anyhow::Error);
+
+impl fmt::Display for CheckpointError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+pub(super) fn check_progress(
+    visit: &impl Fn(GenerationCheckpoint<'_>) -> Result<()>,
+) -> Result<()> {
+    // A caller can return an earlier native rejection. Keep its provenance through this attempt.
+    visit(GenerationCheckpoint::Progress)
+        .map_err(|error| anyhow::Error::msg(CheckpointError(error)))
+}
+
+pub(in crate::vanilla) fn run_attempts<T>(
+    seed: u32,
+    task_set: TaskSet,
+    starting_variety: StartingVariety,
+    visit: &impl Fn(GenerationCheckpoint<'_>) -> Result<()>,
+    mut run: impl FnMut(&LayoutSelection, u8, &mut WorldRng) -> Result<T>,
+) -> Result<(u8, T)> {
+    let mut rng = WorldRng::for_world(seed);
+    // GenerateNew chooses the level's tasks and set pieces once; the retry loop replaces the map.
+    let level = select_layouts(seed, task_set, starting_variety, &mut rng)?;
+    visit(GenerationCheckpoint::Level(&level))?;
+    let mut attempt = 1;
+    loop {
+        visit(GenerationCheckpoint::Progress)?;
+        let result = run(&level, attempt, &mut rng);
+        match result {
+            Err(error) if error.is::<AttemptRejected>() => {
+                if attempt == 5 {
+                    return Err(error).with_context(|| {
+                        format!("world generation rejected all five attempts for seed {seed}")
+                    });
+                }
+                attempt += 1;
+            }
+            Err(error) => {
+                return Err(error
+                    .downcast::<CheckpointError>()
+                    .map_or_else(|e| e, |e| e.0));
+            }
+            Ok(value) => return Ok((attempt, value)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vanilla::{
+        options::SMALL_SIDE,
+        story::{TerrainStage, ground, story_from_level, terrain},
+    };
+
+    #[test]
+    fn declining_the_selected_level_stops_before_the_first_native_attempt() {
+        let result: Result<(u8, ())> = run_attempts(
+            12346,
+            TaskSet::Cave,
+            StartingVariety::Default,
+            &|point| {
+                let GenerationCheckpoint::Level(level) = point else {
+                    panic!("attempt began")
+                };
+                assert_eq!(level.seed, 12346);
+                assert!(!level.tasks.is_empty());
+                Err(std::io::Error::other("skip this layout").into())
+            },
+            |_, _, _| panic!("rejected seed started a story"),
+        );
+        assert!(result.unwrap_err().is::<std::io::Error>());
+    }
+
+    #[test]
+    fn stopping_after_a_rejected_attempt_never_starts_the_next_attempt() {
+        let attempts = std::cell::Cell::new(0);
+        let result: Result<(u8, ())> = run_attempts(
+            12346,
+            TaskSet::Forest,
+            StartingVariety::Default,
+            &|_| {
+                anyhow::ensure!(attempts.get() == 0, "stop");
+                Ok(())
+            },
+            |_, _, _| {
+                attempts.set(attempts.get() + 1);
+                Err(AttemptRejected("native retry".into()).into())
+            },
+        );
+        assert_eq!(result.unwrap_err().to_string(), "stop");
+        assert_eq!(attempts.get(), 1);
+    }
+
+    #[test]
+    fn callback_can_return_an_earlier_native_rejection_without_retrying() {
+        let calls = std::cell::Cell::new(0);
+        let result = super::super::surface_world_checked(
+            12346,
+            "0000000000000000",
+            &Default::default(),
+            |point| {
+                if matches!(point, GenerationCheckpoint::Progress) {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == 2 {
+                        return Err(AttemptRejected("earlier world".into()))
+                            .context("earlier seed");
+                    }
+                }
+                Ok(())
+            },
+        );
+        let error = result.err().expect("the checkpoint stopped this seed");
+        assert_eq!(calls.get(), 2);
+        assert_eq!(error.to_string(), "earlier seed");
+        assert!(error.is::<AttemptRejected>());
+    }
+
+    #[test]
+    fn resumes_after_the_native_minimum_room_area_failure() -> Result<()> {
+        // Build 763928 rejects Magic meadow:COVE_0:Blank on the first attempt.
+        let levels_seen = std::cell::Cell::new(0);
+        let (attempts, (side, position)) = run_attempts(
+            678_731_173,
+            TaskSet::Forest,
+            StartingVariety::Default,
+            &|point| {
+                if matches!(point, GenerationCheckpoint::Level(_)) {
+                    levels_seen.set(levels_seen.get() + 1);
+                }
+                Ok(())
+            },
+            |level, _, rng| {
+                let story = story_from_level(level, SMALL_SIDE, rng)?;
+                terrain::with_story(&story, rng, |connected, frame, terrain, rng| {
+                    let mut map = terrain.bake(story.seed, TerrainStage::Connected, rng);
+                    ground::place(connected, frame, terrain, &mut map, rng, 1, false)?;
+                    let site = connected
+                        .mainland_sites
+                        .iter()
+                        .find(|s| s.id == "Make a pick:0:Forest")
+                        .unwrap();
+                    Ok((map.side, [site.x as f32, site.y as f32]))
+                })
+            },
+        )?;
+        assert_eq!(levels_seen.get(), 1);
+        assert_eq!(attempts, 2);
+        assert_eq!(side, 337);
+        assert_eq!(position, [11.314_864, 45.040_15]);
+        Ok(())
+    }
+}

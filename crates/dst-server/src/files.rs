@@ -863,6 +863,20 @@ pub(crate) fn write_new_directory(
     destination: &Path,
     files: &BTreeMap<PathBuf, Vec<u8>>,
 ) -> Result<()> {
+    publish_new(destination, |root, _| root.write_imported(files))
+}
+
+pub(crate) fn publish_new_tree(
+    destination: &Path,
+    write: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    publish_new(destination, |_, path| write(path))
+}
+
+fn publish_new(
+    destination: &Path,
+    write: impl FnOnce(&Directory, &Path) -> Result<()>,
+) -> Result<()> {
     let name = destination
         .file_name()
         .context("destination must name a new directory")?;
@@ -876,7 +890,7 @@ pub(crate) fn write_new_directory(
     let temporary = parent.import_directory()?;
     let temporary_name = temporary.path().file_name().unwrap();
     let root = parent.child_os(temporary_name, false, 0o700)?;
-    root.write_imported(files)?;
+    write(&root, temporary.path())?;
     let source = CString::new(temporary_name.as_bytes())?;
     let destination = CString::new(name.as_bytes())?;
     // SAFETY: both names are NUL terminated and parent owns the directory descriptor.

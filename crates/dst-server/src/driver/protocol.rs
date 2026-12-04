@@ -229,7 +229,13 @@ fn rpc(inner: &Inner, payload: &[u8]) -> DriverResult<()> {
 fn native_barrier(inner: &Inner, line: &[u8]) {
     inner.change(|shared| {
         let Some(mut active) = shared.active.take() else {
-            shared.state.unmatched_replies += 1;
+            if let Some(rejected) = shared.shutdown_rejected.take() {
+                if line == b"DST_LuaBusy" {
+                    let _ = rejected.send(());
+                }
+            } else {
+                shared.state.unmatched_replies += 1;
+            }
             return;
         };
         if !active.synchronized {
@@ -318,6 +324,9 @@ fn control(pump: &Pump, payload: &[u8]) -> DriverResult<()> {
     let accepted = inner.change(|shared| {
         if !advance_generation(shared, generation) {
             return false;
+        }
+        if record["event"] == "generated_world" && shared.generated_world.is_none() {
+            shared.generated_world = Some(record.clone());
         }
         if matches!(
             record["event"].as_str(),

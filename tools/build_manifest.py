@@ -60,86 +60,23 @@ def check_wheel_notices(path: Path) -> None:
                     raise ValueError(message)
 
 
-def source_digest(root: Path) -> str:
-    source_files = {}
-    for name in (
-        "Cargo.toml",
-        "Cargo.lock",
-        "rust-toolchain.toml",
-        "pyproject.toml",
-        "Containerfile",
-        "README.md",
-        "README.zh-Hans.md",
-        "docs",
-        "LICENSE",
-        "licenses",
-        "tools/build_manifest.py",
-        "crates",
-        "python",
-        "resources",
-    ):
-        source = root / name
-        for path in source.rglob("*") if source.is_dir() else (source,):
-            relative = path.relative_to(root)
-            if (
-                path.is_file()
-                and not {"target", "__pycache__"}.intersection(relative.parts)
-                and path.suffix not in {".so", ".pyc"}
-            ):
-                source_files[str(relative)] = sha256(path)
-    return hashlib.sha256(
-        json.dumps(source_files, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--root", type=Path, default=Path(__file__).resolve().parents[1]
     )
-    parser.add_argument("--lua", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--revision")
-    parser.add_argument("--native-scripts-revision")
     parser.add_argument("--game-version")
     parser.add_argument("--beta", action="store_true")
-    parser.add_argument("--python", type=Path)
     parser.add_argument("--artifact", type=Path, action="append", default=[])
     args = parser.parse_args()
-    if args.game_version and not args.game_version.isascii():
-        parser.error("game version must contain ASCII digits")
-    if args.game_version and not args.game_version.isdigit():
+    if args.game_version and not (
+        args.game_version.isascii() and args.game_version.isdigit()
+    ):
         parser.error("game version must contain ASCII digits")
     root = args.root.resolve()
-    lua = args.lua or root / "resources/lua"
-    files = {
-        str(path.relative_to(lua)): sha256(path) for path in sorted(lua.rglob("*.lua"))
-    }
-    if not files:
-        parser.error(f"no Lua resources found in {lua}")
     cargo = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
-    toolchain = tomllib.loads(
-        (root / "rust-toolchain.toml").read_text(encoding="utf-8")
-    )
-    rustc = subprocess.run(
-        ["rustc", "--version", "--verbose"],
-        cwd=root,
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    ).stdout.strip()
-    python = (
-        subprocess.run(
-            [str(args.python), "--version"],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        ).stdout.strip()
-        if args.python
-        else None
-    )
     artifacts = {}
     for path in args.artifact:
         if path.name in artifacts or path.resolve() == args.output.resolve():
@@ -151,24 +88,11 @@ def main() -> None:
         "sdk": {
             "version": cargo["workspace"]["package"]["version"],
             "revision": args.revision or revision(root),
-            "source_sha256": source_digest(root),
-        },
-        "toolchain": {
-            "rust": {"channel": toolchain["toolchain"]["channel"], "compiler": rustc},
-            "python": python,
-        },
-        "lua": {
-            "sha256": hashlib.sha256(
-                json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
-            ).hexdigest(),
-            "files": files,
         },
         "native_game": {
             "steam_app_id": 343050,
             "installed_version": args.game_version or None,
             "channel": "beta" if args.beta else "release",
-            "scripts_revision": args.native_scripts_revision
-            or revision(root / "dst-scripts/scripts"),
         },
         "artifacts": artifacts,
     }

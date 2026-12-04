@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from native_agent import call, check_profile_log, exercise_profile, ready, stop
+from native_portals import check_portals
 from prepare_probe import prepare
 
 
@@ -84,6 +85,83 @@ def check_regeneration(binary: Path, fixture: Path, report: dict) -> None:
         assert any(file.name.isdigit() for file in retired.iterdir())
 
 
+def check_map_refresh(binary: Path, fixture: Path, report: dict) -> None:
+    def maps(*arguments: str | Path) -> dict:
+        result = subprocess.run(
+            [binary, "--json", "map", *arguments],
+            capture_output=True,
+            check=True,
+            timeout=150,
+        )
+        return json.loads(result.stdout)
+
+    cluster = fixture / "cluster"
+    exported = fixture / "map-refresh"
+    views = maps("refresh", cluster, "--snapshots", exported)
+    assert set(views) == set(report["saved"])
+    assert len({view["origin"]["snapshot_id"] for view in views.values()}) == 1
+    for name, view in views.items():
+        origin = view["origin"]
+        previous = report["saved"][name]
+        assert origin["stage"] == "saved"
+        assert origin["shard"] == name
+        assert origin["session"] == previous["session_id"]
+        snapshot = origin["snapshot_id"]
+        assert snapshot >= previous["snapshot"]
+        world = Path(name, "save", "session", origin["session"], f"{snapshot:010}")
+        assert digest(exported / world) == digest(cluster / world)
+        metadata = world.with_suffix(".meta")
+        assert (exported / metadata).exists() == (cluster / metadata).exists()
+        if (exported / metadata).exists():
+            assert digest(exported / metadata) == digest(cluster / metadata)
+        reread = maps("read", exported / world)
+        reread["origin"].update(shard=name, snapshot_id=snapshot)
+        assert reread == view
+    report["map_refresh"] = {name: view["origin"] for name, view in views.items()}
+
+
+def check_world_lifecycle(
+    binary: Path, fixture: Path, state: dict, report: dict, previous: dict | None
+) -> dict:
+    if previous is None:
+        outbound = check_portals(binary, fixture, report, None)
+        assert outbound["shards"] == {"surface": "1", "world-2": "7"}, outbound
+        report["portals"] = [outbound]
+        check_save(binary, fixture, state, report)
+        check_map_refresh(binary, fixture, report)
+        return report
+    previous["portals"].append(
+        check_portals(binary, fixture, report, previous["portals"][0])
+    )
+    check_regeneration(binary, fixture, previous)
+    return previous
+
+
+def check_generated(generated: dict, seeds: dict[str, int]) -> None:
+    assert set(generated["shards"]) == set(seeds)
+    for name, expected in seeds.items():
+        shard = generated["shards"][name]
+        origin = shard["map"]["origin"]
+        assert origin["stage"] == "at_generation"
+        assert int(origin["seed"]) == expected
+        assert origin["shard"] == name
+        assert origin["session"]
+        assert origin["snapshot_id"] >= 1
+    if generated["shards"]["world-2"]["map"]["origin"]["build_version"] == "763928":
+        cave = generated["shards"]["world-2"]["attempts"]
+        assert cave == {
+            "generate_new_calls": 1,
+            "finished_attempts": 2,
+            "retries": 1,
+            "exhausted_calls": 0,
+            "outer_restarts": 0,
+        }
+
+
+def container_name(room: str) -> str:
+    return f"dst-native-{os.getpid()}-{room}"
+
+
 def main() -> None:  # ruff: ignore[too-many-locals, too-many-statements]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True)
@@ -140,9 +218,6 @@ def main() -> None:  # ruff: ignore[too-many-locals, too-many-statements]
             args.image,
         ]
 
-    def container_name(room: str) -> str:
-        return f"dst-native-{os.getpid()}-{room}"
-
     def remove(room: str) -> None:
         subprocess.run(
             ["podman", "rm", "--force", "--ignore", container_name(room)],
@@ -151,26 +226,21 @@ def main() -> None:  # ruff: ignore[too-many-locals, too-many-statements]
             timeout=45,
         )
 
-    def run(
-        room: str, label: str, command: str, *arguments: str, success: bool = True
+    def invoke(
+        room: str, label: str, arguments: list[str], *, success: bool = True
     ) -> dict[str, Any] | None:
         fixture = root / room
-        command_line = [
-            *container(room),
-            command,
-            "--cluster",
-            "/p0/cluster",
-            "--timeout",
-            "180",
-            *arguments,
-        ]
         try:
             with (
                 (fixture / f"{label}.json").open("w") as report,
                 (fixture / f"{label}.log").open("w") as log,
             ):
                 result = subprocess.run(
-                    command_line, stdout=report, stderr=log, timeout=240, check=False
+                    [*container(room), *arguments],
+                    stdout=report,
+                    stderr=log,
+                    timeout=240,
+                    check=False,
                 )
             assert (result.returncode == 0) == success, (room, label, result.returncode)
             print(room, label, "passed", flush=True)
@@ -180,15 +250,45 @@ def main() -> None:  # ruff: ignore[too-many-locals, too-many-statements]
         finally:
             remove(room)
 
+    def run(
+        room: str, label: str, command: str, *arguments: str, success: bool = True
+    ) -> dict[str, Any] | None:
+        return invoke(
+            room,
+            label,
+            [command, "--cluster", "/p0/cluster", "--timeout", "180", *arguments],
+            success=success,
+        )
+
     for room, count in (("one", 1), ("two", 2), ("five", 5)):
         prepare(root / room, count)
         report = run(room, "normal", "probe", "--rounds", "2")
         assert report["passed"]
+    seeds = {"surface": 20261118, "world-2": 12346}
+    generated = invoke(
+        "two",
+        "map-generate",
+        [
+            "map",
+            "generate",
+            "/p0/cluster",
+            "--install",
+            "/install",
+            "--stage",
+            "at-generation",
+            "--seeds",
+            json.dumps(seeds),
+            "--timeout",
+            "180",
+        ],
+    )
+    check_generated(generated, seeds)
     fixture = root / "agent"
     cluster = prepare(fixture, 2)
     (cluster / ".dst-server.json").write_text(
         json.dumps({"policy": {"mod_auto_update": False}})
     )
+    lifecycle = None
     for profile in ("play", "off", "timeline"):
         agent_log = fixture / f"{profile}.log"
         with (
@@ -209,14 +309,15 @@ def main() -> None:  # ruff: ignore[too-many-locals, too-many-statements]
                 report = {"calls": [], "exits": []}
                 state = ready(binary, fixture, report, process)
                 exercise_profile(binary, fixture, report, profile)
-                if profile == "play":
-                    check_save(binary, fixture, state, report)
-                    check_regeneration(binary, fixture, report)
-                    lifecycle = report
+                if profile in {"play", "off"}:
+                    lifecycle = check_world_lifecycle(
+                        binary, fixture, state, report, lifecycle
+                    )
                 stop(binary, fixture, report, process)
             finally:
                 remove("agent")
         check_profile_log(agent_log, profile)
+    assert lifecycle is not None
     assert {entry["shard"] for entry in lifecycle["exits"][0]["shards"]} == set(
         lifecycle["saved"]
     )

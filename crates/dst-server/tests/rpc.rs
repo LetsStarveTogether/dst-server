@@ -152,7 +152,7 @@ async fn native_commands_results_and_events_preserve_fields() {
             ("evaluate", json!({"source":"TheWorld.state.cycles"})),
             ("execute_all", json!({"source":"print('all')"})),
             ("announce", json!({"message":"公告","count":3,"interval":1.25})),
-            ("save", json!({})), ("pause", json!({"paused":false})),
+            ("save", json!({})), ("save_map_snapshot", json!({})), ("pause", json!({"paused":false})),
             ("reset", json!({})), ("rollback", json!({"count":0})),
             ("regenerate", json!({"expected_session_id":"SESSION","require_empty":false})),
             ("regenerate_shard", json!({"preserve_settings":false})),

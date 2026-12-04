@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/dst-server", "crates/dst-server-python"]
+members = ["crates/dst-server", "crates/dst-server-python", "crates/dst-worldgen"]
 resolver = "3"
 
 [workspace.package]

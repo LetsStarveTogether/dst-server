@@ -227,8 +227,8 @@ Lua resources, the Cap'n Proto protocol schema and gameplay presets are compiled
 Container builds install the native Agent and patch the game script ZIP using that same revision.
 Certificate roots and timezone data are supplied by the runtime image and linked libraries.
 
-[`tools/build_manifest.py`](../tools/build_manifest.py) records SDK/Python versions and source revisions.
-It also records source, Lua and artifact digests, the toolchain identity and the installed game version when supplied.
+The release manifest identifies the SDK package, Git revision, game build and channel.
+It lists the size and SHA-256 of each downloadable artifact.
 Native and Python artifacts also compile `SOURCE_REVISION` and `SOURCE_DIRTY` into their telemetry resource identity.
 `SOURCE_REVISION` accepts a full 40- or 64-digit hexadecimal Git object ID; `SOURCE_DIRTY` accepts `true`, `false` or `unknown`.
 Absent revision yields no `dst.build.revision` and `dst.build.dirty="unknown"` regardless of the supplied clean flag.

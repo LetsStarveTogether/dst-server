@@ -39,8 +39,8 @@ fn import_archive<'py>(py: Python<'py>, source: &Bound<'_, PyAny>) -> PyResult<B
 }
 
 #[pyclass(name = "ImportedCluster", module = "dst_server._native", frozen)]
-struct ImportedCluster {
-    inner: Arc<native::ImportedCluster>,
+pub(crate) struct ImportedCluster {
+    pub(crate) inner: Arc<native::ImportedCluster>,
 }
 
 #[pymethods]

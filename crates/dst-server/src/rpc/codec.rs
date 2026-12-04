@@ -470,6 +470,7 @@ fn write_request(mut builder: wire::request::Builder<'_>, request: &Request) -> 
             args.set_interval(*interval);
         }
         Request::Save {} => builder.set_save(()),
+        Request::SaveMapSnapshot {} => builder.set_save_map_snapshot(()),
         Request::Pause { paused } => {
             let mut args = builder.init_pause();
             args.set_paused(*paused);
@@ -763,6 +764,7 @@ fn read_request(reader: wire::request::Reader<'_>) -> Result<Request> {
             }
         }
         Which::Save(()) => Request::Save {},
+        Which::SaveMapSnapshot(()) => Request::SaveMapSnapshot {},
         Which::Pause(args) => {
             let args = args.map_err(invalid)?;
             Request::Pause {

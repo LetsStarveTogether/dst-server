@@ -1395,6 +1395,44 @@ async fn import_uses_explicit_settings_and_rejects_ambiguous_master_roles() {
 }
 
 #[tokio::test]
+async fn map_from_archive_reads_only_the_selected_shards_world() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("room.zip");
+    let mut archive = ZipWriter::new(File::create(&path)?);
+    let options = SimpleFileOptions::default();
+    let world =
+        r#"return {map={width=1,height=1,tiles="VlJTTgABAAAAAQA=",world_tile_map={GRASS=1}}}"#;
+    for (name, bytes) in [
+        (
+            "Slot/Master/modoverrides.lua",
+            "local mods = {}; return mods",
+        ),
+        ("Slot/Caves/save/shardindex", "independently unreadable"),
+        (
+            "Slot/Master/save/shardindex",
+            r#"return {server={},session_id="active"}"#,
+        ),
+        (
+            "Slot/Master/save/session/stale/0000000009",
+            "different session",
+        ),
+        ("Slot/Master/save/session/active/0000000002", world),
+    ] {
+        archive.start_file(name, options)?;
+        archive.write_all(bytes.as_bytes())?;
+    }
+    archive.start_file("Slot/Caves/save/session/other/0000000009", options)?;
+    std::io::copy(&mut std::io::repeat(0).take(4 * 1024 * 1024), &mut archive)?;
+    archive.finish()?;
+
+    let map = crate::maps::read_path(path, Some("Master".into()), None, Default::default()).await?;
+    assert_eq!(map.origin.session.as_deref(), Some("active"));
+    assert_eq!(map.origin.snapshot_id, Some(2));
+    assert_eq!(map.tiles, [1]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn imports_sevenz_lzma_lzma2_and_zstandard() {
     use sevenz_rust2::encoder_options::{LzmaOptions, ZstandardOptions};
     let source = cluster();

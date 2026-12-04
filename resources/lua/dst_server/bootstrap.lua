@@ -55,7 +55,9 @@ local function configure(encoded)
         and generation == math.floor(generation))
     if value.control ~= nil then
         assert(wire.is_object(value.control))
-        for key in pairs(value.control) do assert(key == "recovery") end
+        for key in pairs(value.control) do
+            assert(key == "recovery" or (key == "capture_generation" and value.control[key] == true))
+        end
         if value.control.recovery ~= nil then
             assert(wire.is_object(value.control.recovery))
             require("dst_server.recovery").validate(value.control.recovery)
@@ -153,6 +155,21 @@ function bootstrap.start()
             return
         end
         options = value
+        if options.control and options.control.capture_generation and ShardIndex then
+            local generate = ShardIndex.OnGenerateNewWorld
+            if type(generate) == "function" then
+                ShardIndex.OnGenerateNewWorld = function(self, data, metadata, session, callback)
+                    if type(callback) ~= "function" then return generate(self, data, metadata, session, callback) end
+                    return generate(self, data, metadata, session, function(...)
+                        pcall(function()
+                            control({ event = "generated_world", session_id = session,
+                                world_file = TheNet:GetWorldSessionFile(session) or json.null })
+                        end)
+                        return callback(...)
+                    end)
+                end
+            end
+        end
         local recovery = options.control and options.control.recovery
         local observed = telemetry.install("load_observer", function()
             assert(require("dst_server.load_observer").install(control))

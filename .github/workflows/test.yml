@@ -68,7 +68,7 @@ jobs:
 
       - name: Test native SDK
         run: |
-          cargo nextest run --locked -p dst-server --all-targets --profile ci
+          cargo nextest run --locked -p dst-server -p dst-worldgen --all-targets --profile ci
           cargo build --locked -p dst-server --bin dst-server --example rpc_fixture
 
       - name: Check Python facade and build tools
@@ -97,7 +97,6 @@ jobs:
         run: |
           uv run --locked --no-sync python tools/build_manifest.py \
             --output "$RUNNER_TEMP/build-manifest.json" \
-            --python "$(uv python find)" \
             --artifact target/debug/dst-server --artifact dist/*.whl --artifact dist/*.tar.gz
 
   native-game:
@@ -142,7 +141,6 @@ jobs:
             --build-arg GAME_VERSION="$GAME_VERSION" \
             --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" \
             --build-arg SOURCE_DIRTY=false \
-            --build-arg NATIVE_SCRIPTS_REVISION="$(git -C dst-scripts/scripts rev-parse HEAD)" \
             --tag "$DST_SERVER_IMAGE" .
 
       - name: Verify native image Lua contracts

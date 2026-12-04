@@ -103,6 +103,7 @@ struct Request {
     startVote @54 :StartVoteArguments;
     cancelVote @55 :Void;
     editConfiguration @56 :EditConfigurationArguments;
+    saveMapSnapshot @57 :Void;
   }
 
   struct NoticeArguments {

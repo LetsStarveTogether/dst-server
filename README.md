@@ -78,6 +78,7 @@ dst-server host start --room 299
 
 ## Guides
 
+- [Maps and world generation](docs/maps.md) covers offline rendering, batch generation in Rust and modded servers.
 - [Room configuration, SDK calls and archives](docs/rooms.md) covers templates, Mods, players and restoring game progress.
 - [Gameplay history and telemetry](docs/observability.md) shows how to select events and count a player's actions.
 - [Deployment](docs/deployment.md) covers scheduled openings, maintenance, recovery and replacing an existing room.

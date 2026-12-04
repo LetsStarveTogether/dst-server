@@ -26,7 +26,7 @@ pub(crate) fn indexed_session(index: &Value) -> Result<Option<&str>> {
     )
 }
 
-fn checked_session<S: AsRef<str>>(session: Option<S>) -> Result<Option<S>> {
+pub(crate) fn checked_session<S: AsRef<str>>(session: Option<S>) -> Result<Option<S>> {
     let Some(id) = session
         .as_ref()
         .map(AsRef::as_ref)

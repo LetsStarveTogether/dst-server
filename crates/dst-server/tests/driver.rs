@@ -18,7 +18,7 @@ use tokio::{
 
 const NONCE: &str = "01J00000000000000000000000";
 const FIXTURE: &str = r#"
-import json, os, resource, signal, socket, sys, time
+import json, os, resource, select, signal, socket, sys, time
 nonce = sys.argv[1]
 mode = sys.argv[2]
 if mode == 'slow_shutdown':
@@ -56,6 +56,13 @@ while True:
     if not encoded:
         break
     if encoded == b'c_shutdown()\n':
+        if mode == 'busy_shutdown':
+            if not busy:
+                busy = True
+                os.write(4, b'DST_LuaBusy\n')
+                continue
+            os.write(4, b'DST_RemoteCommandDone\n')
+            assert not select.select([3], [], [], 0.2)[0], 'accepted shutdown sent again'
         control(True)
         os.write(5, b'DST_Stopping\nDST_Shutdown\n')
         if mode == 'slow_shutdown':
@@ -582,8 +589,8 @@ async fn malformed_optional_telemetry_is_counted_without_stopping_control() {
 }
 
 #[tokio::test]
-async fn cancelled_native_stop_completes_and_drains_control_evidence() {
-    let driver = fixture("normal");
+async fn cancelled_stop_retries_a_rejected_shutdown_and_drains_control_evidence() {
+    let driver = fixture("busy_shutdown");
     driver.wait_ready(Duration::from_secs(3)).await.unwrap();
     assert!(
         timeout(

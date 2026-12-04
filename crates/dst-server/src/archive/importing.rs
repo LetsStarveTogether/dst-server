@@ -300,19 +300,7 @@ pub async fn import_cluster(source: ImportSource) -> Result<ImportedCluster> {
                     Some(&directory),
                 )
             }
-            ImportSource::Path(path) => {
-                let parent = RoomReader::open(
-                    path.parent()
-                        .filter(|path| !path.as_os_str().is_empty())
-                        .unwrap_or(Path::new(".")),
-                )?;
-                (
-                    read_archive(parent.open_regular(Path::new(
-                        path.file_name().context("archive path has no filename")?,
-                    ))?)?,
-                    None,
-                )
-            }
+            ImportSource::Path(path) => (read_archive(open_archive_path(&path)?)?, None),
             ImportSource::Archive(file) => (read_archive(file)?, None),
         };
         let configuration = configuration::configuration(&files)?;
@@ -475,7 +463,26 @@ impl Entry {
     }
 }
 
-fn read_archive(mut file: File) -> Result<NativeFiles> {
+fn open_archive_path(path: &Path) -> Result<File> {
+    let parent = RoomReader::open(
+        path.parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?;
+    parent.open_regular(Path::new(
+        path.file_name().context("archive path has no filename")?,
+    ))
+}
+
+struct ArchiveDirectory {
+    magic: [u8; 6],
+    entries: Vec<Entry>,
+    paths: Paths,
+    root: PathBuf,
+    shards: BTreeSet<String>,
+}
+
+fn inspect_archive(file: &mut File) -> Result<ArchiveDirectory> {
     ensure!(
         file.metadata()?.is_file(),
         "archive stream must be a regular file"
@@ -491,7 +498,7 @@ fn read_archive(mut file: File) -> Result<NativeFiles> {
     file.rewind()?;
     if magic == *b"7z\xbc\xaf\x27\x1c" {
         // libarchive does not expose 7z deletion entries or Windows reparse points.
-        let archive = sevenz_rust2::Archive::read(&mut file, &sevenz_rust2::Password::empty())?;
+        let archive = sevenz_rust2::Archive::read(file, &sevenz_rust2::Password::empty())?;
         ensure!(
             archive.files.len() <= native::MAX_ENTRIES,
             "archive has too many entries"
@@ -512,12 +519,12 @@ fn read_archive(mut file: File) -> Result<NativeFiles> {
             )?;
         }
     } else if magic.starts_with(b"PK") {
-        super::zip::preflight_directory(&mut file, native::MAX_BYTES, native::MAX_ENTRIES)?;
+        super::zip::preflight_directory(file, native::MAX_BYTES, native::MAX_ENTRIES)?;
     } else if magic == *b"Rar!\x1a\x07" {
-        check_rar(&mut file)?;
+        check_rar(file)?;
     } else if magic.starts_with(&[0x1f, 0x8b]) {
         // libarchive's gzip filter does not validate the CRC or uncompressed size.
-        let decoder = flate2::read::MultiGzDecoder::new(&mut file);
+        let decoder = flate2::read::MultiGzDecoder::new(&mut *file);
         ensure!(
             std::io::copy(
                 &mut decoder.take(native::MAX_BYTES + 1),
@@ -529,7 +536,7 @@ fn read_archive(mut file: File) -> Result<NativeFiles> {
     file.rewind()?;
     let mut entries = Vec::new();
     {
-        let mut reader = Reader::open(&mut file, &magic)?;
+        let mut reader = Reader::open(file, &magic)?;
         let mut bytes = 0;
         while let Some(entry) = reader.next()? {
             bytes += entry.size;
@@ -566,15 +573,36 @@ fn read_archive(mut file: File) -> Result<NativeFiles> {
         children.iter().map(String::as_str),
         |marker| Ok(paths.entry_type(&root.join(marker))),
     )?;
-    let mut files = NativeFiles::default();
-    for (path, directory) in paths.entries() {
+    for (path, _) in paths.entries() {
         if let Ok(relative) = path.strip_prefix(&root)
             && !relative.as_os_str().is_empty()
         {
             native::validate_path(relative)?;
-            if native::selected(relative, &shards) {
-                files.observe(relative, directory)?;
-            }
+        }
+    }
+    Ok(ArchiveDirectory {
+        magic,
+        entries,
+        paths,
+        root,
+        shards,
+    })
+}
+
+fn read_archive(mut file: File) -> Result<NativeFiles> {
+    let ArchiveDirectory {
+        magic,
+        entries,
+        paths,
+        root,
+        shards,
+    } = inspect_archive(&mut file)?;
+    let mut files = NativeFiles::default();
+    for (path, directory) in paths.entries() {
+        if let Ok(relative) = path.strip_prefix(&root)
+            && native::selected(relative, &shards)
+        {
+            files.observe(relative, directory)?;
         }
     }
     drop(paths);
@@ -608,6 +636,95 @@ fn read_archive(mut file: File) -> Result<NativeFiles> {
     }
     ensure!(reader.next()?.is_none(), "archive changed during import");
     Ok(files)
+}
+
+/// Read a single verified archive member. Solid archives may need to traverse earlier members.
+fn read_member(
+    file: &mut File,
+    archive: &ArchiveDirectory,
+    relative: &Path,
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
+    let path = archive.root.join(relative);
+    let Some(mode) = archive.paths.entry_type(&path) else {
+        return Ok(None);
+    };
+    ensure!(
+        mode == libc::S_IFREG,
+        "{} must be a regular archive file",
+        relative.display()
+    );
+    file.rewind()?;
+    let mut reader = Reader::open(file, &archive.magic)?;
+    for entry in &archive.entries {
+        ensure!(
+            reader.next()?.as_ref() == Some(entry),
+            "archive changed during map read"
+        );
+        if entry.path == path {
+            ensure!(
+                entry.size <= limit as u64,
+                "{} exceeds {limit} bytes",
+                relative.display()
+            );
+            let mut bytes = Vec::with_capacity(entry.size as usize);
+            reader.take(entry.size + 1).read_to_end(&mut bytes)?;
+            ensure!(
+                bytes.len() as u64 == entry.size,
+                "archive entry length is inconsistent"
+            );
+            return Ok(Some(bytes));
+        }
+    }
+    bail!("archive changed during map read");
+}
+
+pub(crate) async fn read_map_archive(
+    path: PathBuf,
+    shard: String,
+    snapshot: Option<u64>,
+    fields: crate::maps::MapFields,
+) -> Result<crate::maps::MapView> {
+    compression_worker(move || {
+        crate::configuration::validate_configured_shard_name(&shard)?;
+        let mut file = open_archive_path(&path)?;
+        let archive = inspect_archive(&mut file)?;
+        ensure!(
+            archive.shards.contains(&shard),
+            "unknown archive shard {shard}"
+        );
+        let index = Path::new(&shard).join("save/shardindex");
+        let index = read_member(&mut file, &archive, &index, files::MAX_FILE_BYTES)?
+            .with_context(|| format!("missing {}", index.display()))?;
+        let session = lua::shard_session_id(std::str::from_utf8(&index)?)?
+            .with_context(|| format!("shard {shard} has no saved session"))?;
+        let map = crate::maps::select_snapshot(
+            &shard,
+            session,
+            snapshot,
+            |directory| {
+                Ok(archive
+                    .paths
+                    .children(&archive.root.join(directory))
+                    .map(|(path, _)| path.file_name().unwrap().to_str().unwrap().to_owned())
+                    .collect())
+            },
+            |selected| {
+                let Some(world) = read_member(
+                    &mut file,
+                    &archive,
+                    &selected.world_file()?,
+                    dst_worldgen::MAX_SAVE_BYTES,
+                )?
+                else {
+                    return Ok(None);
+                };
+                selected.project_complete(&world, &fields)
+            },
+        )?;
+        Ok(map.map)
+    })
+    .await
 }
 
 fn read_file(files: &mut NativeFiles, path: &Path, size: u64, reader: &mut dyn Read) -> Result<()> {

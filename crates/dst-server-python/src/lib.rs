@@ -13,6 +13,7 @@ mod events;
 mod external;
 mod host;
 mod logs;
+mod maps;
 mod settings;
 
 pyo3::create_exception!(_native, DstError, PyException);
@@ -41,7 +42,7 @@ pub(crate) fn anyhow_error(error: anyhow::Error) -> PyErr {
     } else if let Some(io) = error.downcast_ref::<std::io::Error>() {
         PyOSError::new_err((io.raw_os_error().unwrap_or(0), error.to_string()))
     } else {
-        PyValueError::new_err(error.to_string())
+        PyValueError::new_err(format!("{error:#}"))
     }
 }
 
@@ -50,8 +51,18 @@ pub(crate) fn from_python(value: &Bound<'_, PyAny>) -> PyResult<Value> {
 }
 
 fn read_json_value(value: &Bound<'_, PyAny>, depth: usize, count: &mut usize) -> PyResult<Value> {
+    read_json_fields(value, depth, count, 65_536, false)
+}
+
+fn read_json_fields(
+    value: &Bound<'_, PyAny>,
+    depth: usize,
+    count: &mut usize,
+    max: usize,
+    integer_keys: bool,
+) -> PyResult<Value> {
     *count += 1;
-    if depth > 64 || *count > 65_536 {
+    if depth > 64 || *count > max {
         return Err(PyValueError::new_err("value exceeds nesting or item limit"));
     }
     if let Some(value) = settings::configuration_value(value) {
@@ -83,12 +94,16 @@ fn read_json_value(value: &Bound<'_, PyAny>, depth: usize, count: &mut usize) ->
         let mut result = Map::new();
         for key in object.try_iter()? {
             let key = key?;
-            let key = key
-                .cast::<PyString>()
-                .map_err(|_| PyTypeError::new_err("object keys must be strings"))?;
+            let name = if let Ok(text) = key.cast::<PyString>() {
+                text.to_str()?.to_owned()
+            } else if integer_keys && key.is_instance_of::<PyInt>() {
+                key.str()?.to_str()?.to_owned()
+            } else {
+                return Err(PyTypeError::new_err("object keys must be strings"));
+            };
             result.insert(
-                key.to_str()?.to_owned(),
-                read_json_value(&object.get_item(key)?, depth + 1, count)?,
+                name,
+                read_json_fields(&object.get_item(&key)?, depth + 1, count, max, integer_keys)?,
             );
         }
         return Ok(Value::Object(result));
@@ -96,14 +111,14 @@ fn read_json_value(value: &Bound<'_, PyAny>, depth: usize, count: &mut usize) ->
     if let Ok(values) = value.cast::<PyList>() {
         return values
             .iter()
-            .map(|value| read_json_value(&value, depth + 1, count))
+            .map(|value| read_json_fields(&value, depth + 1, count, max, integer_keys))
             .collect::<PyResult<Vec<_>>>()
             .map(Value::Array);
     }
     if let Ok(values) = value.cast::<PyTuple>() {
         return values
             .iter()
-            .map(|value| read_json_value(&value, depth + 1, count))
+            .map(|value| read_json_fields(&value, depth + 1, count, max, integer_keys))
             .collect::<PyResult<Vec<_>>>()
             .map(Value::Array);
     }
@@ -285,6 +300,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     external::register(module)?;
     host::register(module)?;
     logs::register(module)?;
+    maps::register(module)?;
     settings::register(module)?;
     module.add_class::<Client>()?;
     module.add_class::<Subscription>()?;

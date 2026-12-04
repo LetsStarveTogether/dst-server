@@ -1,0 +1,851 @@
+{
+  "roomified": {
+    "BGBatCaveRoom": "BGBatCave",
+    "BGBlueMushRoom": "BGBlueMush",
+    "BGGreenMushRoom": "BGGreenMush",
+    "BGMudRoom": "BGMud",
+    "BGRedMushRoom": "BGRedMush",
+    "BGRockyCaveRoom": "BGRockyCave",
+    "BGSacredRoom": "BGSacred",
+    "BGSinkholeRoom": "BGSinkhole",
+    "BGSinkholeSwampRoom": "BGSinkholeSwamp",
+    "BGSpillagmiteRoom": "BGSpillagmite",
+    "BGWildsRoom": "BGWilds"
+  },
+  "rooms": {
+    "Altar": null,
+    "ArchiveMazeEntrance": {
+      "chance": 0.6,
+      "weights": [
+        ["mushtree_moon", 0.05], ["lightflier_flower", 0.005], ["cavelightmoon", 0.003],
+        ["cavelightmoon_small", 0.003], ["cavelightmoon_tiny", 0.003],
+        ["moonglass_stalactite1", 0.007], ["moonglass_stalactite2", 0.007],
+        ["moonglass_stalactite3", 0.007]
+      ]
+    },
+    "ArchiveMazeRooms": null,
+    "AtriumMazeEntrance": {
+      "tags": ["hutch_fishbowl"],
+      "counts": [["cave_hole", {"fixed": 1}]],
+      "chance": 0.2,
+      "weights": [
+        ["lichen", 0.8], ["cave_fern", 1.0], ["pillar_algae", 0.05], ["flower_cave", 0.2],
+        ["flower_cave_double", 0.1], ["flower_cave_triple", 0.05]
+      ]
+    },
+    "AtriumMazeRooms": null,
+    "BGBatCave": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.13,
+      "weights": [
+        ["batcave", 0.05], ["stalagmite_tall", 0.4], ["stalagmite_tall_med", 0.4],
+        ["stalagmite_tall_low", 0.4], ["pillar_cave_rock", 0.01], ["fissure", 0.05]
+      ]
+    },
+    "BGBlueMush": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.6,
+      "weights": [
+        ["mushtree_tall", 6.0], ["blue_mushroom", 0.5], ["flower_cave", 0.1],
+        ["flower_cave_double", 0.05], ["flower_cave_triple", 0.05], ["batcave", 0.005],
+        ["dropperweb", 0.015], ["slurper", 0.001]
+      ]
+    },
+    "BGGreenMush": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.25,
+      "weights": [
+        ["mushtree_small", 6.0], ["green_mushroom", 0.5], ["flower_cave", 0.1],
+        ["flower_cave_double", 0.1], ["flower_cave_triple", 0.1], ["rabbithouse", 0.02],
+        ["cave_fern", 2.5], ["slurper", 0.001]
+      ]
+    },
+    "BGLabyrinth": {
+      "chance": 0.04,
+      "weights": [["nightmarelight", 0.45], ["dropperweb", 1.0]]
+    },
+    "BGMaze": {
+      "chance": 0.15,
+      "weights": [
+        ["lichen", 0.001], ["cave_fern", 0.0015], ["pillar_algae", 0.0001], ["slurper", 0.0002]
+      ]
+    },
+    "BGMud": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.15,
+      "weights": [
+        ["flower_cave", 0.1], ["stalagmite_tall", 1.5], ["stalagmite_tall_med", 1.0],
+        ["stalagmite_tall_low", 0.5], ["pillar_cave_rock", 0.1], ["cave_fern", 1.0],
+        ["slurtlehole", 0.05], ["slurper", 0.001]
+      ]
+    },
+    "BGRedMush": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.3,
+      "weights": [
+        ["mushtree_medium", 6.0], ["red_mushroom", 0.5], ["flower_cave", 0.2],
+        ["flower_cave_double", 0.1], ["flower_cave_triple", 0.1], ["stalagmite", 0.1],
+        ["stalagmite_med", 0.07], ["stalagmite_low", 0.03], ["pillar_cave", 0.05],
+        ["spiderhole", 0.01], ["slurper", 0.001]
+      ]
+    },
+    "BGRockyCave": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.1,
+      "weights": [
+        ["rock_flintless", 1.0], ["rock_flintless_med", 1.0], ["rock_flintless_low", 1.0],
+        ["pillar_cave_flintless", 0.2], ["slurtlehole", 0.05], ["fissure", 0.01]
+      ]
+    },
+    "BGSacred": {
+      "counts": [["cave_hole", {"fixed": 1}]],
+      "chance": 0.03,
+      "weights": [
+        ["chessjunk_spawner", 0.3], ["nightmarelight", 1.0], ["pillar_ruins", 0.5],
+        ["ruins_statue_head_spawner", 0.1], ["ruins_statue_head_nogem_spawner", 0.2],
+        ["ruins_statue_mage_spawner", 0.1], ["ruins_statue_mage_nogem_spawner", 0.2],
+        ["rook_nightmare_spawner", 0.07], ["bishop_nightmare_spawner", 0.07],
+        ["knight_nightmare_spawner", 0.07]
+      ]
+    },
+    "BGSinkhole": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.15,
+      "weights": [
+        ["grass", 1.0], ["sapling", 0.8], ["twiggytree", 0.32], ["evergreen", 0.3],
+        ["cave_fern", 0.75], ["fireflies", 0.1], ["cavelight", 0.06], ["cavelight_small", 0.06],
+        ["cavelight_tiny", 0.06], ["spiderden", 0.03]
+      ]
+    },
+    "BGSinkholeSwamp": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.35,
+      "weights": [
+        ["tentacle", 1.0], ["reeds", 0.5], ["marsh_bush", 1.5], ["marsh_tree", 0.2],
+        ["spiderden", 0.2], ["cavelight", 0.5], ["cavelight_small", 0.5], ["cavelight_tiny", 0.5]
+      ]
+    },
+    "BGSpillagmite": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.35,
+      "weights": [
+        ["stalagmite", 0.35], ["stalagmite_med", 0.1], ["stalagmite_low", 0.05],
+        ["pillar_cave", 0.1], ["pillar_stalactite", 0.1], ["spiderhole", 0.05], ["fissure", 0.01]
+      ]
+    },
+    "BGVentsRoom": {
+      "vent_data": true,
+      "counts": [["cave_vent_mite_spawner", {"fixed": 1}]],
+      "chance": 0.24,
+      "weights": [
+        ["cave_vent_rock", 0.1], ["tree_rock1", 0.045], ["tree_rock2", 0.045],
+        ["cave_fern_withered", 0.2], ["flower_cave_withered", 0.03],
+        ["flower_cave_double_withered", 0.015], ["flower_cave_triple_withered", 0.015]
+      ]
+    },
+    "BGWilds": {
+      "tags": ["hutch_fishbowl"],
+      "counts": [["cave_hole", {"random": {"min": 0, "max": 1}}]],
+      "chance": 0.15,
+      "weights": [
+        ["lichen", 0.1], ["cave_fern", 1.0], ["pillar_algae", 0.01], ["cave_banana_tree", 0.01],
+        ["monkeybarrel_spawner", 0.01], ["flower_cave", 0.05], ["flower_cave_double", 0.03],
+        ["flower_cave_triple", 0.01], ["worm_spawner", 0.07], ["wormlight_plant", 0.15],
+        ["fissure_lower", 0.04]
+      ]
+    },
+    "Barracks": {
+      "chance": 0.03,
+      "weights": [
+        ["chessjunk_spawner", 0.3], ["nightmarelight", 1.0], ["rook_nightmare_spawner", 0.07],
+        ["bishop_nightmare_spawner", 0.07], ["knight_nightmare_spawner", 0.07]
+      ]
+    },
+    "BatCave": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.15,
+      "weights": [
+        ["batcave", 0.05], ["guano", 0.27], ["goldnugget", 0.05], ["flint", 0.05],
+        ["stalagmite_tall", 0.4], ["stalagmite_tall_med", 0.4], ["stalagmite_tall_low", 0.4],
+        ["pillar_cave_rock", 0.08], ["fissure", 0.05]
+      ]
+    },
+    "BatsAndRocky": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.2,
+      "weights": [
+        ["rock_flintless", 1.0], ["rock_flintless_med", 1.0], ["rock_flintless_low", 1.0],
+        ["pillar_cave_flintless", 0.8], ["stalagmite_tall", 0.5], ["stalagmite_tall_med", 0.2],
+        ["stalagmite_tall_low", 0.2], ["pillar_cave_rock", 0.1], ["rocky", 0.5],
+        ["goldnugget", 0.05], ["rocks", 0.1], ["flint", 0.05], ["slurtlehole", 0.05],
+        ["batcave", 0.1], ["fissure", 0.01]
+      ]
+    },
+    "BatsAndSlurtles": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.15,
+      "weights": [
+        ["rock_flintless", 1.0], ["rock_flintless_med", 1.0], ["rock_flintless_low", 1.0],
+        ["pillar_cave_flintless", 0.2], ["stalagmite_tall", 0.5], ["stalagmite_tall_med", 0.2],
+        ["stalagmite_tall_low", 0.2], ["pillar_cave_rock", 0.1], ["slurtlehole", 0.5],
+        ["batcave", 0.1], ["fissure", 0.01]
+      ]
+    },
+    "BattyCave": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.25,
+      "weights": [
+        ["batcave", 0.15], ["guano", 0.27], ["goldnugget", 0.05], ["flint", 0.05],
+        ["stalagmite_tall", 0.4], ["stalagmite_tall_med", 0.4], ["stalagmite_tall_low", 0.4],
+        ["pillar_cave_rock", 0.08], ["fissure", 0.05]
+      ]
+    },
+    "Bishops": null,
+    "BlueMushForest": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.6,
+      "weights": [
+        ["mushtree_tall", 6.0], ["blue_mushroom", 0.5], ["flower_cave", 0.1],
+        ["flower_cave_double", 0.05], ["flower_cave_triple", 0.05], ["batcave", 0.005],
+        ["dropperweb", 0.015], ["slurper", 0.001]
+      ]
+    },
+    "BlueMushMeadow": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.3,
+      "weights": [
+        ["mushtree_tall", 1.0], ["blue_mushroom", 2.5], ["flower_cave", 0.1],
+        ["flower_cave_double", 0.05], ["flower_cave_triple", 0.05], ["batcave", 0.005],
+        ["dropperweb", 0.015], ["slurper", 0.001]
+      ]
+    },
+    "BlueSpiderForest": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.4,
+      "weights": [
+        ["mushtree_tall", 3.0], ["blue_mushroom", 2.5], ["flower_cave", 0.1],
+        ["flower_cave_double", 0.05], ["flower_cave_triple", 0.05], ["dropperweb", 0.1],
+        ["boneshard", 0.2], ["houndbone", 0.2], ["slurper", 0.001]
+      ]
+    },
+    "BridgeEntrance": null,
+    "BrokenAltar": null,
+    "CaveExitRoom": {
+      "chance": 0.2,
+      "weights": [
+        ["cavelight", 0.05], ["cavelight_small", 0.05], ["cavelight_tiny", 0.05],
+        ["flower_cave", 0.5], ["flower_cave_double", 0.1], ["flower_cave_triple", 0.05],
+        ["cave_fern", 0.5], ["fireflies", 0.01], ["red_mushroom", 0.1], ["green_mushroom", 0.1],
+        ["blue_mushroom", 0.1]
+      ]
+    },
+    "CaveJungle": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.35,
+      "weights": [
+        ["lichen", 0.3], ["cave_fern", 1.0], ["pillar_algae", 0.05], ["cave_banana_tree", 0.5],
+        ["monkeybarrel_spawner", 0.1], ["slurper_spawner", 0.06], ["pond_cave", 0.07],
+        ["fissure_lower", 0.04], ["worm_spawner", 0.04], ["wormlight_plant", 0.08]
+      ]
+    },
+    "CentipedeNest": {
+      "vent_data": true,
+      "chance": 0.42,
+      "weights": [
+        ["cave_vent_rock", 0.4], ["tree_rock1", 0.02], ["tree_rock2", 0.02],
+        ["cave_fern_withered", 0.8], ["flower_cave_withered", 0.05],
+        ["flower_cave_double_withered", 0.025], ["flower_cave_triple_withered", 0.025]
+      ]
+    },
+    "DarkSwamp": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.25,
+      "weights": [
+        ["tentacle", 0.5], ["reeds", 0.1], ["marsh_bush", 1.5], ["spiderden", 0.02],
+        ["cavelight_tiny", 0.5]
+      ]
+    },
+    "DropperCanyon": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.35,
+      "weights": [
+        ["stalagmite", 0.35], ["stalagmite_med", 0.1], ["stalagmite_low", 0.05],
+        ["pillar_cave", 0.2], ["pillar_stalactite", 0.2], ["dropperweb", 0.15], ["boneshard", 0.2],
+        ["houndbone", 0.2], ["fissure", 0.01]
+      ]
+    },
+    "DropperDesolation": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.2,
+      "weights": [
+        ["mushtree_tall", 2.0], ["blue_mushroom", 1.5], ["flower_cave", 0.1],
+        ["flower_cave_double", 0.05], ["flower_cave_triple", 0.05], ["dropperweb", 1.5],
+        ["boneshard", 0.4], ["houndbone", 1.6], ["slurper", 0.001]
+      ]
+    },
+    "FernGully": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.25,
+      "weights": [
+        ["flower_cave", 0.2], ["flower_cave_double", 0.1], ["flower_cave_triple", 0.1],
+        ["stalagmite_tall", 0.5], ["stalagmite_tall_med", 0.3], ["stalagmite_tall_low", 0.2],
+        ["pillar_cave_rock", 0.1], ["cave_fern", 2.0], ["wormlight_plant", 0.05],
+        ["slurtlehole", 0.01], ["slurper", 0.001]
+      ]
+    },
+    "FernyBatCave": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.25,
+      "weights": [
+        ["cave_fern", 0.5], ["batcave", 0.05], ["guano", 0.27], ["goldnugget", 0.05],
+        ["flint", 0.05], ["stalagmite_tall", 0.1], ["stalagmite_tall_med", 0.1],
+        ["stalagmite_tall_low", 0.1], ["pillar_cave_rock", 0.08], ["fissure", 0.05]
+      ]
+    },
+    "FungusNoiseForest": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.4,
+      "weights": [
+        ["mushtree_medium", 6.0], ["mushtree_tall", 6.0], ["mushtree_small", 6.0],
+        ["red_mushroom", 0.5], ["green_mushroom", 0.5], ["blue_mushroom", 0.5],
+        ["flower_cave", 0.2], ["flower_cave_double", 0.1], ["flower_cave_triple", 0.1],
+        ["slurper", 0.001]
+      ]
+    },
+    "FungusNoiseMeadow": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.25,
+      "weights": [
+        ["mushtree_medium", 1.0], ["mushtree_tall", 1.0], ["mushtree_small", 1.0],
+        ["red_mushroom", 2.5], ["green_mushroom", 2.5], ["blue_mushroom", 2.5],
+        ["flower_cave", 1.5], ["flower_cave_double", 1.0], ["flower_cave_triple", 1.0],
+        ["slurper", 0.001]
+      ]
+    },
+    "GrasslandSinkhole": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.05,
+      "weights": [
+        ["grass", 2.0], ["cavelight", 0.6], ["cavelight_small", 0.6], ["cavelight_tiny", 0.6]
+      ]
+    },
+    "GreenMushForest": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.35,
+      "weights": [
+        ["mushtree_small", 6.0], ["green_mushroom", 0.5], ["flower_cave", 0.2],
+        ["flower_cave_double", 0.1], ["flower_cave_triple", 0.1], ["rabbithouse", 0.02],
+        ["cave_fern", 2.5], ["slurper", 0.001]
+      ]
+    },
+    "GreenMushMeadow": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.25,
+      "weights": [
+        ["mushtree_small", 2.0], ["green_mushroom", 2.0], ["flower_cave", 0.5],
+        ["flower_cave_double", 0.2], ["flower_cave_triple", 0.2], ["cave_fern", 3.5],
+        ["slurper", 0.001], ["rabbithouse", 0.005]
+      ]
+    },
+    "GreenMushNoise": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.25,
+      "weights": [
+        ["mushtree_small", 2.0], ["green_mushroom", 2.0], ["flower_cave", 0.5],
+        ["flower_cave_double", 0.2], ["flower_cave_triple", 0.2], ["cave_fern", 3.5],
+        ["slurper", 0.001], ["rabbithouse", 0.005]
+      ]
+    },
+    "GreenMushPonds": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.3,
+      "weights": [
+        ["mushtree_small", 3.0], ["green_mushroom", 0.5], ["flower_cave", 0.2],
+        ["flower_cave_double", 0.1], ["flower_cave_triple", 0.1], ["pond", 0.5], ["cave_fern", 2.5],
+        ["slurper", 0.001], ["rabbithouse", 0.005]
+      ]
+    },
+    "GreenMushRabbits": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.2,
+      "weights": [
+        ["mushtree_small", 2.0], ["green_mushroom", 0.5], ["flower_cave", 0.2],
+        ["flower_cave_double", 0.1], ["flower_cave_triple", 0.1], ["cavelight", 0.05],
+        ["cavelight_small", 0.05], ["evergreen", 0.1], ["grass", 0.1], ["sapling", 0.1],
+        ["twiggytree", 0.04], ["berrybush", 0.05], ["berrybush_juicy", 0.025], ["cave_fern", 3.5],
+        ["slurper", 0.001], ["rabbithouse", 0.005]
+      ]
+    },
+    "GreenMushSinkhole": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.2,
+      "weights": [
+        ["mushtree_small", 1.0], ["green_mushroom", 0.5], ["flower_cave", 0.2],
+        ["flower_cave_double", 0.1], ["flower_cave_triple", 0.1], ["cavelight", 0.05],
+        ["cavelight_small", 0.05], ["evergreen", 0.1], ["grass", 0.1], ["sapling", 0.1],
+        ["twiggytree", 0.04], ["berrybush", 0.05], ["berrybush_juicy", 0.025], ["cave_fern", 3.5],
+        ["slurper", 0.001], ["rabbithouse", 0.005]
+      ]
+    },
+    "Labyrinth": {
+      "chance": 0.1,
+      "weights": [
+        ["dropperweb", 0.5], ["ruins_rubble_vase", 0.1], ["ruins_rubble_chair", 0.1],
+        ["ruins_rubble_table", 0.1], ["chessjunk_spawner", 0.03], ["rook_nightmare_spawner", 0.01],
+        ["bishop_nightmare_spawner", 0.01], ["knight_nightmare_spawner", 0.01],
+        ["thulecite_pieces", 0.05]
+      ]
+    },
+    "LabyrinthEntrance": {
+      "chance": 0.2,
+      "weights": [
+        ["lichen", 0.8], ["cave_fern", 1.0], ["pillar_algae", 0.05], ["flower_cave", 0.2],
+        ["flower_cave_double", 0.1], ["flower_cave_triple", 0.05]
+      ]
+    },
+    "LabyrinthGuarden": null,
+    "LichenLand": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.35,
+      "weights": [
+        ["lichen", 2.0], ["cave_fern", 0.5], ["pillar_algae", 0.5], ["slurper_spawner", 0.05],
+        ["fissure_lower", 0.05]
+      ]
+    },
+    "LichenMeadow": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.15,
+      "weights": [
+        ["lichen", 1.0], ["cave_fern", 1.0], ["pillar_algae", 0.1], ["slurper_spawner", 0.35],
+        ["fissure_lower", 0.05], ["flower_cave", 0.05], ["flower_cave_double", 0.03],
+        ["flower_cave_triple", 0.01], ["worm_spawner", 0.07], ["wormlight_plant", 0.15]
+      ]
+    },
+    "LightHut": {
+      "chance": 0.2,
+      "weights": [
+        ["lichen", 0.4], ["cave_fern", 0.6], ["pillar_algae", 0.01], ["slurper_spawner", 0.15],
+        ["cave_banana_tree", 0.1], ["monkeybarrel_spawner", 0.2], ["dropperweb", 0.1],
+        ["flower_cave", 0.5], ["flower_cave_double", 0.5], ["flower_cave_triple", 0.5]
+      ]
+    },
+    "LightPlantField": {
+      "tags": ["hutch_fishbowl"],
+      "counts": [["daywalkerspawningground", {"fixed": 1}]],
+      "chance": 0.2,
+      "weights": [
+        ["flower_cave", 1.0], ["flower_cave_double", 0.5], ["flower_cave_triple", 0.5],
+        ["stalagmite_tall", 0.05], ["stalagmite_tall_med", 0.05], ["stalagmite_tall_low", 0.1],
+        ["pillar_cave_rock", 0.01], ["cave_fern", 0.1], ["wormlight_plant", 0.02],
+        ["slurtlehole", 0.01], ["slurper", 0.001]
+      ]
+    },
+    "MilitaryEntrance": null,
+    "MilitaryMaze": null,
+    "MonkeyMeadow": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.1,
+      "weights": [
+        ["lichen", 0.3], ["cave_fern", 1.0], ["pillar_algae", 0.05], ["cave_banana_tree", 0.1],
+        ["monkeybarrel_spawner", 0.06], ["slurper_spawner", 0.06], ["pond_cave", 0.07],
+        ["fissure_lower", 0.04], ["worm_spawner", 0.04], ["wormlight_plant", 0.08]
+      ]
+    },
+    "MoonMushForest": {
+      "counts": [["mushgnome_spawner", {"fixed": 1}]],
+      "chance": 0.35,
+      "weights": [
+        ["mushtree_moon", 0.075], ["lightflier_flower", 0.02], ["cavelightmoon", 0.003],
+        ["cavelightmoon_small", 0.003], ["cavelightmoon_tiny", 0.003],
+        ["moonglass_stalactite1", 0.007], ["moonglass_stalactite2", 0.007],
+        ["moonglass_stalactite3", 0.007]
+      ]
+    },
+    "MoonMushForest_entrance": {
+      "chance": 0.2,
+      "weights": [
+        ["mushtree_tall", 0.3], ["flower_cave", 0.1], ["mushtree_moon", 0.4],
+        ["lightflier_flower", 0.01], ["cavelightmoon_small", 0.003], ["cavelightmoon_tiny", 0.003]
+      ]
+    },
+    "MudWithRabbit": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.15,
+      "weights": [
+        ["flower_cave", 0.5], ["flower_cave_double", 0.3], ["flower_cave_triple", 0.2],
+        ["stalagmite_tall", 0.5], ["stalagmite_tall_med", 0.3], ["stalagmite_tall_low", 0.2],
+        ["pillar_cave_rock", 0.1], ["cave_fern", 1.0], ["slurper", 0.001]
+      ]
+    },
+    "PitRoom": null,
+    "RabbitArea": {
+      "chance": 0.2,
+      "weights": [
+        ["cavelight", 0.05], ["cavelight_small", 0.05], ["cavelight_tiny", 0.05],
+        ["flower_cave", 0.5], ["flower_cave_double", 0.1], ["flower_cave_triple", 0.05],
+        ["carrot_planted", 1.0], ["rabbithouse", 0.21], ["cave_fern", 0.5], ["fireflies", 0.01],
+        ["red_mushroom", 0.1], ["green_mushroom", 0.1], ["blue_mushroom", 0.1]
+      ]
+    },
+    "RabbitCity": {
+      "chance": 0.15,
+      "weights": [
+        ["cavelight", 0.1], ["cavelight_small", 0.1], ["cavelight_tiny", 0.1],
+        ["flower_cave_double", 0.1], ["flower_cave_triple", 0.05], ["flower_cave", 0.75],
+        ["carrot_planted", 1.0], ["cave_fern", 0.75], ["rabbithouse", 0.51], ["fireflies", 0.01]
+      ]
+    },
+    "RabbitSinkhole": {
+      "chance": 0.175,
+      "weights": [
+        ["cavelight", 25.0], ["cavelight_small", 25.0], ["cavelight_tiny", 25.0],
+        ["spiderden", 0.1], ["rabbithouse", 1.0], ["fireflies", 1.0], ["sapling", 15.0],
+        ["twiggytree", 6.0], ["evergreen", 0.25], ["berrybush", 0.5], ["berrybush_juicy", 0.25],
+        ["blue_mushroom", 0.5], ["green_mushroom", 0.3], ["red_mushroom", 0.4], ["grass", 0.25],
+        ["cave_fern", 20.0]
+      ]
+    },
+    "RabbitTown": {
+      "chance": 0.2,
+      "weights": [
+        ["cavelight", 0.1], ["cavelight_small", 0.1], ["cavelight_tiny", 0.1],
+        ["flower_cave", 0.75], ["carrot_planted", 1.0], ["cave_fern", 0.75], ["rabbithouse", 0.51],
+        ["fireflies", 0.01]
+      ]
+    },
+    "RedMushForest": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.3,
+      "weights": [
+        ["mushtree_medium", 6.0], ["red_mushroom", 0.5], ["flower_cave", 0.2],
+        ["flower_cave_double", 0.1], ["flower_cave_triple", 0.1], ["stalagmite", 0.35],
+        ["stalagmite_med", 0.1], ["stalagmite_low", 0.05], ["pillar_cave", 0.1],
+        ["spiderhole", 0.05], ["slurper", 0.001]
+      ]
+    },
+    "RedMushPillars": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.15,
+      "weights": [
+        ["mushtree_medium", 2.0], ["red_mushroom", 1.5], ["flower_cave", 0.5],
+        ["flower_cave_double", 0.2], ["flower_cave_triple", 0.2], ["stalagmite", 0.35],
+        ["stalagmite_med", 0.1], ["stalagmite_low", 0.05], ["pillar_cave", 0.5],
+        ["spiderhole", 0.01], ["slurper", 0.001]
+      ]
+    },
+    "RedSpiderForest": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.3,
+      "weights": [
+        ["mushtree_medium", 3.0], ["red_mushroom", 0.25], ["flower_cave", 0.2],
+        ["flower_cave_double", 0.1], ["flower_cave_triple", 0.1], ["stalagmite", 1.0],
+        ["stalagmite_med", 0.4], ["stalagmite_low", 0.1], ["pillar_cave", 0.2], ["spiderhole", 0.4],
+        ["slurper", 0.001]
+      ]
+    },
+    "RockTreeRoom": {
+      "vent_data": true,
+      "counts": [
+        ["tree_rock1", {"random": {"min": 1, "max": 3}}],
+        ["tree_rock2", {"random": {"min": 1, "max": 3}}]
+      ],
+      "chance": 0.12,
+      "weights": [
+        ["cave_vent_rock", 0.1], ["tree_rock1", 0.5], ["tree_rock2", 0.5],
+        ["cave_fern_withered", 0.3], ["flower_cave_withered", 0.04],
+        ["flower_cave_double_withered", 0.02], ["flower_cave_triple_withered", 0.02]
+      ]
+    },
+    "RockyHatchingGrounds": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.25,
+      "weights": [
+        ["rock_flintless", 1.0], ["rock_flintless_med", 1.0], ["rock_flintless_low", 1.0],
+        ["pillar_cave_flintless", 0.2], ["rocky", 1.0], ["goldnugget", 0.05], ["rocks", 0.1],
+        ["flint", 0.05], ["slurtlehole", 0.05], ["fissure", 0.01]
+      ]
+    },
+    "RockyPlains": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.1,
+      "weights": [
+        ["rock_flintless", 1.0], ["rock_flintless_med", 1.0], ["rock_flintless_low", 1.0],
+        ["pillar_cave_flintless", 0.2], ["rocky", 0.5], ["goldnugget", 0.05], ["rocks", 0.1],
+        ["flint", 0.05], ["slurtlehole", 0.05], ["fissure", 0.01]
+      ]
+    },
+    "RuinedCity": {
+      "counts": [["cave_hole", {"chance": 0.25}]],
+      "chance": 0.09,
+      "weights": [
+        ["lichen", 0.3], ["cave_fern", 1.0], ["pillar_algae", 0.05], ["cave_banana_tree", 0.1],
+        ["monkeybarrel_spawner", 0.06], ["slurper_spawner", 0.06], ["pond_cave", 0.07],
+        ["fissure_lower", 0.04], ["worm_spawner", 0.04]
+      ]
+    },
+    "RuinedCityEntrance": {
+      "chance": 0.07,
+      "weights": [["blue_mushroom", 1.0], ["cave_fern", 1.0], ["lichen", 0.5]]
+    },
+    "RuinedGuarden": {
+      "counts": [
+        ["flower_cave", {"random": {"min": 6, "max": 8}}],
+        ["gravestone", {"random": {"min": 5, "max": 8}}],
+        ["mound", {"random": {"min": 5, "max": 8}}]
+      ]
+    },
+    "RuinsIsland": {
+      "counts": [["mushgnome_spawner", {"fixed": 1}]],
+      "chance": 0.35,
+      "weights": [
+        ["mushtree_moon", 0.075], ["lightflier_flower", 0.02], ["cavelightmoon", 0.003],
+        ["cavelightmoon_small", 0.003], ["cavelightmoon_tiny", 0.003],
+        ["moonglass_stalactite1", 0.007], ["moonglass_stalactite2", 0.007],
+        ["moonglass_stalactite3", 0.007]
+      ]
+    },
+    "RuinsIsland_entrance": {
+      "chance": 0.2,
+      "weights": [
+        ["mushtree_tall", 0.3], ["flower_cave", 0.1], ["mushtree_moon", 0.4],
+        ["lightflier_flower", 0.01], ["cavelightmoon_small", 0.003], ["cavelightmoon_tiny", 0.003]
+      ]
+    },
+    "SacredBarracks": null,
+    "SinkholeCopses": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.15,
+      "weights": [
+        ["grass", 1.0], ["sapling", 0.8], ["twiggytree", 0.32], ["evergreen", 0.3],
+        ["cave_fern", 0.75], ["berrybush", 0.2], ["berrybush_juicy", 0.1], ["fireflies", 0.1],
+        ["cavelight", 0.01], ["cavelight_small", 0.01], ["cavelight_tiny", 0.01],
+        ["spiderden", 0.03]
+      ]
+    },
+    "SinkholeForest": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.55,
+      "weights": [
+        ["grass", 1.0], ["sapling", 0.8], ["twiggytree", 0.32], ["evergreen", 6.3],
+        ["fireflies", 0.1], ["cavelight", 0.5], ["cavelight_small", 0.5], ["cavelight_tiny", 0.5],
+        ["spiderden", 0.3]
+      ]
+    },
+    "SinkholeOasis": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.15,
+      "weights": [
+        ["grass", 1.0], ["sapling", 0.8], ["twiggytree", 0.32], ["pond", 0.05],
+        ["stalagmite", 0.02], ["stalagmite_med", 0.007], ["stalagmite_low", 0.003],
+        ["cave_fern", 0.75], ["berrybush", 0.2], ["berrybush_juicy", 0.1], ["fireflies", 0.1],
+        ["cavelight", 0.01], ["cavelight_small", 0.01], ["cavelight_tiny", 0.01],
+        ["spiderden", 0.03]
+      ]
+    },
+    "SinkholeSwamp": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.35,
+      "weights": [
+        ["tentacle", 1.0], ["reeds", 0.5], ["marsh_bush", 1.5], ["marsh_tree", 0.2],
+        ["spiderden", 0.2], ["cavelight", 0.5], ["cavelight_small", 0.5], ["cavelight_tiny", 0.5]
+      ]
+    },
+    "SlurtleCanyon": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.15,
+      "weights": [
+        ["rock_flintless", 1.0], ["rock_flintless_med", 1.0], ["rock_flintless_low", 1.0],
+        ["pillar_cave_flintless", 1.2], ["slurtlehole", 0.5], ["fissure", 0.01]
+      ]
+    },
+    "SlurtlePlains": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.2,
+      "weights": [
+        ["flower_cave", 0.2], ["flower_cave_double", 0.1], ["flower_cave_triple", 0.1],
+        ["stalagmite_tall", 1.5], ["stalagmite_tall_med", 0.5], ["stalagmite_tall_low", 0.5],
+        ["pillar_cave_rock", 0.1], ["cave_fern", 0.5], ["wormlight_plant", 0.01],
+        ["slurtlehole", 0.5]
+      ]
+    },
+    "SparseSinkholes": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.15,
+      "weights": [
+        ["grass", 1.0], ["sapling", 0.8], ["twiggytree", 0.32], ["evergreen", 0.3],
+        ["cave_fern", 0.75], ["fireflies", 0.1], ["cavelight", 0.06], ["cavelight_small", 0.06],
+        ["cavelight_tiny", 0.06], ["spiderden", 0.03]
+      ]
+    },
+    "SpiderIncursion": {
+      "chance": 0.175,
+      "weights": [
+        ["cavelight", 25.0], ["cavelight_small", 25.0], ["cavelight_tiny", 25.0],
+        ["spiderden", 0.1], ["rabbithouse", 1.0], ["fireflies", 1.0], ["sapling", 15.0],
+        ["twiggytree", 6.0], ["evergreen", 0.25], ["berrybush", 0.5], ["berrybush_juicy", 0.25],
+        ["blue_mushroom", 0.5], ["green_mushroom", 0.3], ["red_mushroom", 0.4], ["grass", 0.25],
+        ["cave_fern", 20.0]
+      ]
+    },
+    "SpiderSinkholeMarsh": {
+      "tags": ["hutch_fishbowl"],
+      "spiderden_stage": true,
+      "chance": 0.1,
+      "weights": [
+        ["evergreen", 1.0], ["tentacle", 2.0], ["pond_mos", 0.1], ["blue_mushroom", 0.1],
+        ["reeds", 4.0], ["spiderden", 3.15], ["cavelight", 0.5], ["cavelight_small", 0.5],
+        ["cavelight_tiny", 0.5]
+      ]
+    },
+    "SpidersAndBats": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.15,
+      "weights": [
+        ["stalagmite", 0.35], ["stalagmite_med", 0.1], ["stalagmite_low", 0.05],
+        ["pillar_cave", 0.1], ["pillar_stalactite", 0.1], ["spiderhole", 0.05], ["batcave", 0.05],
+        ["fissure", 0.01]
+      ]
+    },
+    "SpillagmiteForest": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.35,
+      "weights": [
+        ["stalagmite", 0.35], ["stalagmite_med", 0.1], ["stalagmite_low", 0.05],
+        ["pillar_cave", 0.1], ["pillar_stalactite", 0.1], ["spiderhole", 0.05], ["fissure", 0.01]
+      ]
+    },
+    "SpillagmiteMeadow": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.15,
+      "weights": [
+        ["mushtree_medium", 0.5], ["red_mushroom", 0.25], ["flower_cave", 0.5],
+        ["flower_cave_double", 0.2], ["flower_cave_triple", 0.2], ["stalagmite", 1.0],
+        ["stalagmite_med", 0.4], ["stalagmite_low", 0.1], ["pillar_cave", 0.05],
+        ["spiderhole", 0.45], ["slurper", 0.001]
+      ]
+    },
+    "Spiral": null,
+    "StalagmiteForest": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.3,
+      "weights": [
+        ["mushtree_medium", 1.0], ["red_mushroom", 0.25], ["flower_cave", 0.2],
+        ["flower_cave_double", 0.1], ["flower_cave_triple", 0.1], ["stalagmite", 2.5],
+        ["stalagmite_med", 0.7], ["stalagmite_low", 0.3], ["pillar_cave", 1.0],
+        ["spiderhole", 0.15], ["slurper", 0.001]
+      ]
+    },
+    "StalagmitesAndLights": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.15,
+      "weights": [
+        ["stalagmite", 0.35], ["stalagmite_med", 0.1], ["stalagmite_low", 0.05],
+        ["pillar_cave", 0.1], ["pillar_stalactite", 0.1], ["spiderhole", 0.01],
+        ["flower_cave", 0.1], ["fissure", 0.1], ["slurper", 0.001]
+      ]
+    },
+    "TentacleMud": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.25,
+      "weights": [
+        ["tentacle", 1.0], ["marsh_bush", 1.5], ["reeds", 0.1], ["spiderden", 0.05],
+        ["cavelight", 0.5], ["cavelight_small", 0.5], ["cavelight_tiny", 0.5]
+      ]
+    },
+    "TentaclesAndTrees": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.25,
+      "weights": [
+        ["tentacle", 1.0], ["marsh_bush", 1.5], ["marsh_tree", 1.2], ["spiderden", 0.2],
+        ["cavelight", 0.5], ["cavelight_small", 0.5], ["cavelight_tiny", 0.5]
+      ]
+    },
+    "ThuleciteDebris": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.15,
+      "weights": [
+        ["stalagmite", 0.35], ["stalagmite_med", 0.1], ["stalagmite_low", 0.05],
+        ["pillar_cave", 0.1], ["pillar_stalactite", 0.1], ["spiderhole", 0.01], ["batcave", 0.01],
+        ["fissure", 0.1], ["thulecite", 0.01], ["thulecite_pieces", 0.05]
+      ]
+    },
+    "ToadstoolArenaBGCave": {
+      "chance": 0.12,
+      "weights": [
+        ["flower_cave", 0.1], ["flower_cave_double", 0.05], ["flower_cave_triple", 0.05],
+        ["stalagmite_tall", 0.4], ["stalagmite_tall_med", 0.4], ["stalagmite_tall_low", 0.4],
+        ["pillar_cave_rock", 0.01], ["fissure", 0.05], ["pond_cave", 0.15], ["batcave", 0.01]
+      ]
+    },
+    "ToadstoolArenaBGMud": {
+      "chance": 0.12,
+      "weights": [
+        ["pond_cave", 0.2], ["flower_cave", 0.1], ["flower_cave_double", 0.1],
+        ["flower_cave_triple", 0.1], ["stalagmite_tall", 0.01], ["stalagmite_tall_med", 0.1],
+        ["stalagmite_tall_low", 0.1], ["pillar_cave_rock", 0.01], ["cave_fern", 1.0],
+        ["slurtlehole", 0.001]
+      ]
+    },
+    "ToadstoolArenaCave": {
+      "chance": 0.1,
+      "weights": [
+        ["flower_cave", 0.1], ["flower_cave_double", 0.05], ["flower_cave_triple", 0.05],
+        ["stalagmite_tall", 0.4], ["stalagmite_tall_med", 0.4], ["stalagmite_tall_low", 0.4],
+        ["pillar_cave_rock", 0.01], ["fissure", 0.05], ["pond_cave", 0.15], ["batcave", 0.01]
+      ]
+    },
+    "ToadstoolArenaMud": {
+      "chance": 0.1,
+      "weights": [
+        ["flower_cave", 1.0], ["flower_cave_double", 0.5], ["flower_cave_triple", 0.5],
+        ["stalagmite_tall", 0.05], ["stalagmite_tall_med", 0.05], ["stalagmite_tall_low", 0.1],
+        ["pillar_cave_rock", 0.01], ["cave_fern", 0.1], ["wormlight_plant", 0.02]
+      ]
+    },
+    "Vacant": {
+      "chance": 0.5,
+      "weights": [
+        ["lichen", 0.4], ["cave_fern", 0.6], ["pillar_algae", 0.01], ["slurper_spawner", 0.15],
+        ["cave_banana_tree", 0.1], ["monkeybarrel_spawner", 0.2], ["dropperweb", 0.1],
+        ["ruins_rubble_table", 0.1], ["ruins_rubble_chair", 0.1], ["ruins_rubble_vase", 0.1]
+      ]
+    },
+    "VentsRoom": {
+      "vent_data": true,
+      "counts": [["cave_vent_mite_spawner", {"fixed": 1}]],
+      "chance": 0.22,
+      "weights": [
+        ["cave_vent_rock", 0.5], ["tree_rock1", 0.15], ["tree_rock2", 0.15],
+        ["cave_fern_withered", 1.0]
+      ]
+    },
+    "VentsRoom_exit": {
+      "vent_data": true,
+      "counts": [["cave_vent_mite_spawner", {"fixed": 1}]],
+      "chance": 0.23,
+      "weights": [
+        ["cave_vent_rock", 0.1], ["tree_rock1", 0.01], ["tree_rock2", 0.01],
+        ["cave_fern_withered", 0.2], ["flower_cave_withered", 0.04],
+        ["flower_cave_double_withered", 0.02], ["flower_cave_triple_withered", 0.02]
+      ]
+    },
+    "WetWilds": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.25,
+      "weights": [
+        ["lichen", 0.25], ["cave_fern", 0.1], ["pillar_algae", 0.01], ["pond_cave", 0.1],
+        ["slurper_spawner", 0.05], ["fissure_lower", 0.05]
+      ]
+    },
+    "WormPlantField": {
+      "tags": ["hutch_fishbowl"],
+      "chance": 0.15,
+      "weights": [
+        ["flower_cave", 0.5], ["flower_cave_double", 0.1], ["flower_cave_triple", 0.1],
+        ["stalagmite_tall", 0.05], ["stalagmite_tall_med", 0.05], ["stalagmite_tall_low", 0.1],
+        ["pillar_cave_rock", 0.01], ["cave_fern", 0.1], ["wormlight_plant", 0.2],
+        ["slurtlehole", 0.01], ["slurper", 0.001]
+      ]
+    }
+  }
+}

@@ -1,0 +1,92 @@
+{
+  "meta": {
+    "build_date": "601",
+    "build_time": "19:22:18",
+    "build_version": "763928",
+    "generated_on_saveversion": 5.27,
+    "level_id": "SURVIVAL_TOGETHER",
+    "saveversion": 5.27,
+    "seed": 12346,
+    "session_identifier": "640F57902C957C7B"
+  },
+  "fixed": {
+    "default": {
+      "persistdata": {
+        "seasons": {
+          "elapseddaysinseason": 0,
+          "remainingdaysinseason": 20,
+          "season": "autumn",
+          "totaldaysinseason": 40
+        }
+      }
+    },
+    "winter": {
+      "persistdata": {
+        "seasons": {
+          "elapseddaysinseason": 0,
+          "remainingdaysinseason": 20,
+          "season": "winter",
+          "totaldaysinseason": 40
+        },
+        "weather": {
+          "snowlevel": 1
+        }
+      }
+    },
+    "spring": {
+      "persistdata": {
+        "seasons": {
+          "elapseddaysinseason": 0,
+          "remainingdaysinseason": 20,
+          "season": "spring",
+          "totaldaysinseason": 40
+        }
+      }
+    },
+    "summer": {
+      "persistdata": {
+        "seasons": {
+          "elapseddaysinseason": 0,
+          "remainingdaysinseason": 15,
+          "season": "summer",
+          "totaldaysinseason": 15
+        }
+      }
+    }
+  },
+  "random": [
+    {
+      "season_start": "autumn|winter|spring|summer",
+      "before_words": [
+        3720232162,
+        1491744266
+      ],
+      "after_word": 1491744266,
+      "observed_season": "summer",
+      "seed": 12346
+    },
+    {
+      "seed": 81731,
+      "season_start": "autumn|spring",
+      "before_words": [
+        1030276192,
+        360039138
+      ],
+      "observed_season": "autumn"
+    }
+  ],
+  "world_entities": {
+    "shadow_container": [
+      {
+        "x": 0,
+        "z": 0
+      }
+    ],
+    "rabbitkinghorn_container": [
+      {
+        "x": 0,
+        "z": 0
+      }
+    ]
+  }
+}

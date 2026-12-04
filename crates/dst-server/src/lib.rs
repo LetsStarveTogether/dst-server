@@ -19,6 +19,7 @@ pub mod host;
 pub mod host_operations;
 pub mod logs;
 pub mod lua;
+pub mod maps;
 pub mod model;
 pub mod mods;
 pub mod observability;
@@ -39,6 +40,8 @@ mod status;
 pub mod steam;
 pub mod telemetry;
 pub mod validation;
+pub mod worldgen;
+pub mod worldgen_batch;
 
 #[allow(clippy::all, dead_code)]
 pub(crate) mod room_capnp {

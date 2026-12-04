@@ -1,0 +1,22 @@
+[package]
+name = "dst-worldgen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Read and render Don't Starve Together worlds and generate vanilla terrain from a seed."
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.22"
+boostvoronoi = "0.12.1"
+bytemuck = "1"
+ciborium = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+kamadak-exif = "0.6"
+png = "0.18"
+quick-xml = "0.41"
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+sha2 = ">=0.11"

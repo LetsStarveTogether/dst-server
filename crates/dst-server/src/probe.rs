@@ -31,6 +31,7 @@ struct Shard {
     ready: bool,
     native_ready: bool,
     ended: bool,
+    shutdown_accepted: bool,
     pending: Option<String>,
     accepted: bool,
     native_done: bool,
@@ -370,6 +371,7 @@ impl Room {
                 ready: false,
                 native_ready: false,
                 ended: false,
+                shutdown_accepted: false,
                 pending: None,
                 accepted: false,
                 native_done: false,
@@ -488,8 +490,16 @@ impl Room {
                 "generation": self.shards[index].generation, "runtime": runtime, "catalog": catalog}));
         }
         // Every shard owns a process; request native saving before waiting on any exit.
-        for shard in &self.shards {
-            shard.process.send(b"c_shutdown()\n").await?;
+        for index in (0..self.shards.len()).rev() {
+            let accepted = self
+                .rpc(
+                    index,
+                    "execute_json",
+                    json!({"source":"c_shutdown(); return true"}),
+                )
+                .await?;
+            ensure!(accepted == true, "shutdown command was not accepted");
+            self.shards[index].shutdown_accepted = true;
         }
         eprintln!("probe: graceful shutdown requested for all worlds");
         while self.shards.iter().any(|shard| !shard.ended) {
@@ -659,7 +669,7 @@ impl Room {
         let Some(event) = event else {
             shard.ended = true;
             ensure!(
-                allow_exit,
+                allow_exit || shard.shutdown_accepted,
                 "{} exited before the probe completed",
                 shard.name
             );

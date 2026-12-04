@@ -76,6 +76,7 @@ dst-server host start --room 299
 
 ## 详细指南（英文）
 
+- [地图操作与生成](docs/maps.md) 介绍离线出图、Rust 批量生成和带 Mod 的专服生成。
 - [房间配置、SDK 和归档](docs/rooms.md) 涵盖模板、Mod、玩家管理和恢复存档。
 - [玩法历史与遥测](docs/observability.md) 介绍如何选择采集事件、按玩家统计行为。
 - [部署与维护](docs/deployment.md) 涵盖开闭房日程、自动恢复和现有房间的升级步骤。

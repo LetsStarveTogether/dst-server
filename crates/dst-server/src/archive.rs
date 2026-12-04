@@ -26,9 +26,11 @@ mod native;
 mod reader;
 pub(crate) mod zip;
 
+pub(crate) use importing::read_map_archive;
 pub use importing::{ImportLevel, ImportSource, ImportedCluster, import_cluster};
 pub use native::encode_klei_id;
 use native::validate_path;
+pub(crate) use native::{sanitize_ini, sdk_entry};
 
 pub const DEFAULT_COMPRESSION_LEVEL: u32 = 9;
 const PART_BYTES: usize = 8 * 1024 * 1024;

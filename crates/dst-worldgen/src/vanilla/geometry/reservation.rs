@@ -1,0 +1,111 @@
+use super::{
+    points::{invalid_tile, shuffle_native},
+    raster::visit_site_tiles,
+};
+
+pub(in crate::vanilla) struct Reservation<'a> {
+    pub radius: f32,
+    /// The native origin check consults only IGNORE_IMPASSABLE (bit 0).
+    pub start_mask: u8,
+    /// Bits 0, 1 and 2 permit impassable, barren and reserved tiles within the square.
+    pub fill_mask: u8,
+    pub centered: bool,
+    /// Oriented ground in column order. Zero leaves the current terrain in place.
+    pub ground: &'a [u16],
+}
+
+/// Reserve the first suitable square and return its lower left tile.
+pub(in crate::vanilla) fn reserve_space(
+    side: u32,
+    tiles: &mut [u16],
+    tiledata: &mut [u16],
+    position: [f32; 2],
+    polygon: &[[f32; 2]],
+    request: Reservation<'_>,
+    next_word: impl FnMut() -> u32,
+) -> Option<[i32; 2]> {
+    let width = side as usize;
+    let site = position.map(|v| v as usize);
+    let mut candidates = Vec::new();
+    visit_site_tiles(side, position, polygon, |index| {
+        if !request.centered || [index % width, index / width] == site {
+            candidates.push(index);
+        }
+    });
+    shuffle_native(&mut candidates, next_word);
+
+    for index in candidates {
+        if request.start_mask & 1 == 0 && invalid_tile(tiles[index]) {
+            continue;
+        }
+        let bounds = |coordinate: usize| {
+            let value = coordinate as f32;
+            ((value - request.radius + 0.5).floor() as i32)
+                ..((value + request.radius + 0.5).floor() as i32)
+        };
+        let xs = bounds(index % width);
+        let ys = bounds(index / width);
+        if xs.start <= 0 || ys.start <= 0 || xs.end >= side as i32 - 1 || ys.end >= side as i32 - 1
+        {
+            continue;
+        }
+        let footprint = || {
+            xs.clone()
+                .flat_map(|x| ys.clone().map(move |y| y as usize * width + x as usize))
+        };
+        if footprint().any(|i| {
+            request.fill_mask & 1 == 0 && invalid_tile(tiles[i])
+                || request.fill_mask & 2 == 0 && tiledata[i] & 0x2000 != 0
+                || request.fill_mask & 4 == 0 && tiledata[i] & 0x4000 != 0
+        }) {
+            continue;
+        }
+        for (offset, i) in footprint().enumerate() {
+            tiledata[i] |= 0x4000;
+            if let Some(&ground) = request.ground.get(offset)
+                && ground != 0
+            {
+                tiles[i] = ground;
+            }
+        }
+        return Some([xs.start, ys.start]);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn centered_reservation_obeys_separate_origin_and_fill_masks() {
+        // Build 763928, seed 12346, a reserved BGGrass tile tested with each mask pair.
+        let polygon = [[1., 1.], [5., 1.], [5., 5.], [1., 5.]];
+        for (tile, start_mask, fill_mask, accepted) in [
+            (6, 4, 0, false),
+            (6, 0, 4, true),
+            (1, 0, 7, false),
+            (1, 1, 4, false),
+            (1, 1, 5, true),
+            (201, 0, 4, true),
+        ] {
+            let request = Reservation {
+                radius: 0.5,
+                start_mask,
+                fill_mask,
+                centered: true,
+                ground: &[],
+            };
+            let result = reserve_space(
+                7,
+                &mut [tile; 49],
+                &mut [0x4000; 49],
+                [3., 3.],
+                &polygon,
+                request,
+                || panic!("a centered reservation used the RNG"),
+            );
+            assert_eq!(result, accepted.then_some([3, 3]));
+        }
+    }
+}

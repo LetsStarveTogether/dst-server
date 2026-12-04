@@ -1,0 +1,31 @@
+use super::{SiteCell, SitePosition, raster::visit_site_tiles};
+
+/// Measure SaveEncode's rooms and build the node ID grid before ocean layouts add nodes.
+pub(in crate::vanilla) fn measure_sites(
+    side: u32,
+    sites: &[SitePosition<'_>],
+    cells: &[SiteCell<'_>],
+    topology_order: &[usize],
+) -> (Vec<(u32, Option<u16>)>, Vec<u16>) {
+    let mut measurements = Vec::with_capacity(topology_order.len());
+    let mut grid = vec![0; side as usize * side as usize];
+    let mut id = 0_u16;
+    for &index in topology_order {
+        let cell = &cells[index];
+        let position = [sites[index].x as f32, sites[index].y as f32];
+        // Synthetic loop nodes have an area. CreateNodeIdTileMap skips their IDs.
+        let tile_id = (!cell.id.contains("LOOP_BLANK_SUB")).then(|| {
+            id += 1;
+            id
+        });
+        let mut area = 0;
+        visit_site_tiles(side, position, &cell.polygon, |at| {
+            area += 1;
+            if let Some(owner) = tile_id {
+                grid[at] = owner;
+            }
+        });
+        measurements.push((area, tile_id));
+    }
+    (measurements, grid)
+}

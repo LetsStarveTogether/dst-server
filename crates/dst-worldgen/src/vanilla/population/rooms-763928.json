@@ -1,0 +1,486 @@
+{
+  "BGBadlands": {
+    "chance": 0.07,
+    "weights": [
+      ["marsh_bush", 0.05], ["marsh_tree", 0.2], ["rock_flintless", 1.0], ["grass", 0.1],
+      ["grassgekko", 0.4], ["houndbone", 0.2], ["cactus", 0.2], ["tumbleweedspawner", 0.05]
+    ]
+  },
+  "BGDeciduous": {
+    "tags": ["chester_eyebone", "moon_altar_astral_marker_2"],
+    "counts": [
+      ["pumpkin", {"random": {"min": 1, "max": 3}}], ["deerspawningground", {"fixed": 1}]
+    ],
+    "chance": 0.2,
+    "weights": [
+      ["deciduoustree", 6.0], ["pighouse", 0.1], ["catcoonden", 0.1], ["rock1", 0.05],
+      ["rock2", 0.05], ["sapling", 1.0], ["twiggytree", 0.4], ["grass", 0.03],
+      ["flower", 0.75], ["red_mushroom", 0.3], ["blue_mushroom", 0.3], ["green_mushroom", 0.3],
+      ["berrybush", 0.1], ["berrybush_juicy", 0.05], ["carrot_planted", 0.1],
+      ["fireflies", 1.0], ["pond", 0.01]
+    ]
+  },
+  "BGForest": {
+    "tags": ["chester_eyebone"],
+    "chance": 0.6,
+    "weights": [
+      ["gravestone", 0.01], ["pighouse", 0.015], ["spiderden", 0.02], ["grass", 0.0025],
+      ["sapling", 0.15], ["twiggytree", 0.15], ["ground_twigs", 0.06], ["berrybush", 0.005],
+      ["berrybush_juicy", 0.0025], ["rock1", 0.004], ["rock2", 0.004], ["evergreen", 1.5],
+      ["flower", 0.05], ["pond", 0.001], ["green_mushroom", 0.025], ["red_mushroom", 0.025]
+    ]
+  },
+  "BGGrass": {
+    "tags": ["chester_eyebone", "moon_altar_astral_marker_2"],
+    "counts": [["spawnpoint_multiplayer", {"fixed": 1}]],
+    "chance": 0.275,
+    "weights": [
+      ["spiderden", 0.001], ["beehive", 0.003], ["flower", 0.112], ["grass", 0.2],
+      ["smallmammal", 0.02], ["carrot_planted", 0.05], ["flint", 0.05], ["berrybush", 0.05],
+      ["berrybush_juicy", 0.025], ["sapling", 0.2], ["twiggytree", 0.2],
+      ["ground_twigs", 0.08], ["tree", 0.3], ["pond", 0.001], ["blue_mushroom", 0.005],
+      ["green_mushroom", 0.003], ["red_mushroom", 0.004]
+    ]
+  },
+  "BGImpassable": null,
+  "BGLightningBluff": {
+    "chance": 0.06,
+    "weights": [
+      ["marsh_bush", 0.15], ["rock_flintless", 0.5], ["houndbone", 0.2], ["oasis_cactus", 0.2],
+      ["buzzardspawner", 0.05]
+    ]
+  },
+  "BGMarsh": {
+    "tags": ["chester_eyebone", "moon_altar_astral_marker_1"],
+    "chance": 0.25,
+    "weights": [
+      ["spiderden", 0.003], ["sapling", 0.0001], ["twiggytree", 0.0001],
+      ["ground_twigs", 3e-05], ["pond_mos", 0.005], ["reeds", 0.005], ["tentacle", 0.095],
+      ["marsh_bush", 0.05], ["marsh_tree", 0.1], ["blue_mushroom", 0.01], ["mermhouse", 0.004]
+    ]
+  },
+  "BGNoise": {
+    "tags": ["chester_eyebone"],
+    "counts": [["deerspawningground", {"fixed": 1}]],
+    "chance": 0.15,
+    "weights": [
+      ["flint", 0.4], ["rocks", 0.4], ["rock1", 0.1], ["rock2", 0.1], ["grass", 0.09],
+      ["smallmammal", 0.025], ["flower", 0.003], ["spiderden", 0.001], ["beehive", 0.003],
+      ["berrybush", 0.05], ["berrybush_juicy", 0.025], ["sapling", 0.2], ["twiggytree", 0.2],
+      ["ground_twigs", 0.06], ["pond", 0.001], ["blue_mushroom", 0.001],
+      ["green_mushroom", 0.001], ["red_mushroom", 0.001], ["evergreen", 1.5]
+    ]
+  },
+  "BGRocky": {
+    "tags": ["chester_eyebone", "moon_altar_astral_marker_2"],
+    "chance": 0.1,
+    "weights": [
+      ["flint", 0.5], ["rock1", 1.0], ["rock2", 1.0], ["rock_ice", 0.4],
+      ["tallbirdnest", 0.008], ["grassgekko", 0.3]
+    ]
+  },
+  "BGSavanna": {
+    "tags": ["chester_eyebone", "moon_altar_astral_marker_2"],
+    "chance": 0.1,
+    "weights": [
+      ["spiderden", 0.001], ["perma_grass", 0.09], ["rabbithole", 0.025], ["flower", 0.003]
+    ]
+  },
+  "Badlands": {
+    "chance": 0.07,
+    "weights": [
+      ["rock_flintless", 0.8], ["marsh_bush", 0.25], ["marsh_tree", 0.75], ["grass", 0.5],
+      ["grassgekko", 0.6], ["cactus", 0.7], ["houndbone", 0.6], ["tumbleweedspawner", 0.1]
+    ]
+  },
+  "BarePlain": {
+    "tags": ["chester_eyebone", "moon_altar_astral_marker_2"],
+    "chance": 0.1,
+    "weights": [["perma_grass", 0.8], ["rabbithole", 0.4]]
+  },
+  "BeeClearing": {
+    "counts": [
+      ["fireflies", {"fixed": 1}], ["flower", {"fixed": 6}], ["beehive", {"fixed": 1}]
+    ]
+  },
+  "BeeQueenBee": {
+    "counts": [
+      ["beequeenhive", {"fixed": 1}], ["beehive", {"fixed": 1}],
+      ["wasphive", {"random": {"min": 1, "max": 2}}]
+    ],
+    "chance": 0.45,
+    "weights": [
+      ["flower", 5.0], ["berrybush", 0.5], ["berrybush_juicy", 0.25], ["sapling", 0.2]
+    ]
+  },
+  "BeefalowPlain": {
+    "chance": 0.05,
+    "weights": [["grass", 0.01], ["beefalo", 0.02]]
+  },
+  "Blank": null,
+  "BuzzardyBadlands": {
+    "chance": 0.1,
+    "weights": [
+      ["marsh_bush", 0.66], ["marsh_tree", 1.0], ["grass", 0.33], ["grassgekko", 0.4],
+      ["buzzardspawner", 0.25], ["houndbone", 0.15], ["tumbleweedspawner", 0.1]
+    ]
+  },
+  "Clearing": {
+    "tags": ["chester_eyebone"],
+    "counts": [["spawnpoint_multiplayer", {"fixed": 1}]],
+    "chance": 0.1,
+    "weights": [
+      ["pighouse", 0.015], ["fireflies", 1.0], ["evergreen", 1.5], ["grass", 0.1],
+      ["sapling", 0.8], ["twiggytree", 0.8], ["ground_twigs", 0.06], ["berrybush", 0.1],
+      ["berrybush_juicy", 0.05], ["beehive", 0.05], ["red_mushroom", 0.01],
+      ["green_mushroom", 0.02]
+    ]
+  },
+  "CrappyDeepForest": {
+    "tags": ["chester_eyebone"],
+    "chance": 0.8,
+    "weights": [
+      ["fireflies", 0.1], ["evergreen_sparse", 6.0], ["spiderden", 0.01], ["grass", 0.05],
+      ["sapling", 0.5], ["twiggytree", 0.16], ["ground_twigs", 0.06], ["berrybush", 0.02],
+      ["berrybush_juicy", 0.01], ["blue_mushroom", 0.02]
+    ]
+  },
+  "CrappyForest": {
+    "tags": ["chester_eyebone"],
+    "counts": [["spawnpoint_multiplayer", {"fixed": 1}]],
+    "chance": 0.3,
+    "weights": [
+      ["fireflies", 0.2], ["evergreen_sparse", 6.0], ["rock1", 0.05], ["grass", 0.05],
+      ["sapling", 0.8], ["twiggytree", 0.8], ["ground_twigs", 0.06], ["molehill", 0.05],
+      ["berrybush", 0.03], ["berrybush_juicy", 0.015], ["red_mushroom", 0.03],
+      ["green_mushroom", 0.02]
+    ]
+  },
+  "CritterDen": {
+    "tags": ["chester_eyebone"],
+    "counts": [["critterlab", {"fixed": 1}]],
+    "chance": 0.5,
+    "weights": [
+      ["rock1", 0.8], ["rock2", 0.1], ["flint", 0.1], ["fireflies", 0.2], ["grass", 0.05],
+      ["sapling", 0.8], ["twiggytree", 0.8], ["ground_twigs", 0.06], ["berrybush", 0.03],
+      ["berrybush_juicy", 0.015], ["red_mushroom", 0.03], ["green_mushroom", 0.02],
+      ["blue_mushroom", 0.002], ["trees", 6.0], ["grassgekko", 0.3]
+    ]
+  },
+  "DeciduousClearing": {
+    "tags": ["chester_eyebone", "moon_altar_astral_marker_1"],
+    "chance": 0.2,
+    "weights": [
+      ["deciduoustree", 1.0], ["fireflies", 1.0], ["grass", 0.5], ["sapling", 0.5],
+      ["twiggytree", 0.2], ["berrybush", 0.5], ["berrybush_juicy", 0.25],
+      ["red_mushroom", 0.5], ["blue_mushroom", 0.5], ["green_mushroom", 0.5]
+    ]
+  },
+  "DeciduousMole": {
+    "tags": ["chester_eyebone", "moon_altar_astral_marker_1"],
+    "chance": 0.3,
+    "weights": [
+      ["fireflies", 0.2], ["rock1", 0.05], ["grass", 0.05], ["sapling", 0.8],
+      ["twiggytree", 0.32], ["rocks", 0.05], ["flint", 0.05], ["molehill", 0.5],
+      ["catcoonden", 0.05], ["berrybush", 0.03], ["berrybush_juicy", 0.015],
+      ["deciduoustree", 6.0], ["red_mushroom", 0.3], ["blue_mushroom", 0.3],
+      ["green_mushroom", 0.3]
+    ]
+  },
+  "DeepDeciduous": {
+    "tags": ["chester_eyebone", "moon_altar_astral_marker_1"],
+    "counts": [["deerspawningground", {"fixed": 1}]],
+    "chance": 0.4,
+    "weights": [
+      ["grass", 0.03], ["sapling", 1.0], ["twiggytree", 0.4], ["berrybush", 0.1],
+      ["berrybush_juicy", 0.05], ["deciduoustree", 10.0], ["catcoonden", 0.05],
+      ["red_mushroom", 0.15], ["blue_mushroom", 0.15], ["green_mushroom", 0.15],
+      ["fireflies", 3.0]
+    ]
+  },
+  "DeepForest": {
+    "tags": ["chester_eyebone"],
+    "chance": 0.8,
+    "weights": [
+      ["fireflies", 0.1], ["grass", 0.05], ["sapling", 0.5], ["twiggytree", 0.5],
+      ["ground_twigs", 0.3], ["berrybush", 0.02], ["berrybush_juicy", 0.01],
+      ["blue_mushroom", 0.02], ["trees", 6.0]
+    ]
+  },
+  "DragonflyArena": {
+    "chance": 0.1,
+    "weights": [
+      ["rock_flintless", 0.8], ["marsh_bush", 0.25], ["marsh_tree", 0.75], ["cactus", 0.7],
+      ["houndbone", 0.6]
+    ]
+  },
+  "Empty_Cove": null,
+  "FlowerPatch": {
+    "tags": ["chester_eyebone", "moon_altar_astral_marker_1"],
+    "chance": 0.1,
+    "weights": [["fireflies", 1.0], ["flower", 2.0], ["beehive", 1.0]]
+  },
+  "Forest": {
+    "tags": ["chester_eyebone"],
+    "counts": [["spawnpoint_multiplayer", {"fixed": 1}]],
+    "chance": 0.3,
+    "weights": [
+      ["fireflies", 0.2], ["rock1", 0.05], ["grass", 0.05], ["sapling", 0.8],
+      ["twiggytree", 0.8], ["ground_twigs", 0.06], ["berrybush", 0.03],
+      ["berrybush_juicy", 0.015], ["red_mushroom", 0.03], ["green_mushroom", 0.02],
+      ["trees", 6.0]
+    ]
+  },
+  "ForestMole": {
+    "tags": ["chester_eyebone"],
+    "chance": 0.3,
+    "weights": [
+      ["fireflies", 0.2], ["rock1", 0.05], ["grass", 0.05], ["sapling", 0.8],
+      ["twiggytree", 0.8], ["ground_twigs", 0.06], ["molehill", 0.3], ["berrybush", 0.03],
+      ["berrybush_juicy", 0.015], ["red_mushroom", 0.03], ["green_mushroom", 0.02],
+      ["trees", 6.0]
+    ]
+  },
+  "GenericRockyNoThreat": {
+    "tags": ["chester_eyebone", "moon_altar_astral_marker_1"],
+    "chance": 0.1,
+    "weights": [
+      ["rock1", 2.0], ["rock2", 2.0], ["rock_ice", 0.75], ["rocks", 1.0], ["flint", 1.0],
+      ["blue_mushroom", 0.002], ["green_mushroom", 0.002], ["red_mushroom", 0.002],
+      ["grassgekko", 0.3]
+    ]
+  },
+  "GrassyMoleColony": {
+    "tags": ["chester_eyebone", "moon_altar_astral_marker_2"],
+    "chance": 0.1,
+    "weights": [["flower", 1.0], ["molehill", 2.0], ["rocks", 0.3], ["flint", 0.3]]
+  },
+  "Graveyard": {
+    "counts": [
+      ["evergreen", {"fixed": 3}], ["goldnugget", {"random": {"min": 1, "max": 5}}],
+      ["gravestone", {"random": {"min": 5, "max": 8}}],
+      ["mound", {"random": {"min": 5, "max": 8}}]
+    ]
+  },
+  "HoundyBadlands": {
+    "chance": 0.2,
+    "weights": [["rock1", 0.5], ["rock2", 1.0], ["houndbone", 0.5], ["houndmound", 0.33]]
+  },
+  "LOOP_BLANK_SUB": null,
+  "LightningBluffAntlion": {
+    "chance": 0.1,
+    "weights": [["marsh_bush", 0.66], ["oasis_cactus", 0.1], ["houndbone", 0.5]]
+  },
+  "LightningBluffLightning": {
+    "counts": [["lightninggoat", {"random": {"min": 3, "max": 6}}]],
+    "chance": 0.08,
+    "weights": [["marsh_bush", 0.8], ["oasis_cactus", 0.8]]
+  },
+  "LightningBluffOasis": {
+    "chance": 0.06,
+    "weights": [
+      ["marsh_bush", 0.15], ["houndbone", 0.2], ["oasis_cactus", 0.02],
+      ["buzzardspawner", 0.05]
+    ]
+  },
+  "MagicalDeciduous": {
+    "tags": ["chester_eyebone", "moon_altar_astral_marker_2"],
+    "counts": [["catcoonden", {"fixed": 1}]],
+    "chance": 0.3,
+    "weights": [
+      ["grass", 0.03], ["sapling", 1.0], ["twiggytree", 0.4], ["red_mushroom", 2.0],
+      ["blue_mushroom", 2.0], ["green_mushroom", 2.0], ["fireflies", 4.0], ["flower", 5.0],
+      ["molehill", 2.0], ["catcoonden", 0.25], ["berrybush", 3.0], ["berrybush_juicy", 1.5]
+    ]
+  },
+  "MandrakeHome": {
+    "counts": [["mandrake_planted", {"fixed": 1}]],
+    "chance": 0.2,
+    "weights": [
+      ["flower", 4.0], ["fireflies", 0.3], ["evergreen", 6.0], ["grass", 0.05],
+      ["sapling", 0.5], ["twiggytree", 0.2], ["berrybush", 0.05], ["berrybush_juicy", 0.025]
+    ]
+  },
+  "Marsh": {
+    "tags": ["chester_eyebone", "moon_altar_astral_marker_2"],
+    "chance": 0.1,
+    "weights": [
+      ["evergreen", 1.0], ["tentacle", 3.0], ["pond_mos", 1.0], ["reeds", 4.0],
+      ["spiderden", 0.01], ["blue_mushroom", 0.01], ["green_mushroom", 2.02]
+    ]
+  },
+  "MolesvilleDeciduous": {
+    "tags": ["chester_eyebone", "moon_altar_astral_marker_2"],
+    "chance": 0.3,
+    "weights": [
+      ["fireflies", 0.1], ["molehill", 0.7], ["grass", 0.05], ["sapling", 0.5],
+      ["twiggytree", 0.2], ["rocks", 0.03], ["flint", 0.03], ["berrybush", 0.02],
+      ["berrybush_juicy", 0.01], ["deciduoustree", 6.0], ["red_mushroom", 0.3],
+      ["blue_mushroom", 0.3], ["green_mushroom", 0.3]
+    ]
+  },
+  "MolesvilleRocky": {
+    "chance": 0.1,
+    "weights": [
+      ["marsh_bush", 0.2], ["rock1", 1.0], ["rock2", 1.0], ["rock_ice", 0.3], ["rocks", 0.5],
+      ["flint", 0.1], ["grass", 0.1], ["molehill", 1.0], ["grassgekko", 0.3]
+    ]
+  },
+  "MoonIsland_Baths": {
+    "counts": [["hotspring", {"per_area": 50}], ["fruitdragon", {"per_area": 25}]],
+    "chance": 0.17,
+    "weights": [
+      ["sapling_moon", 1.0], ["rock_avocado_bush", 1.0], ["moon_tree", 1.0],
+      ["moonglass_rock", 1.0], ["moon_fissure", 1.0], ["carrat_planted", 0.25]
+    ]
+  },
+  "MoonIsland_Beach": {
+    "counts": [["moonspiderden", {"fixed": 1}]],
+    "chance": 0.18,
+    "weights": [
+      ["dead_sea_bones", 0.75], ["trap_starfish", 0.75], ["bullkelp_beachedroot", 1.25],
+      ["driftwood_small1", 0.5], ["driftwood_small2", 0.5], ["driftwood_tall", 0.25],
+      ["lunar_island_rocks", 0.5], ["flint", 0.5], ["lunar_island_rock1", 0.5],
+      ["reeds", 0.75], ["twigs", 0.25]
+    ]
+  },
+  "MoonIsland_Blank": null,
+  "MoonIsland_Forest": {
+    "counts": [["moonspiderden", {"per_area": 100}]],
+    "chance": 0.22,
+    "weights": [
+      ["moon_tree", 0.3], ["sapling_moon", 0.3], ["carrat_planted", 0.2],
+      ["moon_tree_blossom_worldgen", 0.2], ["ground_twigs", 0.1], ["rock_avocado_bush", 0.1],
+      ["moonglass_rock", 0.05], ["moon_fissure", 0.2]
+    ]
+  },
+  "MoonIsland_IslandShard": {
+    "chance": 0.17,
+    "weights": [
+      ["trap_starfish", 1.0], ["bullkelp_beachedroot", 1.5], ["moon_fissure", 0.5],
+      ["driftwood_log", 0.5], ["driftwood_small1", 0.5], ["driftwood_small2", 0.5],
+      ["dead_sea_bones", 0.75], ["lunar_island_rocks", 1.0], ["flint", 0.5], ["reeds", 0.75],
+      ["twigs", 0.5], ["moonglass_rock", 0.3], ["moonglass", 0.1]
+    ]
+  },
+  "MoonIsland_Meadows": {
+    "chance": 0.12,
+    "weights": [
+      ["moon_fissure", 1.5], ["moon_tree", 1.0], ["sapling_moon", 1.0], ["ground_twigs", 1.0],
+      ["carrat_planted", 1.0], ["rock_avocado_bush", 1.0], ["moon_tree_blossom_worldgen", 0.5],
+      ["moonglass_rock", 0.5], ["twigs", 0.5]
+    ]
+  },
+  "MoonIsland_Mine": {
+    "chance": 0.12,
+    "weights": [
+      ["moonglass_rock", 1.0], ["lunar_island_rock1", 0.4], ["lunar_island_rock2", 0.2],
+      ["rock_moon", 0.2], ["moonglass", 0.2], ["moonrocknugget", 0.1],
+      ["lunar_island_rocks", 0.1], ["flint", 0.1], ["moon_fissure", 0.5]
+    ]
+  },
+  "MoonbaseOne": {
+    "chance": 0.8,
+    "weights": [
+      ["evergreen", 6.0], ["fireflies", 0.5], ["blue_mushroom", 0.05],
+      ["green_mushroom", 0.05], ["grass", 0.1], ["sapling", 0.8], ["twiggytree", 0.8],
+      ["ground_twigs", 0.06], ["berrybush_juicy", 0.05]
+    ]
+  },
+  "MooseGooseBreedingGrounds": {
+    "counts": [["moose_nesting_ground", {"fixed": 4}]],
+    "chance": 0.275,
+    "weights": [
+      ["berrybush", 0.5], ["berrybush_juicy", 0.25], ["carrot_planted", 0.5],
+      ["flower", 0.333], ["grass", 0.8], ["flint", 0.1], ["sapling", 0.8],
+      ["twiggytree", 0.32], ["evergreen", 1.0], ["pond", 0.01]
+    ]
+  },
+  "PigKingdom": {
+    "counts": [
+      ["pighouse", {"random": {"min": 6, "max": 9}}],
+      ["pumpkin_lantern", {"random": {"min": 4, "max": 6}}]
+    ]
+  },
+  "PigVillage": {
+    "counts": [
+      ["pighouse", {"random": {"min": 4, "max": 7}}],
+      ["mermhead", {"random": {"min": 1, "max": 3}}],
+      ["pumpkin_lantern", {"random": {"min": 2, "max": 4}}]
+    ],
+    "chance": 0.1,
+    "weights": [["grass", 0.05], ["berrybush", 0.05], ["berrybush_juicy", 0.025]]
+  },
+  "Plain": {
+    "tags": ["chester_eyebone", "moon_altar_astral_marker_1"],
+    "chance": 0.2,
+    "weights": [
+      ["rock1", 0.05], ["perma_grass", 0.5], ["rabbithole", 0.25], ["green_mushroom", 0.005]
+    ]
+  },
+  "Pondopolis": {
+    "counts": [["pond", {"random": {"min": 6, "max": 8}}]],
+    "chance": 0.1,
+    "weights": [["grass", 8.0], ["flower", 6.0], ["sapling", 1.0], ["twiggytree", 0.4]]
+  },
+  "REGION_LINK_SUB": null,
+  "Rocky": {
+    "tags": ["chester_eyebone", "moon_altar_astral_marker_1"],
+    "counts": [
+      ["meteorspawner", {"random": {"min": 1, "max": 2}}],
+      ["rock_moon", {"random": {"min": 0, "max": 1}}],
+      ["burntground_faded", {"random": {"min": 3, "max": 5}}], ["tallbirdnest", {"fixed": 1}]
+    ],
+    "chance": 0.1,
+    "weights": [
+      ["rock1", 2.0], ["rock2", 2.0], ["rock_ice", 1.0], ["tallbirdnest", 0.1],
+      ["spiderden", 0.01], ["blue_mushroom", 0.002], ["grassgekko", 0.3]
+    ]
+  },
+  "RockyBuzzards": {
+    "tags": ["chester_eyebone", "moon_altar_astral_marker_2"],
+    "chance": 0.1,
+    "weights": [
+      ["rock1", 2.0], ["rock2", 2.0], ["buzzardspawner", 0.1], ["blue_mushroom", 0.002]
+    ]
+  },
+  "SlightlyMermySwamp": {
+    "chance": 0.1,
+    "weights": [
+      ["mermhouse", 0.1], ["pighead", 0.01], ["tentacle", 1.0], ["marsh_tree", 2.0],
+      ["marsh_bush", 1.5]
+    ]
+  },
+  "SpiderVillage": {
+    "counts": [
+      ["goldnugget", {"random": {"min": 4, "max": 6}}],
+      ["spiderden", {"random": {"min": 6, "max": 8}}]
+    ],
+    "chance": 0.1,
+    "weights": [["rock1", 1.0], ["rock2", 1.0], ["rocks", 1.0]],
+    "spiderden_stage": true
+  },
+  "WalrusHut_Grassy": {
+    "counts": [["walrus_camp", {"fixed": 1}]],
+    "chance": 0.275,
+    "weights": [
+      ["flower", 0.112], ["grass", 0.2], ["carrot_planted", 0.05], ["flint", 0.05],
+      ["sapling", 0.2], ["twiggytree", 0.08], ["evergreen", 0.3], ["pond", 0.005]
+    ]
+  },
+  "WalrusHut_Plains": {
+    "counts": [["walrus_camp", {"fixed": 1}]],
+    "chance": 0.1,
+    "weights": [["grass", 0.09], ["flower", 0.003]]
+  },
+  "WalrusHut_Rocky": {
+    "counts": [["walrus_camp", {"fixed": 1}]],
+    "chance": 0.1,
+    "weights": [["flint", 0.5], ["rock1", 1.0], ["rock2", 1.0], ["tallbirdnest", 0.3]]
+  },
+  "Waspnests": {
+    "chance": 0.5,
+    "weights": [["flower", 6.0], ["beehive", 1.0], ["grass", 2.0], ["wasphive", 1.0]]
+  },
+  "blocker_blank": null
+}

@@ -19,7 +19,7 @@ tc: lint
     uv run --locked ty check python
 
 _test-core: tc
-    cargo nextest run --locked -p dst-server --all-targets
+    cargo nextest run --locked -p dst-server -p dst-worldgen --all-targets
     cargo build --locked -p dst-server --bin dst-server --example rpc_fixture
     uv run --locked --only-group dev pytest tests/lua
 

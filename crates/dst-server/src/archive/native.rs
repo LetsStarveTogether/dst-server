@@ -505,7 +505,7 @@ pub(super) fn has_session_files(entries: &BTreeMap<PathBuf, Vec<u8>>, shard: &st
         .is_some_and(|(path, _)| path.starts_with(&sessions))
 }
 
-fn sanitize_ini(ini: &mut IniDocument) {
+pub(crate) fn sanitize_ini(ini: &mut IniDocument) {
     for fields in ini.values_mut() {
         fields.retain(|key, _| {
             ![
@@ -578,7 +578,7 @@ pub(super) fn player_path(path: &Path, encoded: bool) -> Result<PathBuf> {
     Ok(parts.iter().collect())
 }
 
-fn sdk_entry(name: &str) -> bool {
+pub(crate) fn sdk_entry(name: &str) -> bool {
     matches!(name, ".last_login" | "dst_server_driver.json")
         || [
             ".dst-",

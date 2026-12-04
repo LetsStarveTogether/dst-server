@@ -551,30 +551,36 @@ fn render_override(table: &Value, kind: &str, inferred: &str) -> Result<String> 
     Ok(source)
 }
 
+pub(crate) fn native_worldgen_table(source: &str) -> Result<Map<String, Value>> {
+    let Value::Object(mut table) = lua::parse_return_table(source)? else {
+        bail!("worldgenoverride.lua must return a table of settings");
+    };
+    let known = [
+        "override_enabled",
+        "preset",
+        "worldgen_preset",
+        "settings_preset",
+        "overrides",
+    ];
+    if let Some(name) = table.keys().find(|name| !known.contains(&name.as_str())) {
+        bail!("unknown world override field {name}");
+    }
+    if let Some(preset) = table.remove("preset") {
+        table
+            .entry("worldgen_preset")
+            .or_insert_with(|| preset.clone());
+        table.entry("settings_preset").or_insert(preset);
+    }
+    Ok(table)
+}
+
 impl WorldgenOverride {
     pub fn parse(source: &str) -> Result<Self> {
         Self::parse_with_kind(source, None)
     }
 
     pub fn parse_with_kind(source: &str, kind: Option<&str>) -> Result<Self> {
-        let mut table = object(&lua::parse_return_table(source)?)?.clone();
-        let known = [
-            "override_enabled",
-            "preset",
-            "worldgen_preset",
-            "settings_preset",
-            "overrides",
-        ];
-        ensure!(
-            table.keys().all(|name| known.contains(&name.as_str())),
-            "unknown world override field"
-        );
-        if let Some(preset) = table.remove("preset") {
-            table
-                .entry("worldgen_preset")
-                .or_insert_with(|| preset.clone());
-            table.entry("settings_preset").or_insert(preset);
-        }
+        let mut table = native_worldgen_table(source)?;
         let overrides = table.remove("overrides").unwrap_or_else(|| json!({}));
         object(&overrides)?;
         let kind = kind

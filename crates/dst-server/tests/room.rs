@@ -219,13 +219,25 @@ async fn preparation_failure_does_not_reuse_a_previous_driver() {
 async fn save_uses_master_snapshot_and_rejects_ahead_secondaries_before_writing() {
     let (temp, room) = room();
     fs::write(temp.path().join("cluster/Master/initial-snapshot"), "7").unwrap();
+    // A Mod can fail after c_save schedules a write. The host still needs its target.
+    fs::write(
+        temp.path().join("cluster/Master/save-response.json"),
+        r#"{"ok":false,"error":"indeterminate"}"#,
+    )
+    .unwrap();
     invoke(&room, Request::Start {}).await.unwrap();
-    let saved = invoke(&room, Request::Save {}).await.unwrap();
-    assert_eq!(saved, true);
+    let receipt = invoke(&room, Request::SaveMapSnapshot {}).await.unwrap();
+    assert_eq!(
+        receipt,
+        json!({
+            "snapshot_id": 7, "sessions_by_shard": {"Master":"S_Master","Caves":"S_Caves"}
+        })
+    );
     let request: Value =
         serde_json::from_slice(&fs::read(temp.path().join("cluster/save-request")).unwrap())
             .unwrap();
     assert_eq!(request["snapshot_id"], 7);
+    assert_eq!(request["id"], 1);
     room.shutdown().await.unwrap();
 
     let (temp, room) = self::room();

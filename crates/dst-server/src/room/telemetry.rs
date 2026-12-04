@@ -36,6 +36,7 @@ struct StreamLoss {
 }
 
 pub(super) struct RoomTelemetry {
+    pub(super) muted: bool,
     losses: StreamLoss,
     pub(super) local: LocalLog,
     pub(super) exporter: Option<Arc<LogExporter>>,
@@ -64,6 +65,7 @@ impl RoomTelemetry {
             crate::observability::Observability::for_room(&config, local.clone(), exporter.clone())
                 .map(Arc::new);
         Self {
+            muted: false,
             losses: StreamLoss::default(),
             local,
             exporter,
@@ -72,6 +74,9 @@ impl RoomTelemetry {
     }
 
     pub(super) fn publish(&self, log: &LogEvent, stream: StreamKind) {
+        if self.muted {
+            return;
+        }
         self.local.publish(log, stream);
         if let Some(exporter) = &self.exporter {
             let _ = exporter.submit(log);

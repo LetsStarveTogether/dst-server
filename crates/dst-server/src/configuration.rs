@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
-use crate::files::{self, RoomReader};
+use crate::files::{self, IniDocument, RoomReader};
 use crate::settings::types::{ClusterSettings, ShardSettings};
 
 /// Native INI readers strip surrounding Unicode whitespace and cannot store line breaks or NUL.
@@ -36,6 +36,8 @@ impl Cluster {
 #[derive(Clone, Debug, Serialize)]
 pub struct Shard {
     pub name: String,
+    /// The name this shard announces to its peers, configured independently of its directory.
+    pub advertised_name: Option<String>,
     pub master: bool,
     /// An omitted secondary ID is assigned by the native game.
     pub id: Option<u32>,
@@ -122,50 +124,83 @@ fn open_cluster(directory: &Path) -> Result<RoomReader> {
 }
 
 pub(crate) fn read_topology(reader: &RoomReader, key: ClusterKey) -> Result<Cluster> {
-    let mut cluster_ini = reader.read_ini("cluster.ini")?;
-    cluster_ini.retain(|section, _| section == "shard");
-    let settings = ClusterSettings::from_ini(cluster_ini)
-        .with_context(|| reader.directory().join("cluster.ini").display().to_string())?;
-    let mut shard_settings = BTreeMap::new();
-    for name in reader.shard_directories()? {
-        let path = Path::new(&name).join("server.ini");
-        if let Some(source) = reader.read_optional_text(&path)? {
-            let path = reader.directory().join(path);
-            let mut ini = Ini::parse(&path, &source, Some(true))?.into_sections();
-            ini.remove("account");
-            let shard = ShardSettings::from_ini(ini).with_context(|| path.display().to_string())?;
-            shard_settings.insert(name, shard);
+    RoomInis::read(reader)?.topology(reader.directory(), key)
+}
+
+/// Read each native configuration file once for consumers that also need its gameplay settings.
+#[derive(Clone, Debug)]
+pub(crate) struct RoomInis {
+    pub cluster: IniDocument,
+    pub shards: BTreeMap<String, IniDocument>,
+}
+
+impl RoomInis {
+    pub(crate) fn read(reader: &RoomReader) -> Result<Self> {
+        let cluster = reader.read_ini("cluster.ini")?;
+        let mut shards = BTreeMap::new();
+        for name in reader.shard_directories()? {
+            let relative = Path::new(&name).join("server.ini");
+            if let Some(text) = reader.read_optional_text(&relative)? {
+                let path = reader.directory().join(relative);
+                shards.insert(name, Ini::parse(&path, &text, Some(true))?.into_sections());
+            }
         }
+        Ok(Self { cluster, shards })
     }
-    ensure!(!shard_settings.is_empty(), "no DST shard directories found");
-    let shard_enabled = settings.shard_enabled();
-    check_native_roles(
-        shard_enabled,
-        shard_settings.values().map(|shard| shard.is_master),
-    )?;
-    let master_port = settings.check_topology(shard_settings.iter(), key)?;
-    let mut shards = Vec::with_capacity(shard_settings.len());
-    for (name, shard) in shard_settings {
-        shards.push(Shard {
-            name,
-            master: shard.is_master(),
-            id: shard.id().map(u32::try_from).transpose()?,
-            server_port: shard.server_port().try_into()?,
-            master_server_port: shard.master_server_port().try_into()?,
-            master_ip: shard.master_ip().or_else(|| settings.master_ip()),
-            bind_ip: shard
-                .bind_ip()
-                .unwrap_or_else(|| settings.bind_ip())
-                .parse()?,
-        });
+
+    pub(crate) fn topology(&self, directory: &Path, key: ClusterKey) -> Result<Cluster> {
+        let cluster_ini = self
+            .cluster
+            .get("shard")
+            .map(|shard| ("shard".to_owned(), shard.clone()))
+            .into_iter()
+            .collect();
+        let settings = ClusterSettings::from_ini(cluster_ini)
+            .with_context(|| directory.join("cluster.ini").display().to_string())?;
+        let mut shard_settings = BTreeMap::new();
+        for (name, ini) in &self.shards {
+            let mut ini = ini.clone();
+            ini.remove("account");
+            let shard = ShardSettings::from_ini(ini).with_context(|| {
+                directory
+                    .join(name)
+                    .join("server.ini")
+                    .display()
+                    .to_string()
+            })?;
+            shard_settings.insert(name.clone(), shard);
+        }
+        ensure!(!shard_settings.is_empty(), "no DST shard directories found");
+        let shard_enabled = settings.shard_enabled();
+        check_native_roles(
+            shard_enabled,
+            shard_settings.values().map(|shard| shard.is_master),
+        )?;
+        let master_port = settings.check_topology(shard_settings.iter(), key)?;
+        let mut shards = Vec::with_capacity(shard_settings.len());
+        for (name, shard) in shard_settings {
+            shards.push(Shard {
+                name,
+                advertised_name: shard.name(),
+                master: shard.is_master(),
+                id: shard.id().map(u32::try_from).transpose()?,
+                server_port: shard.server_port().try_into()?,
+                master_server_port: shard.master_server_port().try_into()?,
+                master_ip: shard.master_ip().or_else(|| settings.master_ip()),
+                bind_ip: shard
+                    .bind_ip()
+                    .unwrap_or_else(|| settings.bind_ip())
+                    .parse()?,
+            });
+        }
+        shards.sort_by_cached_key(|shard| (!shard.master, shard.name.to_lowercase()));
+        Ok(Cluster {
+            directory: directory.to_owned(),
+            shards,
+            shard_enabled,
+            master_port,
+        })
     }
-    shards.sort_by_cached_key(|shard| (!shard.master, shard.name.to_lowercase()));
-    Ok(Cluster {
-        directory: reader.directory().to_owned(),
-        shards,
-        shard_enabled,
-        master_port,
-    })
 }
 
 pub(crate) fn check_native_roles(

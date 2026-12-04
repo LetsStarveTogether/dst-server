@@ -15,5 +15,6 @@ dst-server = { path = "../dst-server" }
 pyo3 = { version = ">=0.30", features = ["extension-module"] }
 pyo3-async-runtimes = { version = ">=0.30", features = ["tokio-runtime"] }
 serde_json.workspace = true
+serde.workspace = true
 tokio.workspace = true
 anyhow.workspace = true

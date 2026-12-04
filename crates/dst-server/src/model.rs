@@ -388,6 +388,7 @@ requests! {
         interval: f64 = notice_interval(),
     } => ("announce", true, ROOM, COMMAND_TIMEOUT),
     Save {} => ("save", true, ROOM, COMMAND_TIMEOUT),
+    SaveMapSnapshot {} => ("save_map_snapshot", true, ROOM, COMMAND_TIMEOUT),
     Pause { paused: bool } => ("pause", true, BOTH, COMMAND_TIMEOUT),
     Reset {} => ("reset", true, ROOM, RELOAD_TIMEOUT),
     Rollback { count: u64 = one() }

@@ -40,6 +40,7 @@ const MAX_PENDING: usize = 64;
 const RELAY_SLOTS: usize = 1024;
 const RELAY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+const NATIVE_BUSY_RETRY: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -415,12 +416,14 @@ impl Pending {
 
 struct Shared {
     state: DriverState,
+    generated_world: Option<Value>,
     stop_requested: bool,
     // Lua reports a local epoch; its public identity is allocated here.
     observation: Option<(u64, String)>,
     shutdown_activity: Option<(chrono::DateTime<chrono::Utc>, crate::policy::Presence)>,
     // Only one native command may be awaiting its uncorrelated Done/Busy marker.
     active: Option<Pending>,
+    shutdown_rejected: Option<oneshot::Sender<()>>,
 }
 
 type StopCompletion = Option<DriverResult<ExitReport>>;
@@ -637,7 +640,9 @@ impl Driver {
             process,
             shared: Mutex::new(Shared {
                 state,
+                generated_world: None,
                 stop_requested: false,
+                shutdown_rejected: None,
                 observation: None,
                 shutdown_activity: None,
                 active: None,
@@ -677,6 +682,16 @@ impl Driver {
         } else {
             None
         }
+    }
+
+    pub(crate) fn generated_world(&self) -> Option<Value> {
+        self.handle
+            .inner
+            .shared
+            .lock()
+            .unwrap()
+            .generated_world
+            .clone()
     }
 
     /// Control and loss changes notify; a contiguous telemetry sequence only updates the value.
@@ -960,6 +975,9 @@ fn validate_control(control: &Value) -> SetupResult<()> {
     let control = control
         .as_object()
         .context("control options must be an object")?;
+    if control.len() == 1 && control.get("capture_generation") == Some(&Value::Bool(true)) {
+        return Ok(());
+    }
     ensure!(
         control.keys().all(|key| key == "recovery"),
         "unknown control option"
@@ -1091,7 +1109,7 @@ async fn finish(
                     && !error.accepted =>
             {
                 let retry = async {
-                    timeout_at(deadline, sleep(Duration::from_millis(100)))
+                    timeout_at(deadline, sleep(NATIVE_BUSY_RETRY))
                         .await
                         .map_err(|_| {
                             DriverError::new(
@@ -1140,6 +1158,34 @@ fn expire(inner: &Inner, record: &RequestRecord, message: &str) -> DriverResult<
     })
 }
 
+async fn saving_shutdown(inner: &Inner) {
+    let exited = inner.process.wait();
+    tokio::pin!(exited);
+    let control = inner.native_command.lock().await;
+    loop {
+        let reply = inner
+            .process
+            .with_writable_input(|input| {
+                inner.change(|shared| {
+                    write_request(input, b"c_shutdown()\n")?;
+                    let (rejection, reply) = oneshot::channel();
+                    // A timed-out RPC may still own the next untagged native reply.
+                    shared.shutdown_rejected = shared.active.is_none().then_some(rejection);
+                    Ok(reply)
+                })
+            })
+            .await;
+        let Ok(rejected) = reply else { break };
+        tokio::select! {
+            _ = &mut exited => return,
+            result = rejected => if result.is_err() { break },
+        }
+        sleep(NATIVE_BUSY_RETRY).await;
+    }
+    drop(control);
+    let _ = exited.await;
+}
+
 async fn stop_native(
     inner: &Arc<Inner>,
     mut deadlines: watch::Receiver<StopDeadlines>,
@@ -1151,13 +1197,7 @@ async fn stop_native(
     });
     if inner.snapshot().running {
         {
-            let native = async {
-                {
-                    let _native = inner.native_command.lock().await;
-                    let _ = inner.process.send(b"c_shutdown()\n").await;
-                }
-                inner.process.wait().await
-            };
+            let native = saving_shutdown(inner);
             tokio::pin!(native);
             loop {
                 let at = *deadlines.borrow_and_update();

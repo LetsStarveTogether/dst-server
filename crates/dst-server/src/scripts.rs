@@ -309,75 +309,125 @@ fn build_with_payload(
     payload: &BTreeMap<String, Vec<u8>>,
     version: &str,
 ) -> Result<ScriptBundle> {
-    validate_payload(payload)?;
-    let mut original = open_archive(source)?;
-    let inspected = inspect(&mut original, None)?;
-    let mut files = inspected.native.clone();
-    files.insert(ENTRYPOINT.to_owned(), digest(BOOTSTRAP));
-    files.extend(
-        payload
-            .iter()
-            .map(|(name, bytes)| (name.clone(), digest(bytes))),
-    );
-    let manifest = Manifest {
-        sdk_version: version.to_owned(),
-        source_digest: source_digest(&inspected.native)?,
-        files,
-        sdk_files: payload.keys().cloned().collect(),
-    };
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let filename = output
-        .file_name()
-        .context("bundle output must have a filename")?
-        .to_string_lossy();
-    let mut temporary = tempfile::Builder::new()
-        .prefix(&format!(".{filename}."))
-        .suffix(".tmp")
-        .tempfile_in(parent)?;
-    {
-        let mut writer = ZipWriter::new(temporary.as_file_mut());
-        writer.set_raw_comment(original.comment().into())?;
-        for name in inspected
-            .names
-            .iter()
-            .filter(|name| name.as_str() != MANIFEST && !owned(name))
-        {
-            let file = original.by_name(name)?;
-            if name == ENTRYPOINT {
-                let options = file
-                    .options()
-                    .into_full_options()
-                    .with_file_comment(file.comment());
-                writer.start_file(name, options)?;
-                writer.write_all(BOOTSTRAP)?;
-            } else {
-                writer.raw_copy_file(file)?;
-            }
-        }
-        let options = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Deflated)
-            .unix_permissions(0o644);
-        for (name, bytes) in payload {
-            writer.start_file(name, options)?;
-            writer.write_all(bytes)?;
-        }
-        writer.start_file(MANIFEST, options)?;
-        serde_json::to_writer(&mut writer, &manifest)?;
-        writer.write_all(b"\n")?;
-        writer.finish()?;
+    BundleSource::open(source)?.write(output, None, payload, version)
+}
+
+/// The frozen source file can be read concurrently, with one inspection for all its derivatives.
+pub(crate) struct BundleSource {
+    source: PathBuf,
+    inspected: Inspected,
+    permissions: std::fs::Permissions,
+}
+
+impl BundleSource {
+    pub(crate) fn open(source: &Path) -> Result<Self> {
+        let mut archive = open_archive(source)?;
+        let inspected = inspect(&mut archive, None)?;
+        Ok(Self {
+            source: source.to_owned(),
+            inspected,
+            permissions: source.metadata()?.permissions(),
+        })
     }
-    temporary
-        .as_file()
-        .set_permissions(original.into_inner().metadata()?.permissions())?;
-    temporary.as_file().sync_all()?;
-    let mut result = verify_with_payload(temporary.path(), None, payload, version)?;
-    temporary.persist(output).map_err(|error| error.error)?;
-    File::open(parent)?.sync_all()?;
-    result.path = std::path::absolute(output)?;
-    Ok(result)
+
+    pub(crate) fn for_seed(&self, output: &Path, seed: Option<u32>) -> Result<ScriptBundle> {
+        self.write(output, seed, &payload()?, SDK_VERSION)
+    }
+
+    fn write(
+        &self,
+        output: &Path,
+        seed: Option<u32>,
+        payload: &BTreeMap<String, Vec<u8>>,
+        version: &str,
+    ) -> Result<ScriptBundle> {
+        validate_payload(payload)?;
+        let original = &mut open_archive(&self.source)?;
+        let worldgen = "scripts/worldgen_main.lua";
+        let seeded = seed
+            .map(|seed| -> Result<_> {
+                let mut bytes = format!("SEED = {seed}\n").into_bytes();
+                bytes.extend(read_entry(original, worldgen)?);
+                Ok(bytes)
+            })
+            .transpose()?;
+        let mut files = self.inspected.native.clone();
+        if let Some(bytes) = &seeded {
+            files.insert(worldgen.into(), digest(bytes));
+        }
+        let native_digest = source_digest(&files)?;
+        files.insert(ENTRYPOINT.to_owned(), digest(BOOTSTRAP));
+        files.extend(
+            payload
+                .iter()
+                .map(|(name, bytes)| (name.clone(), digest(bytes))),
+        );
+        let manifest = Manifest {
+            sdk_version: version.to_owned(),
+            source_digest: native_digest,
+            files,
+            sdk_files: payload.keys().cloned().collect(),
+        };
+        let parent = output
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let filename = output
+            .file_name()
+            .context("bundle output must have a filename")?
+            .to_string_lossy();
+        let mut temporary = tempfile::Builder::new()
+            .prefix(&format!(".{filename}."))
+            .suffix(".tmp")
+            .tempfile_in(parent)?;
+        {
+            let mut writer = ZipWriter::new(temporary.as_file_mut());
+            writer.set_raw_comment(original.comment().into())?;
+            for name in self
+                .inspected
+                .names
+                .iter()
+                .filter(|name| name.as_str() != MANIFEST && !owned(name))
+            {
+                let file = original.by_name(name)?;
+                let replacement = if name == ENTRYPOINT {
+                    Some(BOOTSTRAP)
+                } else {
+                    seeded.as_deref().filter(|_| name == worldgen)
+                };
+                if let Some(bytes) = replacement {
+                    let options = file
+                        .options()
+                        .into_full_options()
+                        .with_file_comment(file.comment());
+                    writer.start_file(name, options)?;
+                    writer.write_all(bytes)?;
+                } else {
+                    writer.raw_copy_file(file)?;
+                }
+            }
+            let options = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .unix_permissions(0o644);
+            for (name, bytes) in payload {
+                writer.start_file(name, options)?;
+                writer.write_all(bytes)?;
+            }
+            writer.start_file(MANIFEST, options)?;
+            serde_json::to_writer(&mut writer, &manifest)?;
+            writer.write_all(b"\n")?;
+            writer.finish()?;
+        }
+        temporary
+            .as_file()
+            .set_permissions(self.permissions.clone())?;
+        temporary.as_file().sync_all()?;
+        let mut result = verify_with_payload(temporary.path(), None, payload, version)?;
+        temporary.persist(output).map_err(|error| error.error)?;
+        File::open(parent)?.sync_all()?;
+        result.path = std::path::absolute(output)?;
+        Ok(result)
+    }
 }
 
 #[cfg(test)]
@@ -442,6 +492,27 @@ mod tests {
             writer.finish().unwrap();
         }
         temporary.persist(path).unwrap();
+    }
+
+    #[test]
+    fn per_shard_seed_precedes_native_seeding_and_leaves_source_reusable() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let native = native(root.path());
+        let entry = "scripts/worldgen_main.lua";
+        let original = b"SEED = SetWorldGenSeed(SEED)\n";
+        rewrite(&native, &[(entry, original)]);
+        let scripts = BundleSource::open(&native)?;
+        let base = source_digest(&scripts.inspected.native)?;
+        for seed in [Some(12346), Some(12347), None] {
+            let output = root.path().join("out.zip");
+            let built = scripts.for_seed(&output, seed)?;
+            let mut expected = seed.map_or_else(Vec::new, |s| format!("SEED = {s}\n").into_bytes());
+            expected.extend(original);
+            assert_eq!(read_entry(&mut open_archive(&output)?, entry)?, expected);
+            assert_eq!(base == built.source_digest, seed.is_none());
+        }
+        assert_eq!(read_entry(&mut open_archive(&native)?, entry)?, original);
+        Ok(())
     }
 
     #[test]

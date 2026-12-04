@@ -171,6 +171,7 @@ pub struct Room {
     directory: PathBuf,
     cluster_name: String,
     executable: PathBuf,
+    shard_executables: BTreeMap<String, PathBuf>,
     runtime: Mutex<Option<tokio::runtime::Handle>>,
     reader: RoomReader,
     lock: Mutex<Option<RoomLock>>,
@@ -238,6 +239,7 @@ impl Room {
             cluster_name,
             directory: cluster.directory.clone(),
             executable: executable.as_ref().to_owned(),
+            shard_executables: BTreeMap::new(),
             runtime: Mutex::new(tokio::runtime::Handle::try_current().ok()),
             reader: RoomReader::try_clone(&lock).map_err(configuration::launch_error)?,
             lock: Mutex::new(Some(lock)),
@@ -653,7 +655,7 @@ impl Room {
             Ok(())
         }
     }
-    fn drivers(&self) -> BTreeMap<String, Driver> {
+    pub(crate) fn drivers(&self) -> BTreeMap<String, Driver> {
         self.drivers.lock().unwrap().clone()
     }
     fn driver(&self, name: &str) -> Result<Driver> {
@@ -1202,7 +1204,7 @@ impl Room {
             .await
     }
 
-    async fn start_for(
+    pub(crate) async fn start_for(
         self: &Arc<Self>,
         duration: Duration,
         context: Option<&OperationContext>,
@@ -1321,11 +1323,13 @@ impl Room {
             let (sender, events) = DriverEvents::channel();
             let driver = Driver::spawn(
                 &cluster,
-                &self.executable,
+                self.shard_executables
+                    .get(&shard.name)
+                    .unwrap_or(&self.executable),
                 &shard.name,
                 &nonce,
                 extra_args,
-                Some(sender),
+                (!self.telemetry.muted).then_some(sender),
             )?;
             drivers.insert(shard.name.clone(), driver.clone());
             self.monitor(shard.name.clone(), &driver, events);
@@ -1333,6 +1337,20 @@ impl Room {
         self.wait_ready(Instant::now() + duration, false)
             .await
             .map(|()| StartOutcome::Ready)
+    }
+
+    pub(crate) fn set_generation_installations(
+        &mut self,
+        executables: BTreeMap<String, PathBuf>,
+        capture: bool,
+    ) {
+        self.shard_executables = executables;
+        Arc::get_mut(&mut self.telemetry)
+            .expect("unstarted private generation room")
+            .muted = true;
+        if capture {
+            self.options.control = json!({"capture_generation": true});
+        }
     }
 
     async fn stop_inner(
@@ -1724,6 +1742,9 @@ impl Room {
                 })
             }
             Request::Save {} => self.save().await,
+            Request::SaveMapSnapshot {} => {
+                self.save_map_snapshot().await.map(|receipt| json!(receipt))
+            }
             Request::Reset {}
             | Request::Rollback { .. }
             | Request::RollbackToDay { .. }

@@ -40,20 +40,45 @@ fn snapshot_record(snapshot: &Snapshot, metadata: Option<Value>) -> Value {
 
 impl Room {
     pub(super) async fn save(&self) -> Result<Value> {
+        self.submit_save().await?.1.map_err(driver_error)
+    }
+
+    /// Submit one coordinated save, then let the host confirm its exact files.
+    pub async fn save_map_snapshot(&self) -> Result<crate::maps::SaveReceipt> {
+        let (receipt, outcome) = self.submit_save().await?;
+        match outcome {
+            Ok(_) => Ok(receipt),
+            // The save may have taken effect before a Mod failed or the reply was lost.
+            Err(error)
+                if error.written
+                    && matches!(
+                        error.code,
+                        DriverErrorCode::Unknown
+                            | DriverErrorCode::Timeout
+                            | DriverErrorCode::Transport
+                            | DriverErrorCode::Protocol
+                    ) =>
+            {
+                Ok(receipt)
+            }
+            Err(error) => Err(driver_error(error)),
+        }
+    }
+
+    async fn submit_save(
+        &self,
+    ) -> Result<(
+        crate::maps::SaveReceipt,
+        std::result::Result<Value, DriverError>,
+    )> {
         let initial = self.ready_worlds()?;
         let master = self.master();
-        let runtime = self.native(&master, "runtime", json!({})).await?;
-        let target = runtime["snapshot"]
-            .as_u64()
-            .ok_or_else(|| Error::new(ErrorCode::Protocol, "runtime snapshot is missing"))?;
-        for name in initial.keys() {
+        let target = self.runtime_snapshot(&master, &initial[&master]).await?;
+        for (name, world) in &initial {
             if name == &master {
                 continue;
             }
-            let runtime = self.native(name, "runtime", json!({})).await?;
-            let snapshot = runtime["snapshot"]
-                .as_u64()
-                .ok_or_else(|| Error::new(ErrorCode::Protocol, "runtime snapshot is missing"))?;
+            let snapshot = self.runtime_snapshot(name, world).await?;
             if snapshot > target {
                 return Err(Error::new(
                     ErrorCode::Conflict,
@@ -65,16 +90,36 @@ impl Room {
             }
         }
         self.require_current_worlds(&initial)?;
+        let receipt = crate::maps::SaveReceipt {
+            snapshot_id: target,
+            sessions_by_shard: initial
+                .into_iter()
+                .map(|(name, world)| (name, world.session_id))
+                .collect(),
+        };
         let reply = self
             .driver(&master)?
             .submit_now(
                 "save",
-                json!({"session_id":runtime["session_id"],"snapshot_id":target}),
+                json!({"session_id":receipt.sessions_by_shard[&master],"snapshot_id":target}),
                 COMMAND,
             )
             .await
             .map_err(driver_error)?;
-        reply.await.map_err(driver_error)
+        Ok((receipt, reply.await))
+    }
+
+    async fn runtime_snapshot(&self, shard: &str, expected: &SessionIdentity) -> Result<u64> {
+        let runtime = self.native(shard, "runtime", json!({})).await?;
+        if runtime["session_id"].as_str() != Some(expected.session_id.as_str()) {
+            return Err(Error::new(
+                ErrorCode::StaleReference,
+                format!("world session changed on {shard} before save"),
+            ));
+        }
+        runtime["snapshot"]
+            .as_u64()
+            .ok_or_else(|| Error::new(ErrorCode::Protocol, "runtime snapshot is missing"))
     }
 
     async fn snapshot_page(

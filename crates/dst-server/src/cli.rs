@@ -1,7 +1,7 @@
 use crate as dst_server;
 use std::{
     ffi::OsString,
-    io::{BufRead, Read, Write},
+    io::{BufRead, BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -17,6 +17,8 @@ mod archive_cli;
 mod host_cli;
 #[path = "logs_cli.rs"]
 mod logs_cli;
+#[path = "maps_cli.rs"]
+mod maps_cli;
 
 #[derive(Parser)]
 #[command(version, about = "Manage Don't Starve Together rooms")]
@@ -50,6 +52,8 @@ enum Command {
     Host(host_cli::Arguments),
     Archive(archive_cli::Arguments),
     Logs(logs_cli::Arguments),
+    /// Inspect, render, compare or generate DST world maps.
+    Map(maps_cli::Arguments),
     /// Call any room or player operation; describe lists methods and arguments.
     Call {
         method: String,
@@ -225,25 +229,28 @@ fn read_json<T: serde::de::DeserializeOwned>(source: impl Read) -> Result<T> {
 }
 
 fn input<T: serde::de::DeserializeOwned>(source: &str) -> Result<T> {
+    read_input(source, |reader| read_json(reader))
+}
+
+fn read_input<T>(source: &str, parse: impl FnOnce(&mut dyn Read) -> Result<T>) -> Result<T> {
     if source == "-" {
-        read_json(std::io::stdin())
+        parse(&mut std::io::stdin().lock())
     } else if let Some(path) = source.strip_prefix('@') {
-        read_json(std::fs::File::open(path)?)
+        parse(&mut std::fs::File::open(path)?)
     } else {
-        read_json(source.as_bytes())
+        parse(&mut source.as_bytes())
     }
 }
 
 fn emit(value: &impl serde::Serialize, compact: bool) -> Result<()> {
-    writeln!(
-        std::io::stdout().lock(),
-        "{}",
-        if compact {
-            serde_json::to_string(value)?
-        } else {
-            serde_json::to_string_pretty(value)?
-        }
-    )?;
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    if compact {
+        serde_json::to_writer(&mut out, value)?;
+    } else {
+        serde_json::to_writer_pretty(&mut out, value)?;
+    }
+    writeln!(out)?;
+    out.flush()?;
     Ok(())
 }
 
@@ -356,6 +363,10 @@ async fn run(arguments: Arguments) -> Result<u8> {
             return logs_cli::run(arguments, compact)
                 .await
                 .map(|success| if success { 0 } else { 1 });
+        }
+        Command::Map(arguments) => {
+            maps_cli::run(arguments, compact).await?;
+            return Ok(0);
         }
         Command::Call {
             method,

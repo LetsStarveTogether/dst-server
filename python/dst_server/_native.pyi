@@ -1,11 +1,23 @@
 import builtins
-from collections.abc import Awaitable, Mapping, Sequence
+from collections.abc import Awaitable, Iterable, Mapping, Sequence
 from os import PathLike
 from pathlib import Path
 from typing import Any, Literal
 
 from .events import SubscriptionBatch
 from .external import KleiEndpoints
+from .maps import (
+    GeneratedRoom,
+    GeneratedVanillaRoom,
+    GeneratedVanillaShard,
+    GridLayer,
+    ImageOrigin,
+    MapEntity,
+    MapFields,
+    MapOrigin,
+    MapRoad,
+    TerrainStage,
+)
 
 class DstError(Exception):
     code: str
@@ -35,6 +47,156 @@ class Subscription:
 def describe(scope: Literal["room", "shard"] = "room") -> list[dict[str, Any]]: ...
 def inspect(directory: str | PathLike[str]) -> dict[str, Any]: ...
 def run_cli(arguments: list[str]) -> int: ...
+
+class MapView:
+    @property
+    def width(self) -> int: ...
+    @property
+    def height(self) -> int: ...
+    @property
+    def origin(self) -> MapOrigin: ...
+    @property
+    def tile_names(self) -> dict[int, str]: ...
+    @property
+    def tiles(self) -> bytes: ...
+    @property
+    def roads(self) -> dict[int, MapRoad] | None: ...
+    @property
+    def topology(self) -> Any: ...
+    @property
+    def adjacency(self) -> Any: ...
+    def grid(self, name: GridLayer) -> bytes | None: ...
+    def entities(self, prefab: str) -> list[MapEntity] | None: ...
+    def to_cbor(self) -> Awaitable[bytes]: ...
+    @staticmethod
+    def from_cbor(data: bytes) -> Awaitable[MapView]: ...
+    def to_json(self) -> Awaitable[bytes]: ...
+    def render(
+        self,
+        format: Literal["svg", "png", "jpeg", "jpg"],
+        *,
+        options: Mapping[str, Any] | bytes | None = None,
+    ) -> Awaitable[bytes]: ...
+    def compare(
+        self, other: MapView, *, fields: MapFields | None = None
+    ) -> Awaitable[dict[str, Any]]: ...
+    def compare_terrain_region(
+        self, other: MapView, region: Mapping[str, Sequence[int]]
+    ) -> Awaitable[dict[str, Any]]: ...
+
+class NativeJob:
+    def __init__(
+        self,
+        source: str | PathLike[str],
+        install: str | PathLike[str],
+        *,
+        seeds: Mapping[str, int] | None = None,
+        stage: Literal["after_startup", "at_generation"] = "after_startup",
+        timeout: float = 900,
+        snapshots: str | PathLike[str] | None = None,
+        playable: str | PathLike[str] | None = None,
+    ) -> None: ...
+
+class GenerationBatch[T]:
+    def next(self) -> Awaitable[tuple[int, T | Exception] | None]: ...
+    def close(self) -> Awaitable[None]: ...
+
+def native_batch(
+    source: Iterable[NativeJob], *, jobs: int = 1, fields: MapFields | None = None
+) -> GenerationBatch[GeneratedRoom]: ...
+def story_batch(
+    seeds: Iterable[int], *, jobs: int = 1
+) -> GenerationBatch[dict[str, Any]]: ...
+def terrain_batch(
+    seeds: Iterable[int],
+    *,
+    jobs: int = 1,
+    stage: TerrainStage = "connected",
+    fields: MapFields | None = None,
+) -> GenerationBatch[MapView]: ...
+def read_image_origin(
+    source: str | PathLike[str] | bytes,
+) -> Awaitable[ImageOrigin]: ...
+def read_map(
+    source: str | PathLike[str] | bytes | ImportedCluster,
+    *,
+    shard: str | None = None,
+    snapshot: int | None = None,
+    fields: MapFields | None = None,
+) -> Awaitable[MapView]: ...
+def refresh_maps(
+    room: str | PathLike[str],
+    *,
+    fields: MapFields | None = None,
+    timeout: float = 120,
+    snapshots: str | PathLike[str] | None = None,
+) -> Awaitable[dict[str, MapView]]: ...
+def export_map_snapshots(
+    room: str | PathLike[str],
+    selected: Sequence[Mapping[str, Any]],
+    destination: str | PathLike[str],
+) -> Awaitable[None]: ...
+def compare_generated(
+    left: str | PathLike[str] | bytes, right: str | PathLike[str] | bytes
+) -> Awaitable[dict[str, list[str]]]: ...
+def choose_tasks(
+    seed: int,
+    *,
+    task_set: Literal["default", "classic", "cave_default"] = "default",
+    starting_variety: Literal["default", "classic", "highly random"] = "default",
+) -> dict[str, Any]: ...
+def surface_story(seed: int) -> Awaitable[dict[str, Any]]: ...
+def start_surface(
+    seed: int,
+    *,
+    source: PathLike[str] | str | None = None,
+    session: str | None = None,
+    snapshots: PathLike[str] | str | None = None,
+    playable: PathLike[str] | str | None = None,
+    fields: MapFields | None = None,
+) -> GenerationBatch[GeneratedVanillaShard]: ...
+def surface_world_batch(
+    seeds: Iterable[int],
+    *,
+    jobs: int = 1,
+    source: PathLike[str] | str | None = None,
+    fields: MapFields | None = None,
+) -> GenerationBatch[GeneratedVanillaShard]: ...
+def start_vanilla(
+    source: PathLike[str] | str,
+    *,
+    seeds: dict[str, int] | None = None,
+    snapshots: PathLike[str] | str | None = None,
+    playable: PathLike[str] | str | None = None,
+    fields: MapFields | None = None,
+) -> GenerationBatch[GeneratedVanillaRoom]: ...
+def vanilla_room_batch(
+    source: PathLike[str] | str,
+    seeds: Iterable[dict[str, int]],
+    *,
+    jobs: int = 1,
+    fields: MapFields | None = None,
+) -> GenerationBatch[GeneratedVanillaRoom]: ...
+def cave_story(seed: int) -> Awaitable[dict[str, Any]]: ...
+def cave_terrain(
+    seed: int,
+    *,
+    stage: Literal[
+        "converted", "separated", "connected", "ground", "populated"
+    ] = "connected",
+    fields: MapFields | None = None,
+) -> Awaitable[MapView]: ...
+def surface_roads(seed: int) -> Awaitable[dict[str, Any]]: ...
+def surface_sites(seed: int) -> Awaitable[dict[str, Any]]: ...
+def surface_terrain(
+    seed: int, *, stage: TerrainStage = "connected", fields: MapFields | None = None
+) -> Awaitable[MapView]: ...
+def choose_layouts(
+    seed: int,
+    *,
+    task_set: Literal["default", "classic", "cave_default"] = "default",
+    starting_variety: Literal["default", "classic", "highly random"] = "default",
+) -> dict[str, Any]: ...
 
 class Configuration:
     def __init__(
