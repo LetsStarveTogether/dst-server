@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
-use dst_worldgen::{GeneratedWorld, MapFields, MapView};
+use dst_worldgen::{MapFields, MapView};
 use serde::Serialize;
 
 use super::{
@@ -28,14 +28,13 @@ fn project<'a>(
     session: Option<&str>,
     fields: &MapFields,
     output: GenerationOutput<'_>,
-    snapshot: impl FnOnce(&GeneratedWorld<'_>) -> Result<InitialShard<'a>>,
+    snapshot: impl FnOnce(&vanilla::VanillaWorldData) -> Result<InitialShard<'a>>,
 ) -> Result<(VanillaShardMap, Option<InitialShard<'a>>)> {
     output.check()?;
     let (mut map, initial) = if output.keeps_world() {
-        let records = result.world.into_records();
-        let initial = snapshot(&records)?;
+        let initial = snapshot(&result.world)?;
         output.check()?;
-        (records.into_map(fields)?, Some(initial))
+        (result.world.into_map(fields)?, Some(initial))
     } else {
         let mut map = result.world.into_map(fields)?;
         map.origin.session = session.map(str::to_owned);

@@ -32,6 +32,9 @@ pub struct GroundPlacement {
     /// Full native topology when requested by the map projection.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topology: Option<Value>,
+    /// Deferred ocean static islands when full topology is built only after validation succeeds.
+    #[serde(skip)]
+    pub(in crate::vanilla) ocean_islands: Vec<(String, [u32; 2], u32)>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,11 +86,24 @@ pub(super) fn place(
     limit: usize,
     want_topology: bool,
 ) -> Result<GroundPlacement> {
-    let topology = connected.topology_from_cells(frame, &terrain.cells)?;
+    let (ground, _) = place_measured(connected, frame, terrain, map, rng, limit, want_topology)?;
+    Ok(ground)
+}
+
+pub(super) fn place_measured<'a>(
+    connected: &'a ConnectedRegions<'a>,
+    frame: &TileFrame<'_>,
+    terrain: &Terrain<'_>,
+    map: &mut SurfaceTerrain,
+    rng: &mut WorldRng,
+    limit: usize,
+    want_topology: bool,
+) -> Result<(GroundPlacement, EncodedTopology<'a>)> {
+    let mut topology = connected.topology_from_terrain(frame, terrain)?;
+    topology.validate_areas()?;
     let saved = want_topology
         .then(|| connected.saved_topology(&topology))
         .transpose()?;
-    topology.validate_areas()?;
     let layouts = place_layouts(
         connected.ground_layout_rules(),
         &connected.story.prefab_swaps,
@@ -97,16 +113,18 @@ pub(super) fn place(
         rng,
         limit,
     )?;
-    Ok(GroundPlacement {
-        node_names: topology
-            .nodes
-            .into_iter()
-            .map(|n| n.id.to_owned())
-            .collect(),
-        node_id_tiles: topology.node_id_tiles,
-        topology: saved,
-        layouts,
-    })
+    let node_names = topology.nodes.iter().map(|n| n.id.to_owned()).collect();
+    let node_id_tiles = std::mem::take(&mut topology.node_id_tiles);
+    Ok((
+        GroundPlacement {
+            node_names,
+            node_id_tiles,
+            topology: saved,
+            ocean_islands: Vec::new(),
+            layouts,
+        },
+        topology,
+    ))
 }
 
 /// Runs after the cave's maze layouts. Standard cave tasks have no OneshotWormhole blockers
@@ -143,15 +161,12 @@ fn place_layouts(
         .iter()
         .map(|node| (node.id, node.area))
         .collect();
-    let cells: HashMap<_, _> = terrain
-        .cells
-        .iter()
-        .zip(&terrain.sites)
-        .map(|(cell, site)| (cell.id, (cell, site)))
-        .collect();
+    let site_tiles = terrain.site_tiles();
     let mut placed = Vec::new();
     for rule in rules {
-        let (cell, site) = cells[rule.room];
+        let index = terrain.site_indices[rule.room];
+        let site = &terrain.sites[index];
+        let cached = site_tiles.get(index);
         for _ in 0..rule.count(areas[rule.room], rng)? {
             let layout = prepare_layout(rule.layout, swaps, rng)
                 .with_context(|| format!("placing {} in {}", rule.layout, rule.room))?;
@@ -162,12 +177,12 @@ fn place_layouts(
                 centered: layout.layout_position == 1,
                 ground: &layout.tiles,
             };
-            let origin = reservation::reserve_space(
+            let origin = reservation::reserve_space_cached(
                 map.side,
                 &mut map.tiles,
                 &mut map.tiledata,
                 site.position,
-                &cell.polygon,
+                cached,
                 request,
                 || rng.next_word(),
             );

@@ -2,70 +2,154 @@ use std::f32::consts::PI;
 
 use super::{BRINE, COASTAL, Grid, HAZARDOUS, IMPASSABLE, ROUGH, SWELL, WATERLOG, ocean};
 
+const RADIUS: usize = 7;
+const TAPS: usize = 2 * RADIUS + 1;
+
 pub(super) fn smooth(grid: &mut Grid<'_>) {
-    const RADIUS: usize = 7;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is available on this host.
+        unsafe { smooth_avx2(grid) };
+        return;
+    }
+    smooth_impl(grid);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn smooth_avx2(grid: &mut Grid<'_>) {
+    smooth_impl(grid);
+}
+
+#[inline(always)]
+fn smooth_impl(grid: &mut Grid<'_>) {
     // GenerateBlendedMap uses a truncated Gaussian and zero outside the map.
     let scale = 1.0 / (2.0 * PI * 9.0).sqrt();
-    let kernel: [f32; 2 * RADIUS + 1] = std::array::from_fn(|i| {
+    let kernel: [f32; TAPS] = std::array::from_fn(|i| {
         let d = i as f32 - RADIUS as f32;
         (-d * d / 18.0).exp() * scale
     });
     let width = grid.width as usize;
     let height = grid.height as usize;
-    let mut horizontal = vec![[0.0; 3]; grid.tiles.len()];
-    let mut source = vec![[0.0; 3]; width + 2 * RADIUS];
-    for (tiles, row) in grid
+
+    // Separate the three channels: elevation is dense across the map, while hazardous (grave)
+    // and brine (coral) are sparse and only consulted under narrow branches.
+    let mut elev_h = vec![0.0_f32; grid.tiles.len()];
+    let mut grave_h: Vec<f32> = Vec::new();
+    let mut grave_row_off = vec![usize::MAX; height];
+    let mut coral_h: Vec<f32> = Vec::new();
+    let mut coral_row_off = vec![usize::MAX; height];
+
+    let mut elev_src = vec![0.0_f32; width + 2 * RADIUS];
+    let mut grave_src = vec![0.0_f32; width + 2 * RADIUS];
+    let mut coral_src = vec![0.0_f32; width + 2 * RADIUS];
+
+    for (y, (tiles, elev_row)) in grid
         .tiles
         .chunks_exact(width)
-        .zip(horizontal.chunks_exact_mut(width))
+        .zip(elev_h.chunks_exact_mut(width))
+        .enumerate()
     {
-        for (levels, &tile) in source[RADIUS..RADIUS + width].iter_mut().zip(tiles) {
-            let elevation = match tile {
+        let mut has_grave = false;
+        let mut has_coral = false;
+        let elev_mid = &mut elev_src[RADIUS..RADIUS + width];
+        for (dst, &tile) in elev_mid.iter_mut().zip(tiles) {
+            *dst = match tile {
                 COASTAL => 0.9,
                 SWELL => 0.4,
-                ROUGH | HAZARDOUS | IMPASSABLE => 0.0,
+                ROUGH | HAZARDOUS | IMPASSABLE => {
+                    if tile == HAZARDOUS {
+                        has_grave = true;
+                    }
+                    0.0
+                }
+                BRINE => {
+                    has_coral = true;
+                    1.0
+                }
                 _ => 1.0,
             };
-            *levels = [
-                elevation,
-                f32::from(tile == HAZARDOUS),
-                f32::from(tile == BRINE),
-            ];
         }
-        for (tap, &weight) in kernel.iter().enumerate() {
-            add_row(row, &source[tap..tap + width], weight);
+        blur_row(elev_row, &elev_src, &kernel);
+
+        if has_grave {
+            for (dst, &tile) in grave_src[RADIUS..RADIUS + width].iter_mut().zip(tiles) {
+                *dst = f32::from(tile == HAZARDOUS);
+            }
+            let off = grave_h.len();
+            grave_h.resize(off + width, 0.0);
+            blur_row(&mut grave_h[off..off + width], &grave_src, &kernel);
+            grave_row_off[y] = off;
+        }
+        if has_coral {
+            for (dst, &tile) in coral_src[RADIUS..RADIUS + width].iter_mut().zip(tiles) {
+                *dst = f32::from(tile == BRINE);
+            }
+            let off = coral_h.len();
+            coral_h.resize(off + width, 0.0);
+            blur_row(&mut coral_h[off..off + width], &coral_src, &kernel);
+            coral_row_off[y] = off;
         }
     }
-    let mut vertical = vec![[0.0; 3]; width];
+
+    let mut elev_v = vec![0.0_f32; width];
     for (y, tiles) in grid.tiles.chunks_exact_mut(width).enumerate() {
-        vertical.fill([0.0; 3]);
+        elev_v.fill(0.0);
         let start = y.saturating_sub(RADIUS);
         let end = (y + RADIUS + 1).min(height);
-        for (row, &weight) in horizontal[start * width..end * width]
+        let k_start = start + RADIUS - y;
+        for (row, &weight) in elev_h[start * width..end * width]
             .chunks_exact(width)
-            .zip(&kernel[start + RADIUS - y..])
+            .zip(&kernel[k_start..])
         {
-            add_row(&mut vertical, row, weight);
+            add_row(&mut elev_v, row, weight);
         }
         let edge_y = y.min(height - y);
-        for (x, (tile, &levels)) in tiles.iter_mut().zip(&vertical).enumerate() {
+        let has_grave_window = grave_row_off[start..end]
+            .iter()
+            .any(|&off| off != usize::MAX);
+        for (x, (tile, &elev)) in tiles.iter_mut().zip(&elev_v).enumerate() {
             if !ocean(*tile) && *tile != IMPASSABLE {
                 continue;
             }
-            let [elevation, grave, coral] = levels.map(f64::from);
+            let elevation = f64::from(elev);
             let distance = x.min(width - x).min(edge_y);
             let falloff = distance.saturating_sub(15).min(4) as f64 / 4.0;
             *tile = if elevation > 0.45 {
                 if *tile == WATERLOG {
                     WATERLOG
-                } else if *tile == BRINE && coral * falloff > 0.2 {
+                } else if *tile == BRINE
+                    && falloff > 0.0
+                    && f64::from(vertical_at(
+                        &coral_h,
+                        &coral_row_off,
+                        start,
+                        end,
+                        k_start,
+                        x,
+                        &kernel,
+                    )) * falloff
+                        > 0.2
+                {
                     BRINE
                 } else {
                     COASTAL
                 }
             } else if elevation > 0.05 {
                 SWELL
-            } else if grave * falloff > 0.3 {
+            } else if has_grave_window
+                && falloff > 0.0
+                && f64::from(vertical_at(
+                    &grave_h,
+                    &grave_row_off,
+                    start,
+                    end,
+                    k_start,
+                    x,
+                    &kernel,
+                )) * falloff
+                    > 0.3
+            {
                 HAZARDOUS
             } else {
                 ROUGH
@@ -74,13 +158,61 @@ pub(super) fn smooth(grid: &mut Grid<'_>) {
     }
 }
 
-// Work across adjacent outputs. Each component still accumulates weights in native order.
-fn add_row(out: &mut [[f32; 3]], samples: &[[f32; 3]], weight: f32) {
-    for (value, &sample) in out
-        .as_flattened_mut()
-        .iter_mut()
-        .zip(samples.as_flattened())
-    {
-        *value += sample * weight;
+// Accumulate each horizontal tap in native 0..TAPS order, eight adjacent outputs at a time.
+#[inline(always)]
+fn blur_row(out: &mut [f32], source: &[f32], kernel: &[f32; TAPS]) {
+    let (chunks, tail) = out.as_chunks_mut::<8>();
+    for (c, dst) in chunks.iter_mut().enumerate() {
+        let base = c * 8;
+        let mut acc = [0.0_f32; 8];
+        for (tap, &weight) in kernel.iter().enumerate() {
+            let src: [f32; 8] = source[base + tap..base + tap + 8].try_into().unwrap();
+            for k in 0..8 {
+                acc[k] += src[k] * weight;
+            }
+        }
+        *dst = acc;
     }
+    let base = chunks.len() * 8;
+    for (k, dst) in tail.iter_mut().enumerate() {
+        let mut acc = 0.0_f32;
+        for (tap, &weight) in kernel.iter().enumerate() {
+            acc += source[base + k + tap] * weight;
+        }
+        *dst = acc;
+    }
+}
+
+#[inline(always)]
+fn add_row(out: &mut [f32], samples: &[f32], weight: f32) {
+    let (out_c, out_t) = out.as_chunks_mut::<8>();
+    let (in_c, in_t) = samples.as_chunks::<8>();
+    for (dst, &src) in out_c.iter_mut().zip(in_c) {
+        for k in 0..8 {
+            dst[k] += src[k] * weight;
+        }
+    }
+    for (dst, &src) in out_t.iter_mut().zip(in_t) {
+        *dst += src * weight;
+    }
+}
+
+// Sparse rows hold non-negative sums; skipping absent zero rows preserves exact f32 accumulation.
+#[inline(always)]
+fn vertical_at(
+    buf: &[f32],
+    row_off: &[usize],
+    start: usize,
+    end: usize,
+    k_start: usize,
+    x: usize,
+    kernel: &[f32; TAPS],
+) -> f32 {
+    let mut sum = 0.0_f32;
+    for (&off, &weight) in row_off[start..end].iter().zip(&kernel[k_start..]) {
+        if off != usize::MAX {
+            sum += buf[off + x] * weight;
+        }
+    }
+    sum
 }

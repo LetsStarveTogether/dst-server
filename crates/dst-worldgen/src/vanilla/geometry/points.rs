@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use serde::Serialize;
 
-use super::raster::visit_site_tiles;
+use super::raster::{SiteTile, visit_site_tiles};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize)]
 pub struct SitePoint {
@@ -45,6 +45,53 @@ pub fn points_for_site(
         .collect())
 }
 
+/// Cached variant of `points_for_site` operating directly on precomputed `(index, x, y)` tiles.
+pub(in crate::vanilla) fn points_for_cached_site(
+    site_tiles: &[SiteTile],
+    tiles: &[u16],
+    tiledata: &[u16],
+    next_word: impl FnMut() -> u32,
+) -> Vec<SitePoint> {
+    let mut scratch = Vec::with_capacity(site_tiles.len());
+    let mut out = Vec::with_capacity(site_tiles.len());
+    points_for_cached_site_into(
+        site_tiles,
+        tiles,
+        tiledata,
+        next_word,
+        &mut scratch,
+        &mut out,
+    );
+    out
+}
+
+/// Reusable-buffer variant of `points_for_cached_site` for room loops.
+pub(in crate::vanilla) fn points_for_cached_site_into(
+    site_tiles: &[SiteTile],
+    tiles: &[u16],
+    tiledata: &[u16],
+    next_word: impl FnMut() -> u32,
+    scratch: &mut Vec<SiteTile>,
+    out: &mut Vec<SitePoint>,
+) {
+    scratch.clear();
+    scratch.extend_from_slice(site_tiles);
+    shuffle_native(scratch, next_word);
+    out.clear();
+    out.extend(scratch.iter().filter_map(|&t| {
+        let i = t.index as usize;
+        let flags = tiledata[i];
+        if flags & 0x4000 != 0 || invalid_tile(tiles[i]) {
+            return None;
+        }
+        Some(SitePoint {
+            x: u32::from(t.x),
+            y: u32::from(t.y),
+            tile: if flags & 0x2000 != 0 { 2 } else { tiles[i] },
+        })
+    }));
+}
+
 /// TileGroups.InvalidTiles includes the two impassable ranges and both named sentinels.
 pub(in crate::vanilla) fn invalid_tile(tile: u16) -> bool {
     tile == u16::MAX || crate::vanilla::map::impassable(tile)
@@ -59,7 +106,11 @@ pub(in crate::vanilla) fn shuffle_native<T>(items: &mut [T], mut next_word: impl
                 break word;
             }
         };
-        let j = (word % i32::MAX as u32) as usize % (i + 1);
+        let reduced = word % i32::MAX as u32;
+        let j = match u32::try_from(i + 1) {
+            Ok(bound) => (reduced % bound) as usize,
+            Err(_) => reduced as usize % (i + 1),
+        };
         items.swap(i, j);
     }
 }

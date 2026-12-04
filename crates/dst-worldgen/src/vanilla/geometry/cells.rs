@@ -56,6 +56,8 @@ pub fn site_cells<'a>(side: u32, sites: &[SitePosition<'a>]) -> Result<Vec<SiteC
         .with_vertices(&points)?
         .with_segments(borders)?
         .build()?;
+    let mut ring = Vec::with_capacity(16);
+    let mut pending = Vec::with_capacity(16);
     for cell in diagram.cells() {
         let source = cell.source_index().usize();
         let Some(result) = cells.get_mut(source) else {
@@ -64,12 +66,15 @@ pub fn site_cells<'a>(side: u32, sites: &[SitePosition<'a>]) -> Result<Vec<SiteC
         let focus = result.centroid.map(f64::from);
         // In build 763928 the last inserted half-edge starts the cell's ring.
         // The first vertex also fixes the order of the f32 centroid sum.
-        let mut ring: Vec<_> = diagram.cell_edge_iterator(cell.id()).collect();
+        ring.clear();
+        ring.extend(diagram.cell_edge_iterator(cell.id()));
         let Some((first, _)) = ring.iter().enumerate().max_by_key(|(_, e)| e.u32()) else {
             continue;
         };
         ring.rotate_left(first);
-        for edge_id in ring {
+        result.vertices.reserve(ring.len() * 2);
+        result.edges.reserve(ring.len());
+        for &edge_id in &ring {
             let edge = diagram.edge(edge_id)?;
             let twin = diagram.edge(edge.twin()?)?;
             let other = diagram.cell(twin.cell()?)?.source_index().usize();
@@ -92,6 +97,7 @@ pub fn site_cells<'a>(side: u32, sites: &[SitePosition<'a>]) -> Result<Vec<SiteC
                 });
                 curve(
                     &mut result.vertices,
+                    &mut pending,
                     from[axis],
                     to[axis],
                     axis,
@@ -120,8 +126,10 @@ pub fn site_cells<'a>(side: u32, sites: &[SitePosition<'a>]) -> Result<Vec<SiteC
 
 // The diagram truncates sites to integer coordinates. Sampling the parabolic
 // edge uses the original single-precision site as its focus.
+#[allow(clippy::too_many_arguments)]
 fn curve(
     out: &mut Vec<[f64; 2]>,
+    pending: &mut Vec<f64>,
     mut a: f64,
     b: f64,
     axis: usize,
@@ -132,7 +140,8 @@ fn curve(
     let distance = focus[1 - axis] - directrix;
     let height =
         |t: f64| ((t - focus[axis]).powi(2) + distance * distance) / (2.0 * distance) + directrix;
-    let mut pending = vec![b];
+    pending.clear();
+    pending.push(b);
     while let Some(&end) = pending.last() {
         let mid = (a + end) * 0.5;
         let (h, k, m) = (height(a), height(end), height(mid));

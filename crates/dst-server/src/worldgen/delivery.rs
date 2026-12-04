@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use dst_worldgen::{GeneratedWorld, WorldKey, WorldValue};
+use dst_worldgen::{GeneratedWorld, WorldKey, WorldValue, vanilla::VanillaWorldData};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -70,7 +70,7 @@ pub(super) struct InitialShard<'a> {
 
 pub(super) enum WorldSource<'bytes, 'record> {
     Bytes(&'bytes [u8]),
-    Generated(&'record GeneratedWorld<'record>),
+    Generated(&'record VanillaWorldData),
 }
 
 fn field<'a, 'data>(
@@ -98,15 +98,15 @@ impl<'a> InitialShard<'a> {
         };
         let world_file = selected.world_file()?;
         let decoded;
-        let initial = match input {
-            WorldSource::Generated(world) => world,
+        let (fields, has_entities) = match input {
+            WorldSource::Generated(world) => (world.fields(), world.has_entities()),
             WorldSource::Bytes(bytes) => {
                 decoded = GeneratedWorld::from_bytes(bytes)?;
-                &decoded
+                (&decoded.fields, !decoded.entities.is_empty())
             }
         };
-        let meta = initial.fields.get("meta");
-        let map = initial.fields.get("map");
+        let meta = fields.get("meta");
+        let map = fields.get("map");
         let build = dst_worldgen::vanilla::GAME_BUILD.to_string();
         for (table, key, expected) in [
             (meta, "session_identifier", session),
@@ -118,13 +118,13 @@ impl<'a> InitialShard<'a> {
                 "{name} snapshot does not match {key} {expected:?}"
             );
         }
-        let network = field(initial.fields.get("world_network"), "persistdata");
+        let network = field(fields.get("world_network"), "persistdata");
         ensure!(
             matches!(network, Some(WorldValue::Table(_))) && field(network, "clock").is_none(),
             "{name} needs a generation snapshot from before gameplay"
         );
         ensure!(
-            !initial.entities.is_empty()
+            has_entities
                 && ["tiles", "tiledata", "nav", "nodeidtilemap"]
                     .iter()
                     .all(|key| matches!(field(map, key), Some(WorldValue::Grid(_)))),

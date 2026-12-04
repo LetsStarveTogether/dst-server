@@ -3,7 +3,10 @@ use std::borrow::Borrow;
 /// The hash part of a Lua 5.1 table, traversed in native slot order.
 /// Linear lookup avoids maintaining collision links. Setting a Lua value to nil retains its key.
 #[derive(Debug, Clone)]
-pub(super) struct LuaTable<K, V>(Vec<Option<Entry<K, V>>>);
+pub(super) struct LuaTable<K, V> {
+    slots: Vec<Option<Entry<K, V>>>,
+    last_free: usize,
+}
 
 #[derive(Debug, Clone)]
 struct Entry<K, V> {
@@ -44,27 +47,32 @@ impl LuaKey for u32 {
 
 impl<K: LuaKey + Eq, V> LuaTable<K, V> {
     pub(super) fn new() -> Self {
-        Self(Vec::new())
+        Self {
+            slots: Vec::new(),
+            last_free: 0,
+        }
     }
 
     /// Lua's table literal reserves its known number of named fields before inserting any.
     pub(super) fn with_capacity(count: usize) -> Self {
         let mut table = Self::new();
         if count > 0 {
-            table.0.resize_with(count.next_power_of_two(), || None);
+            let cap = count.next_power_of_two();
+            table.slots.resize_with(cap, || None);
+            table.last_free = cap;
         }
         table
     }
 
     pub(super) fn entries(self) -> impl Iterator<Item = (K, V)> {
-        self.0
+        self.slots
             .into_iter()
             .flatten()
             .filter_map(|e| Some((e.key, e.value?)))
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
-        self.0
+        self.slots
             .iter()
             .flatten()
             .filter_map(|e| Some((&e.key, e.value.as_ref()?)))
@@ -81,7 +89,7 @@ impl<K: LuaKey + Eq, V> LuaTable<K, V> {
     where
         K: Borrow<Q>,
     {
-        self.0
+        self.slots
             .iter_mut()
             .flatten()
             .find(|e| e.key.borrow() == key)
@@ -106,34 +114,40 @@ impl<K: LuaKey + Eq, V> LuaTable<K, V> {
     }
 
     pub(super) fn insert_new(&mut self, key: K, value: V) {
-        if self.0.is_empty() {
-            self.0.push(None);
+        if self.slots.is_empty() {
+            self.slots.push(None);
+            self.last_free = 1;
         }
-        let capacity = self.0.len();
+        let capacity = self.slots.len();
         let pos = key.slot(capacity);
-        let Some(resident) = self.0[pos].as_ref().filter(|e| e.value.is_some()) else {
-            self.0[pos] = Some(Entry {
+        let Some(resident) = self.slots[pos].as_ref().filter(|e| e.value.is_some()) else {
+            self.slots[pos] = Some(Entry {
                 key,
                 value: Some(value),
             });
             return;
         };
-        if let Some(free) = self.0.iter().rposition(Option::is_none) {
+        while self.last_free > 0 && self.slots[self.last_free - 1].is_some() {
+            self.last_free -= 1;
+        }
+        if self.last_free > 0 {
+            self.last_free -= 1;
+            let free = self.last_free;
             let entry = Entry {
                 key,
                 value: Some(value),
             };
             if resident.key.slot(capacity) == pos {
-                self.0[free] = Some(entry);
+                self.slots[free] = Some(entry);
             } else {
-                self.0[free] = self.0[pos].replace(entry);
+                self.slots[free] = self.slots[pos].replace(entry);
             }
             return;
         }
         let size = self.iter().count() + 1;
         let old = std::mem::replace(self, Self::with_capacity(size));
         // luaH_resize reinserts occupied hash nodes from highest to lowest.
-        for e in old.0.into_iter().rev().flatten() {
+        for e in old.slots.into_iter().rev().flatten() {
             if let Some(value) = e.value {
                 self.insert_new(e.key, value);
             }

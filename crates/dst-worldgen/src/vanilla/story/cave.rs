@@ -2,9 +2,10 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 use super::{
-    GroundEntity, GroundPlacement, PlacedLayout, PopulatedRoom, RegionStory, RoomNode,
-    SurfaceTerrain, TerrainStage, TileFrame, WorldRng, add_loop_graph, attempts::AttemptRejected,
-    background, cave_maze, cave_population, ground, links, partition, rooms, terrain::Terrain,
+    EncodedTopology, GroundEntity, GroundPlacement, PlacedLayout, PopulatedRoom, RegionStory,
+    RoomNode, SurfaceTerrain, TerrainStage, TileFrame, WorldRng, add_loop_graph,
+    attempts::AttemptRejected, background, cave_maze, cave_population, ground, links, partition,
+    rooms, terrain::Terrain,
 };
 use crate::vanilla::{
     PrefabSwaps, StartingVariety, TaskSet,
@@ -119,7 +120,7 @@ pub fn cave_map(
     );
     with_terrain(seed, |story, frame, terrain, rng| {
         if matches!(stage, TerrainStage::Ground | TerrainStage::Populated) {
-            let (mut map, initial) = place_ground(story, frame, terrain, rng, fields.topology)?;
+            let (mut map, initial, _) = place_ground(story, frame, terrain, rng, fields.topology)?;
             if stage == TerrainStage::Populated {
                 map.populated_rooms = Some(populate(story, frame, terrain, &mut map, rng)?);
             }
@@ -156,30 +157,32 @@ fn with_story<T>(
     apply(&frame, &terrain, rng)
 }
 
-fn place_ground(
-    story: &CaveStory,
+fn place_ground<'a>(
+    story: &'a CaveStory,
     frame: &TileFrame<'_>,
     terrain: &Terrain<'_>,
     rng: &mut WorldRng,
     want_topology: bool,
-) -> Result<(SurfaceTerrain, Vec<GroundEntity>)> {
+) -> Result<(SurfaceTerrain, Vec<GroundEntity>, EncodedTopology<'a>)> {
     let mut map = terrain.bake(story.seed, TerrainStage::Connected, rng);
     let mut entities = cave_population::set_tiles(story, terrain, &mut map, rng)?;
-    let topology = story.topology_from_cells(frame, &terrain.cells)?;
+    let mut topology = story.topology_from_terrain(frame, terrain)?;
     topology.validate_areas()?;
-    entities.extend(cave_maze::place(story, frame, terrain, &mut map, rng)?);
+    entities.extend(cave_maze::place(story, terrain, &mut map, rng)?);
     let layouts = ground::place_cave(story, &topology, terrain, &mut map, rng)?;
     let saved = want_topology
         .then(|| story.saved_topology(&topology))
         .transpose()?;
+    let node_id_tiles = std::mem::take(&mut topology.node_id_tiles);
     map.ground = Some(GroundPlacement {
         node_names: topology.nodes.iter().map(|n| n.id.to_owned()).collect(),
-        node_id_tiles: topology.node_id_tiles,
+        node_id_tiles,
         layouts,
         topology: saved,
+        ocean_islands: Vec::new(),
     });
     map.stage = TerrainStage::Ground;
-    Ok((map, entities))
+    Ok((map, entities, topology))
 }
 
 fn populate(
@@ -218,6 +221,7 @@ pub(super) fn with_population<T>(
     rng: &mut WorldRng,
     check: &impl Fn() -> Result<()>,
     finish: impl FnOnce(
+        &EncodedTopology<'_>,
         &Terrain<'_>,
         SurfaceTerrain,
         Vec<PopulatedRoom>,
@@ -227,12 +231,12 @@ pub(super) fn with_population<T>(
 ) -> Result<T> {
     with_story(story, rng, |frame, terrain, rng| {
         check()?;
-        let (mut map, mut entities) = place_ground(story, frame, terrain, rng, true)?;
+        let (mut map, mut entities, topology) = place_ground(story, frame, terrain, rng, false)?;
         for layout in &mut map.ground.as_mut().unwrap().layouts {
             entities.append(&mut layout.entities);
         }
         check()?;
         let rooms = populate(story, frame, terrain, &mut map, rng)?;
-        finish(terrain, map, rooms, entities, rng)
+        finish(&topology, terrain, map, rooms, entities, rng)
     })
 }

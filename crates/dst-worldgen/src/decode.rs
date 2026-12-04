@@ -3,7 +3,7 @@ mod generation;
 mod lua;
 #[cfg(test)]
 mod tests;
-mod world;
+pub(crate) mod world;
 
 use std::{
     borrow::Cow,

@@ -3,8 +3,13 @@ use std::collections::HashMap;
 use anyhow::Result;
 use serde::Serialize;
 
-use super::{CaveStory, ConnectedRegions, LuaTable, RoomGraph, RoomNode};
-use crate::vanilla::geometry::{SiteCell, frame::TileFrame, ownership::measure_sites, site_cells};
+use super::{CaveStory, ConnectedRegions, LuaTable, RoomGraph, RoomNode, terrain::Terrain};
+use crate::vanilla::geometry::{
+    SiteCell,
+    frame::TileFrame,
+    ownership::{measure_sites, measure_sites_cached},
+    site_cells,
+};
 
 /// Story rooms and the tile ownership grid immediately before object placement.
 #[derive(Debug, Clone, Serialize)]
@@ -90,15 +95,24 @@ impl ConnectedRegions<'_> {
     pub fn topology(&self) -> Result<EncodedTopology<'_>> {
         let frame = self.terrain_frame()?;
         let cells = site_cells(frame.side, &frame.sites)?;
-        self.topology_from_cells(&frame, &cells)
+        EncodedTopology::measure(self.topology_nodes(), &frame, &cells)
     }
 
+    #[cfg(test)]
     pub(super) fn topology_from_cells(
         &self,
         frame: &TileFrame<'_>,
         cells: &[SiteCell<'_>],
     ) -> Result<EncodedTopology<'_>> {
         EncodedTopology::measure(self.topology_nodes(), frame, cells)
+    }
+
+    pub(super) fn topology_from_terrain(
+        &self,
+        frame: &TileFrame<'_>,
+        terrain: &Terrain<'_>,
+    ) -> Result<EncodedTopology<'_>> {
+        EncodedTopology::measure_cached(self.topology_nodes(), frame, terrain)
     }
 }
 
@@ -111,15 +125,24 @@ impl CaveStory {
     pub fn topology(&self) -> Result<EncodedTopology<'_>> {
         let frame = self.terrain_frame()?;
         let cells = site_cells(frame.side, &frame.sites)?;
-        self.topology_from_cells(&frame, &cells)
+        EncodedTopology::measure(ordered_nodes(self.topology_graphs()), &frame, &cells)
     }
 
+    #[cfg(test)]
     pub(super) fn topology_from_cells(
         &self,
         frame: &TileFrame<'_>,
         cells: &[SiteCell<'_>],
     ) -> Result<EncodedTopology<'_>> {
         EncodedTopology::measure(ordered_nodes(self.topology_graphs()), frame, cells)
+    }
+
+    pub(super) fn topology_from_terrain(
+        &self,
+        frame: &TileFrame<'_>,
+        terrain: &Terrain<'_>,
+    ) -> Result<EncodedTopology<'_>> {
+        EncodedTopology::measure_cached(ordered_nodes(self.topology_graphs()), frame, terrain)
     }
 }
 
@@ -137,6 +160,38 @@ impl<'a> EncodedTopology<'a> {
             .collect();
         let order: Vec<_> = rooms.iter().map(|room| indices[room.id.as_str()]).collect();
         let (measurements, node_id_tiles) = measure_sites(frame.side, &frame.sites, cells, &order);
+        Self::finish(rooms, frame, cells, order, measurements, node_id_tiles)
+    }
+
+    fn measure_cached(
+        rooms: Vec<&'a RoomNode>,
+        frame: &TileFrame<'_>,
+        terrain: &Terrain<'_>,
+    ) -> Result<Self> {
+        let order: Vec<_> = rooms
+            .iter()
+            .map(|room| terrain.site_indices[room.id.as_str()])
+            .collect();
+        let (measurements, node_id_tiles) =
+            measure_sites_cached(frame.side, &terrain.cells, terrain.site_tiles(), &order);
+        Self::finish(
+            rooms,
+            frame,
+            &terrain.cells,
+            order,
+            measurements,
+            node_id_tiles,
+        )
+    }
+
+    fn finish(
+        rooms: Vec<&'a RoomNode>,
+        frame: &TileFrame<'_>,
+        cells: &[SiteCell<'_>],
+        order: Vec<usize>,
+        measurements: Vec<(u32, Option<u16>)>,
+        node_id_tiles: Vec<u16>,
+    ) -> Result<Self> {
         let world_position =
             |position: f32| (f64::from(position) - f64::from(frame.side) / 2.0) * 4.0;
         let world_tile = |position: f32| world_position(position).floor() as i32;

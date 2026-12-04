@@ -5,7 +5,8 @@ use std::{collections::BTreeMap, sync::LazyLock};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use super::PrefabSwaps;
+use super::{Choices, PrefabSwaps, room_table};
+use crate::vanilla::table::LuaTable;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,25 +40,116 @@ struct Templates<'a> {
     roomified: BTreeMap<&'a str, &'a str>,
 }
 
-static TEMPLATES: LazyLock<Templates> = LazyLock::new(|| {
-    let mut templates: Templates =
+pub(super) struct CountPlan {
+    pub(super) eval: Vec<(&'static str, Count)>,
+    pub(super) emit_order: Vec<usize>,
+}
+
+pub(super) struct WeightPlan {
+    pub(super) source: Vec<(&'static str, f64)>,
+    pub(super) direct: Vec<(&'static str, f64)>,
+    pub(super) all_allowed: Choices,
+}
+
+struct CachedTemplate {
+    counts: [CountPlan; 3],
+    weights: [WeightPlan; 3],
+    chance: Option<f64>,
+    tags: Vec<&'static str>,
+    spiderden_stage: bool,
+    vent_data: bool,
+    has_choices: bool,
+    has_proxies: bool,
+}
+
+struct CachedTemplates {
+    rooms: BTreeMap<&'static str, Option<CachedTemplate>>,
+    roomified: BTreeMap<&'static str, &'static str>,
+}
+
+fn build_count_plan(fields: &[(&'static str, Count)], copies: u8) -> CountPlan {
+    let eval: Vec<_> = room_table(fields, copies).entries().collect();
+    let mut emit_table = LuaTable::new();
+    for (idx, &(name, _)) in eval.iter().enumerate() {
+        emit_table.insert_new(name, idx);
+    }
+    let emit_order = emit_table.entries().map(|(_, idx)| idx).collect();
+    CountPlan { eval, emit_order }
+}
+
+fn build_weight_plan(fields: &[(&'static str, f64)], copies: u8) -> WeightPlan {
+    let source_table = room_table(fields, copies);
+    let source: Vec<_> = source_table.iter().map(|(&k, &v)| (k, v)).collect();
+    let mut direct_table = LuaTable::new();
+    for &(name, weight) in &source {
+        direct_table.insert(name, weight);
+    }
+    let direct: Vec<_> = direct_table.iter().map(|(&k, &v)| (k, v)).collect();
+    let mut eligible = LuaTable::new();
+    for &(name, weight) in &direct {
+        eligible.insert_new(name, weight);
+    }
+    let entries: Vec<_> = eligible.entries().collect();
+    let all_allowed = Choices::from_entries(entries);
+    WeightPlan {
+        source,
+        direct,
+        all_allowed,
+    }
+}
+
+fn cache_template(template: Template<'static>) -> CachedTemplate {
+    let has_choices = template
+        .weights
+        .iter()
+        .any(|&(name, _)| choices(name).is_some());
+    let has_proxies = template
+        .weights
+        .iter()
+        .any(|&(name, _)| proxy(name).is_some());
+    let counts = std::array::from_fn(|i| build_count_plan(&template.counts, (i + 1) as u8));
+    let weights = std::array::from_fn(|i| build_weight_plan(&template.weights, (i + 1) as u8));
+    CachedTemplate {
+        counts,
+        weights,
+        chance: template.chance,
+        tags: template.tags,
+        spiderden_stage: template.spiderden_stage,
+        vent_data: template.vent_data,
+        has_choices,
+        has_proxies,
+    }
+}
+
+static TEMPLATES: LazyLock<CachedTemplates> = LazyLock::new(|| {
+    let mut templates: Templates<'static> =
         serde_json::from_str(include_str!("caves-763928.json")).expect("invalid stock cave rooms");
-    let surface: BTreeMap<_, _> = serde_json::from_str(include_str!("rooms-763928.json"))
-        .expect("invalid stock surface rooms");
+    let surface: BTreeMap<&'static str, Option<Template<'static>>> =
+        serde_json::from_str(include_str!("rooms-763928.json"))
+            .expect("invalid stock surface rooms");
     templates.rooms.extend(surface);
-    templates
+    CachedTemplates {
+        rooms: templates
+            .rooms
+            .into_iter()
+            .map(|(name, room)| (name, room.map(cache_template)))
+            .collect(),
+        roomified: templates.roomified,
+    }
 });
 
 pub(in crate::vanilla) struct RoomContents {
-    pub(super) counts: &'static [(&'static str, Count)],
+    pub(super) counts: &'static [CountPlan; 3],
+    pub(super) weights: &'static [WeightPlan; 3],
     pub(super) chance: Option<f64>,
-    pub(super) weights: &'static [(&'static str, f64)],
     pub(super) spiderden_stage: bool,
     pub(super) roomified: bool,
     pub(super) vent_data: bool,
+    pub(super) has_choices: bool,
+    pub(super) has_proxies: bool,
 }
 
-fn definition(template: &str) -> Option<(Option<&'static Template<'static>>, bool)> {
+fn definition(template: &str) -> Option<(Option<&'static CachedTemplate>, bool)> {
     // Roomify copies its source via pairs, changing the slot order before Story:GetRoom runs.
     let source = TEMPLATES.roomified.get(template);
     TEMPLATES
@@ -71,11 +163,13 @@ pub(in crate::vanilla) fn room(template: &str) -> Result<Option<RoomContents>> {
         definition(template).with_context(|| format!("no population rules for {template}"))?;
     Ok(template.map(|room| RoomContents {
         counts: &room.counts,
-        chance: room.chance,
         weights: &room.weights,
+        chance: room.chance,
         spiderden_stage: room.spiderden_stage,
         roomified,
         vent_data: room.vent_data,
+        has_choices: room.has_choices,
+        has_proxies: room.has_proxies,
     }))
 }
 

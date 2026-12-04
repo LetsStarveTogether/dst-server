@@ -1,7 +1,5 @@
 //! Cave rooms with a custom tile generator in build 763928 (map/room_functions.lua).
 
-use std::collections::HashMap;
-
 use anyhow::Result;
 
 use super::{
@@ -10,8 +8,8 @@ use super::{
 };
 use crate::vanilla::{
     geometry::{
-        automaton::run_ca,
-        points::{SitePoint, points_for_site},
+        automaton::run_ca_cached,
+        points::{SitePoint, points_for_cached_site},
     },
     population::scattered_position,
 };
@@ -101,36 +99,26 @@ pub(super) fn set_tiles(
     map: &mut SurfaceTerrain,
     rng: &mut WorldRng,
 ) -> Result<Vec<GroundEntity>> {
-    let sites: HashMap<_, _> = terrain
-        .cells
-        .iter()
-        .zip(&terrain.sites)
-        .map(|(cell, site)| (cell.id, (cell, site)))
-        .collect();
+    let site_tiles = terrain.site_tiles();
     let mut entities = Vec::new();
     for room in flattened_rooms(story.topology_graphs()) {
         let Some(custom) = CustomTiles::for_room(room.template) else {
             continue;
         };
-        let (cell, site) = sites[room.id.as_str()];
+        let index = terrain.site_indices[room.id.as_str()];
+        let cell = &terrain.cells[index];
+        let cached = site_tiles.get(index);
         let (iterations, random_points) = custom.settings();
-        run_ca(
+        run_ca_cached(
             map,
-            site.position,
             cell.centroid,
             &cell.polygon,
+            cached,
             iterations,
             random_points,
             rng,
         )?;
-        let points = points_for_site(
-            map.side,
-            site.position,
-            &cell.polygon,
-            &map.tiles,
-            &map.tiledata,
-            || rng.next_word(),
-        )?;
+        let points = points_for_cached_site(cached, &map.tiles, &map.tiledata, || rng.next_word());
         entities.extend(custom.translate(&points, cell.centroid, map, rng));
     }
     Ok(entities)

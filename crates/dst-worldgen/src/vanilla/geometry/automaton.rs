@@ -2,14 +2,46 @@
 
 use anyhow::{Result, ensure};
 
-use super::{points::shuffle_native, raster::visit_site_tiles};
+#[cfg(test)]
+use super::raster::visit_site_tiles;
+use super::{points::shuffle_native, raster::SiteTile};
 use crate::vanilla::{SurfaceTerrain, WorldRng};
 
+#[cfg(test)]
 pub(in crate::vanilla) fn run_ca(
     map: &mut SurfaceTerrain,
     position: [f32; 2],
     centroid: [f32; 2],
     polygon: &[[f32; 2]],
+    iterations: u8,
+    random_points: Option<usize>,
+    rng: &mut WorldRng,
+) -> Result<()> {
+    let side = map.side as usize;
+    let mut site_tiles = Vec::new();
+    visit_site_tiles(map.side, position, polygon, |index| {
+        site_tiles.push(SiteTile {
+            index: index as u32,
+            x: (index % side) as u16,
+            y: (index / side) as u16,
+        });
+    });
+    run_ca_cached(
+        map,
+        centroid,
+        polygon,
+        &site_tiles,
+        iterations,
+        random_points,
+        rng,
+    )
+}
+
+pub(in crate::vanilla) fn run_ca_cached(
+    map: &mut SurfaceTerrain,
+    centroid: [f32; 2],
+    polygon: &[[f32; 2]],
+    site_tiles: &[SiteTile],
     iterations: u8,
     random_points: Option<usize>,
     rng: &mut WorldRng,
@@ -42,16 +74,15 @@ pub(in crate::vanilla) fn run_ca(
     let stride = height + 2;
     let mut current = vec![0_u8; (width + 2) * stride];
     let local = |x, y| (x + 1) * stride + y + 1;
-    let side = map.side as usize;
     let right = (max_x as usize).saturating_sub(1);
     let bottom = (max_y as usize).saturating_sub(1);
-    let mut cells = Vec::new();
-    visit_site_tiles(map.side, position, polygon, |index| {
-        let (x, y) = (index % side, index / side);
+    let mut cells = Vec::with_capacity(site_tiles.len());
+    for &tile in site_tiles {
+        let (x, y) = (usize::from(tile.x), usize::from(tile.y));
         if (x0..right).contains(&x) && (y0..bottom).contains(&y) {
-            cells.push((local(x - x0, y - y0), index));
+            cells.push((local(x - x0, y - y0), tile.index as usize));
         }
-    });
+    }
     if let Some(count) = random_points {
         shuffle_native(&mut cells, || rng.next_word());
         for &(i, _) in cells.iter().take(count) {

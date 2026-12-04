@@ -1,5 +1,5 @@
 //! The five fields written by Graph:SaveEncode before ocean layouts add their own nodes.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -7,9 +7,11 @@ use serde_json::{Value, json};
 use super::{
     CaveStory, ConnectedRegions, EncodedTopology, LuaTable, RegionStory, RoomGraph, RoomNode,
 };
+use crate::WorldValue;
 
 use super::background_rules::{task_tags, template_tags};
 use super::regions::RegionBridge;
+use super::world::{saved_number, saved_value};
 use crate::vanilla::lua_number;
 
 type Colour = [f64; 4];
@@ -25,12 +27,46 @@ impl ConnectedRegions<'_> {
             &self.bridges,
         )
     }
+
+    pub(super) fn saved_topology_field(
+        &self,
+        topology: &EncodedTopology<'_>,
+        map_side: u32,
+        ocean_islands: &[(String, [u32; 2], u32)],
+        overrides: &Value,
+    ) -> Result<WorldValue<'static>> {
+        saved_topology_field(
+            topology,
+            self.topology_graphs(),
+            [&self.story.mainland, &self.story.lunar],
+            &self.bridges,
+            map_side,
+            ocean_islands,
+            overrides,
+        )
+    }
 }
 
 impl CaveStory {
     /// Encode the cave's measured nodes with its palette, directed links and task depths.
     pub fn saved_topology(&self, topology: &EncodedTopology<'_>) -> Result<Value> {
         saved_topology(topology, self.topology_graphs(), [&self.region], &[])
+    }
+
+    pub(super) fn saved_topology_field(
+        &self,
+        topology: &EncodedTopology<'_>,
+        overrides: &Value,
+    ) -> Result<WorldValue<'static>> {
+        saved_topology_field(
+            topology,
+            self.topology_graphs(),
+            [&self.region],
+            &[],
+            topology.side,
+            &[],
+            overrides,
+        )
     }
 }
 
@@ -150,6 +186,188 @@ fn saved_topology<'a>(
     ))
 }
 
+fn saved_topology_field<'a>(
+    topology: &EncodedTopology<'_>,
+    graphs: Vec<&'a RoomGraph>,
+    regions: impl IntoIterator<Item = &'a RegionStory>,
+    bridges: &'a [RegionBridge],
+    map_side: u32,
+    ocean_islands: &[(String, [u32; 2], u32)],
+    overrides: &Value,
+) -> Result<WorldValue<'static>> {
+    let mut rooms = HashMap::with_capacity(topology.nodes.len());
+    for graph in &graphs {
+        for room in &graph.nodes {
+            rooms.insert(room.id.as_str(), graph.task);
+        }
+    }
+    let indices: HashMap<_, _> = topology
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, node)| (node.id, i + 1))
+        .collect();
+    ensure!(
+        rooms.len() == indices.len(),
+        "measurements belong to a different story"
+    );
+    let mut exits = LuaTable::new();
+    let mut depths = HashMap::new();
+    for region in regions {
+        depths.insert(region.links.starting_task, 0_i32);
+        for (i, [from, to]) in region.links.edges.iter().enumerate() {
+            let target = if to.starts_with("LOOP_BLANK_SUB ") {
+                to
+            } else {
+                let task = rooms[to.as_str()];
+                depths.insert(task, i as i32 + 1);
+                task
+            };
+            exits.insert_new(
+                format!("{}->{target}", rooms[from.as_str()]),
+                [from.as_str(), to.as_str()],
+            );
+        }
+    }
+    for bridge in bridges {
+        for [from, to] in &bridge.external_edges {
+            exits.insert_new(
+                format!("{}->{to}", rooms[from.as_str()]),
+                [from.as_str(), to.as_str()],
+            );
+        }
+    }
+
+    let mut palette = Vec::new();
+    let mut edges = Vec::new();
+    let total_nodes = indices.len() + ocean_islands.len();
+    let mut ids = Vec::with_capacity(total_nodes);
+    let mut nodes = Vec::with_capacity(total_nodes);
+    let mut story_depths = Vec::with_capacity(total_nodes);
+    let mut add_edge = |[from, to]: [&str; 2], colour| -> Result<()> {
+        let n1 = *indices
+            .get(from)
+            .with_context(|| format!("missing measured room {from}"))?;
+        let n2 = *indices
+            .get(to)
+            .with_context(|| format!("missing measured room {to}"))?;
+        edges.push(WorldValue::named([
+            ("c", WorldValue::Number(colour as f64)),
+            ("n1", WorldValue::Number(n1 as f64)),
+            ("n2", WorldValue::Number(n2 as f64)),
+        ]));
+        Ok(())
+    };
+    for (_, ends) in exits.entries() {
+        add_edge(ends, colour_index(&mut palette, [255.0, 0.0, 0.0, 255.0]))?;
+    }
+    for graph in graphs {
+        let mut local = LuaTable::new();
+        for (i, &ends) in graph.edges.iter().enumerate() {
+            local.insert_new(format!("edge{i}"), ends);
+        }
+        for (_, [a, b]) in local.entries() {
+            let colour = colour_index(&mut palette, task_colour(graph.task)?);
+            add_edge([&graph.nodes[a].id, &graph.nodes[b].id], colour)?;
+        }
+        for index in graph.table_order() {
+            let room = &graph.nodes[index];
+            let measured = &topology.nodes[nodes.len()];
+            ensure!(
+                measured.id == room.id,
+                "measurements belong to a different story"
+            );
+            let colour = colour_index(&mut palette, room.site_data()?.colour);
+            let cent = WorldValue::array([
+                saved_number(measured.centroid[0]),
+                saved_number(measured.centroid[1]),
+            ]);
+            let poly = WorldValue::array(measured.polygon.iter().map(|&[px, py]| {
+                WorldValue::array([
+                    WorldValue::Number(f64::from(px)),
+                    WorldValue::Number(f64::from(py)),
+                ])
+            }));
+            nodes.push(WorldValue::named([
+                ("area", WorldValue::Number(f64::from(measured.area))),
+                ("c", WorldValue::Number(colour as f64)),
+                ("cent", cent),
+                ("poly", poly),
+                ("tags", saved_tags_field(graph, room)?),
+                ("type", WorldValue::Number(f64::from(measured.kind))),
+                ("x", WorldValue::Number(f64::from(measured.position[0]))),
+                ("y", WorldValue::Number(f64::from(measured.position[1]))),
+            ]));
+            ids.push(WorldValue::from(measured.id.to_owned()));
+            story_depths.push(WorldValue::Number(f64::from(
+                depths.get(graph.task).copied().unwrap_or(-1),
+            )));
+        }
+    }
+    for (id, origin, size) in ocean_islands {
+        let [left, top] = origin.map(|v| v as i32 * 4 - map_side as i32 * 2);
+        let world_side = (*size * 4) as i32;
+        let x = left + world_side / 2;
+        let y = top + world_side / 2;
+        let pair = |a: i32, b: i32| {
+            WorldValue::array([
+                WorldValue::Number(f64::from(a)),
+                WorldValue::Number(f64::from(b)),
+            ])
+        };
+        nodes.push(WorldValue::named([
+            (
+                "area",
+                WorldValue::Number(f64::from(world_side * world_side)),
+            ),
+            ("c", WorldValue::Number(1.0)),
+            ("cent", pair(x, y)),
+            ("neighbours", WorldValue::Table(BTreeMap::new())),
+            (
+                "poly",
+                WorldValue::array([
+                    pair(left, top),
+                    pair(left + world_side, top),
+                    pair(left + world_side, top + world_side),
+                    pair(left, top + world_side),
+                ]),
+            ),
+            (
+                "tags",
+                WorldValue::array([
+                    WorldValue::from("RoadPoison"),
+                    WorldValue::from("nohunt"),
+                    WorldValue::from("nohasslers"),
+                    WorldValue::from("not_mainland"),
+                ]),
+            ),
+            ("type", WorldValue::Number(0.0)),
+            ("validedges", WorldValue::Table(BTreeMap::new())),
+            ("x", WorldValue::Number(f64::from(x))),
+            ("y", WorldValue::Number(f64::from(y))),
+        ]));
+        ids.push(WorldValue::from(id.clone()));
+        story_depths.push(WorldValue::Number(0.0));
+    }
+    let colours = WorldValue::array(palette.into_iter().map(|c| {
+        WorldValue::named([
+            ("a", saved_number(c[3])),
+            ("b", saved_number(c[2])),
+            ("g", saved_number(c[1])),
+            ("r", saved_number(c[0])),
+        ])
+    }));
+    Ok(WorldValue::named([
+        ("colours", colours),
+        ("edges", WorldValue::array(edges)),
+        ("ids", WorldValue::array(ids)),
+        ("level_type", WorldValue::from("SURVIVAL")),
+        ("nodes", WorldValue::array(nodes)),
+        ("overrides", saved_value(overrides.clone())),
+        ("story_depths", WorldValue::array(story_depths)),
+    ]))
+}
+
 fn colour_index(palette: &mut Vec<Colour>, colour: Colour) -> usize {
     if let Some(index) = palette.iter().position(|&old| old == colour) {
         return index + 1;
@@ -190,6 +408,33 @@ fn task_colour(task: &str) -> Result<Colour> {
 }
 
 fn saved_tags(graph: &RoomGraph, room: &RoomNode) -> Result<Value> {
+    let tags = collect_tags(graph, room)?;
+    if tags.is_empty() {
+        // ArrayUnion always creates a Lua table. The snapshot reader preserves {} as an object.
+        return Ok(json!({}));
+    }
+    Ok(Value::Array(
+        tags.into_iter()
+            .map(|tag| if tag == "Town" { 1.into() } else { tag.into() })
+            .collect(),
+    ))
+}
+
+fn saved_tags_field(graph: &RoomGraph, room: &RoomNode) -> Result<WorldValue<'static>> {
+    let tags = collect_tags(graph, room)?;
+    if tags.is_empty() {
+        return Ok(WorldValue::Table(BTreeMap::new()));
+    }
+    Ok(WorldValue::array(tags.into_iter().map(|tag| {
+        if tag == "Town" {
+            WorldValue::Number(1.0)
+        } else {
+            WorldValue::from(tag)
+        }
+    })))
+}
+
+fn collect_tags<'a>(graph: &'a RoomGraph, room: &'a RoomNode) -> Result<Vec<&'static str>> {
     let tags_for = |room: &RoomNode| {
         let mut tags = template_tags(room.template).to_vec();
         append_tags(&mut tags, task_tags(graph.task));
@@ -219,15 +464,7 @@ fn saved_tags(graph: &RoomGraph, room: &RoomNode) -> Result<Value> {
     } else {
         tags_for(room)
     };
-    if tags.is_empty() {
-        // ArrayUnion always creates a Lua table. The snapshot reader preserves {} as an object.
-        return Ok(json!({}));
-    }
-    Ok(Value::Array(
-        tags.into_iter()
-            .map(|tag| if tag == "Town" { 1.into() } else { tag.into() })
-            .collect(),
-    ))
+    Ok(tags)
 }
 
 fn append_tags<'a>(tags: &mut Vec<&'a str>, extra: &'a [&'a str]) {

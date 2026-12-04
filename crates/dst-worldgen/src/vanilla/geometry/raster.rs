@@ -13,42 +13,90 @@ pub(in crate::vanilla) fn variations(side: u32, rng: &mut WorldRng) -> Vec<u16> 
         .collect()
 }
 
-pub(in crate::vanilla) fn rasterize(
+#[derive(Clone, Copy)]
+pub(in crate::vanilla) struct SiteTile {
+    pub index: u32,
+    pub x: u16,
+    pub y: u16,
+}
+
+/// Cached per-site tile lists for a terrain attempt. Every site polygon is rasterized at most once
+/// instead of being re-scanned by rasterization, topology, layout reservations, population and mazes.
+pub(in crate::vanilla) struct SiteTiles {
+    tiles: Vec<SiteTile>,
+    offsets: Vec<usize>,
+}
+
+impl SiteTiles {
+    pub(in crate::vanilla) fn new(
+        side: u32,
+        sites: &[TerrainSite<'_>],
+        cells: &[SiteCell<'_>],
+    ) -> Self {
+        assert_eq!(sites.len(), cells.len());
+        let mut tiles = Vec::with_capacity(sites.len() * 180);
+        let mut offsets = Vec::with_capacity(sites.len() + 1);
+        let mut edges = Vec::with_capacity(32);
+        let mut winding = Vec::with_capacity(48);
+        offsets.push(0);
+        for (site, cell) in sites.iter().zip(cells) {
+            collect_site_tiles(
+                side,
+                site.position,
+                &cell.polygon,
+                &mut edges,
+                &mut winding,
+                &mut tiles,
+            );
+            offsets.push(tiles.len());
+        }
+        Self { tiles, offsets }
+    }
+
+    #[inline]
+    pub(in crate::vanilla) fn get(&self, site: usize) -> &[SiteTile] {
+        &self.tiles[self.offsets[site]..self.offsets[site + 1]]
+    }
+}
+
+pub(in crate::vanilla) fn rasterize_cached(
     side: u32,
     sites: &[TerrainSite<'_>],
-    cells: &[SiteCell<'_>],
+    site_tiles: &SiteTiles,
 ) -> Vec<u16> {
-    assert_eq!(sites.len(), cells.len());
     let width = side as usize;
     let mut tiles = vec![IMPASSABLE; width * width];
-    for (site, cell) in sites.iter().zip(cells) {
+    for (index, site) in sites.iter().enumerate() {
         // Blank and Random nodes participate in Voronoi construction but do not paint terrain.
         if matches!(site.kind, 1 | 3) {
             continue;
         }
-        let palette = noise_palette(site.tile);
-        visit_site_tiles(side, site.position, &cell.polygon, |index| {
-            tiles[index] = match palette {
-                Some((bands, last)) => {
-                    let n = perlin((index % width) as f64 / 8.0, (index / width) as f64 / 8.0);
-                    bands
-                        .iter()
-                        .find(|(limit, _)| n < *limit)
-                        .map_or(last, |&(_, t)| t)
-                }
-                None => site.tile,
-            };
-        });
+        let cached = site_tiles.get(index);
+        if let Some((bands, last)) = noise_palette(site.tile) {
+            for &tile in cached {
+                let n = perlin(f64::from(tile.x) / 8.0, f64::from(tile.y) / 8.0);
+                tiles[tile.index as usize] = bands
+                    .iter()
+                    .find(|(limit, _)| n < *limit)
+                    .map_or(last, |&(_, t)| t);
+            }
+        } else {
+            let fill = site.tile;
+            for &tile in cached {
+                tiles[tile.index as usize] = fill;
+            }
+        }
     }
     tiles
 }
 
-/// The game enumerates columns, then rows; GetPointsForSite shuffles this sequence.
-pub(in crate::vanilla) fn visit_site_tiles(
+fn collect_site_tiles(
     side: u32,
     position: [f32; 2],
     polygon: &[[f32; 2]],
-    mut visit: impl FnMut(usize),
+    edges: &mut Vec<(f32, f32, f32, f32, usize, usize)>,
+    winding: &mut Vec<i32>,
+    out: &mut Vec<SiteTile>,
 ) {
     if polygon.len() < 3 {
         return;
@@ -64,7 +112,10 @@ pub(in crate::vanilla) fn visit_site_tiles(
         (min.max(center - 20.0) as usize)..(max.min(center + 20.0).ceil() as usize).min(width)
     };
     let ys = bounds(1);
-    let mut edges = Vec::with_capacity(polygon.len());
+    if ys.is_empty() {
+        return;
+    }
+    edges.clear();
     let mut previous = polygon[polygon.len() - 1];
     for &end in polygon {
         let [sx, sy] = previous;
@@ -76,29 +127,64 @@ pub(in crate::vanilla) fn visit_site_tiles(
         }
         previous = end;
     }
-    let mut winding = vec![0i32; ys.len()];
+    winding.resize(ys.len(), 0);
     for x in bounds(0) {
         winding.fill(0);
         let px = x as f32;
-        for &(sx, sy, dx, dy, first, last) in &edges {
+        for &(sx, sy, dx, dy, first, last) in edges.iter() {
             let cross_x = dy * (px - sx);
             let band = &mut winding[first - ys.start..last - ys.start];
-            for (value, y) in band.iter_mut().zip(first..last) {
-                let cross = dx * (y as f32 - sy) - cross_x;
-                if dy > 0.0 && cross > 0.0 {
-                    *value += 1;
-                } else if dy < 0.0 && cross < 0.0 {
-                    *value -= 1;
+            if dy > 0.0 {
+                for (value, y) in band.iter_mut().zip(first..last) {
+                    if dx * (y as f32 - sy) - cross_x > 0.0 {
+                        *value += 1;
+                    }
+                }
+            } else if dy < 0.0 {
+                for (value, y) in band.iter_mut().zip(first..last) {
+                    if dx * (y as f32 - sy) - cross_x < 0.0 {
+                        *value -= 1;
+                    }
                 }
             }
         }
         let dx = px - position[0];
-        for (y, &count) in ys.clone().zip(&winding) {
-            let dy = y as f32 - position[1];
-            if count != 0 && (dx * dx + dy * dy).sqrt() < 20.0 {
-                visit(y * width + x);
+        let dx2 = dx * dx;
+        for (y, &count) in ys.clone().zip(winding.iter()) {
+            if count != 0 {
+                let dy = y as f32 - position[1];
+                if (dx2 + dy * dy).sqrt() < 20.0 {
+                    out.push(SiteTile {
+                        index: (y * width + x) as u32,
+                        x: x as u16,
+                        y: y as u16,
+                    });
+                }
             }
         }
+    }
+}
+
+/// The game enumerates columns, then rows; GetPointsForSite shuffles this sequence.
+pub(in crate::vanilla) fn visit_site_tiles(
+    side: u32,
+    position: [f32; 2],
+    polygon: &[[f32; 2]],
+    mut visit: impl FnMut(usize),
+) {
+    let mut edges = Vec::new();
+    let mut winding = Vec::new();
+    let mut tiles = Vec::new();
+    collect_site_tiles(
+        side,
+        position,
+        polygon,
+        &mut edges,
+        &mut winding,
+        &mut tiles,
+    );
+    for tile in tiles {
+        visit(tile.index as usize);
     }
 }
 
@@ -152,10 +238,14 @@ fn noise_palette(tile: u16) -> Option<NoisePalette> {
 
 #[derive(Clone, Copy)]
 pub(in crate::vanilla) struct NoiseAxis {
-    lattice: u8,
-    corner_hashes: [u8; 2],
-    fraction: f64,
-    fade: f64,
+    pub(in crate::vanilla) lattice: u8,
+    pub(in crate::vanilla) lattice_p1: u8,
+    pub(in crate::vanilla) corner_hashes: [u8; 2],
+    pub(in crate::vanilla) fraction: f64,
+    pub(in crate::vanilla) fraction_m1: f64,
+    pub(in crate::vanilla) fade: f64,
+    /// Exact upper bound on this axis's contribution to |sample_perlin - 0.5|.
+    pub(in crate::vanilla) span: f64,
 }
 
 impl NoiseAxis {
@@ -163,14 +253,19 @@ impl NoiseAxis {
         let base = value.floor();
         let t = value - base;
         let lattice = base as i64 as u8;
+        let lattice_p1 = lattice.wrapping_add(1);
+        let fade = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
         Self {
             lattice,
+            lattice_p1,
             corner_hashes: [
                 PERMUTATION[lattice as usize],
-                PERMUTATION[lattice.wrapping_add(1) as usize],
+                PERMUTATION[lattice_p1 as usize],
             ],
             fraction: t,
-            fade: t * t * t * (t * (t * 6.0 - 15.0) + 10.0),
+            fraction_m1: t - 1.0,
+            fade,
+            span: 0.5 * ((1.0 - fade) * t + fade * (1.0 - t)),
         }
     }
 }
@@ -180,24 +275,24 @@ pub(in crate::vanilla) fn perlin(x: f64, y: f64) -> f64 {
     sample_perlin(NoiseAxis::new(x), NoiseAxis::new(y))
 }
 
-#[inline]
+#[inline(always)]
 pub(in crate::vanilla) fn sample_perlin(x: NoiseAxis, y: NoiseAxis) -> f64 {
-    let grad = |i: usize, j: u8| {
-        let index = x.corner_hashes[i].wrapping_add(y.lattice).wrapping_add(j);
-        let [dx, dy] = PLANAR_GRADIENTS[index as usize];
-        dx * (x.fraction - i as f64) + dy * (y.fraction - f64::from(j))
-    };
-    let mix = |a: f64, b: f64, t: f64| a + t * (b - a);
-    (1.0 + mix(
-        mix(grad(0, 0), grad(1, 0), x.fade),
-        mix(grad(0, 1), grad(1, 1), x.fade),
-        y.fade,
-    )) * 0.5
+    let [dx00, dy00] = PLANAR_GRADIENTS[x.corner_hashes[0].wrapping_add(y.lattice) as usize];
+    let [dx10, dy10] = PLANAR_GRADIENTS[x.corner_hashes[1].wrapping_add(y.lattice) as usize];
+    let [dx01, dy01] = PLANAR_GRADIENTS[x.corner_hashes[0].wrapping_add(y.lattice_p1) as usize];
+    let [dx11, dy11] = PLANAR_GRADIENTS[x.corner_hashes[1].wrapping_add(y.lattice_p1) as usize];
+    let g00 = dx00 * x.fraction + dy00 * y.fraction;
+    let g10 = dx10 * x.fraction_m1 + dy10 * y.fraction;
+    let g01 = dx01 * x.fraction + dy01 * y.fraction_m1;
+    let g11 = dx11 * x.fraction_m1 + dy11 * y.fraction_m1;
+    let lo = g00 + x.fade * (g10 - g00);
+    let hi = g01 + x.fade * (g11 - g01);
+    (1.0 + (lo + y.fade * (hi - lo))) * 0.5
 }
 
 // For the z=0 slice, the last two permutation lookups and the gradient direction
 // depend only on the x-corner hash plus the y-corner lattice coordinate.
-const PLANAR_GRADIENTS: [[f64; 2]; 256] = {
+pub(in crate::vanilla) const PLANAR_GRADIENTS: [[f64; 2]; 256] = {
     let mut table = [[0.0; 2]; 256];
     let mut i = 0;
     while i < table.len() {

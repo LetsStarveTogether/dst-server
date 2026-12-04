@@ -16,8 +16,8 @@ type Weights = LuaTable<&'static str, f64>;
 type Densities = BTreeMap<&'static str, f64>;
 
 // Room literals reserve their hash slots. Story:GetRoom then deep-copies them with pairs.
-fn room_table<V: Copy>(
-    fields: &'static [(&'static str, V)],
+pub(super) fn room_table<V: Copy>(
+    fields: &[(&'static str, V)],
     copies: u8,
 ) -> LuaTable<&'static str, V> {
     let mut literal = LuaTable::with_capacity(fields.len());
@@ -39,6 +39,56 @@ fn copy_pairs<V: Copy>(source: &LuaTable<&'static str, V>) -> LuaTable<&'static 
     result
 }
 
+enum ResolvedWeights {
+    Static(&'static rules::WeightPlan),
+    Dynamic(Weights),
+}
+
+impl ResolvedWeights {
+    fn choices_on_tile(&self, tile: u16) -> ChoicesRef {
+        match self {
+            Self::Static(plan) => {
+                if plan
+                    .direct
+                    .iter()
+                    .all(|&(name, _)| rules::allows(name, tile))
+                {
+                    ChoicesRef::Static(&plan.all_allowed)
+                } else {
+                    ChoicesRef::Owned(Choices::on_tile_entries(plan.direct.iter().copied(), tile))
+                }
+            }
+            Self::Dynamic(weights) => ChoicesRef::Owned(Choices::on_tile_entries(
+                weights.iter().map(|(&k, &v)| (k, v)),
+                tile,
+            )),
+        }
+    }
+}
+
+enum ChoicesRef {
+    Static(&'static Choices),
+    Owned(Choices),
+}
+
+impl ChoicesRef {
+    #[inline]
+    fn as_ref(&self) -> &Choices {
+        match self {
+            Self::Static(c) => c,
+            Self::Owned(c) => c,
+        }
+    }
+}
+
+/// Reusable scratch buffers across rooms in one world population pass.
+#[derive(Default)]
+pub(in crate::vanilla) struct PopulateScratch {
+    resolved_counts: Vec<usize>,
+    tiles: Vec<(u16, ChoicesRef)>,
+    counts_by_prefab: Vec<(&'static str, usize)>,
+}
+
 impl RoomContents {
     fn distribution(
         &self,
@@ -46,10 +96,20 @@ impl RoomContents {
         copies: u8,
         chance: f64,
         unit: &mut impl FnMut() -> f64,
-    ) -> (Weights, Densities) {
-        let source = room_table(self.weights, copies);
+    ) -> (ResolvedWeights, Densities) {
+        let plan = &self.weights[(copies - 1) as usize];
+        if !self.has_choices
+            && !self.has_proxies
+            && plan
+                .source
+                .iter()
+                .all(|&(name, _)| rules::active(name, swaps))
+        {
+            return (ResolvedWeights::Static(plan), Densities::new());
+        }
+
         let mut weights = Weights::new();
-        for (&name, &weight) in source.iter() {
+        for &(name, weight) in &plan.source {
             let name = rules::choices(name).map_or(name, |choices| {
                 // GetRandomItem returns the last visited element even at Lua's inclusive upper bound.
                 let i = ((unit() * choices.len() as f64) as usize).min(choices.len() - 1);
@@ -66,36 +126,42 @@ impl RoomContents {
             weights.remove(name);
             // getFilteredSpawnWeight excludes the requested prefab and all alternative
             // resource prefabs, then puts this weight back after the summation.
-            let total = source
+            let total = plan
+                .source
                 .iter()
-                .filter(|&(&other, _)| other != name && !rules::alternate(other))
-                .map(|(_, &w)| w)
+                .filter(|&&(other, _)| other != name && !rules::alternate(other))
+                .map(|&(_, w)| w)
                 .sum::<f64>()
                 + weight;
             removed.insert(name, weight / total * chance);
         }
-        let proxies: Vec<_> = weights
-            .iter()
-            .filter_map(|(&name, &weight)| Some((name, rules::proxy(name)?, weight)))
-            .collect();
-        for &(name, _, _) in &proxies {
-            weights.remove(name);
+        if self.has_proxies {
+            let proxies: Vec<_> = weights
+                .iter()
+                .filter_map(|(&name, &weight)| Some((name, rules::proxy(name)?, weight)))
+                .collect();
+            for &(name, _, _) in &proxies {
+                weights.remove(name);
+            }
+            for (_, name, weight) in proxies {
+                weights.insert(name, weight);
+            }
         }
-        for (_, name, weight) in proxies {
-            weights.insert(name, weight);
-        }
-        (weights, removed)
+        (ResolvedWeights::Dynamic(weights), removed)
     }
 
-    fn counts(
+    fn eval_counts(
         &self,
         area: usize,
         copies: u8,
         unit: &mut impl FnMut() -> f64,
-    ) -> LuaTable<&'static str, usize> {
-        let mut counts = LuaTable::new();
-        for (prefab, count) in room_table(self.counts, copies).entries() {
-            let count = match count {
+        out: &mut Vec<usize>,
+    ) -> (&'static rules::CountPlan, usize) {
+        let plan = &self.counts[(copies - 1) as usize];
+        out.clear();
+        let mut total = 0;
+        for &(_, count) in &plan.eval {
+            let n = match count {
                 Count::Fixed(n) => n,
                 Count::Chance(chance) => usize::from(unit() < chance),
                 Count::PerArea(divisor) => (area / divisor).max(1),
@@ -103,9 +169,10 @@ impl RoomContents {
                     min + (unit() * (max - min + 1) as f64).floor() as usize
                 }
             };
-            counts.insert_new(prefab, count);
+            total += n;
+            out.push(n);
         }
-        counts
+        (plan, total)
     }
 }
 
@@ -116,26 +183,30 @@ pub(in crate::vanilla) struct Choices {
 }
 
 impl Choices {
+    pub(super) fn from_entries(entries: Vec<(&'static str, f64)>) -> Self {
+        Self {
+            total: entries.iter().map(|&(_, w)| w).sum(),
+            entries,
+        }
+    }
+
     pub(in crate::vanilla) fn from_room(
         weights: &'static [(&'static str, f64)],
         tile: u16,
     ) -> Self {
-        Self::on_tile(&room_table(weights, 1), tile)
+        let table = room_table(weights, 1);
+        Self::on_tile_entries(table.iter().map(|(&k, &v)| (k, v)), tile)
     }
 
-    fn on_tile(weights: &Weights, tile: u16) -> Self {
+    fn on_tile_entries(weights: impl IntoIterator<Item = (&'static str, f64)>, tile: u16) -> Self {
         let mut eligible = Weights::new();
-        for (&name, &weight) in weights.iter() {
+        for (name, weight) in weights {
             eligible.insert_new(name, weight);
             if !rules::allows(name, tile) {
                 eligible.remove(name);
             }
         }
-        let entries: Vec<_> = eligible.entries().collect();
-        Self {
-            total: entries.iter().map(|&(_, w)| w).sum(),
-            entries,
-        }
+        Self::from_entries(eligible.entries().collect())
     }
 
     pub(in crate::vanilla) fn pick(&self, unit: &mut impl FnMut() -> f64) -> Option<&'static str> {
@@ -157,6 +228,7 @@ impl Choices {
 /// Points must be the result of its one natural GetPointsForSite call and the stream
 /// must continue immediately after that call. Tags have already assigned extra prefabs.
 /// The function reserves every placed tile on the same map for subsequent rooms.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::vanilla) fn populate_room(
     contents: &RoomContents,
     background: bool,
@@ -164,19 +236,25 @@ pub(in crate::vanilla) fn populate_room(
     extra_prefabs: &[&'static str],
     points: &[SitePoint],
     terrain: &mut SurfaceTerrain,
+    scratch: &mut PopulateScratch,
     mut unit: impl FnMut() -> f64,
 ) -> (Vec<GroundEntity>, Option<Densities>) {
     let area = points.len();
     let copies = 1 + u8::from(background) + u8::from(contents.roomified);
-    let counts = contents.counts(area, copies, &mut unit);
-    if counts.iter().map(|(_, n)| *n).sum::<usize>() > points.len() {
+    let (count_plan, count_total) =
+        contents.eval_counts(area, copies, &mut unit, &mut scratch.resolved_counts);
+    if count_total > points.len() {
         return (Vec::new(), None);
     }
     let mut entities = Vec::new();
     let mut points = points.iter();
-    for prefab in counts
-        .entries()
-        .flat_map(|(name, count)| std::iter::repeat_n(name, count))
+    for prefab in count_plan
+        .emit_order
+        .iter()
+        .flat_map(|&idx| {
+            let (name, _) = count_plan.eval[idx];
+            std::iter::repeat_n(name, scratch.resolved_counts[idx])
+        })
         .chain(extra_prefabs.iter().copied())
     {
         let Some(point) = points.next() else {
@@ -191,23 +269,40 @@ pub(in crate::vanilla) fn populate_room(
         return (entities, Some(Densities::new()));
     };
     let (weights, removed) = contents.distribution(swaps, copies, chance, &mut unit);
-    let mut tiles = BTreeMap::new();
+    // Almost every room spans 1–3 distinct tile IDs; a tiny linear cache beats BTreeMap lookups.
+    scratch.tiles.clear();
     for point in points {
         if unit() < chance {
-            let choices = tiles
-                .entry(point.tile)
-                .or_insert_with(|| Choices::on_tile(&weights, point.tile));
-            if let Some(prefab) = choices.pick(&mut unit) {
+            let idx = match scratch.tiles.iter().position(|(t, _)| *t == point.tile) {
+                Some(i) => i,
+                None => {
+                    scratch
+                        .tiles
+                        .push((point.tile, weights.choices_on_tile(point.tile)));
+                    scratch.tiles.len() - 1
+                }
+            };
+            if let Some(prefab) = scratch.tiles[idx].1.as_ref().pick(&mut unit) {
                 add_entity(terrain, contents, prefab, point, &mut unit, &mut entities);
             }
         }
     }
-    let mut densities = Densities::new();
+    scratch.counts_by_prefab.clear();
     for entity in &entities {
-        *densities.entry(entity.prefab).or_default() += 1.0;
+        if let Some((_, n)) = scratch
+            .counts_by_prefab
+            .iter_mut()
+            .find(|(p, _)| *p == entity.prefab)
+        {
+            *n += 1;
+        } else {
+            scratch.counts_by_prefab.push((entity.prefab, 1));
+        }
     }
-    for count in densities.values_mut() {
-        *count /= area as f64;
+    let inv_area = area as f64;
+    let mut densities = Densities::new();
+    for &(prefab, count) in &scratch.counts_by_prefab {
+        densities.insert(prefab, count as f64 / inv_area);
     }
     densities.extend(removed);
     (entities, Some(densities))

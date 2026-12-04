@@ -1,5 +1,6 @@
 //! Entity names and teleporter links resolved by Graph:GlobalPostPopulate.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use anyhow::{Context, Result};
 use serde_json::json;
@@ -7,6 +8,30 @@ use serde_json::json;
 use super::GroundEntity;
 
 const WORMHOLE_ID: u32 = 2_300_000;
+
+#[derive(Default)]
+struct FnvHasher(u64);
+
+impl Hasher for FnvHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 {
+            0xcbf2_9ce4_8422_2325
+        } else {
+            self.0
+        };
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
 
 /// Pair consecutive markers using the location's prefab and preserve each group's entity order.
 /// The stock forest and cave both begin at ID 2,300,000. The two atrium pillars already carry
@@ -16,10 +41,12 @@ pub fn resolve_entities(
     entities: impl IntoIterator<Item = GroundEntity>,
     mut next_unit: impl FnMut() -> f64,
 ) -> Result<BTreeMap<&'static str, Vec<GroundEntity>>> {
-    let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    let mut buckets: HashMap<&'static str, Vec<GroundEntity>, BuildHasherDefault<FnvHasher>> =
+        HashMap::with_capacity_and_hasher(160, Default::default());
     for entity in entities {
-        groups.entry(entity.prefab).or_default().push(entity);
+        buckets.entry(entity.prefab).or_default().push(entity);
     }
+    let mut groups: BTreeMap<_, Vec<_>> = buckets.into_iter().collect();
 
     if let Some(markers) = groups.remove("wormhole_MARKER") {
         let wormholes = groups.entry(wormhole_prefab).or_default();

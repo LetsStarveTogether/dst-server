@@ -2,7 +2,9 @@
 
 use anyhow::{Context, Result, ensure};
 
-use super::{SiteCell, SitePosition, points::shuffle_native, raster::visit_site_tiles};
+use super::{SiteCell, points::shuffle_native, raster::SiteTiles};
+#[cfg(test)]
+use super::{SitePosition, raster::visit_site_tiles};
 use crate::vanilla::WorldRng;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +23,7 @@ pub(in crate::vanilla) struct MazeRegion {
 }
 
 impl MazeRegion {
+    #[cfg(test)]
     pub(in crate::vanilla) fn from_rooms(
         side: u32,
         sites: &[SitePosition<'_>],
@@ -58,6 +61,51 @@ impl MazeRegion {
                     writes.push((index, local));
                 }
             });
+        }
+        Some(Self {
+            origin: min,
+            size,
+            mask,
+            writes,
+        })
+    }
+
+    pub(in crate::vanilla) fn from_cached_rooms(
+        cells: &[SiteCell<'_>],
+        site_tiles: &SiteTiles,
+        rooms: &[usize],
+    ) -> Option<Self> {
+        let mut min = [f32::INFINITY; 2];
+        let mut max = [f32::NEG_INFINITY; 2];
+        for &room in rooms {
+            for p in &cells[room].polygon {
+                for axis in 0..2 {
+                    min[axis] = min[axis].min(p[axis]);
+                    max[axis] = max[axis].max(p[axis]);
+                }
+            }
+        }
+        let size = std::array::from_fn(|axis| (max[axis] - min[axis]) as usize);
+        if size.contains(&0) {
+            return None;
+        }
+        let mut mask = vec![false; size[0] * size[1]];
+        let mut writes = Vec::new();
+        let max_x_lim = max[0].floor() - 1.0;
+        let max_y_lim = max[1].floor() - 1.0;
+        for &room in rooms {
+            for &tile in site_tiles.get(room) {
+                let [x, y] = [f32::from(tile.x), f32::from(tile.y)];
+                if x >= max_x_lim || y >= max_y_lim {
+                    continue;
+                }
+                let [lx, ly] = [x - min[0], y - min[1]];
+                let local = ly as usize * size[0] + lx as usize;
+                mask[local] = true;
+                if lx >= 0.0 && ly >= 0.0 {
+                    writes.push((tile.index as usize, local));
+                }
+            }
         }
         Some(Self {
             origin: min,

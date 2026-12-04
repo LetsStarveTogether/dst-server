@@ -225,6 +225,8 @@ fn add_island(map: &mut SurfaceTerrain, layout: &str, origin: [u32; 2], size: u3
                 .context("incomplete story topology")?
                 .push(value);
         }
+    } else {
+        ground.ocean_islands.push((id.clone(), origin, size));
     }
     ground.node_names.push(id);
     // AddSquareTopology includes both sides of the square.

@@ -477,9 +477,7 @@ fn cave_maze_and_ground_from_seed() -> anyhow::Result<()> {
             let mut entities = super::cave_population::set_tiles(story, terrain, &mut map, rng)?;
             let topology = story.topology_from_cells(frame, &terrain.cells)?;
             topology.validate_areas()?;
-            entities.extend(super::cave_maze::place(
-                story, frame, terrain, &mut map, rng,
-            )?);
+            entities.extend(super::cave_maze::place(story, terrain, &mut map, rng)?);
             let mut groups = BTreeMap::<_, Vec<_>>::new();
             for entity in entities {
                 groups.entry(entity.prefab).or_default().push(entity);

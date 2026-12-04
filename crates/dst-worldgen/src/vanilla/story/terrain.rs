@@ -130,11 +130,18 @@ pub(super) struct Terrain<'a> {
     pub(super) sites: Vec<TerrainSite<'a>>,
     pub(super) cells: Vec<SiteCell<'a>>,
     pub(super) links: Vec<[usize; 2]>,
+    pub(super) site_indices: HashMap<&'a str, usize>,
     join_islands: bool,
     landmasses: OnceCell<geometry::landmasses::Landmasses>,
+    site_tiles: OnceCell<geometry::raster::SiteTiles>,
 }
 
 impl<'a> Terrain<'a> {
+    pub(super) fn site_tiles(&self) -> &geometry::raster::SiteTiles {
+        self.site_tiles
+            .get_or_init(|| geometry::raster::SiteTiles::new(self.side, &self.sites, &self.cells))
+    }
+
     pub(super) fn landmasses(&self) -> &geometry::landmasses::Landmasses {
         self.landmasses.get_or_init(|| {
             geometry::landmasses::Landmasses::new(
@@ -220,8 +227,10 @@ impl<'a> Terrain<'a> {
             sites,
             cells,
             links,
+            site_indices: indices,
             join_islands,
             landmasses: OnceCell::new(),
+            site_tiles: OnceCell::new(),
         })
     }
 
@@ -230,7 +239,7 @@ impl<'a> Terrain<'a> {
             seed,
             stage: TerrainStage::Converted,
             side: self.side,
-            tiles: geometry::raster::rasterize(self.side, &self.sites, &self.cells),
+            tiles: geometry::raster::rasterize_cached(self.side, &self.sites, self.site_tiles()),
             tiledata: geometry::raster::variations(self.side, rng),
             ground: None,
             populated_rooms: None,

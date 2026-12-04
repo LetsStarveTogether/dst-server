@@ -127,12 +127,19 @@ fn scatter(
     let side = map.side as usize;
     let half_side = f64::from(map.side) / 2.0;
     let mut entities = Vec::new();
+    let mut matched = Vec::with_capacity(side);
     for y in EDGE..side - EDGE {
-        for x in EDGE..side - EDGE {
-            let i = y * side + x;
+        let row_start = y * side;
+        find_matching_tiles(
+            &map.tiles[row_start + EDGE..row_start + side - EDGE],
+            water.tile,
+            &mut matched,
+        );
+        for &offset in &matched {
+            let x = EDGE + offset;
+            let i = row_start + x;
             // Distribution checks only the tile type; a layout may have reserved the tile.
-            if map.tiles[i] == water.tile
-                && rng.unit() < water.chance
+            if rng.unit() < water.chance
                 && let Some(prefab) = choices.pick(&mut || rng.unit())
             {
                 map.tiledata[i] |= 0x4000;
@@ -148,6 +155,54 @@ fn scatter(
         }
     }
     Ok(entities)
+}
+
+fn find_matching_tiles(row: &[u16], target: u16, out: &mut Vec<usize>) {
+    out.clear();
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is available on this host.
+        unsafe { find_matching_tiles_avx2(row, target, out) };
+        return;
+    }
+    for (x, &tile) in row.iter().enumerate() {
+        if tile == target {
+            out.push(x);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_matching_tiles_avx2(row: &[u16], target: u16, out: &mut Vec<usize>) {
+    use std::arch::x86_64::*;
+
+    let needle = _mm256_set1_epi16(target as i16);
+    let len = row.len();
+    let ptr = row.as_ptr();
+    let mut x = 0;
+    while x + 16 <= len {
+        // SAFETY: `x + 16 <= len`, so reading 16 u16 values (32 bytes) is in-bounds.
+        let chunk = unsafe { _mm256_loadu_si256(ptr.add(x) as *const __m256i) };
+        let eq = _mm256_cmpeq_epi16(chunk, needle);
+        let mask = _mm256_movemask_epi8(eq) as u32;
+        if mask != 0 {
+            // Each matching u16 sets two adjacent byte bits; mask to the even bits and scan in order.
+            let mut m = mask & 0x5555_5555;
+            while m != 0 {
+                let k = (m.trailing_zeros() >> 1) as usize;
+                out.push(x + k);
+                m &= m - 1;
+            }
+        }
+        x += 16;
+    }
+    while x < len {
+        if row[x] == target {
+            out.push(x);
+        }
+        x += 1;
+    }
 }
 
 // Hazardous has an empty countprefabs table. GetRandomWaterPoints still selects and shuffles

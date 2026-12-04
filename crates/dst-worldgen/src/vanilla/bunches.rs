@@ -1,5 +1,6 @@
 //! Expand the stock surface's spawner entities after ocean population and docks.
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 use anyhow::{Result, ensure};
 
@@ -92,6 +93,14 @@ const RULES: [(&str, Bunch); 7] = [
     ),
 ];
 
+static ORDERED_RULES: LazyLock<Vec<(&'static str, &'static Bunch)>> = LazyLock::new(|| {
+    let mut rules = LuaTable::with_capacity(RULES.len());
+    for (name, rule) in &RULES {
+        rules.insert_new(*name, rule);
+    }
+    rules.entries().collect()
+});
+
 /// Add off-grid entities to their prefab groups. Spawners stay in their existing groups.
 /// Coordinates and shared RNG follow BunchSpawnerRun on the 763928 unmodded surface.
 pub fn populate_bunches(
@@ -104,21 +113,20 @@ pub fn populate_bunches(
         u64::from(side).pow(2) == tiles.len() as u64,
         "bunch tile grid dimensions do not match"
     );
-    let mut rules = LuaTable::with_capacity(RULES.len());
-    for (name, rule) in &RULES {
-        rules.insert_new(*name, rule);
-    }
-    for (spawner, rule) in rules.entries() {
+    let mut placed_xy = Vec::new();
+    for &(spawner, rule) in ORDERED_RULES.iter() {
         let Some(markers) = groups.get(spawner) else {
             continue;
         };
+        let spacing_sq = rule.spacing * rule.spacing;
         let mut added = Vec::new();
         for marker in markers {
-            let start = added.len();
+            placed_xy.clear();
             let [min, max] = rule.count;
             let count = u32::from(min) + (next_unit() * f64::from(max - min + 1)) as u32;
             for _ in 0..count {
-                let [x, z] = choose_point(marker, rule, &added[start..], &mut next_unit);
+                let [x, z] =
+                    choose_point(marker, rule.radius, spacing_sq, &placed_xy, &mut next_unit);
                 // World units to tile centre. The game tests the tile only after spacing retries.
                 let [tx, tz] =
                     [x, z].map(|v| (f64::from(side) / 2.0 + 0.5 + v / 4.0).floor() as i32);
@@ -138,6 +146,7 @@ pub fn populate_bunches(
                 } else {
                     rule.prefab
                 };
+                placed_xy.push([x, z]);
                 added.push(GroundEntity {
                     prefab,
                     x,
@@ -155,15 +164,16 @@ pub fn populate_bunches(
 
 fn choose_point(
     marker: &GroundEntity,
-    rule: &Bunch,
-    placed: &[GroundEntity],
+    radius: f64,
+    spacing_sq: f64,
+    placed: &[[f64; 2]],
     next: &mut impl FnMut() -> f64,
 ) -> [f64; 2] {
     // On the twentieth try the original accepts the position even if it overlaps this bunch.
     let mut tries = 0;
     loop {
         tries += 1;
-        let r = next().powf(0.8) * rule.radius;
+        let r = next().powf(0.8) * radius;
         let mut dx = next() * r;
         let mut dz = (r * r - dx * dx).sqrt();
         if next() > 0.5 {
@@ -175,9 +185,9 @@ fn choose_point(
         let x = marker.x + dx;
         let z = marker.z + dz;
         if tries == 20
-            || placed.iter().all(|p| {
-                let (dx, dz) = (x - p.x, z - p.z);
-                dx * dx + dz * dz >= rule.spacing * rule.spacing
+            || placed.iter().all(|&[px, pz]| {
+                let (dx, dz) = (x - px, z - pz);
+                dx * dx + dz * dz >= spacing_sq
             })
         {
             return [x, z];

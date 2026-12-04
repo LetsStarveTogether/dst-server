@@ -67,7 +67,7 @@ fn cave_room_tiles_and_ordinary_population_match_native_from_seed() -> Result<()
 
         let mut rng = WorldRng::for_world(seed);
         let story = cave::with_rng(seed, &mut rng)?;
-        cave::with_population(&story, &mut rng, &|| Ok(()), |_, _, rooms, _, rng| {
+        cave::with_population(&story, &mut rng, &|| Ok(()), |_, _, _, rooms, _, rng| {
             let (count, digest) = population_digest(&rooms)?;
             assert_eq!(rooms.len(), ordinary.rooms);
             assert_eq!(count, ordinary.entities);

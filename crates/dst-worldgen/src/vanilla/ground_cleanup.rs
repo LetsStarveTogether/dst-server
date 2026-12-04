@@ -58,17 +58,23 @@ pub fn clean_ground(
 pub(in crate::vanilla) fn replace_singles(width: usize, height: usize, tiles: &mut [u16]) -> usize {
     let mut count = 0;
     for y in 1..height.saturating_sub(1) {
+        let row = y * width;
+        let mut left = tiles[row];
+        let mut left_land = land(left);
         for x in 1..width.saturating_sub(1) {
-            let i = y * width + x;
-            let left = tiles[i - 1];
-            let category = land(left);
-            if land(tiles[i]) != category
-                && land(tiles[i + 1]) == category
-                && land(tiles[i - width]) == category
-                && land(tiles[i + width]) == category
+            let i = row + x;
+            let current = tiles[i];
+            let current_land = land(current);
+            if current_land != left_land
+                && land(tiles[i + 1]) == left_land
+                && land(tiles[i - width]) == left_land
+                && land(tiles[i + width]) == left_land
             {
                 tiles[i] = left;
                 count += 1;
+            } else {
+                left = current;
+                left_land = current_land;
             }
         }
     }
@@ -89,16 +95,38 @@ fn remove_disconnected(
 ) -> usize {
     let mut reached = vec![false; tiles.len()];
     // START seeds its eight neighbours. It becomes reachable when a neighbour leads back.
-    let mut open = vec![start];
-    while let Some(i) = open.pop() {
-        let x = i % width;
-        let y = i / width;
-        for yy in y.saturating_sub(1)..=(y + 1).min(height - 1) {
-            for xx in x.saturating_sub(1)..=(x + 1).min(width - 1) {
-                let j = yy * width + xx;
-                if j != i && !reached[j] && walkable(tiles[j]) {
+    let mut open = Vec::with_capacity(tiles.len() / 2);
+    open.push((start % width, start / width, start));
+    let last_x = width - 1;
+    let last_y = height - 1;
+    while let Some((x, y, i)) = open.pop() {
+        if x > 0 && x < last_x && y > 0 && y < last_y {
+            let up = i - width;
+            let down = i + width;
+            for (nx, ny, j) in [
+                (x - 1, y - 1, up - 1),
+                (x, y - 1, up),
+                (x + 1, y - 1, up + 1),
+                (x - 1, y, i - 1),
+                (x + 1, y, i + 1),
+                (x - 1, y + 1, down - 1),
+                (x, y + 1, down),
+                (x + 1, y + 1, down + 1),
+            ] {
+                if !reached[j] && walkable(tiles[j]) {
                     reached[j] = true;
-                    open.push(j);
+                    open.push((nx, ny, j));
+                }
+            }
+        } else {
+            for yy in y.saturating_sub(1)..=(y + 1).min(last_y) {
+                let row = yy * width;
+                for xx in x.saturating_sub(1)..=(x + 1).min(last_x) {
+                    let j = row + xx;
+                    if j != i && !reached[j] && walkable(tiles[j]) {
+                        reached[j] = true;
+                        open.push((xx, yy, j));
+                    }
                 }
             }
         }

@@ -5,15 +5,15 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 use super::{
-    ConnectedRegions, GroundEntity, RegionStory, RoomGraph, RoomNode, SurfaceRoads, SurfaceTerrain,
-    TerrainStage, WorldRng,
+    ConnectedRegions, EncodedTopology, GroundEntity, RegionStory, RoomGraph, RoomNode,
+    SurfaceRoads, SurfaceTerrain, TerrainStage, WorldRng,
     background::copied_node_order,
     ground,
     terrain::{self, Terrain},
 };
 use crate::vanilla::{
     PrefabSwaps, SurfaceRoadSetting,
-    geometry::points::{invalid_tile, points_for_site},
+    geometry::points::{invalid_tile, points_for_cached_site_into},
     ground_cleanup::clean_ground,
     population,
 };
@@ -53,7 +53,7 @@ pub(in crate::vanilla) fn with_population<R>(
         want_topology,
         SurfaceRoadSetting::Never,
         &|| Ok(()),
-        |_, _, _, map, rooms, rng| finish(map, rooms, &story.prefab_swaps, rng),
+        |_, _, _, _, map, rooms, rng| finish(map, rooms, &story.prefab_swaps, rng),
     )
 }
 
@@ -66,6 +66,7 @@ pub(super) fn with_attempt_population<R>(
     check: &impl Fn() -> Result<()>,
     finish: impl FnOnce(
         &ConnectedRegions<'_>,
+        &EncodedTopology<'_>,
         &Terrain<'_>,
         Option<SurfaceRoads>,
         SurfaceTerrain,
@@ -80,7 +81,7 @@ pub(super) fn with_attempt_population<R>(
         if let Some(roads) = &roads {
             roads.paint(&mut map);
         }
-        map.ground = Some(ground::place(
+        let (placed, topology) = ground::place_measured(
             connected,
             frame,
             terrain,
@@ -88,7 +89,8 @@ pub(super) fn with_attempt_population<R>(
             rng,
             usize::MAX,
             want_topology,
-        )?);
+        )?;
+        map.ground = Some(placed);
         clean_ground(
             [map.side; 2],
             &mut map.tiles,
@@ -106,7 +108,7 @@ pub(super) fn with_attempt_population<R>(
             rng,
             limit,
         )?;
-        finish(connected, terrain, roads, map, rooms, rng)
+        finish(connected, &topology, terrain, roads, map, rooms, rng)
     })
 }
 
@@ -151,17 +153,16 @@ pub(super) fn populate<'a>(
             }
         }
     }
-    let geometry: HashMap<_, _> = terrain
-        .cells
-        .iter()
-        .zip(&terrain.sites)
-        .map(|(cell, site)| (cell.id, (site, &cell.polygon)))
-        .collect();
+    let site_tiles = terrain.site_tiles();
     let mut rooms = Vec::new();
+    let mut scratch_tiles = Vec::new();
+    let mut points = Vec::new();
+    let mut pop_scratch = population::PopulateScratch::default();
     for graph in graphs {
         for i in copied_node_order(graph) {
             let room = &graph.nodes[i];
-            let (site, polygon) = geometry[room.id.as_str()];
+            let index = terrain.site_indices[room.id.as_str()];
+            let site = &terrain.sites[index];
             if invalid_tile(site.tile)
                 || super::cave_population::CustomTiles::for_room(room.template).is_some()
             {
@@ -172,14 +173,14 @@ pub(super) fn populate<'a>(
             else {
                 continue;
             };
-            let points = points_for_site(
-                map.side,
-                site.position,
-                polygon,
+            points_for_cached_site_into(
+                site_tiles.get(index),
                 &map.tiles,
                 &map.tiledata,
                 || rng.next_word(),
-            )?;
+                &mut scratch_tiles,
+                &mut points,
+            );
             if points.is_empty() {
                 continue;
             }
@@ -192,6 +193,7 @@ pub(super) fn populate<'a>(
                     .map_or(&[], Vec::as_slice),
                 &points,
                 map,
+                &mut pop_scratch,
                 || rng.unit(),
             );
             rooms.push(PopulatedRoom {

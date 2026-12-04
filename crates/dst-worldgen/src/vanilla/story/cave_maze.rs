@@ -5,9 +5,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 
-use super::{
-    CaveStory, GroundEntity, LuaTable, SurfaceTerrain, TileFrame, WorldRng, terrain::Terrain,
-};
+use super::{CaveStory, GroundEntity, LuaTable, SurfaceTerrain, WorldRng, terrain::Terrain};
 use crate::vanilla::{
     PrefabSwaps,
     geometry::{
@@ -31,24 +29,18 @@ struct MazeRooms<'a> {
 }
 
 impl<'a> MazeRooms<'a> {
-    fn collect(story: &'a CaveStory, frame: &TileFrame<'_>) -> Self {
+    fn collect(story: &'a CaveStory, terrain: &Terrain<'_>) -> Self {
         let mut rooms = Self {
             labyrinth: Vec::new(),
             labyrinth_entrances: Vec::new(),
             mazes: LuaTable::new(),
             entrances: HashMap::new(),
         };
-        let indices: HashMap<_, _> = frame
-            .sites
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.id, i))
-            .collect();
         for node in story.region.rooms_in_tag_order() {
             let Some((task, _)) = node.id.split_once(':') else {
                 continue;
             };
-            let index = || indices[node.id.as_str()];
+            let index = || terrain.site_indices[node.id.as_str()];
             match node.template {
                 "Labyrinth" => rooms.labyrinth.push(index()),
                 "LabyrinthEntrance" => rooms.labyrinth_entrances.push(index()),
@@ -74,17 +66,17 @@ impl<'a> MazeRooms<'a> {
 
 pub(super) fn place(
     story: &CaveStory,
-    frame: &TileFrame<'_>,
     terrain: &Terrain<'_>,
     map: &mut SurfaceTerrain,
     rng: &mut WorldRng,
 ) -> Result<Vec<GroundEntity>> {
-    let rooms = MazeRooms::collect(story, frame);
+    let rooms = MazeRooms::collect(story, terrain);
+    let site_tiles = terrain.site_tiles();
     let mut entities = Vec::new();
     if !rooms.labyrinth.is_empty() {
         let bias = (rng.unit() * 10.0 - 2.5).floor() as i32;
         if let Some(region) =
-            MazeRegion::from_rooms(frame.side, &frame.sites, &terrain.cells, &rooms.labyrinth)
+            MazeRegion::from_cached_rooms(&terrain.cells, site_tiles, &rooms.labyrinth)
         {
             let points = run_labyrinth(&region, &mut map.tiles, bias, rng)?;
             let half = f64::from(map.side) / 2.0;
@@ -115,8 +107,7 @@ pub(super) fn place(
     }
 
     for (task, nodes) in rooms.mazes.entries() {
-        let Some(region) = MazeRegion::from_rooms(frame.side, &frame.sites, &terrain.cells, &nodes)
-        else {
+        let Some(region) = MazeRegion::from_cached_rooms(&terrain.cells, site_tiles, &nodes) else {
             continue;
         };
         let points = meta_maze::points(&region, 8, || rng.next_word());
