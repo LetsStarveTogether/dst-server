@@ -54,7 +54,7 @@ def check(directory: Path) -> None:
         )
     )
     output = directory / "room.7z"
-    result = command(directory, output, "--room-id", "shared-room")
+    result = command(directory, output, "--archive-root", "shared-room")
     assert result.returncode == 0, result.stderr
     receipt = json.loads(result.stdout)
     assert receipt["filename"].startswith("DST-shared-room-")

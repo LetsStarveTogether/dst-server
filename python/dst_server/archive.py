@@ -66,6 +66,7 @@ class ClusterArchive:
         *,
         bucket: str | None = None,
         endpoint: str | None = None,
+        proxy: str | None = None,
         region: str | None = None,
         access_key_id: str | SecretValue | None = None,
         secret_access_key: str | SecretValue | None = None,
@@ -77,6 +78,7 @@ class ClusterArchive:
         upload = self._archive.start_upload(
             bucket=bucket,
             endpoint=endpoint,
+            proxy=proxy,
             region=region,
             access_key_id=_secret(access_key_id),
             secret_access_key=_secret(secret_access_key),
@@ -107,11 +109,11 @@ async def export(
     number: int,
     *,
     configuration: ClusterConfig | None = None,
-    room_id: str | None = None,
+    archive_root: str | None = None,
     client_compatible: bool = False,
     compression_level: int | None = None,
 ) -> ClusterArchive:
-    """Export to memory, optionally adapting two shards for a client save slot."""
+    """Export to memory. archive_root names the directory inside the archive."""
     return ClusterArchive._from_native(
         await _export_archive(
             rooms,
@@ -120,7 +122,7 @@ async def export(
                 "configuration": None
                 if configuration is None
                 else configuration._native,
-                "room_id": room_id,
+                "archive_root": archive_root,
                 "client_compatible": client_compatible,
             },
             compression_level=compression_level,
@@ -186,6 +188,7 @@ async def restore(
 class UploadOptions(TypedDict, total=False):
     bucket: str | None
     endpoint: str | None
+    proxy: str | None
     region: str | None
     access_key_id: str | SecretValue | None
     secret_access_key: str | SecretValue | None

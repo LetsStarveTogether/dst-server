@@ -9,12 +9,11 @@ use tokio::{
 };
 
 use crate::{
-    archive::ClusterArchive,
+    archive::{ClusterArchive, MAX_ARCHIVE_BYTES},
     host_capnp::{archive, download},
     model::{Error, ErrorCode},
 };
 
-const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const CHUNK_BYTES: u64 = 256 * 1024;
 
 fn check_length(length: u64) -> Result<()> {

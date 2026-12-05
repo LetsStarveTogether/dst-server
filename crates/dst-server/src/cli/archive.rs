@@ -24,8 +24,9 @@ pub struct Arguments {
 #[derive(Args)]
 struct Source {
     number: u16,
+    /// Top-level directory inside the archive.
     #[arg(long, conflicts_with = "client_compatible")]
-    room_id: Option<String>,
+    archive_root: Option<String>,
     /// Adapt exactly one master and one secondary for a client save slot.
     #[arg(long)]
     client_compatible: bool,
@@ -40,7 +41,8 @@ struct Source {
 impl Source {
     async fn export(&self, rooms: &RoomStore) -> Result<ClusterArchive> {
         let options = ExportOptions {
-            room_id: self.room_id.clone(),
+            archive_root: self.archive_root.clone(),
+            compression_level: self.compression_level,
             client_compatible: self.client_compatible,
             configuration: self
                 .configuration
@@ -50,7 +52,7 @@ impl Source {
                 })
                 .transpose()?,
         };
-        Ok(archive::export_with(rooms, self.number, options, self.compression_level).await?)
+        Ok(archive::export_with(rooms, self.number, options).await?)
     }
 }
 

@@ -19,16 +19,11 @@ async fn import_to(source: ImportSource, destination: PathBuf) -> Result<Cluster
     Ok(imported.configuration().clone())
 }
 
-async fn compress_room(
-    root: &Path,
-    number: u16,
-    options: &ExportOptions,
-    level: u32,
-) -> ClusterArchive {
+async fn compress_room(root: &Path, number: u16, options: &ExportOptions) -> ClusterArchive {
     let reader = RoomReader::open(root).unwrap();
     prepare(&reader, number, options)
         .unwrap()
-        .compress(level)
+        .compress()
         .await
         .unwrap()
 }
@@ -62,7 +57,7 @@ async fn forge_export_preserves_empty_mod_settings_and_its_level() {
         .unwrap();
     let archive = prepare(&room, 1, &options())
         .unwrap()
-        .compress(DEFAULT_COMPRESSION_LEVEL)
+        .compress()
         .await
         .unwrap();
     assert!(contents(archive.try_clone().unwrap())["001/mods/modsettings.lua"].is_empty());
@@ -98,7 +93,7 @@ fn finish_solid_archive(
             .collect(),
         entries
             .iter()
-            .map(|(_, bytes)| sevenz_rust2::SourceReader::new(Cursor::new(bytes)))
+            .map(|(_, bytes)| sevenz_turbo::SourceReader::new(Cursor::new(bytes)))
             .collect(),
     )?;
     Ok(writer.finish()?)
@@ -249,12 +244,14 @@ async fn applying_custom_presets_preserves_local_files_on_conflicts() -> Result<
 async fn apply_import_replaces_cumulative_layers_and_preserves_other_files() {
     use std::os::unix::fs::MetadataExt;
     let source = cluster();
+    write_activity(source.path(), b"private-source-statistics");
     add_secondary(source.path());
     fs::remove_file(source.path().join("underground/worldgenoverride.lua")).unwrap();
     custom_settings(source.path());
     let imported = import_directory(source.path()).await;
     for level in [ImportLevel::Data, ImportLevel::Runtime, ImportLevel::All] {
         let target = cluster();
+        write_activity(target.path(), b"local-statistics");
         add_secondary(target.path());
         fs::rename(target.path().join("forest"), target.path().join("Surface")).unwrap();
         fs::rename(
@@ -290,19 +287,11 @@ async fn apply_import_replaces_cumulative_layers_and_preserves_other_files() {
             b"old world",
         )
         .unwrap();
-        fs::write(target.path().join(".dst-server.json"), br#"{"policy":{"idle_regeneration":true},"template":"custom","recovery":{"restarts_used":2}}"#).unwrap();
+        fs::write(target.path().join(".dst-server.json"), br#"{"policy":{"idle_regeneration":true},"template":"custom","recovery":{"phase":"used","shards":["Surface"]}}"#).unwrap();
         let mut room = RoomLock::try_acquire(target.path()).unwrap();
         let mut policy_state = crate::policy::PolicyState::default();
         policy_state.queue_mod_update(false).unwrap();
         policy_state.save(&mut room).unwrap();
-        room.update_state(|state| {
-            state.insert(
-                "agent_run".into(),
-                serde_json::json!({"active":true,"attempt_id":"previous-world"}),
-            );
-            Ok(())
-        })
-        .unwrap();
         drop(room);
         let before: BTreeMap<_, _> = tree(target.path()).into_iter().collect();
         let lock_inode = fs::metadata(target.path().join(crate::files::ROOM_LOCK_FILE))
@@ -413,7 +402,7 @@ async fn apply_import_replaces_cumulative_layers_and_preserves_other_files() {
             assert!(!target.path().join("Surface/leveldataoverride.lua").exists());
             assert!(!target.path().join("Below/worldgenoverride.lua").exists());
             // A restored configuration describes the files on disk, with removed overrides absent.
-            let shards = &configuration.as_value()["shards"];
+            let shards = &configuration.to_value()["shards"];
             assert!(shards["Surface"].get("level").is_none());
             assert!(shards["Below"].get("world").is_none());
         }
@@ -472,9 +461,9 @@ async fn apply_import_rejects_oversized_reencoded_state_before_replacing_saves()
     let imported = import_directory(source.path()).await;
     let target = cluster();
     drop(RoomLock::try_acquire(target.path())?);
-    // Re-encoding 1e1 as 1e+1 adds more bytes than removing agent_run saves.
+    // Re-encoding 1e1 as 1e+1 adds more bytes than removing the recovery field saves.
     let mut state = format!(
-        r#"{{"agent_run":true,"numbers":[{}],"padding":""#,
+        r#"{{"recovery":{{"phase":"clear"}},"numbers":[{}],"padding":""#,
         ["1e1"; 32].join(",")
     );
     state.push_str(&"x".repeat(crate::files::MAX_FILE_BYTES - state.len() - 2));
@@ -531,7 +520,7 @@ async fn templates_round_trip_to_new_rooms_and_cannot_replace_existing_worlds() 
         if let Some(fields) = index {
             fs::write(save.join("shardindex"), format!("return {{{fields}}}")).unwrap();
         }
-        let archive = compress_room(source.path(), 1, &options(), 1).await;
+        let archive = compress_room(source.path(), 1, &options()).await;
         let template = import_cluster(ImportSource::Archive(archive.file))
             .await
             .unwrap();
@@ -673,11 +662,12 @@ async fn native_progress_markers_and_local_world_history_prevent_empty_exports()
         }
         fs::remove_file(save.join(name)).unwrap();
     }
-    let mut state = serde_json::to_value(crate::policy::PolicyState::default()).unwrap();
-    state["activity"] = serde_json::json!({"sessions":{"forest":"PREVIOUS"}});
+    let state = serde_json::json!({"policy_state":{"closed_activity":{
+        "sessions":{"forest":"PREVIOUS"}, "last_active_at":"2026-01-02T00:00:00Z"
+    }}});
     fs::write(
         source.path().join(crate::files::STATE_FILE),
-        serde_json::json!({"policy_state":state}).to_string(),
+        state.to_string(),
     )
     .unwrap();
     let error = prepare(&reader, 1, &options()).err().unwrap();
@@ -707,13 +697,17 @@ async fn a_local_recovery_record_remembers_a_missing_or_newer_world() {
         serde_json::json!({"session_id":session,"snapshot_id":id,
         "world_file":format!("session/{session}/{id:010}")})
     };
-    let recorded = serde_json::json!({"session_id":session, "world_file":saved(54)["world_file"]});
+    let files = serde_json::json!({"forest":{
+        "session_id":session, "world_file":saved(54)["world_file"], "sha256":"ab".repeat(32)
+    }});
     let state = source.path().join(crate::files::STATE_FILE);
     let pinned = serde_json::json!({"phase":"pinned","target":{"snapshot_id":52,"shards":{"forest":{
         "original":saved(54),"target":saved(52),"before":"1".repeat(64),"after":"2".repeat(64)
     }}}});
-    for phase in ["observed", "confirmed"] {
-        let recovery = serde_json::json!({"phase":phase,"files":{"forest":recorded}});
+    for recovery in [
+        serde_json::json!({"phase":"observed","files":files}),
+        serde_json::json!({"phase":"confirmed","files":files,"rollback_before":54}),
+    ] {
         fs::write(
             &state,
             serde_json::json!({"recovery":recovery,"policy_state":{"mods":"unrelated damage"}})
@@ -783,7 +777,8 @@ async fn retiring_a_failed_shard_keeps_its_saved_world_accounted_for() {
     fs::write(
         source.path().join(crate::files::STATE_FILE),
         serde_json::json!({"recovery":{"phase":"observed","files":{"underground":{
-            "session_id":session, "world_file":format!("session/{session}/0000000002")
+            "session_id":session, "world_file":format!("session/{session}/0000000002"),
+            "sha256":"ab".repeat(32)
         }}}})
         .to_string(),
     )
@@ -810,7 +805,7 @@ async fn configured_shards_keep_names_used_by_archive_metadata() {
         let source = cluster();
         add_secondary(source.path());
         fs::rename(source.path().join("underground"), source.path().join(name)).unwrap();
-        let archive = compress_room(source.path(), 1, &options(), 1).await;
+        let archive = compress_room(source.path(), 1, &options()).await;
         for input in [
             ImportSource::Path(source.path().into()),
             ImportSource::Archive(zip_archive(&tree(source.path()))),
@@ -1078,7 +1073,7 @@ async fn event_rooms_restore_running_worlds_and_keep_independent_progress_after_
         fs::remove_dir_all(save.join("session")).unwrap();
         fs::write(save.join("shardindex"), b"return {server={}}").unwrap();
         fs::write(save.join(progress), b"persistent event progress").unwrap();
-        let archive = compress_room(source.path(), 1, &options(), 1).await;
+        let archive = compress_room(source.path(), 1, &options()).await;
         let directory = tempfile::tempdir().unwrap();
         let restored = directory.path().join("new");
         import_to(ImportSource::Archive(archive.file), restored.clone())
@@ -1344,20 +1339,21 @@ async fn client_import_counts_inherited_mods_toward_the_cluster_limit() -> Resul
 async fn native_import_preserves_empty_and_missing_shard_mod_lists() {
     let source = cluster();
     add_secondary(source.path());
-    for missing in [false, true] {
-        if missing {
+    for removed in [false, true] {
+        if removed {
             fs::remove_dir_all(source.path().join("underground/save")).unwrap();
+            fs::remove_file(source.path().join("forest/modoverrides.lua")).unwrap();
         }
         let imported = import_directory(source.path()).await;
         let config = imported.configuration().resolved();
-        assert_eq!(
-            config["shards"]["underground"]["mods"]["entries"],
-            serde_json::json!({})
-        );
-        assert_eq!(
-            config["shards"]["forest"]["mods"]["entries"]["workshop-123"]["enabled"],
-            true
-        );
+        for name in ["forest", "underground"] {
+            let entries = &config["shards"][name]["mods"]["entries"];
+            if name == "forest" && !removed {
+                assert_eq!(entries["workshop-123"]["enabled"], true);
+            } else {
+                assert_eq!(*entries, serde_json::json!({}));
+            }
+        }
     }
 }
 
@@ -1450,7 +1446,7 @@ async fn native_transfers_reject_shards_named_for_game_storage() {
         &RoomReader::open(source.path()).unwrap(),
         1,
         &ExportOptions {
-            room_id: Some("Room".into()),
+            archive_root: Some("Room".into()),
             ..Default::default()
         },
     )
@@ -1514,10 +1510,9 @@ async fn exported_wrappers_preserve_the_full_save_path_depth() {
             source.path(),
             7,
             &ExportOptions {
-                room_id: Some(name.into()),
+                archive_root: Some(name.into()),
                 ..Default::default()
             },
-            DEFAULT_COMPRESSION_LEVEL,
         )
         .await;
         let imported = import_cluster(ImportSource::Archive(archive.into_file()))
@@ -1569,8 +1564,8 @@ async fn import_rejects_oversized_sevenz_header_before_allocating_it() -> Result
         .unwrap();
     assert!(
         matches!(
-            error.downcast_ref::<sevenz_rust2::Error>(),
-            Some(sevenz_rust2::Error::MaxMemLimited { .. })
+            error.downcast_ref::<sevenz_turbo::Error>(),
+            Some(sevenz_turbo::Error::EndHeaderTooLarge { .. })
         ),
         "{error:#}"
     );
@@ -1683,7 +1678,7 @@ async fn import_uses_explicit_settings_and_rejects_ambiguous_master_roles() {
     .unwrap();
     let imported = import_directory(source.path()).await;
     assert_eq!(
-        imported.configuration().as_value()["shards"]["forest"]["world"]["overrides"]["kind"],
+        imported.configuration().to_value()["shards"]["forest"]["world"]["overrides"]["kind"],
         "loaded_forest"
     );
     assert_eq!(
@@ -1739,16 +1734,55 @@ async fn import_uses_explicit_settings_and_rejects_ambiguous_master_roles() {
 }
 
 #[tokio::test]
+async fn shard_index_encodings_select_the_same_session_and_settings() -> Result<()> {
+    use crate::saves::{KleiEncoding, Save, encode_klei};
+
+    let source = cluster();
+    let room = Save::open(source.path()).await?;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("room.zip");
+    let index = b"return {session_id='0123456789ABCDEF',server={max_players=32},world={}}";
+    for encoding in [
+        KleiEncoding::Plain,
+        KleiEncoding::Klei1,
+        KleiEncoding::Klei1D,
+    ] {
+        fs::write(
+            source.path().join("forest/save/shardindex"),
+            encode_klei(index, encoding)?,
+        )?;
+        assert_eq!(
+            room.active_session("forest")?.as_deref(),
+            Some("0123456789ABCDEF")
+        );
+        assert_eq!(room.config()?.settings.max_players(), 32);
+
+        let mut input = zip_archive(&tree(source.path()));
+        input.rewind()?;
+        std::io::copy(&mut input, &mut File::create(&path)?)?;
+        let imported = import_cluster(ImportSource::Path(path.clone())).await?;
+        assert_eq!(imported.configuration().data().settings().max_players(), 32);
+        let map = crate::maps::read_path(
+            path.clone(),
+            Some("forest".into()),
+            None,
+            Default::default(),
+        )
+        .await?;
+        assert_eq!(map.origin.session.as_deref(), Some("0123456789ABCDEF"));
+        assert_eq!(map.origin.snapshot_id, Some(1));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn archive_generation_reads_native_settings_and_presets_without_progress() -> Result<()> {
     let source = cluster();
     add_secondary(source.path());
     custom_settings(source.path());
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join("room.zip");
-    let mut input = zip_archive(&tree(source.path()));
-    input.rewind()?;
-    std::io::copy(&mut input, &mut File::create(&path)?)?;
-    let save = crate::saves::Save::open_archive(path).await?;
+    let unused = "forest/save/world_presets/CUSTOM_冬 日.wgp";
+    File::create(source.path().join(unused))?.set_len(crate::files::MAX_FILE_BYTES as u64 + 1)?;
+    let save = crate::saves::Save::from_archive_config(zip_archive(&tree(source.path()))).await?;
     let config = save.config()?;
     assert_eq!(
         config.settings.cluster_key().as_deref(),
@@ -1756,12 +1790,26 @@ async fn archive_generation_reads_native_settings_and_presets_without_progress()
     );
     assert!(config.shards["underground"].settings.encode_user_path());
     let files = save.files().unwrap();
+    assert!(!files.contains_key(Path::new(unused)));
     assert_eq!(
         files[Path::new("forest/save/world_presets/CUSTOM_冬 日.wsp")],
         PRESET
     );
     assert!(!files.keys().any(|p| p.starts_with("forest/save/session")));
     assert!(!files.contains_key(Path::new("cluster_token.txt")));
+
+    let invalid = zip_archive(&[
+        ("Master/server.ini".into(), vec![]),
+        ("Master/worldgenoverride.lua/child".into(), vec![]),
+    ]);
+    let error = crate::saves::Save::from_archive_config(invalid)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("worldgenoverride.lua must be a regular file")
+    );
     Ok(())
 }
 
@@ -1792,8 +1840,6 @@ async fn map_from_archive_reads_only_the_selected_shards_world() -> Result<()> {
         archive.start_file(name, options)?;
         archive.write_all(bytes.as_bytes())?;
     }
-    archive.start_file("Slot/Caves/save/session/other/0000000009", options)?;
-    std::io::copy(&mut std::io::repeat(0).take(4 * 1024 * 1024), &mut archive)?;
     archive.finish()?;
 
     let map = crate::maps::read_path(path, Some("Master".into()), None, Default::default()).await?;
@@ -1804,15 +1850,24 @@ async fn map_from_archive_reads_only_the_selected_shards_world() -> Result<()> {
 }
 
 #[tokio::test]
-async fn zip_snapshot_crc_errors_follow_snapshot_number_when_scanning() -> Result<()> {
+async fn zip_reads_only_selected_world_and_player_snapshots() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("room.zip");
     let options = SimpleFileOptions::default().compression_method(::zip::CompressionMethod::Stored);
     let session = "Master/save/session/0123456789ABCDEF";
     for corrupt in [1, 3] {
         let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+        archive.start_file("Caves/save/shardindex", options)?;
+        archive.write_all(br#"return {server={},session_id="FEDCBA9876543210"}"#)?;
+        archive.start_file("Caves/save/session/FEDCBA9876543210/0000000006", options)?;
+        archive.write_all(CAVE)?;
         archive.start_file("Master/save/shardindex", options)?;
         archive.write_all(br#"return {server={},session_id="0123456789ABCDEF"}"#)?;
+        archive.start_file(format!("{session}/KU_mixedCase/0000000001"), options)?;
+        archive.start_file(format!("{session}/KU_MixedCase/0000000001"), options)?;
+        let old_player = archive.get_ref().unwrap().position() as usize;
+        archive.write_all(b"old player")?;
+        archive.start_file(format!("{session}/KU_MixedCase/0000000002"), options)?;
         archive.start_file(format!("{session}/{corrupt:010}"), options)?;
         let offset = archive.get_ref().unwrap().position() as usize;
         archive.write_all(FOREST)?;
@@ -1822,7 +1877,20 @@ async fn zip_snapshot_crc_errors_follow_snapshot_number_when_scanning() -> Resul
         }
         let mut bytes = archive.finish()?.into_inner();
         bytes[offset] ^= 1;
+        bytes[old_player] ^= 1;
         fs::write(&path, bytes)?;
+        let world = crate::saves::inspect_world(&path, Some("Master".into()), Some(2)).await?;
+        assert_eq!(world.snapshot_id, Some(2));
+        let players = crate::saves::list_players(&path, None, false).await?;
+        assert_eq!(players.len(), 2);
+        assert_eq!(players[0].userid, "KU_MixedCase");
+        assert_eq!(players[1].userid, "KU_mixedCase");
+        assert_eq!(
+            players[0].player.state,
+            crate::saves::PlayerSnapshotState::Despawned
+        );
+        assert_eq!(players[0].snapshot_count, 2);
+        let inspection = crate::saves::inspect(&path).await;
         let result = crate::maps::read_path(
             path.clone(),
             Some("Master".into()),
@@ -1832,11 +1900,62 @@ async fn zip_snapshot_crc_errors_follow_snapshot_number_when_scanning() -> Resul
         .await;
         if corrupt == 1 {
             assert_eq!(result?.origin.snapshot_id, Some(2));
+            let shards = inspection?.shards;
+            assert_eq!(shards["Caves"].world.as_ref().unwrap().snapshot_id, Some(6));
+            let summary = &shards["Master"];
+            assert_eq!(summary.latest_snapshot_id, Some(5));
+            assert_eq!(summary.snapshot_count, 4);
+            assert_eq!(summary.world.as_ref(), Some(&world));
         } else {
+            assert!(inspection.unwrap_err().to_string().contains("CRC"));
             let error = result.unwrap_err();
             assert!(error.to_string().contains("CRC"), "{error:#}");
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_import_checks_the_unused_tail_of_a_solid_block() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("room.7z");
+    let mut writer = ArchiveWriter::new(File::create(&path)?)?;
+    writer.set_content_methods(vec![sevenz_turbo::EncoderMethod::COPY.into()]);
+    let marker = b"unrelated cache";
+    finish_solid_archive(
+        writer,
+        &[
+            (
+                "Master/save/shardindex".into(),
+                br#"return {server={},session_id="0123456789ABCDEF"}"#.to_vec(),
+            ),
+            (
+                "Master/save/session/0123456789ABCDEF/0000000001".into(),
+                FOREST.to_vec(),
+            ),
+            ("cache".into(), marker.to_vec()),
+            ("tail".into(), b"tail".to_vec()),
+        ],
+    )?;
+    let mut bytes = fs::read(&path)?;
+    let offset = bytes
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .unwrap();
+    bytes[offset] ^= 1;
+    fs::write(&path, bytes)?;
+    let world = crate::saves::inspect_world(&path, Some("Master".into()), None).await?;
+    assert_eq!(world.snapshot_id, Some(1));
+    let error = import_cluster((&path).into())
+        .await
+        .err()
+        .context("accepted damaged cache")?;
+    assert!(
+        error
+            .downcast_ref::<sevenz_turbo::Error>()
+            .is_some_and(sevenz_turbo::Error::has_checksum_mismatch),
+        "{error:#}"
+    );
     Ok(())
 }
 
@@ -1889,6 +2008,9 @@ async fn solid_archive_falls_back_by_snapshot_number_only_past_incomplete_worlds
     ]);
     write(&entries)?;
     assert_eq!(read(None).await?.origin.snapshot_id, Some(5));
+    let summary = &crate::saves::inspect(&path).await?.shards["Master"];
+    assert_eq!(summary.player_count, 1);
+    assert_eq!(summary.world.as_ref().unwrap().snapshot_id, Some(5));
     assert_eq!(read(Some(2)).await?.origin.snapshot_id, Some(2));
     let error = read(Some(7)).await.unwrap_err();
     assert!(
@@ -1906,6 +2028,8 @@ async fn solid_archive_falls_back_by_snapshot_number_only_past_incomplete_worlds
         write(&entries)?;
         let error = read(None).await.unwrap_err();
         assert!(error.to_string().contains(expected), "{error:#}");
+        let error = crate::saves::inspect(&path).await.unwrap_err();
+        assert!(error.to_string().contains("/0000000006"), "{error:#}");
         entries.pop();
     }
     Ok(())
@@ -1913,7 +2037,7 @@ async fn solid_archive_falls_back_by_snapshot_number_only_past_incomplete_worlds
 
 #[tokio::test]
 async fn imports_sevenz_lzma_lzma2_and_zstandard() {
-    use sevenz_rust2::encoder_options::{LzmaOptions, ZstandardOptions};
+    use sevenz_turbo::encoder_options::{LzmaOptions, ZstandardOptions};
     let source = cluster();
     let entries = tree(source.path());
     for method in [
@@ -1992,11 +2116,7 @@ async fn imports_native_directories_zip_and_exported_sevenz_with_the_same_rules(
                 } else {
                     options()
                 };
-                ImportSource::Archive(
-                    compress_room(source.path(), 7, &options, DEFAULT_COMPRESSION_LEVEL)
-                        .await
-                        .into_file(),
-                )
+                ImportSource::Archive(compress_room(source.path(), 7, &options).await.into_file())
             }
         };
         let configuration = import_to(input, output.clone()).await.unwrap();
@@ -2192,7 +2312,6 @@ async fn import_detects_client_configuration_and_restores_player_paths() {
                         client_compatible: true,
                         ..Default::default()
                     },
-                    DEFAULT_COMPRESSION_LEVEL,
                 )
                 .await,
             );
@@ -2227,7 +2346,6 @@ async fn client_import_rejects_invalid_and_colliding_player_paths_before_writing
                 client_compatible: true,
                 ..Default::default()
             },
-            DEFAULT_COMPRESSION_LEVEL,
         )
         .await,
     );
@@ -2376,7 +2494,7 @@ async fn import_rejects_ambiguous_unsafe_and_corrupt_inputs_without_publishing()
     }
     let root = tempfile::tempdir().unwrap();
     let output = root.path().join("result");
-    let mut archive = compress_room(fixture.path(), 7, &options(), DEFAULT_COMPRESSION_LEVEL)
+    let mut archive = compress_room(fixture.path(), 7, &options())
         .await
         .into_file();
     archive
@@ -2474,14 +2592,9 @@ async fn export_reads_an_owned_room_without_service_calls_or_disk_artifacts() {
     add_secondary(&directory);
     fs::remove_file(directory.join("underground/server.ini")).unwrap();
     fs::write(directory.join(".dst-server.json"), b"private-agent-state").unwrap();
-    let archive = export_room(
-        &RoomStore::new(root),
-        1,
-        options(),
-        DEFAULT_COMPRESSION_LEVEL,
-    )
-    .await
-    .unwrap();
+    let archive = export_room(&RoomStore::new(root), 1, options())
+        .await
+        .unwrap();
     assert!(!directory.join(".dst-archives").exists());
     assert_eq!(
         fs::read(directory.join(".dst-server.json")).unwrap(),
@@ -2508,6 +2621,16 @@ const CAVE: &[u8] = br#"return {
     map={prefab="cave",width=1,height=1,tiles="VlJTTgABAAAAAgA=",persistdata={},
         topology={ids={},nodes={},edges={},colours={},level_type="SURVIVAL"}}
 }"#;
+
+fn write_activity(root: &Path, contents: &[u8]) {
+    for name in [
+        crate::files::ACTIVITY_FILE,
+        ".dst.turso-wal",
+        ".dst.turso-tshm",
+    ] {
+        fs::write(root.join(name), contents).unwrap();
+    }
+}
 
 fn cluster() -> TempDir {
     let root = tempfile::tempdir().unwrap();
@@ -2581,19 +2704,19 @@ fn add_secondary(root: &Path) {
 
 fn options() -> ExportOptions {
     ExportOptions {
-        room_id: Some("001".into()),
+        archive_root: Some("001".into()),
         ..Default::default()
     }
 }
 
 fn contents(archive: ClusterArchive) -> BTreeMap<String, Vec<u8>> {
     let mut reader =
-        sevenz_rust2::ArchiveReader::new(archive.file, sevenz_rust2::Password::empty()).unwrap();
+        sevenz_turbo::ArchiveReader::new(archive.file, sevenz_turbo::Password::empty()).unwrap();
     assert!(reader.archive().blocks.iter().all(|block| {
         block.coders.iter().any(|coder| {
-            coder.encoder_method_id() == sevenz_rust2::EncoderMethod::ID_LZMA2
-                // Preset 9 uses a 64 MiB dictionary, encoded as property 28.
-                && coder.properties() == [28]
+            coder.encoder_method_id() == sevenz_turbo::EncoderMethod::ID_LZMA2
+                // The encoder can shrink the 64 MiB dictionary for small files.
+                && matches!(coder.properties(), [0..=28])
         })
     }));
     let mut files = BTreeMap::new();
@@ -2612,6 +2735,11 @@ fn contents(archive: ClusterArchive) -> BTreeMap<String, Vec<u8>> {
 async fn round_trip_preserves_native_progress_and_removes_targeted_credentials() {
     for (client, source_encoded) in [(false, false), (true, false), (false, true), (true, true)] {
         let root = cluster();
+        write_activity(root.path(), b"private-statistics");
+        write_activity(
+            &root.path().join("forest/save/session/0123456789ABCDEF"),
+            b"private-statistics",
+        );
         if client {
             add_secondary(root.path());
         }
@@ -2694,7 +2822,7 @@ async fn round_trip_preserves_native_progress_and_removes_targeted_credentials()
             b"new world",
         )
         .unwrap();
-        let files = contents(prepared.compress(DEFAULT_COMPRESSION_LEVEL).await.unwrap());
+        let files = contents(prepared.compress().await.unwrap());
         assert_eq!(fs::read(index_path).unwrap(), before);
         assert_eq!(files.len(), if client { 24 } else { 17 });
         assert!(
@@ -2801,16 +2929,14 @@ async fn replacing_worlds_requires_a_readable_head_in_the_indexed_session() -> R
         client_compatible: true,
         ..Default::default()
     };
-    let latest = source
-        .path()
-        .join("forest/save/session/0123456789ABCDEF/0000000002");
+    let latest = "forest/save/session/0123456789ABCDEF/0000000002";
     for bad in [
         &FOREST[..FOREST.len() / 2],
         CAVE,
         b"opaque",
         b"local savedata = {}",
     ] {
-        fs::write(&latest, bad)?;
+        fs::write(source.path().join(latest), bad)?;
         assert!(prepare(&room, 7, &slot).is_err());
         for input in [
             ImportSource::Path(source.path().into()),
@@ -2820,11 +2946,13 @@ async fn replacing_worlds_requires_a_readable_head_in_the_indexed_session() -> R
             assert_apply_rejected(&imported, target.path(), ImportLevel::Data, "0000000002");
         }
     }
-    fs::write(latest, FOREST)?;
+    let wrapped = crate::saves::encode_klei(FOREST, crate::saves::KleiEncoding::Klei1D)?;
+    fs::write(source.path().join(latest), &wrapped)?;
     prepare(&room, 7, &slot)?;
     import_directory(source.path())
         .await
         .apply(target.path(), ImportLevel::Data)?;
+    assert_eq!(fs::read(target.path().join(latest))?, wrapped);
     fs::remove_dir_all(source.path().join("forest/save"))?;
     assert!(prepare(&room, 7, &slot).is_err());
     prepare(&room, 7, &options())?;
@@ -2837,7 +2965,7 @@ fn client_export_fills_missing_master_slot_strings() -> Result<()> {
     add_secondary(root.path());
     let room = RoomReader::open(root.path())?;
     let index = root.path().join("forest/save/shardindex");
-    let mut config = ClusterConfig::load(&room)?.into_value();
+    let mut config = ClusterConfig::load(&room)?.to_value();
     config["settings"]["cluster_name"] = serde_json::Value::Null;
     config["settings"]["cluster_description"] = "Lobby".into();
     let options = ExportOptions {
@@ -2882,7 +3010,7 @@ async fn customized_configuration_preserves_topology_and_native_source_encoding(
     let root = cluster();
     add_secondary(root.path());
     let lock = RoomLock::try_acquire(root.path()).unwrap();
-    let mut value = ClusterConfig::load(&lock).unwrap().into_value();
+    let mut value = ClusterConfig::load(&lock).unwrap().to_value();
     value["settings"]["cluster_name"] = "Customized archive".into();
     value["shards"]["forest"]["settings"]["encode_user_path"] = true.into();
     let mut options = ExportOptions {
@@ -2896,7 +3024,7 @@ async fn customized_configuration_preserves_topology_and_native_source_encoding(
             .contains("preserve source player path encoding")
     );
     options.client_compatible = true;
-    options.room_id = None;
+    options.archive_root = None;
     value["shards"]["underground"]["settings"]["id"] = 4.into();
     options.configuration = Some(ClusterConfig::from_value(value.clone()).unwrap().into());
     assert!(
@@ -2911,7 +3039,7 @@ async fn customized_configuration_preserves_topology_and_native_source_encoding(
     let files = contents(
         prepare(&lock, 1, &options)
             .unwrap()
-            .compress(DEFAULT_COMPRESSION_LEVEL)
+            .compress()
             .await
             .unwrap(),
     );
@@ -2943,7 +3071,7 @@ async fn customized_configuration_preserves_topology_and_native_source_encoding(
         &lock,
         1,
         &ExportOptions {
-            room_id: Some("001".into()),
+            archive_root: Some("001".into()),
             ..Default::default()
         },
     )
@@ -3031,17 +3159,20 @@ fn client_exports_require_two_shards_and_reject_ambiguous_destinations() {
             .contains("exactly two shards")
     );
     add_secondary(root.path());
-    options.room_id = Some("custom".into());
+    options.archive_root = Some("custom".into());
     assert!(
         prepare(&reader, 7, &options)
             .err()
             .unwrap()
             .to_string()
-            .contains("room_id cannot be overridden")
+            .contains("archive_root cannot be overridden")
     );
-    options.room_id = None;
+    options.archive_root = None;
     fs::remove_file(root.path().join("cluster_token.txt")).unwrap();
-    assert_eq!(prepare(&reader, 7, &options).unwrap().room_id, "Cluster_7");
+    assert_eq!(
+        prepare(&reader, 7, &options).unwrap().archive_root,
+        "Cluster_7"
+    );
 
     let collision = root
         .path()
@@ -3067,7 +3198,7 @@ fn client_exports_require_two_shards_and_reject_ambiguous_destinations() {
             .contains("exactly two shards")
     );
     options.client_compatible = false;
-    options.room_id = Some("007".into());
+    options.archive_root = Some("007".into());
     assert!(prepare(&reader, 7, &options).is_ok());
 }
 
@@ -3080,15 +3211,25 @@ async fn stopped_export_waits_for_compression_before_locking_the_room() -> Resul
     fs::create_dir(&directory)?;
     fs::write(host.quadlet_dir.join("dst-001.container"), "")?;
 
+    let options = crate::host::ExportOptions {
+        require_stopped: true,
+        ..Default::default()
+    };
     let permit = COMPRESSION.acquire().await?;
-    for level in [0, 10] {
-        let invalid = std::pin::pin!(host.export(1, true, false, level));
+    for compression_level in [0, 10] {
+        let invalid = std::pin::pin!(host.export(
+            1,
+            crate::host::ExportOptions {
+                compression_level,
+                ..options
+            }
+        ));
         assert!(matches!(
             futures::poll!(invalid),
             std::task::Poll::Ready(Err(_))
         ));
     }
-    let mut export = std::pin::pin!(host.export(1, true, false, DEFAULT_COMPRESSION_LEVEL));
+    let mut export = std::pin::pin!(host.export(1, options));
     assert!(futures::poll!(&mut export).is_pending());
     let _owner = RoomLock::try_acquire(directory)?;
     drop(permit);
@@ -3334,7 +3475,7 @@ async fn import_uses_saved_options_until_both_world_presets_replace_them() -> Re
             format!("return {{{world}}}"),
         )?;
         let imported = import_directory(root.path()).await;
-        let config = imported.configuration().as_value();
+        let config = imported.configuration().to_value();
         assert_eq!(config["settings"]["game_mode"], "survival", "{world}");
         let master = &config["shards"]["Master"];
         assert!(master["world"].is_object());
@@ -3348,7 +3489,7 @@ async fn import_uses_saved_options_until_both_world_presets_replace_them() -> Re
         "return {id='EXPLICIT',name='world',desc='',location='forest',overrides={task_set='default'}}",
     )?;
     let imported = import_directory(root.path()).await;
-    let config = imported.configuration().as_value();
+    let config = imported.configuration().to_value();
     assert_eq!(config["shards"]["Master"]["level"]["id"], "EXPLICIT");
     assert_eq!(config["settings"]["game_mode"], "survival");
     let saved = lua::parse_return_table(std::str::from_utf8(&imported.files()[index])?)?;
@@ -3371,7 +3512,7 @@ async fn import_keeps_the_matching_event_level_with_both_presets_enabled() -> Re
         "return {override_enabled=true,preset='QUAGMIRE'}",
     )?;
     let imported = import_directory(root.path()).await;
-    let config = imported.configuration().as_value();
+    let config = imported.configuration().to_value();
     assert_eq!(config["settings"]["game_mode"], "quagmire");
     assert_eq!(config["shards"]["Master"]["level"]["name"], "Feast");
     Ok(())
@@ -3414,7 +3555,7 @@ async fn import_uses_custom_preset_bases_instead_of_stale_indexed_levels() -> Re
         ImportSource::Archive(zip_archive(&tree(root.path()))),
     ] {
         let imported = import_cluster(input).await?;
-        let config = imported.configuration().as_value();
+        let config = imported.configuration().to_value();
         assert_eq!(config["settings"]["cluster_name"], "Top");
         assert_eq!(config["shards"]["Top"]["settings"]["is_master"], true);
         for (name, location, _) in shards {
@@ -3451,7 +3592,7 @@ async fn import_ignores_disabled_presets_when_inferring_the_master() -> Result<(
     }
     let imported = import_directory(root.path()).await;
     assert_eq!(
-        imported.configuration().as_value()["settings"]["cluster_name"],
+        imported.configuration().to_value()["settings"]["cluster_name"],
         "Above"
     );
     fs::write(
@@ -3460,7 +3601,7 @@ async fn import_ignores_disabled_presets_when_inferring_the_master() -> Result<(
     )?;
     let imported = import_directory(root.path()).await;
     assert_eq!(
-        imported.configuration().as_value()["settings"]["cluster_name"],
+        imported.configuration().to_value()["settings"]["cluster_name"],
         "Below"
     );
     Ok(())

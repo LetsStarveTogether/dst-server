@@ -53,7 +53,9 @@ async def check_export(directory: Path) -> None:
     assert not Save.from_files(replacement.to_files()).has_worlds()
     replacement.settings.cluster_name = "Share fixture"
     replacement.settings.cluster_password = "private-password"
-    with await export(rooms, 3, room_id="shared", configuration=replacement) as archive:
+    with await export(
+        rooms, 3, archive_root="shared", configuration=replacement
+    ) as archive:
         assert archive.filename.startswith("DST-shared-")
         assert archive.stream.seekable()
         contents = archive.stream.read()
@@ -142,7 +144,7 @@ async def check_open(directory: Path, index: str) -> None:
         assert config.settings.steam_group_id == 123
         assert "client-password" not in repr(config)
         assert save.has_worlds()
-        assert save.get_session("Master") == "0123456789ABCDEF"
+        assert save.active_session("Master") == "0123456789ABCDEF"
         latest, complete = save.list_snapshots("Master")
         assert complete == SnapshotRef("Master", "0123456789ABCDEF", 1)
         assert latest.snapshot_id == 2
@@ -304,10 +306,20 @@ async def check_apply_acl(imported: ImportedCluster, directory: Path) -> None:
     assert acls.keys().isdisjoint(os.listxattr(target))
 
 
-async def check_formats() -> None:
+async def check_formats(directory: Path) -> None:
+    import bz2
     import gzip
+    import lzma
     import tarfile
-    from zipfile import ZIP_DEFLATED, ZipFile
+    from compression import zstd
+    from zipfile import (
+        ZIP_BZIP2,
+        ZIP_DEFLATED,
+        ZIP_LZMA,
+        ZIP_STORED,
+        ZIP_ZSTANDARD,
+        ZipFile,
+    )
 
     session = "Master/save/session/0123456789ABCDEF"
     entries = {
@@ -318,9 +330,12 @@ async def check_formats() -> None:
         f"{session}/世界.meta": b"metadata\x00\xff",
     }
     stream = BytesIO()
-    with ZipFile(stream, "w", compression=ZIP_DEFLATED) as writer:
-        for name, data in entries.items():
-            writer.writestr(f"Room/{name}", data)
+    methods = (ZIP_STORED, ZIP_BZIP2, ZIP_LZMA, ZIP_DEFLATED, ZIP_ZSTANDARD)
+    with ZipFile(stream, "w") as writer:
+        for (name, data), method in zip(entries.items(), methods, strict=True):
+            writer.writestr(f"Room/{name}", data, compress_type=method)
+        writer.writestr("Room/cache", b"cache", compress_type=ZIP_ZSTANDARD)
+        crc = writer.getinfo("Room/cache").CRC.to_bytes(4, "little")
     zipped = stream.getvalue()
 
     stream = BytesIO()
@@ -329,12 +344,31 @@ async def check_formats() -> None:
             info = tarfile.TarInfo(f"./Room/{name}")
             info.size = len(data)
             writer.addfile(info, BytesIO(data))
-    compressed = gzip.compress(stream.getvalue())
+    tar = stream.getvalue()
+    compressed = gzip.compress(tar)
 
-    for data in (zipped, compressed):
+    path = directory / "no_extension"
+    for data in (
+        zipped,
+        tar,
+        compressed,
+        bz2.compress(tar),
+        lzma.compress(tar),
+        zstd.compress(tar),
+        b"\x50\x2a\x4d\x18" + bytes(4) + zstd.compress(tar),  # Skippable Zstd frame.
+    ):
         with ClusterArchive("unknown.bin", BytesIO(data)) as source:
             imported = await import_cluster(source)
         assert imported.read_file(f"{session}/世界.meta") == b"metadata\x00\xff"
+        path.write_bytes(data)
+        assert (await maps.read(path, shard="Master")).origin.snapshot_id == 1
+
+    # Corrupt only the checksum of an unrelated entry, in both ZIP headers.
+    assert zipped.count(crc) == 2
+    path.write_bytes(zipped.replace(crc, bytes(4)))
+    assert (await maps.read(path, shard="Master")).origin.snapshot_id == 1
+    with assert_raises(DstError, match="CRC"):
+        await import_cluster(path)
 
     stream = BytesIO()
     with tarfile.open(fileobj=stream, mode="w") as writer:
@@ -367,7 +401,8 @@ class Secret:
 
 
 async def check_upload() -> None:
-    payload = b"binary archive\0\xff" * 1024
+    # The ZIP signature takes precedence over a misleading .7z filename.
+    payload = b"PK\x03\x04" + b"binary archive\0\xff" * 1024
     with fake_s3_server() as s3:
         environment = {
             "AWS_ALLOW_HTTP": "true",
@@ -377,6 +412,7 @@ async def check_upload() -> None:
             "AWS_SECRET_ACCESS_KEY": "environment-secret",
             "AWS_SESSION_TOKEN": "environment-token",
             "AWS_REGION": "environment-region",
+            "AWS_PROXY_EXCLUDES": "store.invalid",
             "NO_PROXY": "127.0.0.1",
             "no_proxy": "127.0.0.1",
         }
@@ -398,14 +434,27 @@ async def check_upload() -> None:
                 assert "Credential=environment-key/" in authorization
                 assert "/environment-region/s3/" in authorization
                 assert token == "environment-token"
-                assert content_type == "application/x-7z-compressed"
+                assert content_type == "application/zip"
+
+                await archive.upload(endpoint="http://store.invalid", proxy=s3.endpoint)
+                assert s3.requests[-2][0].startswith(
+                    "http://store.invalid/environment-bucket/"
+                )
 
                 with patch.dict(
-                    os.environ, {"AWS_ENDPOINT_URL_S3": "http://127.0.0.1:1"}
+                    os.environ,
+                    {
+                        "AWS_ENDPOINT_URL_S3": "http://127.0.0.1:1",
+                        "AWS_PROXY_URL": "http://127.0.0.1:1",
+                        "AWS_PROXY_CA_CERTIFICATE": (
+                            "-----BEGIN CERTIFICATE-----\n!\n-----END CERTIFICATE-----"
+                        ),
+                    },
                 ):
                     result = await archive.upload(
                         bucket="explicit-bucket",
                         endpoint=s3.endpoint,
+                        proxy="direct",
                         region="explicit-region",
                         access_key_id=Secret("explicit-key"),
                         secret_access_key=Secret("explicit-secret"),
@@ -459,7 +508,7 @@ async def main() -> None:
     with tempfile.TemporaryDirectory() as temporary:
         await check_export(Path(temporary))
         await check_client_import(Path(temporary))
-    await check_formats()
+        await check_formats(Path(temporary))
     await check_upload()
 
 

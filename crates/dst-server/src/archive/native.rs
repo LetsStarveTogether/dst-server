@@ -5,10 +5,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use rustix::fs::FileType;
 use serde_json::Value;
 
 use crate::files::{self, IniDocument, RoomReader, render_ini};
-use crate::maps::SnapshotRef;
+use crate::saves::SnapshotRef;
 use crate::settings::{ClusterConfig, event_game_mode, preset_kind, types::WorldgenOverride};
 use crate::{configuration, lua};
 
@@ -136,6 +137,10 @@ pub(crate) fn read_preset(room: &RoomReader, path: &Path) -> Result<Option<Vec<u
         .with_context(|| format!("read {}", path.display()))
 }
 
+pub(crate) fn require_preset(room: &RoomReader, path: &Path) -> Result<Vec<u8>> {
+    read_preset(room, path)?.with_context(|| format!("missing world preset {}", path.display()))
+}
+
 fn custom_kind(text: &str) -> Result<Option<&'static str>> {
     let preset = lua::parse_return_table(text)?;
     ensure!(
@@ -152,7 +157,7 @@ fn custom_kind(text: &str) -> Result<Option<&'static str>> {
 pub(super) fn select_shards<'a>(
     allow_client: bool,
     directories: impl Iterator<Item = &'a str> + Clone,
-    mut entry_type: impl FnMut(&Path) -> Result<Option<libc::mode_t>>,
+    mut entry_type: impl FnMut(&Path) -> Result<Option<FileType>>,
 ) -> Result<BTreeSet<String>> {
     let mut shards = BTreeSet::new();
     // Dedicated rooms retain saves after a shard is removed. Client slots can have only indexes.
@@ -162,10 +167,10 @@ pub(super) fn select_shards<'a>(
             .filter(|name| !name.starts_with('.') && *name != "mods")
         {
             let path = Path::new(name).join(marker);
-            if let Some(mode) = entry_type(&path)? {
+            if let Some(kind) = entry_type(&path)? {
                 configuration::validate_configured_shard_name(name)?;
                 ensure!(
-                    mode == libc::S_IFREG,
+                    kind == FileType::RegularFile,
                     "{} must be a regular file",
                     path.display()
                 );
@@ -192,7 +197,7 @@ pub(crate) fn memory_shards(files: &BTreeMap<PathBuf, Vec<u8>>) -> Result<BTreeS
         .filter_map(|path| path.iter().next()?.to_str())
         .collect::<BTreeSet<_>>();
     select_shards(true, directories.iter().copied(), |path| {
-        Ok(files.contains_key(path).then_some(libc::S_IFREG))
+        Ok(files.contains_key(path).then_some(FileType::RegularFile))
     })
 }
 
@@ -215,6 +220,26 @@ pub(crate) fn validate_files(files: &BTreeMap<PathBuf, Vec<u8>>) -> Result<()> {
 pub(super) struct Paths(BTreeMap<PathBuf, (PathBuf, bool)>);
 
 impl Paths {
+    fn push_key(key: &mut PathBuf, name: &str) {
+        if crate::saves::raw_player_id(name).is_some()
+            && key
+                .parent()
+                .is_some_and(|dir| dir.ends_with("save/session"))
+        {
+            key.push(name);
+        } else {
+            key.push(name.to_lowercase());
+        }
+    }
+
+    fn key(path: &Path) -> Option<PathBuf> {
+        let mut key = PathBuf::new();
+        for part in path {
+            Self::push_key(&mut key, part.to_str()?);
+        }
+        Some(key)
+    }
+
     pub(super) fn entries(&self) -> impl Iterator<Item = (&Path, bool)> {
         self.0
             .values()
@@ -227,7 +252,7 @@ impl Paths {
         &'a self,
         directory: &'a Path,
     ) -> impl Iterator<Item = (&'a Path, bool)> {
-        let key = PathBuf::from(directory.to_str().unwrap().to_lowercase());
+        let key = Self::key(directory).expect("validated directory");
         self.0
             .range(key.clone()..)
             .take_while(move |(path, _)| path.starts_with(&key))
@@ -235,13 +260,13 @@ impl Paths {
             .filter(move |(path, _)| path.parent() == Some(directory))
     }
 
-    pub(super) fn entry_type(&self, path: &Path) -> Option<libc::mode_t> {
-        let key = PathBuf::from(path.to_str()?.to_lowercase());
+    pub(super) fn entry_type(&self, path: &Path) -> Option<FileType> {
+        let key = Self::key(path)?;
         let (actual, directory) = self.0.get(&key)?;
         (actual == path).then_some(if *directory {
-            libc::S_IFDIR
+            FileType::Directory
         } else {
-            libc::S_IFREG
+            FileType::RegularFile
         })
     }
 
@@ -252,20 +277,7 @@ impl Paths {
             prefix.push(part);
             let is_directory = prefix != path || directory;
             let name = part.to_str().context("archive path is not UTF-8")?;
-            let session = prefix.parent().and_then(Path::parent);
-            let player = crate::saves::raw_player_id(name).is_some()
-                && session
-                    .and_then(Path::file_name)
-                    .is_some_and(|name| name == "session")
-                && session
-                    .and_then(Path::parent)
-                    .and_then(Path::file_name)
-                    .is_some_and(|name| name == "save");
-            folded.push(if player {
-                name.to_owned()
-            } else {
-                name.to_lowercase()
-            });
+            Self::push_key(&mut folded, name);
             if let Some((previous, was_directory)) = self.0.get(&folded) {
                 ensure!(
                     previous == &prefix && *was_directory && is_directory,
@@ -335,8 +347,7 @@ impl NativeFiles {
         paths: impl IntoIterator<Item = PathBuf>,
     ) -> Result<()> {
         for path in paths {
-            let bytes = read_preset(room, &path)?
-                .with_context(|| format!("missing world preset {}", path.display()))?;
+            let bytes = require_preset(room, &path)?;
             self.insert(path, bytes)?;
         }
         Ok(())
@@ -441,6 +452,10 @@ impl NativeFiles {
             ensure!(size <= limit, "configuration file exceeds the byte limit");
         }
         let bytes = files::read_bounded(source, limit, "native save exceeds the byte limit")?;
+        self.add_file(path, bytes)
+    }
+
+    pub(super) fn add_file(&mut self, path: &Path, bytes: Vec<u8>) -> Result<()> {
         self.insert(path.to_owned(), bytes)?;
         let mut parts = path.iter();
         let shard = parts.next().unwrap();
@@ -517,7 +532,7 @@ impl NativeFiles {
         Ok(session.zip(head).map(|(session, snapshot)| SnapshotRef {
             shard: shard.to_owned(),
             session: session.to_owned(),
-            snapshot,
+            snapshot_id: snapshot,
         }))
     }
 
@@ -706,7 +721,8 @@ pub(super) fn validate_world(
     let bytes = files
         .get(&path)
         .with_context(|| format!("missing {}", path.display()))?;
-    dst_worldgen::validate_save(bytes, &snapshot.session)
+    snapshot
+        .validate_world(bytes)
         .with_context(|| format!("validate {}", path.display()))?;
     Ok(())
 }
@@ -849,6 +865,7 @@ pub(crate) fn sdk_entry(name: &str) -> bool {
     matches!(name, ".last_login" | "dst_server_driver.json")
         || [
             ".dst-",
+            ".dst.",
             "..dst-",
             "..last_login.",
             ".dst_server_driver.json.",
@@ -908,7 +925,7 @@ pub fn encode_klei_id(userid: &str) -> Result<String> {
         .collect())
 }
 
-pub(super) fn decode_klei_id(encoded: &str) -> Result<String> {
+pub(crate) fn decode_klei_id(encoded: &str) -> Result<String> {
     ensure!(
         encoded.len() == 12,
         "encoded Klei ID must contain 12 characters from 0-9 and A-V"

@@ -236,6 +236,20 @@ pub(crate) fn read_config(
     )
 }
 
+pub(super) fn world_override(
+    name: &str,
+    source: &str,
+    kind: Option<&str>,
+    presets: &mut BTreeSet<PathBuf>,
+) -> Result<(Option<types::WorldgenOverride>, Option<bool>)> {
+    if settings::is_clear_override(source) {
+        return Ok((None, None));
+    }
+    let (world, enabled) = WorldgenOverride::parse_native(source, kind)?;
+    presets.extend(native::world_presets(name, world.data())?);
+    Ok((Some(world.into_data()), enabled))
+}
+
 fn configuration(
     files: &mut NativeFiles,
     names: &BTreeSet<String>,
@@ -251,13 +265,9 @@ fn configuration(
         let kind = world_kinds.get(name).map(String::as_str);
         let mut enabled = None;
         let world = files.parse_optional(path, |s| {
-            if s == settings::CLEAR_OVERRIDE {
-                return Ok(None);
-            }
-            let (world, switch) = WorldgenOverride::parse_native(s, kind)?;
+            let (world, switch) = world_override(name, s, kind, &mut paths)?;
             enabled = switch;
-            paths.extend(native::world_presets(name, world.data())?);
-            Ok(Some(world.into_data()))
+            Ok(world)
         })?;
         worlds.push((name.as_str(), world, enabled));
     }
@@ -293,7 +303,7 @@ fn configuration(
         };
         let level_kind = level_kinds.get(name).map(String::as_str);
         let mut level = files.parse_optional(base.join("leveldataoverride.lua"), |s| {
-            (s != settings::CLEAR_OVERRIDE)
+            (!settings::is_clear_override(s))
                 .then(|| {
                     LevelDataOverride::parse_with_kind(s, level_kind)
                         .map(LevelDataOverride::into_data)
@@ -425,11 +435,6 @@ fn configuration(
     let defaults = types::ShardSettings::default();
     let mut order: Vec<_> = shards.iter_mut().collect();
     order.sort_by_key(|(name, _)| name.as_str() != master);
-    let enabled_mods = |name: &str| {
-        indexes
-            .get(name)
-            .and_then(|index| index.get("enabled_mods"))
-    };
     for (name, shard) in order {
         let settings = &mut shard.settings;
         settings.is_master = Some(name == master);
@@ -462,11 +467,15 @@ fn configuration(
             settings.encode_user_path.get_or_insert(false);
         }
         if shard.mods.is_none() {
-            let mut mods = enabled_mods(name);
-            if !dedicated && mods.is_none_or(|mods| mods.as_object().is_some_and(|m| m.is_empty()))
-            {
-                mods = enabled_mods(master);
-            }
+            // Only client slots load Mods from the saved index.
+            let enabled = |name: &str| indexes.get(name)?.get("enabled_mods");
+            let mods = if dedicated {
+                None
+            } else {
+                enabled(name)
+                    .filter(|value| !value.as_object().is_some_and(|m| m.is_empty()))
+                    .or_else(|| enabled(master))
+            };
             if importing || mods.is_some() {
                 shard.mods = Some(indexed_mods(mods)?.into_data());
             }

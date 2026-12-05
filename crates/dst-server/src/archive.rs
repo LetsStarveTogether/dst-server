@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Cursor, Seek};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -13,41 +13,59 @@ use std::sync::{
 
 use anyhow::{Context, Result, ensure};
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
+use object_store::client::{
+    ClientConfigKey, ClientOptions, HttpClient, HttpConnector, ReqwestConnector,
+};
 use object_store::{Attribute, Attributes, ObjectStore, PutMultipartOptions};
 use serde::{Deserialize, Serialize};
-use sevenz_rust2::encoder_options::Lzma2Options;
-use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+use sevenz_turbo::encoder_options::Lzma2Options;
+use sevenz_turbo::{ArchiveEntry, ArchiveWriter};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Semaphore, SemaphorePermit, watch};
 
+use crate::Proxy;
 use crate::files::RoomReader;
 use crate::rooms::RoomStore;
 mod configuration;
 mod importing;
 mod native;
 mod reader;
-pub(crate) mod zip;
 
 pub(crate) use configuration::{inherit_server, read_config};
+pub(crate) use importing::RoomArchive;
 pub use importing::{ImportLevel, ImportSource, ImportedCluster};
-pub(crate) use importing::{read_config_archive, read_map_archive};
 pub use native::encode_klei_id;
 use native::validate_path;
 pub(crate) use native::{
-    directory_shards, memory_shards, read_preset, sanitize_ini, sdk_entry, validate_files,
-    world_presets,
+    decode_klei_id, directory_shards, memory_shards, read_preset, require_preset, sanitize_ini,
+    sdk_entry, validate_files, world_presets,
 };
+pub(crate) use reader::Format;
 
+pub const MAX_ARCHIVE_BYTES: u64 = native::MAX_BYTES;
 pub const DEFAULT_COMPRESSION_LEVEL: u32 = 9;
 const PART_BYTES: usize = 8 * 1024 * 1024;
 static COMPRESSION: Semaphore = Semaphore::const_new(1);
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExportOptions {
-    pub room_id: Option<String>,
+    /// Top-level directory in the archive. Client slots use `Cluster_<number>`.
+    pub archive_root: Option<String>,
     pub client_compatible: bool,
     pub configuration: Option<crate::config::ClusterConfig>,
+    pub compression_level: u32,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            archive_root: None,
+            client_compatible: false,
+            configuration: None,
+            compression_level: DEFAULT_COMPRESSION_LEVEL,
+        }
+    }
 }
 
 /// Normalize one directory or archive for an explicit import, without publishing any files.
@@ -76,22 +94,15 @@ pub async fn restore_with(
 }
 
 pub async fn export(rooms: &RoomStore, number: u16) -> crate::Result<ClusterArchive> {
-    export_with(
-        rooms,
-        number,
-        ExportOptions::default(),
-        DEFAULT_COMPRESSION_LEVEL,
-    )
-    .await
+    export_with(rooms, number, ExportOptions::default()).await
 }
 
 pub async fn export_with(
     rooms: &RoomStore,
     number: u16,
     options: ExportOptions,
-    compression_level: u32,
 ) -> crate::Result<ClusterArchive> {
-    Ok(export_room(rooms, number, options, compression_level).await?)
+    Ok(export_room(rooms, number, options).await?)
 }
 
 pub async fn upload(archive: ClusterArchive, options: S3Options) -> crate::Result<UploadResult> {
@@ -111,7 +122,8 @@ pub async fn upload_with(
 /// Native files captured in memory while the game may continue saving.
 pub struct PreparedArchive {
     filename: String,
-    room_id: String,
+    archive_root: String,
+    compression_level: u32,
     entries: BTreeMap<PathBuf, Vec<u8>>,
 }
 
@@ -127,9 +139,11 @@ impl ClusterArchive {
             "archive filename must be a single path component"
         );
         validate_path(Path::new(&filename))?;
+        let meta = file.metadata()?;
+        ensure!(meta.is_file(), "archive stream must be a regular file");
         ensure!(
-            file.metadata()?.is_file(),
-            "archive stream must be a regular file"
+            meta.len() <= MAX_ARCHIVE_BYTES,
+            "archive exceeds the byte limit"
         );
         file.rewind()?;
         Ok(Self { filename, file })
@@ -233,10 +247,9 @@ pub(crate) async fn export_room(
     rooms: &RoomStore,
     number: u16,
     options: ExportOptions,
-    level: u32,
 ) -> Result<ClusterArchive> {
     let directory = rooms.path(number)?;
-    Compressor::reserve(level)
+    Compressor::reserve(options.compression_level)
         .await?
         .capture(move || prepare(&RoomReader::open(directory)?, number, &options))
         .await
@@ -270,13 +283,9 @@ impl Compressor {
 
 /// An anonymous RAM file keeps Rust and Python seekable streams on the same data.
 pub fn memory_file() -> Result<File> {
-    // SAFETY: the name is NUL terminated; a successful descriptor is owned below.
-    let fd = unsafe { libc::memfd_create(c"dst-archive".as_ptr(), libc::MFD_CLOEXEC) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error()).context("create archive in memory");
-    }
-    // SAFETY: memfd_create returned a new descriptor owned by this File.
-    Ok(unsafe { File::from_raw_fd(fd) })
+    use rustix::fs::{MemfdFlags, memfd_create};
+
+    Ok(memfd_create(c"dst-archive", MemfdFlags::CLOEXEC)?.into())
 }
 
 type UploadFailure = Arc<dyn std::error::Error + Send + Sync>;
@@ -341,6 +350,9 @@ pub struct S3Options {
     pub bucket: Option<String>,
     #[arg(long)]
     pub endpoint: Option<String>,
+    /// HTTP(S) proxy URL, "direct" or "env". Defaults to the SDK proxy.
+    #[arg(long)]
+    pub proxy: Option<Proxy>,
     #[arg(long)]
     pub region: Option<String>,
     #[arg(long)]
@@ -351,10 +363,55 @@ pub struct S3Options {
     pub session_token: Option<String>,
 }
 
+// Keep proxy credentials in the transport so the store can be printed safely.
+#[derive(Debug)]
+struct S3Proxy(Proxy);
+
+impl HttpConnector for S3Proxy {
+    fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
+        let connector = ReqwestConnector::default();
+        let options = match &self.0 {
+            Proxy::Environment => return connector.connect(options),
+            // object_store only honors exclusions with a URL. '*' covers DNS names only.
+            Proxy::Direct => options
+                .clone()
+                .with_proxy_url("http://unused.invalid")
+                .with_proxy_ca_certificate("")
+                .with_proxy_excludes("*,0.0.0.0/0,::/0"),
+            Proxy::Url(url) => {
+                // Keep EC2, ECS and EKS credential requests on the local network.
+                let excluded = options
+                    .get_config_value(&ClientConfigKey::ProxyExcludes)
+                    .unwrap_or_default();
+                options
+                    .clone()
+                    .with_proxy_url(url)
+                    .with_proxy_excludes(format!(
+                        "169.254.0.0/16,fd00:ec2::254,fd00:ec2::23,{excluded}"
+                    ))
+            }
+        };
+        connector.connect(&options)
+    }
+}
+
 impl S3Options {
     /// Explicit settings override environment settings, including the S3-specific endpoint.
     pub fn build(self) -> Result<Arc<dyn ObjectStore>> {
         let mut builder = AmazonS3Builder::from_env();
+        let mut proxy = Proxy::resolve(self.proxy)?;
+        if matches!(proxy, Proxy::Url(_)) {
+            builder = builder.with_proxy_excludes("");
+        }
+        if let Some(url) =
+            builder.get_config_value(&AmazonS3ConfigKey::Client(ClientConfigKey::ProxyUrl))
+        {
+            builder = builder.with_proxy_url("");
+            if matches!(proxy, Proxy::Environment) {
+                proxy = Proxy::Url(url);
+            }
+        }
+        builder = builder.with_http_connector(S3Proxy(proxy));
         if let Some(region) = self.region {
             builder = builder.with_region(region);
         } else if builder
@@ -393,11 +450,13 @@ async fn upload_parts(
     result: UploadResult,
     cancelled: impl Fn() -> bool,
 ) -> Result<Option<UploadResult>> {
+    let media_type = Format::identify(&archive.file, Path::new(&archive.filename))?
+        .map_or("application/octet-stream", Format::media_type);
     let mut file = tokio::fs::File::from_std(archive.file);
     use tokio::io::AsyncSeekExt;
     file.rewind().await.context("rewind archive for upload")?;
     let mut attributes = Attributes::new();
-    attributes.insert(Attribute::ContentType, "application/x-7z-compressed".into());
+    attributes.insert(Attribute::ContentType, media_type.into());
     // Do not drop an in-flight create/part request: its eventual upload ID/part must
     // remain owned until we can explicitly abort it.
     let mut multipart = store
@@ -450,32 +509,32 @@ async fn upload_parts(
 /// Capture persistent files once in RAM without stopping the game or forcing a save.
 pub fn prepare(room: &RoomReader, number: u16, options: &ExportOptions) -> Result<PreparedArchive> {
     let root = room.directory();
-    let room_id = if options.client_compatible {
+    let archive_root = if options.client_compatible {
         ensure!(
-            options.room_id.is_none(),
-            "client exports use Cluster_<number>; room_id cannot be overridden"
+            options.archive_root.is_none(),
+            "client exports use Cluster_<number> and archive_root cannot be overridden"
         );
         format!("Cluster_{number}")
     } else {
         options
-            .room_id
+            .archive_root
             .as_deref()
             .or_else(|| root.file_name()?.to_str())
-            .context("archive room ID is required")?
+            .context("archive root is required")?
             .to_owned()
     };
     ensure!(
-        !room_id.is_empty()
-            && room_id.len() <= 80
-            && room_id.as_bytes()[0].is_ascii_alphanumeric()
-            && room_id
+        !archive_root.is_empty()
+            && archive_root.len() <= 80
+            && archive_root.as_bytes()[0].is_ascii_alphanumeric()
+            && archive_root
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')),
-        "archive room ID must contain 1-80 ASCII letters, digits, underscores or hyphens"
+        "archive root must start with a letter or digit and contain 1-80 ASCII letters, digits, underscores or hyphens"
     );
-    validate_path(Path::new(&room_id))?;
+    validate_path(Path::new(&archive_root))?;
     let conversion = if options.client_compatible {
-        native::Conversion::ToClient(&room_id)
+        native::Conversion::ToClient(&archive_root)
     } else {
         native::Conversion::None
     };
@@ -489,15 +548,16 @@ pub fn prepare(room: &RoomReader, number: u16, options: &ExportOptions) -> Resul
         .transpose()?;
     let files = files.normalize(configuration, replacement.as_ref(), conversion, Some(room))?;
     Ok(PreparedArchive {
-        filename: format!("DST-{room_id}-{}.7z", ulid::Ulid::generate()),
-        room_id,
+        filename: format!("DST-{archive_root}-{}.7z", ulid::Ulid::generate()),
+        archive_root,
+        compression_level: options.compression_level,
         entries: files.entries,
     })
 }
 
 impl PreparedArchive {
-    pub async fn compress(self, level: u32) -> Result<ClusterArchive> {
-        Compressor::reserve(level)
+    pub async fn compress(self) -> Result<ClusterArchive> {
+        Compressor::reserve(self.compression_level)
             .await?
             .capture(move || Ok(self))
             .await
@@ -505,24 +565,24 @@ impl PreparedArchive {
 
     fn compress_sync(self, level: u32) -> Result<ClusterArchive> {
         let mut writer = ArchiveWriter::new(memory_file()?)?;
-        writer.set_content_methods(vec![Lzma2Options::from_level(level).into()]);
+        writer.set_content_methods(vec![Lzma2Options::from_xz_level(level).into()]);
         for (path, bytes) in self.entries {
             let name = format!(
                 "{}/{}",
-                self.room_id,
+                self.archive_root,
                 path.to_str().context("archive path is not UTF-8")?
             );
+            let mut entry = ArchiveEntry::new_file(&name);
+            entry.size = bytes.len() as u64;
             let source = (!bytes.is_empty()).then(|| Cursor::new(bytes));
             writer
-                .push_archive_entry(ArchiveEntry::new_file(&name), source)
+                .push_archive_entry(entry, source)
                 .context("compress archive file")?;
         }
-        let mut file = writer.finish().context("finish native archive")?;
-        file.rewind().context("rewind native archive")?;
-        Ok(ClusterArchive {
-            filename: self.filename,
-            file,
-        })
+        ClusterArchive::from_file(
+            self.filename,
+            writer.finish().context("finish native archive")?,
+        )
     }
 }
 
