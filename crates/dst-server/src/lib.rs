@@ -39,6 +39,8 @@ pub mod settings;
 mod status;
 pub mod steam;
 pub mod telemetry;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod validation;
 pub mod worldgen;
 pub mod worldgen_batch;
