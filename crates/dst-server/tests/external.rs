@@ -470,7 +470,11 @@ async fn body_limits_cover_chunking_gzip_and_time_after_headers() -> anyhow::Res
         .await?;
         let mut config = server.config();
         config.max_response_bytes = 64;
-        config.request_timeout = Duration::from_millis(50);
+        config.request_timeout = if mode == "timeout" {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_secs(2)
+        };
         let client = KleiClient::new(config)?;
         let error = client
             .lobby(Region::UsEast, Platform::Steam)

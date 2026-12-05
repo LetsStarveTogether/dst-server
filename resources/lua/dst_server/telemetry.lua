@@ -19,16 +19,20 @@ local function publish(encoded)
     return ok
 end
 
+local function capture_occurrence()
+    local world = TheWorld
+    return GetTick(), math.floor(GetTimeReal()),
+        world and world.state and world.state.cycles,
+        world and world.meta and world.meta.session_identifier
+end
+
 local function write(event_name, data, occurrence)
     local tick, milliseconds, cycle, session
     if occurrence then
         tick, milliseconds = occurrence.tick, occurrence.monotonic_ms
         cycle, session = occurrence.cycle, occurrence.session_id
     else
-        tick, milliseconds = GetTick(), math.floor(GetTimeReal())
-        local world = TheWorld
-        cycle = world and world.state and world.state.cycles
-        session = world and world.meta and world.meta.session_identifier
+        tick, milliseconds, cycle, session = capture_occurrence()
     end
     local encoded = wire.encode_event({
         nonce = state.nonce,
@@ -144,11 +148,11 @@ function telemetry.play(event_name, data)
     elseif size == capacity then
         drop_play("play.queue", "queue_full", 1)
     else
-        local world = TheWorld
+        local tick, milliseconds, cycle, session = capture_occurrence()
         local row = {
-            event = event_name, data = data, tick = GetTick(), monotonic_ms = math.floor(GetTimeReal()),
-            cycle = world.state and world.state.cycles or json.null,
-            session_id = world.meta and world.meta.session_identifier or json.null,
+            event = event_name, data = data, tick = tick, monotonic_ms = milliseconds,
+            cycle = cycle == nil and json.null or cycle,
+            session_id = session or json.null,
         }
         queue[(head - 1 + size) % capacity + 1] = row
         size = size + 1

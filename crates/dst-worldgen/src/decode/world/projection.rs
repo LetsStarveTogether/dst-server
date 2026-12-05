@@ -6,7 +6,8 @@ use serde_json::{Map, Value};
 
 use super::{GeneratedWorld, Key, WorldTable, WorldValue, key, map_dimensions};
 use crate::{
-    GridLayer, Layer, MapEntity, MapFields, MapOrigin, MapStage, MapView, Road, decode::selected,
+    GridLayer, Layer, MapEntity, MapFields, MapOrigin, MapStage, MapView, Road,
+    decode::{record_tile_name, selected},
 };
 
 impl<'a> WorldValue<'a> {
@@ -151,19 +152,14 @@ fn entities(value: WorldValue<'_>) -> Result<Vec<MapEntity>> {
 impl<'a> GeneratedWorld<'a> {
     /// Move the terrain and selected map layers out of complete initial generation data.
     pub fn into_map(mut self, fields: &MapFields) -> Result<MapView> {
-        self.validate_entities()?;
-        Self::project_fields(self.fields, fields, |name| self.entities.remove(name))
-    }
-
-    pub(crate) fn project_fields(
-        mut records: BTreeMap<String, WorldValue<'a>>,
-        fields: &MapFields,
-        mut group: impl FnMut(&str) -> Option<WorldValue<'a>>,
-    ) -> Result<MapView> {
-        Self::validate_fields(&records)?;
-        let mut map = records.remove("map").context("missing map")?.table()?;
+        self.validate()?;
+        let mut map = self.fields.remove("map").context("missing map")?.table()?;
         let [width, height] = map_dimensions(&map)?;
-        let meta = records.remove("meta").context("missing meta")?.table()?;
+        let meta = self
+            .fields
+            .remove("meta")
+            .context("missing meta")?
+            .table()?;
         let mut origin = MapOrigin {
             stage: MapStage::AtGeneration,
             ..Default::default()
@@ -178,14 +174,7 @@ impl<'a> GeneratedWorld<'a> {
             for (label, id) in names.table()? {
                 if let Key::Name(name) = label {
                     let id = u16::try_from(id.unsigned()?)?;
-                    tile_names
-                        .entry(id)
-                        .and_modify(|previous: &mut String| {
-                            if name.as_ref() < previous.as_str() {
-                                *previous = name.to_string();
-                            }
-                        })
-                        .or_insert_with(|| name.into_owned());
+                    record_tile_name(&mut tile_names, id, name.as_ref());
                 }
             }
         }
@@ -232,7 +221,9 @@ impl<'a> GeneratedWorld<'a> {
         .context("map.adj")?;
         let mut projected = BTreeMap::new();
         for name in &fields.prefabs {
-            let group = group(name)
+            let group = self
+                .entities
+                .remove(name)
                 .map(entities)
                 .transpose()
                 .with_context(|| format!("ents.{name}"))?

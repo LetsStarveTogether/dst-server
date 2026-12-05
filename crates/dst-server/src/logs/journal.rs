@@ -100,7 +100,7 @@ impl TryFrom<JournalFields> for JournalRecord {
 impl JournalRecord {
     pub fn from_fields(fields: Map<String, Value>) -> Result<Self> {
         for value in fields.values() {
-            field_text(value)?;
+            validate_field(value)?;
         }
         let cursor = fields
             .get("__CURSOR")
@@ -186,6 +186,28 @@ fn field_bytes(items: &[Value]) -> Option<Vec<u8>> {
         .iter()
         .map(|v| u8::try_from(v.as_u64()?).ok())
         .collect()
+}
+
+fn validate_field(value: &Value) -> Result<()> {
+    match value {
+        Value::Null | Value::String(_) => Ok(()),
+        Value::Array(items) if items.iter().all(|item| item.is_u64() || item.is_i64()) => {
+            ensure!(
+                items
+                    .iter()
+                    .all(|item| item.as_u64().and_then(|n| u8::try_from(n).ok()).is_some()),
+                "invalid journal field value"
+            );
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                validate_field(item)?;
+            }
+            Ok(())
+        }
+        _ => bail!("invalid journal field value"),
+    }
 }
 
 fn field_text(value: &Value) -> Result<String> {

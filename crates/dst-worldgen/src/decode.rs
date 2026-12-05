@@ -24,6 +24,17 @@ pub use world::{GeneratedWorld, WorldTable, WorldValue};
 /// Limit for one native world file, including its entity groups and encoded rasters.
 pub const MAX_SAVE_BYTES: usize = 128 * 1024 * 1024;
 
+pub(crate) fn record_tile_name(tile_names: &mut BTreeMap<u16, String>, id: u16, name: &str) {
+    tile_names
+        .entry(id)
+        .and_modify(|prior| {
+            if name < prior.as_str() {
+                name.clone_into(prior);
+            }
+        })
+        .or_insert_with(|| name.to_owned());
+}
+
 impl MapOrigin {
     pub(crate) fn read_native_field(
         &mut self,
@@ -208,14 +219,7 @@ pub fn decode(bytes: &[u8], fields: &MapFields) -> Result<MapView> {
             let id = str::from_utf8(id)?
                 .parse::<u16>()
                 .context("invalid tile ID")?;
-            tile_names
-                .entry(id)
-                .and_modify(|prior: &mut String| {
-                    if name < prior.as_str() {
-                        *prior = name.to_owned();
-                    }
-                })
-                .or_insert_with(|| name.to_owned());
+            record_tile_name(&mut tile_names, id, name);
             Ok(())
         })
         .context("map.world_tile_map")?;

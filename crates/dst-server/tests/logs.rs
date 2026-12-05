@@ -1,4 +1,7 @@
-use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
+use std::{fs, path::PathBuf, time::Duration};
+
+#[path = "fixtures/script.rs"]
+mod script;
 
 use anyhow::Result;
 use dst_server::logs::{
@@ -14,9 +17,6 @@ use tokio::{
 };
 
 const DEADLINE: Duration = Duration::from_secs(5);
-// Concurrent fixture writes can leave an inherited writable FD in another fork,
-// making exec of the new script fail with ETXTBSY before that fork reaches exec.
-static SCRIPT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Script {
     directory: TempDir,
@@ -28,9 +28,9 @@ impl Script {
         let directory = tempfile::tempdir()?;
         let executable = directory.path().join("reader");
         let control = UnixListener::bind(executable.with_extension("sock"))?;
-        fs::write(
+        script::write_executable(
             &executable,
-            format!(
+            &format!(
                 r#"#!/usr/bin/python3
 import json, os, pathlib, signal, socket, sys, time
 path = pathlib.Path(sys.argv[0])
@@ -45,7 +45,6 @@ def checkpoint():
 "#
             ),
         )?;
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))?;
         Ok(Self {
             directory,
             executable,
@@ -100,7 +99,7 @@ async fn wait_reaped(pid: i32) -> Result<()> {
 
 #[tokio::test]
 async fn journal_cursor_pages_keep_native_order_and_lookahead() -> Result<()> {
-    let _isolation = SCRIPT_TESTS.lock().await;
+    let _isolation = script::lock().await;
     let script = Script::new(
         r#"
 args = dict(arg.split('=', 1) for arg in sys.argv[1:] if '=' in arg)
@@ -184,7 +183,7 @@ for record in records: print(json.dumps(record))
 
 #[tokio::test]
 async fn forward_page_stops_at_lookahead_and_finishes_diagnostics() -> Result<()> {
-    let _isolation = SCRIPT_TESTS.lock().await;
+    let _isolation = script::lock().await;
     let script = Script::new(
         r#"
 def stop(signum, frame):
@@ -292,7 +291,7 @@ async fn journal_history_rejects_a_leap_second_at_either_boundary() -> Result<()
 
 #[tokio::test]
 async fn history_preserves_utf8_and_rejects_binary_or_repeated_messages_by_cursor() -> Result<()> {
-    let _isolation = SCRIPT_TESTS.lock().await;
+    let _isolation = script::lock().await;
     let script = Script::new(
         r#"
 uid = '01ARZ3NDEKTSV4RRFFQ69G5FAV'
@@ -339,7 +338,7 @@ for cursor, message in [('missing', None), ('ordinary', ['output', [255]]),
 
 #[tokio::test]
 async fn journal_preserves_raw_fields_and_bounded_diagnostics() -> Result<()> {
-    let _isolation = SCRIPT_TESTS.lock().await;
+    let _isolation = script::lock().await;
     let script = Script::new(
         r#"
 print(json.dumps({'__CURSOR': 'a', '__REALTIME_TIMESTAMP': '1000001', 'UNIT': 'dst-007-cave.service', '_SYSTEMD_UNIT': 'init.scope', 'MESSAGE': [104,105,0,255], 'EXTRA': ['first',[115,101,99,111,110,100]]}))
@@ -367,7 +366,7 @@ sys.stderr.write('x' * 100000 + ' partial journal access')
 
 #[tokio::test]
 async fn journal_rejects_invalid_scope_records_and_cursor() -> Result<()> {
-    let _isolation = SCRIPT_TESTS.lock().await;
+    let _isolation = script::lock().await;
     let script = Script::new("print('{}', flush=True)\ntime.sleep(60)")?;
     for units in [
         vec![],
@@ -469,7 +468,7 @@ async fn journal_rejects_invalid_scope_records_and_cursor() -> Result<()> {
 
 #[tokio::test]
 async fn journal_grep_empty_results_preserve_actual_process_errors() -> Result<()> {
-    let _isolation = SCRIPT_TESTS.lock().await;
+    let _isolation = script::lock().await;
     for grep in [None, Some("search".to_owned())] {
         for diagnostics in ["", "permission denied"] {
             let script = Script::new(&format!("sys.stderr.write({diagnostics:?})\nsys.exit(1)"))?;
@@ -500,7 +499,7 @@ async fn journal_grep_empty_results_preserve_actual_process_errors() -> Result<(
 
 #[tokio::test]
 async fn follow_cancellation_before_anchor_keeps_cursor_validation() -> Result<()> {
-    let _isolation = SCRIPT_TESTS.lock().await;
+    let _isolation = script::lock().await;
     let script = Script::new(
         r#"
 checkpoint()
@@ -538,7 +537,7 @@ checkpoint()
 
 #[tokio::test]
 async fn close_preserves_diagnostics_written_before_the_record() -> Result<()> {
-    let _isolation = SCRIPT_TESTS.lock().await;
+    let _isolation = script::lock().await;
     let script = Script::new(
         r#"
 sys.stderr.write('reader warning\n'); sys.stderr.flush()
@@ -559,7 +558,7 @@ checkpoint()
 
 #[tokio::test]
 async fn cancelled_close_reaps_an_uncooperative_writer() -> Result<()> {
-    let _isolation = SCRIPT_TESTS.lock().await;
+    let _isolation = script::lock().await;
     let noisy = Script::new(
         r#"
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -584,7 +583,7 @@ while True:
 
 #[tokio::test]
 async fn leader_exit_and_close_reap_descendants_without_losing_errors() -> Result<()> {
-    let _isolation = SCRIPT_TESTS.lock().await;
+    let _isolation = script::lock().await;
     struct Reaper {
         previous: i32,
         groups: Vec<i32>,
@@ -695,7 +694,7 @@ os._exit(7)
 
 #[tokio::test]
 async fn journal_budgets_timeout_and_task_abort_reap_children() -> Result<()> {
-    let _isolation = SCRIPT_TESTS.lock().await;
+    let _isolation = script::lock().await;
     for (record, output, expected) in [
         (100, 1_000_000, "record exceeds"),
         (1_000_000, 100, "query exceeds"),
@@ -743,7 +742,7 @@ async fn journal_budgets_timeout_and_task_abort_reap_children() -> Result<()> {
 
 #[tokio::test]
 async fn query_cancellation_confirms_reaping_before_returning() -> Result<()> {
-    let _isolation = SCRIPT_TESTS.lock().await;
+    let _isolation = script::lock().await;
     for journal in [true, false] {
         let script = Script::new(
             "signal.signal(signal.SIGTERM, signal.SIG_IGN)\npath.with_suffix('.ready').touch()\ntime.sleep(60)",
@@ -883,7 +882,7 @@ fn player_queries_match_identity_roles_and_escape_user_input() -> Result<()> {
 
 #[tokio::test]
 async fn netdata_arguments_window_duplicates_and_reported_counts() -> Result<()> {
-    let _isolation = SCRIPT_TESTS.lock().await;
+    let _isolation = script::lock().await;
     let script = Script::new(PLUGIN)?;
     let reader = script.netdata(1, 4 * 1024 * 1024, 64 * 1024 * 1024)?;
     let request = NetdataLogQuery {
@@ -954,7 +953,7 @@ async fn netdata_arguments_window_duplicates_and_reported_counts() -> Result<()>
 
 #[tokio::test]
 async fn netdata_invalid_protocol_and_query_validation() -> Result<()> {
-    let _isolation = SCRIPT_TESTS.lock().await;
+    let _isolation = script::lock().await;
     let script = Script::new(PLUGIN)?;
     let reader = script.netdata(1, 4 * 1024 * 1024, 64 * 1024 * 1024)?;
     for (query, expected) in [
@@ -1015,7 +1014,7 @@ async fn netdata_invalid_protocol_and_query_validation() -> Result<()> {
 
 #[tokio::test]
 async fn netdata_timeout_includes_slot_wait_and_reaps_cancelled_process() -> Result<()> {
-    let _isolation = SCRIPT_TESTS.lock().await;
+    let _isolation = script::lock().await;
     let script = Script::new(PLUGIN)?;
     let reader = std::sync::Arc::new(script.netdata(1, 4096, 65536)?);
     let error = reader

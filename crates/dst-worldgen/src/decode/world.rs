@@ -350,11 +350,70 @@ pub(crate) fn push_i64(out: &mut String, value: i64) {
 }
 
 #[inline]
+pub(crate) fn take_budget(budget: &mut usize, n: usize) -> Result<()> {
+    *budget = budget
+        .checked_sub(n)
+        .context("native record exceeds the value limit")?;
+    Ok(())
+}
+
+#[inline]
+fn is_exact_lua_number(value: f64) -> bool {
+    (value.abs() < 1e12 && (value * 100.0).round() / 100.0 == value)
+        || (value.abs() < 1e14 && value.fract() == 0.0)
+}
+
+struct StackBuf {
+    buf: [u8; 32],
+    len: usize,
+}
+
+impl StackBuf {
+    fn format_sci14(value: f64) -> std::result::Result<Self, std::fmt::Error> {
+        let mut tmp = Self {
+            buf: [0; 32],
+            len: 0,
+        };
+        write!(&mut tmp, "{value:.13e}")?;
+        Ok(tmp)
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl Write for StackBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        let end = self.len + bytes.len();
+        if end > self.buf.len() {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
+}
+
+// Lua 5.1 writes nonintegral generation fields to its DataDumper records at 14 significant digits.
+#[inline]
+pub(crate) fn saved_f64(value: f64) -> f64 {
+    if is_exact_lua_number(value) {
+        value
+    } else {
+        let tmp = StackBuf::format_sci14(value).expect("finite native field");
+        std::str::from_utf8(tmp.as_bytes())
+            .expect("ascii scientific")
+            .parse()
+            .expect("finite native field")
+    }
+}
+
+#[inline]
 pub(crate) fn write_saved_f64(out: &mut String, value: f64) -> Result<()> {
     ensure!(value.is_finite(), "native numbers must be finite");
-    if (value.abs() < 1e12 && (value * 100.0).round() / 100.0 == value)
-        || (value.abs() < 1e14 && value.fract() == 0.0)
-    {
+    if is_exact_lua_number(value) {
         return write_number(out, value);
     }
     write_saved_f64_14(out, value)
@@ -362,28 +421,8 @@ pub(crate) fn write_saved_f64(out: &mut String, value: f64) -> Result<()> {
 
 #[inline(never)]
 fn write_saved_f64_14(out: &mut String, value: f64) -> Result<()> {
-    struct StackBuf {
-        buf: [u8; 32],
-        len: usize,
-    }
-    impl Write for StackBuf {
-        fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            let bytes = s.as_bytes();
-            let end = self.len + bytes.len();
-            if end > self.buf.len() {
-                return Err(std::fmt::Error);
-            }
-            self.buf[self.len..end].copy_from_slice(bytes);
-            self.len = end;
-            Ok(())
-        }
-    }
-    let mut tmp = StackBuf {
-        buf: [0; 32],
-        len: 0,
-    };
-    write!(&mut tmp, "{value:.13e}")?;
-    let bytes = &tmp.buf[..tmp.len];
+    let tmp = StackBuf::format_sci14(value)?;
+    let bytes = tmp.as_bytes();
     let (neg, rest) = match bytes.strip_prefix(b"-") {
         Some(rest) => (true, rest),
         None => (false, bytes),

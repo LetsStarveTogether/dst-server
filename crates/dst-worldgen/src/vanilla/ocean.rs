@@ -221,71 +221,30 @@ impl Grid<'_> {
         let water_y = axis_octaves::<6>(self.height, water[1], 3.0);
         let grave_x = axis_octaves::<4>(self.width, grave[0], 18.0);
         let grave_y = axis_octaves::<4>(self.height, grave[1], 18.0);
-        let water_oct0 = OctaveRowAxis::from_octaves(&water_x, 0);
-        let water_oct1 = OctaveRowAxis::from_octaves(&water_x, 1);
-        let water_oct2 = OctaveRowAxis::from_octaves(&water_x, 2);
-        let water_oct3 = OctaveRowAxis::from_octaves(&water_x, 3);
-        let grave_oct0 = OctaveRowAxis::from_octaves(&grave_x, 0);
-        let grave_oct1 = OctaveRowAxis::from_octaves(&grave_x, 1);
+        let axes = NoiseAxes {
+            water_oct: std::array::from_fn(|oct| OctaveRowAxis::from_octaves(&water_x, oct)),
+            grave_oct: std::array::from_fn(|oct| OctaveRowAxis::from_octaves(&grave_x, oct)),
+            water_x,
+            water_y,
+            grave_x,
+            grave_y,
+        };
 
         let width = self.width as usize;
         #[cfg(target_arch = "x86_64")]
         {
             if std::arch::is_x86_feature_detected!("avx512f") {
                 // SAFETY: AVX-512F is available on this host.
-                unsafe {
-                    noise_avx512(
-                        self.tiles,
-                        width,
-                        &water_x,
-                        &water_y,
-                        &grave_x,
-                        &grave_y,
-                        &water_oct0,
-                        &water_oct1,
-                        &water_oct2,
-                        &water_oct3,
-                        &grave_oct0,
-                        &grave_oct1,
-                    );
-                }
+                unsafe { noise_avx512(self.tiles, width, &axes) };
                 return;
             }
             if std::arch::is_x86_feature_detected!("avx2") {
                 // SAFETY: AVX2 is available on this host.
-                unsafe {
-                    noise_avx2(
-                        self.tiles,
-                        width,
-                        &water_x,
-                        &water_y,
-                        &grave_x,
-                        &grave_y,
-                        &water_oct0,
-                        &water_oct1,
-                        &water_oct2,
-                        &water_oct3,
-                        &grave_oct0,
-                        &grave_oct1,
-                    );
-                }
+                unsafe { noise_avx2(self.tiles, width, &axes) };
                 return;
             }
         }
-        noise_impl(
-            self.tiles,
-            width,
-            &water_x,
-            &water_y,
-            &grave_x,
-            &grave_y,
-            &water_oct0,
-            &water_oct1,
-            &water_oct2,
-            &water_oct3,
-            &grave_oct0,
-            &grave_oct1,
-        );
+        noise_impl(self.tiles, width, &axes);
     }
 
     fn add_shore(&mut self) {
@@ -553,68 +512,49 @@ impl OctaveRowAxis {
     }
 }
 
+struct NoiseAxes {
+    water_x: Vec<AxisOctaves<6>>,
+    water_y: Vec<AxisOctaves<6>>,
+    grave_x: Vec<AxisOctaves<4>>,
+    grave_y: Vec<AxisOctaves<4>>,
+    water_oct: [OctaveRowAxis; 4],
+    grave_oct: [OctaveRowAxis; 2],
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn noise_avx512(
-    tiles: &mut [u16],
-    width: usize,
-    water_x: &[AxisOctaves<6>],
-    water_y: &[AxisOctaves<6>],
-    grave_x: &[AxisOctaves<4>],
-    grave_y: &[AxisOctaves<4>],
-    water_oct0: &OctaveRowAxis,
-    water_oct1: &OctaveRowAxis,
-    water_oct2: &OctaveRowAxis,
-    water_oct3: &OctaveRowAxis,
-    grave_oct0: &OctaveRowAxis,
-    grave_oct1: &OctaveRowAxis,
-) {
-    noise_impl(
-        tiles, width, water_x, water_y, grave_x, grave_y, water_oct0, water_oct1, water_oct2,
-        water_oct3, grave_oct0, grave_oct1,
-    );
+unsafe fn noise_avx512(tiles: &mut [u16], width: usize, axes: &NoiseAxes) {
+    noise_impl(tiles, width, axes);
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn noise_avx2(
-    tiles: &mut [u16],
-    width: usize,
-    water_x: &[AxisOctaves<6>],
-    water_y: &[AxisOctaves<6>],
-    grave_x: &[AxisOctaves<4>],
-    grave_y: &[AxisOctaves<4>],
-    water_oct0: &OctaveRowAxis,
-    water_oct1: &OctaveRowAxis,
-    water_oct2: &OctaveRowAxis,
-    water_oct3: &OctaveRowAxis,
-    grave_oct0: &OctaveRowAxis,
-    grave_oct1: &OctaveRowAxis,
-) {
-    noise_impl(
-        tiles, width, water_x, water_y, grave_x, grave_y, water_oct0, water_oct1, water_oct2,
-        water_oct3, grave_oct0, grave_oct1,
-    );
+unsafe fn noise_avx2(tiles: &mut [u16], width: usize, axes: &NoiseAxes) {
+    noise_impl(tiles, width, axes);
 }
 
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn noise_impl(
-    tiles: &mut [u16],
-    width: usize,
-    water_x: &[AxisOctaves<6>],
-    water_y: &[AxisOctaves<6>],
-    grave_x: &[AxisOctaves<4>],
-    grave_y: &[AxisOctaves<4>],
-    water_oct0: &OctaveRowAxis,
-    water_oct1: &OctaveRowAxis,
-    water_oct2: &OctaveRowAxis,
-    water_oct3: &OctaveRowAxis,
-    grave_oct0: &OctaveRowAxis,
-    grave_oct1: &OctaveRowAxis,
-) {
+fn for_each_nonzero(flags: &[u8], mut f: impl FnMut(usize)) {
+    let mut x = 0;
+    while x + 8 <= flags.len() {
+        let mut word = u64::from_le_bytes(flags[x..x + 8].try_into().unwrap());
+        while word != 0 {
+            let k = (word.trailing_zeros() >> 3) as usize;
+            word &= !(0xFF_u64 << (k << 3));
+            f(x + k);
+        }
+        x += 8;
+    }
+    while x < flags.len() {
+        if flags[x] != 0 {
+            f(x);
+        }
+        x += 1;
+    }
+}
+
+#[inline(always)]
+fn noise_impl(tiles: &mut [u16], width: usize, axes: &NoiseAxes) {
     const WATER_TOTAL: f64 = 1.96875; // 2.0 - 0.5^5
     const WATER_THRESH: f64 = 0.55;
     const WATER_HI: f64 = WATER_THRESH * WATER_TOTAL + 1e-11;
@@ -638,15 +578,15 @@ fn noise_impl(
         if !row.contains(&IMPASSABLE) {
             continue;
         }
-        let wy = &water_y[y];
-        let gy = &grave_y[y];
+        let wy = &axes.water_y[y];
+        let gy = &axes.grave_y[y];
 
         // Evaluate octaves 0..=3 in exact left-to-right order so ~87% of ocean tiles decide
         // branchlessly in one vectorized pass before touching scalar octave 4..5 fallback.
-        eval_octave_row_set(water_oct0, wy.axes[0], &mut w_acc);
-        eval_octave_row_add(water_oct1, wy.axes[1], 0.5, &mut w_acc);
-        eval_octave_row_add(water_oct2, wy.axes[2], 0.25, &mut w_acc);
-        eval_octave_row_add(water_oct3, wy.axes[3], 0.125, &mut w_acc);
+        eval_octave_row::<false>(&axes.water_oct[0], wy.axes[0], 1.0, &mut w_acc);
+        eval_octave_row::<true>(&axes.water_oct[1], wy.axes[1], 0.5, &mut w_acc);
+        eval_octave_row::<true>(&axes.water_oct[2], wy.axes[2], 0.25, &mut w_acc);
+        eval_octave_row::<true>(&axes.water_oct[3], wy.axes[3], 0.125, &mut w_acc);
 
         let wy_rem3 = wy.rem_span[3];
         let mut any_gray = 0_u8;
@@ -654,7 +594,7 @@ fn noise_impl(
         for ((((tile, &n3), &x_rem3), gr), gv) in row
             .iter_mut()
             .zip(&w_acc)
-            .zip(&water_oct3.rem_span)
+            .zip(&axes.water_oct[3].rem_span)
             .zip(&mut gray_flag)
             .zip(&mut grave_flag)
         {
@@ -676,60 +616,33 @@ fn noise_impl(
         }
 
         if any_gray != 0 {
-            let mut x = 0;
-            while x + 8 <= width {
-                let mut word = u64::from_le_bytes(gray_flag[x..x + 8].try_into().unwrap());
-                while word != 0 {
-                    let k = (word.trailing_zeros() >> 3) as usize;
-                    word &= !(0xFF_u64 << (k << 3));
-                    let idx = x + k;
-                    if exceeds_octave_noise_from(
-                        &water_x[idx],
-                        wy,
-                        WATER_THRESH,
-                        4,
-                        w_acc[idx],
-                        WATER_REM3,
-                        0.0625,
-                    ) {
-                        row[idx] = SWELL;
-                    } else {
-                        grave_flag[idx] = 1;
-                        any_grave = 1;
-                    }
+            for_each_nonzero(&gray_flag, |idx| {
+                if exceeds_octave_noise_from(
+                    &axes.water_x[idx],
+                    wy,
+                    WATER_THRESH,
+                    4,
+                    w_acc[idx],
+                    WATER_REM3,
+                    0.0625,
+                ) {
+                    row[idx] = SWELL;
+                } else {
+                    grave_flag[idx] = 1;
+                    any_grave = 1;
                 }
-                x += 8;
-            }
-            while x < width {
-                if gray_flag[x] != 0 {
-                    if exceeds_octave_noise_from(
-                        &water_x[x],
-                        wy,
-                        WATER_THRESH,
-                        4,
-                        w_acc[x],
-                        WATER_REM3,
-                        0.0625,
-                    ) {
-                        row[x] = SWELL;
-                    } else {
-                        grave_flag[x] = 1;
-                        any_grave = 1;
-                    }
-                }
-                x += 1;
-            }
+            });
         }
 
         if any_grave != 0 {
-            eval_octave_row_set(grave_oct0, gy.axes[0], &mut g_acc);
-            eval_octave_row_add(grave_oct1, gy.axes[1], 0.5, &mut g_acc);
+            eval_octave_row::<false>(&axes.grave_oct[0], gy.axes[0], 1.0, &mut g_acc);
+            eval_octave_row::<true>(&axes.grave_oct[1], gy.axes[1], 0.5, &mut g_acc);
             let gy_rem1 = gy.rem_span[1];
             let mut any_g_gray = 0_u8;
             for ((((tile, &n1), &x_rem1), &gv), gr) in row
                 .iter_mut()
                 .zip(&g_acc)
-                .zip(&grave_oct1.rem_span)
+                .zip(&axes.grave_oct[1].rem_span)
                 .zip(&grave_flag)
                 .zip(&mut gray_flag)
             {
@@ -749,54 +662,28 @@ fn noise_impl(
             }
 
             if any_g_gray != 0 {
-                let mut x = 0;
-                while x + 8 <= width {
-                    let mut word = u64::from_le_bytes(gray_flag[x..x + 8].try_into().unwrap());
-                    while word != 0 {
-                        let k = (word.trailing_zeros() >> 3) as usize;
-                        word &= !(0xFF_u64 << (k << 3));
-                        let idx = x + k;
-                        row[idx] = if exceeds_octave_noise_from(
-                            &grave_x[idx],
-                            gy,
-                            GRAVE_THRESH,
-                            2,
-                            g_acc[idx],
-                            GRAVE_REM1,
-                            0.25,
-                        ) {
-                            HAZARDOUS
-                        } else {
-                            ROUGH
-                        };
-                    }
-                    x += 8;
-                }
-                while x < width {
-                    if gray_flag[x] != 0 {
-                        row[x] = if exceeds_octave_noise_from(
-                            &grave_x[x],
-                            gy,
-                            GRAVE_THRESH,
-                            2,
-                            g_acc[x],
-                            GRAVE_REM1,
-                            0.25,
-                        ) {
-                            HAZARDOUS
-                        } else {
-                            ROUGH
-                        };
-                    }
-                    x += 1;
-                }
+                for_each_nonzero(&gray_flag, |idx| {
+                    row[idx] = if exceeds_octave_noise_from(
+                        &axes.grave_x[idx],
+                        gy,
+                        GRAVE_THRESH,
+                        2,
+                        g_acc[idx],
+                        GRAVE_REM1,
+                        0.25,
+                    ) {
+                        HAZARDOUS
+                    } else {
+                        ROUGH
+                    };
+                });
             }
         }
     }
 }
 
 #[inline(always)]
-fn eval_octave_row_set(oct: &OctaveRowAxis, y: NoiseAxis, out: &mut [f64]) {
+fn eval_octave_row<const ADD: bool>(oct: &OctaveRowAxis, y: NoiseAxis, amp: f64, out: &mut [f64]) {
     let yf = y.fraction;
     let yfm1 = y.fraction_m1;
     let yfade = y.fade;
@@ -820,37 +707,12 @@ fn eval_octave_row_set(oct: &OctaveRowAxis, y: NoiseAxis, out: &mut [f64]) {
             let g11 = dx11 * fm1 + cy11;
             let lo = g00 + fd * (g10 - g00);
             let hi = g01 + fd * (g11 - g01);
-            *slot = (1.0 + (lo + yfade * (hi - lo))) * 0.5;
-        }
-    }
-}
-
-#[inline(always)]
-fn eval_octave_row_add(oct: &OctaveRowAxis, y: NoiseAxis, amp: f64, out: &mut [f64]) {
-    let yf = y.fraction;
-    let yfm1 = y.fraction_m1;
-    let yfade = y.fade;
-    for &(start, end, c0, c1) in &oct.runs {
-        let [dx00, dy00] = PLANAR_GRADIENTS[c0.wrapping_add(y.lattice) as usize];
-        let [dx10, dy10] = PLANAR_GRADIENTS[c1.wrapping_add(y.lattice) as usize];
-        let [dx01, dy01] = PLANAR_GRADIENTS[c0.wrapping_add(y.lattice_p1) as usize];
-        let [dx11, dy11] = PLANAR_GRADIENTS[c1.wrapping_add(y.lattice_p1) as usize];
-        let cy00 = dy00 * yf;
-        let cy10 = dy10 * yf;
-        let cy01 = dy01 * yfm1;
-        let cy11 = dy11 * yfm1;
-        let frac = &oct.fraction[start..end];
-        let frac_m1 = &oct.fraction_m1[start..end];
-        let fade = &oct.fade[start..end];
-        let dst = &mut out[start..end];
-        for (((&f, &fm1), &fd), slot) in frac.iter().zip(frac_m1).zip(fade).zip(dst) {
-            let g00 = dx00 * f + cy00;
-            let g10 = dx10 * fm1 + cy10;
-            let g01 = dx01 * f + cy01;
-            let g11 = dx11 * fm1 + cy11;
-            let lo = g00 + fd * (g10 - g00);
-            let hi = g01 + fd * (g11 - g01);
-            *slot += amp * ((1.0 + (lo + yfade * (hi - lo))) * 0.5);
+            let sample = (1.0 + (lo + yfade * (hi - lo))) * 0.5;
+            if ADD {
+                *slot += amp * sample;
+            } else {
+                *slot = sample;
+            }
         }
     }
 }

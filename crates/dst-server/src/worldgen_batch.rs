@@ -45,7 +45,6 @@ where
     I: IntoIterator<Item = Result<NativeJob>>,
     I::IntoIter: Send + 'static,
 {
-    let cancellation = CancellationToken::new();
     let mut group: Option<InputGroup> = None;
     let inputs = inputs.into_iter().map(move |item| -> Result<_> {
         let job = item?;
@@ -61,7 +60,7 @@ where
         }
         Ok((job, group.as_ref().unwrap().frozen.clone()))
     });
-    let results = run_batch(jobs, inputs, cancellation.clone(), move |item, cancel| {
+    GenerationBatch::new(jobs, inputs, move |item, cancel| {
         let fields = fields.clone();
         async move {
             let (mut job, frozen) = item?;
@@ -75,11 +74,7 @@ where
                 .context("native generation timed out preparing inputs")?;
             generate_prepared(&job, fields, cancel, source.clone()).await
         }
-    });
-    NativeBatch {
-        results: Some(results),
-        cancellation,
-    }
+    })
 }
 
 // Adjacent inputs normally vary only in seed. Older groups live only while their workers need them.
@@ -213,11 +208,9 @@ where
     let generator = Arc::new(LazyLock::new(move || {
         initialize().map_err(|error| format!("{error:#}"))
     }));
-    let cancellation = CancellationToken::new();
-    let results = run_batch(
+    Ok(GenerationBatch::new(
         jobs,
         inputs.into_iter(),
-        cancellation.clone(),
         move |input, cancel| {
             let pool = pool.clone();
             let generator = generator.clone();
@@ -240,24 +233,34 @@ where
                 receive.await.context("seed generation worker stopped")?
             }
         },
-    );
-    Ok(GenerationBatch {
-        results: Some(results),
-        cancellation,
-    })
+    ))
 }
 
 impl<T> GenerationBatch<T> {
+    fn new<I, F, Fut>(jobs: NonZeroUsize, inputs: I, work: F) -> Self
+    where
+        I: Iterator + Send + 'static,
+        I::Item: Send + 'static,
+        F: Fn(I::Item, CancellationToken) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let cancellation = CancellationToken::new();
+        let results = run_batch(jobs, inputs, cancellation.clone(), work);
+        Self {
+            results: Some(results),
+            cancellation,
+        }
+    }
+
     /// Run one host generator on the blocking pool and wait for it when the caller closes the batch.
     pub fn single(work: impl FnOnce(CancellationToken) -> Result<T> + Send + 'static) -> Self
     where
         T: Send + 'static,
     {
-        let cancellation = CancellationToken::new();
-        let results = run_batch(
+        Self::new(
             NonZeroUsize::MIN,
             std::iter::once(work),
-            cancellation.clone(),
             |work, cancel| async move {
                 tokio::task::spawn_blocking(move || {
                     anyhow::ensure!(!cancel.is_cancelled(), "world generation cancelled");
@@ -266,11 +269,7 @@ impl<T> GenerationBatch<T> {
                 .await
                 .context("join world generator")?
             },
-        );
-        Self {
-            results: Some(results),
-            cancellation,
-        }
+        )
     }
 
     pub async fn next(&mut self) -> Option<(usize, Result<T>)> {
@@ -360,11 +359,9 @@ mod tests {
             let pending = [Some(first), None, None].into_iter().inspect(move |_| {
                 count.fetch_add(1, Ordering::SeqCst);
             });
-            let cancel = CancellationToken::new();
-            let results = run_batch(
+            let mut batch = GenerationBatch::new(
                 NonZeroUsize::new(2).unwrap(),
                 pending,
-                cancel.clone(),
                 move |wait, cancel| {
                     let stopped = worker_stopped.clone();
                     async move {
@@ -378,10 +375,6 @@ mod tests {
                     }
                 },
             );
-            let mut batch = GenerationBatch {
-                results: Some(results),
-                cancellation: cancel,
-            };
             let (index, fast) = batch.next().await.unwrap();
             assert_eq!(index, 1);
             fast.unwrap();

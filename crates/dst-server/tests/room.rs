@@ -1116,6 +1116,8 @@ async fn room_owns_cancelled_mutation_and_reaps_all_shards() {
         .map(|state| state.pid)
         .collect();
     assert!(RoomLock::try_acquire(temp.path().join("cluster")).is_err());
+    let hold = temp.path().join("cluster/Master/hold-evaluate");
+    fs::write(&hold, "").unwrap();
     let mut slow = Envelope::new(
         Target::Shard("Master".into()),
         Request::Execute {
@@ -1123,7 +1125,7 @@ async fn room_owns_cancelled_mutation_and_reaps_all_shards() {
         },
     )
     .unwrap();
-    slow.timeout = Some(0.03);
+    slow.timeout = Some(0.05);
     assert_eq!(
         room.invoke(slow).await.unwrap_err().code,
         ErrorCode::Timeout
@@ -1136,6 +1138,7 @@ async fn room_owns_cancelled_mutation_and_reaps_all_shards() {
         invoke(&room, Request::Status {}).await.unwrap()["phase"],
         "running"
     );
+    fs::remove_file(&hold).unwrap();
     until(&room, || room.status().operations.current.is_none()).await;
     assert_eq!(
         fs::read_to_string(temp.path().join("cluster/executions")).unwrap(),

@@ -83,6 +83,42 @@ fn field<'a, 'data>(
     table.get(&WorldKey::Name(name.into()))
 }
 
+struct WorldFacts<'a> {
+    session: Option<&'a str>,
+    build: Option<&'a str>,
+    prefab: Option<&'a str>,
+    before_gameplay: bool,
+    populated: bool,
+}
+
+impl WorldFacts<'_> {
+    fn validate(&self, name: &str, session: &str, build: &str, prefab: &str) -> Result<()> {
+        for (key, actual, expected) in [
+            ("session_identifier", self.session, session),
+            ("build_version", self.build, build),
+            ("prefab", self.prefab, prefab),
+        ] {
+            ensure!(
+                actual == Some(expected),
+                "{name} snapshot does not match {key} {expected:?}"
+            );
+        }
+        ensure!(
+            self.before_gameplay,
+            "{name} needs a generation snapshot from before gameplay"
+        );
+        ensure!(self.populated, "{name} needs a fully populated native map");
+        Ok(())
+    }
+}
+
+fn str_field<'a>(table: Option<&'a WorldValue<'_>>, key: &'static str) -> Option<&'a str> {
+    match field(table, key) {
+        Some(WorldValue::String(value)) => Some(value.as_ref()),
+        _ => None,
+    }
+}
+
 impl<'a> InitialShard<'a> {
     pub(super) fn new(
         name: &str,
@@ -98,70 +134,48 @@ impl<'a> InitialShard<'a> {
         };
         let world_file = selected.world_file()?;
         let build = dst_worldgen::vanilla::GAME_BUILD.to_string();
-        match input {
+        let world = match input {
             WorldSource::Generated(world) => {
-                for (table, key, expected) in [
-                    (world.meta(), "session_identifier", session),
-                    (world.meta(), "build_version", build.as_str()),
-                ] {
-                    ensure!(
-                        table.get(key).and_then(Value::as_str) == Some(expected),
-                        "{name} snapshot does not match {key} {expected:?}"
-                    );
-                }
-                ensure!(
-                    world.prefab() == prefab,
-                    "{name} snapshot does not match prefab {prefab:?}"
-                );
                 let persist = world.world_network().get("persistdata");
-                ensure!(
-                    persist.is_some_and(Value::is_object)
+                WorldFacts {
+                    session: world
+                        .meta()
+                        .get("session_identifier")
+                        .and_then(Value::as_str),
+                    build: world.meta().get("build_version").and_then(Value::as_str),
+                    prefab: Some(world.prefab()),
+                    before_gameplay: persist.is_some_and(Value::is_object)
                         && persist.and_then(|v| v.get("clock")).is_none(),
-                    "{name} needs a generation snapshot from before gameplay"
-                );
-                ensure!(
-                    world.has_entities() && world.has_complete_grids(),
-                    "{name} needs a fully populated native map"
-                );
+                    populated: world.has_entities() && world.has_complete_grids(),
+                }
+                .validate(name, session, &build, prefab)?;
+                Cow::Owned(world.to_bytes()?)
             }
             WorldSource::Bytes(bytes) => {
                 let decoded = GeneratedWorld::from_bytes(bytes)?;
                 let fields = &decoded.fields;
-                let has_entities = !decoded.entities.is_empty();
                 let meta = fields.get("meta");
                 let map = fields.get("map");
-                for (table, key, expected) in [
-                    (meta, "session_identifier", session),
-                    (meta, "build_version", &build),
-                    (map, "prefab", prefab),
-                ] {
-                    ensure!(
-                        matches!(field(table, key), Some(WorldValue::String(value)) if value == expected),
-                        "{name} snapshot does not match {key} {expected:?}"
-                    );
-                }
                 let network = field(fields.get("world_network"), "persistdata");
-                ensure!(
-                    matches!(network, Some(WorldValue::Table(_)))
+                WorldFacts {
+                    session: str_field(meta, "session_identifier"),
+                    build: str_field(meta, "build_version"),
+                    prefab: str_field(map, "prefab"),
+                    before_gameplay: matches!(network, Some(WorldValue::Table(_)))
                         && field(network, "clock").is_none(),
-                    "{name} needs a generation snapshot from before gameplay"
-                );
-                ensure!(
-                    has_entities
+                    populated: !decoded.entities.is_empty()
                         && ["tiles", "tiledata", "nav", "nodeidtilemap"]
                             .iter()
                             .all(|key| matches!(field(map, key), Some(WorldValue::Grid(_)))),
-                    "{name} needs a fully populated native map"
-                );
+                }
+                .validate(name, session, &build, prefab)?;
+                Cow::Borrowed(bytes)
             }
-        }
+        };
         Ok(Self {
             selected,
             world_file,
-            world: match input {
-                WorldSource::Generated(world) => Cow::Owned(world.to_bytes()?),
-                WorldSource::Bytes(bytes) => Cow::Borrowed(bytes),
-            },
+            world,
             level,
         })
     }

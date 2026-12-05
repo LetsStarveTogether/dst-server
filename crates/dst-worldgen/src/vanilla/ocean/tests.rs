@@ -109,67 +109,26 @@ fn simd_ocean_noise_matches_portable_bit_for_bit() {
     let water_y = super::axis_octaves::<6>(height as i64, water[1], 3.0);
     let grave_x = super::axis_octaves::<4>(width as i64, grave[0], 18.0);
     let grave_y = super::axis_octaves::<4>(height as i64, grave[1], 18.0);
-    let water_oct0 = super::OctaveRowAxis::from_octaves(&water_x, 0);
-    let water_oct1 = super::OctaveRowAxis::from_octaves(&water_x, 1);
-    let water_oct2 = super::OctaveRowAxis::from_octaves(&water_x, 2);
-    let water_oct3 = super::OctaveRowAxis::from_octaves(&water_x, 3);
-    let grave_oct0 = super::OctaveRowAxis::from_octaves(&grave_x, 0);
-    let grave_oct1 = super::OctaveRowAxis::from_octaves(&grave_x, 1);
+    let axes = super::NoiseAxes {
+        water_oct: std::array::from_fn(|oct| super::OctaveRowAxis::from_octaves(&water_x, oct)),
+        grave_oct: std::array::from_fn(|oct| super::OctaveRowAxis::from_octaves(&grave_x, oct)),
+        water_x,
+        water_y,
+        grave_x,
+        grave_y,
+    };
 
     let mut port = base_tiles.clone();
-    super::noise_impl(
-        &mut port,
-        width,
-        &water_x,
-        &water_y,
-        &grave_x,
-        &grave_y,
-        &water_oct0,
-        &water_oct1,
-        &water_oct2,
-        &water_oct3,
-        &grave_oct0,
-        &grave_oct1,
-    );
+    super::noise_impl(&mut port, width, &axes);
 
     if std::arch::is_x86_feature_detected!("avx2") {
         let mut avx2 = base_tiles.clone();
-        unsafe {
-            super::noise_avx2(
-                &mut avx2,
-                width,
-                &water_x,
-                &water_y,
-                &grave_x,
-                &grave_y,
-                &water_oct0,
-                &water_oct1,
-                &water_oct2,
-                &water_oct3,
-                &grave_oct0,
-                &grave_oct1,
-            );
-        }
+        unsafe { super::noise_avx2(&mut avx2, width, &axes) };
         assert_eq!(port, avx2);
     }
     if std::arch::is_x86_feature_detected!("avx512f") {
         let mut avx512 = base_tiles.clone();
-        unsafe {
-            super::noise_avx512(
-                &mut avx512,
-                width,
-                &water_x,
-                &water_y,
-                &grave_x,
-                &grave_y,
-                &water_oct0,
-                &water_oct1,
-                &water_oct2,
-                &water_oct3,
-                &grave_oct0,
-                &grave_oct1,
-            );
-        }
+        unsafe { super::noise_avx512(&mut avx512, width, &axes) };
         assert_eq!(port, avx512);
     }
 }

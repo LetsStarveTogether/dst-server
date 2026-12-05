@@ -222,6 +222,21 @@ function wire.encode_event(frame, limit)
     return header .. wire.encode(frame.data, limit - #header - 1) .. "}"
 end
 
+local decoded_escapes = {
+    ['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t",
+}
+local json_literals = { ["true"] = true, ["false"] = false, ["null"] = json.null }
+
+local function encode_utf8(code)
+    if code < 128 then return string.char(code) end
+    if code < 2048 then return string.char(192 + math.floor(code / 64), 128 + code % 64) end
+    if code < 65536 then
+        return string.char(224 + math.floor(code / 4096), 128 + math.floor(code / 64) % 64, 128 + code % 64)
+    end
+    return string.char(240 + math.floor(code / 262144), 128 + math.floor(code / 4096) % 64,
+        128 + math.floor(code / 64) % 64, 128 + code % 64)
+end
+
 -- The native JSON decoder uses loadstring, accepts Lua expressions and loses
 -- nulls and object/array identity. RPC input needs actual JSON instead.
 function wire.decode(source, limit)
@@ -232,22 +247,12 @@ function wire.decode(source, limit)
     local function whitespace()
         position = string.find(source, "[^ \t\r\n]", position) or length + 1
     end
-    local function unicode(code)
-        if code < 128 then return string.char(code) end
-        if code < 2048 then return string.char(192 + math.floor(code / 64), 128 + code % 64) end
-        if code < 65536 then
-            return string.char(224 + math.floor(code / 4096), 128 + math.floor(code / 64) % 64, 128 + code % 64)
-        end
-        return string.char(240 + math.floor(code / 262144), 128 + math.floor(code / 4096) % 64,
-            128 + math.floor(code / 64) % 64, 128 + code % 64)
-    end
     local function hex()
         local digits = source:sub(position, position + 3)
         if #digits ~= 4 or not digits:match("^%x%x%x%x$") then invalid() end
         position = position + 4
         return tonumber(digits, 16)
     end
-    local decoded_escapes = { ['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
     local function string_value()
         if source:sub(position, position) ~= '"' then invalid() end
         position = position + 1
@@ -275,7 +280,7 @@ function wire.decode(source, limit)
                     if low < 56320 or low > 57343 then invalid() end
                     code = 65536 + (code - 55296) * 1024 + low - 56320
                 elseif code >= 56320 and code <= 57343 then invalid() end
-                parts[#parts + 1] = unicode(code)
+                parts[#parts + 1] = encode_utf8(code)
             else
                 if decoded_escapes[escaped] == nil then invalid() end
                 parts[#parts + 1] = decoded_escapes[escaped]
@@ -319,7 +324,7 @@ function wire.decode(source, limit)
             position = position + 1
             return value
         end
-        for token, value in pairs({ ["true"] = true, ["false"] = false, ["null"] = json.null }) do
+        for token, value in pairs(json_literals) do
             if source:sub(position, position + #token - 1) == token then
                 position = position + #token
                 return value

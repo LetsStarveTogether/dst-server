@@ -1,10 +1,13 @@
 use std::{
     collections::BTreeSet,
     fs,
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
     time::Duration,
 };
+
+#[path = "fixtures/script.rs"]
+mod script;
 
 use dst_server::{
     files::RoomLock,
@@ -21,9 +24,9 @@ fn fixture(directory: &Path, body: &str) -> (PathBuf, PathBuf) {
     let ugc = directory.join("room/mods/ugc");
     fs::create_dir_all(executable.parent().unwrap()).unwrap();
     fs::create_dir_all(&ugc).unwrap();
-    fs::write(
+    script::write_executable(
         &executable,
-        format!(
+        &format!(
             r#"#!/usr/bin/python3
 import json, os, signal, subprocess, sys, time
 from pathlib import Path
@@ -38,7 +41,6 @@ counter.write_text(str(int(counter.read_text()) + 1 if counter.exists() else 1))
         ),
     )
     .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
     (executable, ugc)
 }
 
@@ -609,6 +611,7 @@ fn preparation_preserves_native_files_and_rejects_unsafe_paths_before_writing() 
 
 #[tokio::test]
 async fn prepared_dynamic_setup_uses_shared_mods_and_empty_setup_skips_download() {
+    let _isolation = script::lock().await;
     let directory = tempfile::tempdir().unwrap();
     let (executable, ugc) = fixture(directory.path(), &output(&[UPDATE_COMPLETE], 0));
     let room = directory.path().join("room");
@@ -636,6 +639,7 @@ async fn prepared_dynamic_setup_uses_shared_mods_and_empty_setup_skips_download(
 
 #[tokio::test]
 async fn updater_validates_completion_failure_precedence_and_retains_partial_downloads() {
+    let _isolation = script::lock().await;
     for (lines, status, error) in [
         (vec![UPDATE_COMPLETE], 0, None),
         (
@@ -687,6 +691,7 @@ async fn updater_validates_completion_failure_precedence_and_retains_partial_dow
 
 #[tokio::test]
 async fn proxy_is_explicit_and_native_arguments_use_isolated_storage_and_ports() {
+    let _isolation = script::lock().await;
     let directory = tempfile::tempdir().unwrap();
     let source = format!(
         r#"
@@ -789,6 +794,7 @@ async fn wait_until(mut ready: impl FnMut() -> bool) {
 
 #[tokio::test]
 async fn cancellation_and_parent_exit_reclaim_the_entire_downloader_group() {
+    let _isolation = script::lock().await;
     for cancel in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let source = format!(
@@ -845,6 +851,7 @@ print({}, flush=True)
 
 #[tokio::test]
 async fn missing_output_never_counts_as_a_successful_download() {
+    let _isolation = script::lock().await;
     let directory = tempfile::tempdir().unwrap();
     let (executable, ugc) = fixture(
         directory.path(),
@@ -864,6 +871,7 @@ async fn missing_output_never_counts_as_a_successful_download() {
 
 #[tokio::test]
 async fn explicit_interruption_returns_after_downloader_cleanup() {
+    let _isolation = script::lock().await;
     let directory = tempfile::tempdir().unwrap();
     let (executable, ugc) = fixture(directory.path(), "time.sleep(60)");
     let room = directory.path().join("room");

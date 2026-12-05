@@ -13,10 +13,11 @@ use super::{
     terrain::Terrain,
     topology_save::SavedTopology,
 };
+use crate::decode::record_tile_name;
 use crate::decode::world::{
-    MAX_RECORD_VALUES, push_u64, quoted, write_grid_unchecked, write_json_value,
-    write_json_value_raw, write_number, write_record_prefix, write_record_suffix, write_saved_f64,
-    write_value,
+    MAX_RECORD_VALUES, push_u64, quoted, saved_f64, take_budget, write_grid_unchecked,
+    write_json_value, write_json_value_raw, write_number, write_record_prefix, write_record_suffix,
+    write_saved_f64, write_value,
 };
 use crate::vanilla::{
     CaveOptions, StartingVariety, SurfaceOptions, TaskSet, archive, bunches, geometry,
@@ -38,6 +39,7 @@ pub struct VanillaWorld<T = GeneratedWorld<'static>> {
 
 /// Complete native generation kept in typed gameplay representations, avoiding
 /// intermediate `BTreeMap` `WorldValue::Table` trees unless `into_records` is requested.
+#[cfg_attr(test, derive(Clone))]
 pub struct VanillaWorldData {
     prefab: &'static str,
     name: &'static str,
@@ -65,14 +67,7 @@ static STOCK_TILE_MAP_LUA: LazyLock<String> = LazyLock::new(|| {
 static STOCK_TILE_NAMES: LazyLock<BTreeMap<u16, String>> = LazyLock::new(|| {
     let mut tile_names = BTreeMap::new();
     for &(id, name) in TILE_NAMES {
-        tile_names
-            .entry(id)
-            .and_modify(|previous: &mut String| {
-                if name < previous.as_str() {
-                    *previous = name.to_owned();
-                }
-            })
-            .or_insert_with(|| name.to_owned());
+        record_tile_name(&mut tile_names, id, name);
     }
     tile_names
 });
@@ -98,22 +93,7 @@ impl VanillaWorldData {
         !self.entities.is_empty()
     }
 
-    /// Whether all native terrain rasters have complete `side × side` dimensions.
-    pub fn has_complete_grids(&self) -> bool {
-        let cells = usize::try_from(self.side)
-            .ok()
-            .and_then(|s| s.checked_mul(s));
-        cells.is_some_and(|cells| {
-            cells > 0
-                && self.tiles.len() == cells
-                && self.tiledata.len() == cells
-                && self.nodeidtilemap.len() == cells
-        })
-    }
-
-    /// Serialize directly to Klei's native world save bytes without building intermediate
-    /// `BTreeMap` record tables for the map or entities.
-    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+    fn validated_cells(&self) -> Result<usize> {
         let cells = usize::try_from(self.side)
             .ok()
             .and_then(|s| s.checked_mul(s))
@@ -125,6 +105,125 @@ impl VanillaWorldData {
                 && self.nodeidtilemap.len() == cells,
             "map grids must contain {cells} u16 cells"
         );
+        Ok(cells)
+    }
+
+    /// Whether all native terrain rasters have complete `side × side` dimensions.
+    pub fn has_complete_grids(&self) -> bool {
+        self.validated_cells().is_ok()
+    }
+
+    fn write_map_record(&self, out: &mut String, nav: &[u16]) -> Result<()> {
+        write_record_prefix(out, "map")?;
+        let mut budget = MAX_RECORD_VALUES;
+        // map table + adj + generated + densities + height + hideminimap + name + nav
+        // + nodeidtilemap + override_level_string + prefab + roads + tiledata + tiles
+        // + width + world_tile_map + optional has_ocean
+        take_budget(
+            &mut budget,
+            16 + usize::from(self.has_ocean) + TILE_NAMES.len(),
+        )?;
+
+        out.push_str("{[\"adj\"]={");
+        for (i, edges) in self.adjacency.iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            take_budget(&mut budget, 1 + edges.len())?;
+            out.push('{');
+            for (j, &n) in edges.iter().enumerate() {
+                if j != 0 {
+                    out.push(',');
+                }
+                push_u64(out, u64::from(n));
+            }
+            out.push('}');
+        }
+
+        out.push_str("},[\"generated\"]={[\"densities\"]={");
+        for (i, (room, entries)) in self.densities.iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            take_budget(&mut budget, 1 + entries.len())?;
+            out.push('[');
+            quoted(out, room)?;
+            out.push_str("]={");
+            for (j, (&name, &val)) in entries.iter().enumerate() {
+                if j != 0 {
+                    out.push(',');
+                }
+                out.push('[');
+                quoted(out, name)?;
+                out.push_str("]=");
+                write_saved_f64(out, val)?;
+            }
+            out.push('}');
+        }
+
+        if self.has_ocean {
+            out.push_str("}},[\"has_ocean\"]=true,[\"height\"]=");
+        } else {
+            out.push_str("}},[\"height\"]=");
+        }
+        push_u64(out, u64::from(self.side));
+        out.push_str(",[\"hideminimap\"]=false,[\"name\"]=");
+        quoted(out, self.name)?;
+        out.push_str(",[\"nav\"]=");
+        write_grid_unchecked(out, nav)?;
+        out.push_str(",[\"nodeidtilemap\"]=");
+        write_grid_unchecked(out, &self.nodeidtilemap)?;
+        out.push_str(",[\"override_level_string\"]=false,[\"prefab\"]=");
+        quoted(out, self.prefab)?;
+
+        out.push_str(",[\"roads\"]={");
+        let mut implicit = 1_u32;
+        for (i, (&key, road)) in self.roads.iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            if key == implicit {
+                implicit = implicit.saturating_add(1);
+            } else {
+                out.push('[');
+                push_u64(out, u64::from(key));
+                out.push_str("]=");
+            }
+            take_budget(&mut budget, 2 + road.points.len() * 3)?;
+            out.push('{');
+            write_number(out, road.weight)?;
+            for &[px, pz] in &road.points {
+                out.push_str(",{");
+                write_number(out, px)?;
+                out.push(',');
+                write_number(out, pz)?;
+                out.push('}');
+            }
+            out.push('}');
+        }
+
+        out.push_str("},[\"tiledata\"]=");
+        write_grid_unchecked(out, &self.tiledata)?;
+        out.push_str(",[\"tiles\"]=");
+        write_grid_unchecked(out, &self.tiles)?;
+        out.push_str(",[\"topology\"]=");
+        self.topology.write_lua(out, &mut budget)?;
+        out.push_str(",[\"width\"]=");
+        push_u64(out, u64::from(self.side));
+        out.push_str(",[\"world_tile_map\"]=");
+        out.push_str(&STOCK_TILE_MAP_LUA);
+        out.push('}');
+        ensure!(
+            out.len() <= MAX_SAVE_BYTES,
+            "native world exceeds the byte limit"
+        );
+        write_record_suffix(out, "map", false)
+    }
+
+    /// Serialize directly to Klei's native world save bytes without building intermediate
+    /// `BTreeMap` record tables for the map or entities.
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let cells = self.validated_cells()?;
         let session = self
             .meta
             .get("session_identifier")
@@ -144,144 +243,31 @@ impl VanillaWorldData {
         );
         out.push_str("local savedata = {}\nlocal tablefunctions = {}\n");
 
-        // 1. "map" record (alphabetical keys)
-        write_record_prefix(&mut out, "map")?;
-        let mut budget = MAX_RECORD_VALUES;
-        let take = |budget: &mut usize, n: usize| -> Result<()> {
-            *budget = budget
-                .checked_sub(n)
-                .context("native record exceeds the value limit")?;
-            Ok(())
-        };
-        // map table + adj + generated + densities + height + hideminimap + name + nav
-        // + nodeidtilemap + override_level_string + prefab + roads + tiledata + tiles
-        // + width + world_tile_map + optional has_ocean
-        take(
-            &mut budget,
-            16 + usize::from(self.has_ocean) + TILE_NAMES.len(),
-        )?;
+        self.write_map_record(&mut out, &nav)?;
 
-        out.push_str("{[\"adj\"]={");
-        for (i, edges) in self.adjacency.iter().enumerate() {
-            if i != 0 {
-                out.push(',');
-            }
-            take(&mut budget, 1 + edges.len())?;
-            out.push('{');
-            for (j, &n) in edges.iter().enumerate() {
-                if j != 0 {
-                    out.push(',');
-                }
-                push_u64(&mut out, u64::from(n));
-            }
-            out.push('}');
-        }
-
-        out.push_str("},[\"generated\"]={[\"densities\"]={");
-        for (i, (room, entries)) in self.densities.iter().enumerate() {
-            if i != 0 {
-                out.push(',');
-            }
-            take(&mut budget, 1 + entries.len())?;
-            out.push('[');
-            quoted(&mut out, room)?;
-            out.push_str("]={");
-            for (j, (&name, &val)) in entries.iter().enumerate() {
-                if j != 0 {
-                    out.push(',');
-                }
-                out.push('[');
-                quoted(&mut out, name)?;
-                out.push_str("]=");
-                write_saved_f64(&mut out, val)?;
-            }
-            out.push('}');
-        }
-
-        if self.has_ocean {
-            out.push_str("}},[\"has_ocean\"]=true,[\"height\"]=");
-        } else {
-            out.push_str("}},[\"height\"]=");
-        }
-        push_u64(&mut out, u64::from(self.side));
-        out.push_str(",[\"hideminimap\"]=false,[\"name\"]=");
-        quoted(&mut out, self.name)?;
-        out.push_str(",[\"nav\"]=");
-        write_grid_unchecked(&mut out, &nav)?;
-        out.push_str(",[\"nodeidtilemap\"]=");
-        write_grid_unchecked(&mut out, &self.nodeidtilemap)?;
-        out.push_str(",[\"override_level_string\"]=false,[\"prefab\"]=");
-        quoted(&mut out, self.prefab)?;
-
-        out.push_str(",[\"roads\"]={");
-        let mut implicit = 1_u32;
-        for (i, (&key, road)) in self.roads.iter().enumerate() {
-            if i != 0 {
-                out.push(',');
-            }
-            if key == implicit {
-                implicit = implicit.saturating_add(1);
-            } else {
-                out.push('[');
-                push_u64(&mut out, u64::from(key));
-                out.push_str("]=");
-            }
-            take(&mut budget, 2 + road.points.len() * 3)?;
-            out.push('{');
-            write_number(&mut out, road.weight)?;
-            for &[px, pz] in &road.points {
-                out.push_str(",{");
-                write_number(&mut out, px)?;
-                out.push(',');
-                write_number(&mut out, pz)?;
-                out.push('}');
-            }
-            out.push('}');
-        }
-
-        out.push_str("},[\"tiledata\"]=");
-        write_grid_unchecked(&mut out, &self.tiledata)?;
-        out.push_str(",[\"tiles\"]=");
-        write_grid_unchecked(&mut out, &self.tiles)?;
-        out.push_str(",[\"topology\"]=");
-        self.topology.write_lua(&mut out, &mut budget)?;
-        out.push_str(",[\"width\"]=");
-        push_u64(&mut out, u64::from(self.side));
-        out.push_str(",[\"world_tile_map\"]=");
-        out.push_str(&STOCK_TILE_MAP_LUA);
-        out.push('}');
-        ensure!(
-            out.len() <= MAX_SAVE_BYTES,
-            "native world exceeds the byte limit"
-        );
-        write_record_suffix(&mut out, "map", false)?;
-
-        // 2. "meta"
         write_record_prefix(&mut out, "meta")?;
-        let mut meta_budget = MAX_RECORD_VALUES;
-        write_json_value_raw(&mut out, &self.meta, 0, &mut meta_budget)?;
+        write_json_value_raw(&mut out, &self.meta, 0, &mut MAX_RECORD_VALUES.clone())?;
         write_record_suffix(&mut out, "meta", false)?;
 
-        // 3. "mods"
         write_record_prefix(&mut out, "mods")?;
         out.push_str("{}");
         write_record_suffix(&mut out, "mods", false)?;
 
-        // 4. "world_network"
         write_record_prefix(&mut out, "world_network")?;
-        let mut net_budget = MAX_RECORD_VALUES;
-        write_json_value_raw(&mut out, &self.world_network, 0, &mut net_budget)?;
+        write_json_value_raw(
+            &mut out,
+            &self.world_network,
+            0,
+            &mut MAX_RECORD_VALUES.clone(),
+        )?;
         write_record_suffix(&mut out, "world_network", false)?;
 
-        // 5. "ents"
         out.push_str("savedata[\"ents\"] = {}\n");
         for (&name, entities) in &self.entities {
             ensure!(!name.is_empty(), "expected named prefab tables");
             write_record_prefix(&mut out, name)?;
             let mut budget = MAX_RECORD_VALUES;
-            budget = budget
-                .checked_sub(1)
-                .context("native record exceeds the value limit")?;
+            take_budget(&mut budget, 1)?;
             out.push('{');
             for (i, entity) in entities.iter().enumerate() {
                 if i != 0 {
@@ -371,17 +357,7 @@ impl VanillaWorldData {
 
     /// Move the requested layers into the SDK map view directly from typed fields.
     pub fn into_map(mut self, fields: &MapFields) -> Result<MapView> {
-        let cells = usize::try_from(self.side)
-            .ok()
-            .and_then(|s| s.checked_mul(s))
-            .filter(|&c| c > 0)
-            .context("invalid map dimensions")?;
-        ensure!(
-            self.tiles.len() == cells
-                && self.tiledata.len() == cells
-                && self.nodeidtilemap.len() == cells,
-            "map grids must contain {cells} u16 cells"
-        );
+        self.validated_cells()?;
         let mut origin = MapOrigin {
             stage: MapStage::AtGeneration,
             ..Default::default()
@@ -771,51 +747,12 @@ impl WorldWriter<'_> {
     }
 }
 
-fn saved_f64(value: f64) -> f64 {
-    if (value.abs() < 1e12 && (value * 100.0).round() / 100.0 == value)
-        || (value.abs() < 1e14 && value.fract() == 0.0)
-    {
-        value
-    } else {
-        use std::fmt::Write;
-        struct StackBuf {
-            buf: [u8; 32],
-            len: usize,
-        }
-        impl Write for StackBuf {
-            fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                let bytes = s.as_bytes();
-                let end = self.len + bytes.len();
-                if end > self.buf.len() {
-                    return Err(std::fmt::Error);
-                }
-                self.buf[self.len..end].copy_from_slice(bytes);
-                self.len = end;
-                Ok(())
-            }
-        }
-        let mut tmp = StackBuf {
-            buf: [0; 32],
-            len: 0,
-        };
-        write!(&mut tmp, "{value:.13e}").expect("finite native field");
-        std::str::from_utf8(&tmp.buf[..tmp.len])
-            .expect("ascii scientific")
-            .parse()
-            .expect("finite native field")
-    }
-}
-
 fn write_ground_entity(out: &mut String, entity: &GroundEntity, budget: &mut usize) -> Result<()> {
-    *budget = budget
-        .checked_sub(1)
-        .context("native record exceeds the value limit")?;
+    take_budget(budget, 1)?;
     out.push('{');
     if entity.properties.is_empty() {
         // Common path (~95%+ of entities): only "x" and "z".
-        *budget = budget
-            .checked_sub(2)
-            .context("native record exceeds the value limit")?;
+        take_budget(budget, 2)?;
         out.push_str("[\"x\"]=");
         write_saved_f64(out, entity.x)?;
         out.push_str(",[\"z\"]=");
@@ -832,9 +769,7 @@ fn write_ground_entity(out: &mut String, entity: &GroundEntity, budget: &mut usi
                       val: f64,
                       budget: &mut usize|
      -> Result<()> {
-        *budget = budget
-            .checked_sub(1)
-            .context("native record exceeds the value limit")?;
+        take_budget(budget, 1)?;
         if !*first {
             out.push(',');
         }
@@ -1017,32 +952,20 @@ mod tests {
         forest_ov["world_size"] = "default".into();
         forest_ov["roads"] = "default".into();
         let forest_opts = SurfaceOptions::from_overrides(&forest_ov)?;
-        for fields in [&all_fields, &node_ids_only] {
-            let direct =
-                surface_world_checked(694927, "0000000000000000", &forest_opts, |_| Ok(()))?
-                    .world
-                    .into_map(fields)?;
-            let via_records =
-                surface_world_checked(694927, "0000000000000000", &forest_opts, |_| Ok(()))?
-                    .world
-                    .into_records()
-                    .into_map(fields)?;
-            assert_eq!(direct, via_records);
-        }
+        let forest =
+            surface_world_checked(694927, "0000000000000000", &forest_opts, |_| Ok(()))?.world;
 
         let mut cave_ov = small_cave_overrides();
         cave_ov["world_size"] = "default".into();
         let cave_opts = CaveOptions::from_overrides(&cave_ov)?;
-        for fields in [&all_fields, &node_ids_only] {
-            let direct = cave_world_checked(4827569, "0000000000000000", &cave_opts, |_| Ok(()))?
-                .world
-                .into_map(fields)?;
-            let via_records =
-                cave_world_checked(4827569, "0000000000000000", &cave_opts, |_| Ok(()))?
-                    .world
-                    .into_records()
-                    .into_map(fields)?;
-            assert_eq!(direct, via_records);
+        let cave = cave_world_checked(4827569, "0000000000000000", &cave_opts, |_| Ok(()))?.world;
+
+        for world in [&forest, &cave] {
+            for fields in [&all_fields, &node_ids_only] {
+                let direct = world.clone().into_map(fields)?;
+                let via_records = world.clone().into_records().into_map(fields)?;
+                assert_eq!(direct, via_records);
+            }
         }
         Ok(())
     }

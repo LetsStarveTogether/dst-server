@@ -41,8 +41,7 @@ fn smooth_impl(grid: &mut Grid<'_>) {
     let mut coral_row_off = vec![usize::MAX; height];
 
     let mut elev_src = vec![0.0_f32; width + 2 * RADIUS];
-    let mut grave_src = vec![0.0_f32; width + 2 * RADIUS];
-    let mut coral_src = vec![0.0_f32; width + 2 * RADIUS];
+    let mut sparse_src = vec![0.0_f32; width + 2 * RADIUS];
     let mut row_has_special = vec![false; height];
 
     for (y, (tiles, elev_row)) in grid
@@ -77,22 +76,26 @@ fn smooth_impl(grid: &mut Grid<'_>) {
         blur_row(elev_row, &elev_src, &kernel);
 
         if has_grave {
-            for (dst, &tile) in grave_src[RADIUS..RADIUS + width].iter_mut().zip(tiles) {
-                *dst = f32::from(tile == HAZARDOUS);
-            }
-            let off = grave_h.len();
-            grave_h.resize(off + width, 0.0);
-            blur_row(&mut grave_h[off..off + width], &grave_src, &kernel);
-            grave_row_off[y] = off;
+            blur_sparse_channel(
+                tiles,
+                HAZARDOUS,
+                &mut sparse_src,
+                &mut grave_h,
+                &mut grave_row_off,
+                y,
+                &kernel,
+            );
         }
         if has_coral {
-            for (dst, &tile) in coral_src[RADIUS..RADIUS + width].iter_mut().zip(tiles) {
-                *dst = f32::from(tile == BRINE);
-            }
-            let off = coral_h.len();
-            coral_h.resize(off + width, 0.0);
-            blur_row(&mut coral_h[off..off + width], &coral_src, &kernel);
-            coral_row_off[y] = off;
+            blur_sparse_channel(
+                tiles,
+                BRINE,
+                &mut sparse_src,
+                &mut coral_h,
+                &mut coral_row_off,
+                y,
+                &kernel,
+            );
         }
     }
 
@@ -140,25 +143,13 @@ fn smooth_impl(grid: &mut Grid<'_>) {
             } else {
                 let mid_lo = 19.min(width);
                 let mid_hi = width.saturating_sub(18).max(mid_lo);
-                for (x, (tile, (&elev, &gv))) in tiles[..mid_lo]
-                    .iter_mut()
-                    .zip(elev_v[..mid_lo].iter().zip(&grave_v[..mid_lo]))
-                    .enumerate()
-                {
-                    if !ocean(*tile) && *tile != IMPASSABLE {
-                        continue;
-                    }
-                    let falloff = x.min(width - x).saturating_sub(15).min(4) as f64 / 4.0;
-                    *tile = if elev > 0.45_f32 {
-                        COASTAL
-                    } else if elev >= 0.05_f32 {
-                        SWELL
-                    } else if falloff > 0.0 && f64::from(gv) * falloff > 0.3 {
-                        HAZARDOUS
-                    } else {
-                        ROUGH
-                    };
-                }
+                blend_grave_edge(
+                    &mut tiles[..mid_lo],
+                    &elev_v[..mid_lo],
+                    &grave_v[..mid_lo],
+                    0,
+                    width,
+                );
                 for (tile, (&elev, &gv)) in tiles[mid_lo..mid_hi]
                     .iter_mut()
                     .zip(elev_v[mid_lo..mid_hi].iter().zip(&grave_v[mid_lo..mid_hi]))
@@ -175,26 +166,13 @@ fn smooth_impl(grid: &mut Grid<'_>) {
                     };
                     *tile = if is_target { next } else { t };
                 }
-                for (off_x, (tile, (&elev, &gv))) in tiles[mid_hi..]
-                    .iter_mut()
-                    .zip(elev_v[mid_hi..].iter().zip(&grave_v[mid_hi..]))
-                    .enumerate()
-                {
-                    if !ocean(*tile) && *tile != IMPASSABLE {
-                        continue;
-                    }
-                    let x = mid_hi + off_x;
-                    let falloff = x.min(width - x).saturating_sub(15).min(4) as f64 / 4.0;
-                    *tile = if elev > 0.45_f32 {
-                        COASTAL
-                    } else if elev >= 0.05_f32 {
-                        SWELL
-                    } else if falloff > 0.0 && f64::from(gv) * falloff > 0.3 {
-                        HAZARDOUS
-                    } else {
-                        ROUGH
-                    };
-                }
+                blend_grave_edge(
+                    &mut tiles[mid_hi..],
+                    &elev_v[mid_hi..],
+                    &grave_v[mid_hi..],
+                    mid_hi,
+                    width,
+                );
             }
         } else {
             for (x, (tile, &elev)) in tiles.iter_mut().zip(&elev_v).enumerate() {
@@ -233,6 +211,46 @@ fn smooth_impl(grid: &mut Grid<'_>) {
                 };
             }
         }
+    }
+}
+
+#[inline(always)]
+fn blur_sparse_channel(
+    tiles: &[u16],
+    target: u16,
+    scratch: &mut [f32],
+    out: &mut Vec<f32>,
+    row_off: &mut [usize],
+    y: usize,
+    kernel: &[f32; TAPS],
+) {
+    let width = tiles.len();
+    for (dst, &tile) in scratch[RADIUS..RADIUS + width].iter_mut().zip(tiles) {
+        *dst = f32::from(tile == target);
+    }
+    let off = out.len();
+    out.resize(off + width, 0.0);
+    blur_row(&mut out[off..off + width], scratch, kernel);
+    row_off[y] = off;
+}
+
+#[inline(always)]
+fn blend_grave_edge(tiles: &mut [u16], elev: &[f32], grave: &[f32], base_x: usize, width: usize) {
+    for (offset, (tile, (&elev, &gv))) in tiles.iter_mut().zip(elev.iter().zip(grave)).enumerate() {
+        if !ocean(*tile) && *tile != IMPASSABLE {
+            continue;
+        }
+        let x = base_x + offset;
+        let falloff = x.min(width - x).saturating_sub(15).min(4) as f64 / 4.0;
+        *tile = if elev > 0.45_f32 {
+            COASTAL
+        } else if elev >= 0.05_f32 {
+            SWELL
+        } else if falloff > 0.0 && f64::from(gv) * falloff > 0.3 {
+            HAZARDOUS
+        } else {
+            ROUGH
+        };
     }
 }
 

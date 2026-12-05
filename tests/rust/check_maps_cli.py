@@ -355,13 +355,17 @@ async def check_vanilla_room(root: Path) -> None:
     abandoned = root / "cancelled-outputs"
     cancelled = [
         asyncio.ensure_future(
-            generate_surface(12_346, snapshots=abandoned / "snapshots")
+            generate_surface(947_801, snapshots=abandoned / "snapshots")
         ),
         asyncio.ensure_future(
-            generate_vanilla(source, seeds=seeds, playable=abandoned / "room")
+            generate_vanilla(
+                source,
+                seeds={"forest": 947_801, "cave": 12_346},
+                playable=abandoned / "room",
+            )
         ),
     ]
-    await asyncio.sleep(0.05)
+    await asyncio.sleep(0)
     for job in cancelled:
         assert job.cancel()
     outcomes = await asyncio.gather(*cancelled, return_exceptions=True)

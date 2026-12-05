@@ -83,11 +83,8 @@ pub(super) fn configuration(files: &NativeFiles) -> Result<ClusterConfig> {
                 .context("shard index has no world options")?
                 .clone();
             options.entry("overrides").or_insert_with(|| json!({}));
-            shard["level"] = LevelDataOverride::parse(&format!(
-                "return {}",
-                lua::render_literal(&json!(options))?
-            ))?
-            .into_value();
+            shard["level"] =
+                LevelDataOverride::from_native_table(Value::Object(options), None)?.into_value();
         }
         shards.insert(*name, shard);
     }
@@ -240,9 +237,7 @@ pub(super) fn configuration(files: &NativeFiles) -> Result<ClusterConfig> {
                 })
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            shard["mods"] =
-                ModOverrides::parse(&format!("return {}", lua::render_literal(&mods)?))?
-                    .into_value();
+            shard["mods"] = ModOverrides::from_native_table(mods)?.into_value();
         }
     }
     let mut cluster = json!({"settings": settings, "shards": shards});

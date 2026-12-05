@@ -990,6 +990,8 @@ async fn accepted_work_survives_disconnect_and_stop_replies_before_exit() {
         fs::read_to_string(agent.root.join("executions")).unwrap(),
         "1"
     );
+    let hold = agent.root.join("Master/hold-evaluate");
+    fs::write(&hold, "").unwrap();
     let mut short_wait = Envelope::new(
         Target::Shard("Master".into()),
         Request::Execute {
@@ -1004,6 +1006,7 @@ async fn accepted_work_survives_disconnect_and_stop_replies_before_exit() {
     );
     let pending = call(&client, Request::Status {}).await;
     assert_eq!(pending["operations"]["current"]["method"], "execute");
+    fs::remove_file(&hold).unwrap();
     timeout(Duration::from_secs(3), async {
         loop {
             let status = call(&client, Request::Status {}).await;

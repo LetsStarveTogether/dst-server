@@ -324,7 +324,10 @@ impl ShardSettings {
 
 impl ModOverrides {
     pub fn parse(source: &str) -> Result<Self> {
-        let mut table = object(&lua::parse_return_table(source)?)?.clone();
+        Self::from_native_table(lua::parse_return_table(source)?)
+    }
+    pub(crate) fn from_native_table(value: Value) -> Result<Self> {
+        let mut table = object(&value)?.clone();
         let client = table.remove("client_mods_disabled");
         let mut value = json!({"entries": table});
         if let Some(client) = client {
@@ -621,11 +624,13 @@ impl LevelDataOverride {
         Self::parse_with_kind(source, None)
     }
     pub fn parse_with_kind(source: &str, kind: Option<&str>) -> Result<Self> {
-        let mut value = lua::parse_return_table(source)?;
+        let value = lua::parse_return_table(source)?;
+        Self::from_native_table(value, kind.or_else(|| saved_override_kind(source)))
+    }
+    pub(crate) fn from_native_table(mut value: Value, kind: Option<&str>) -> Result<Self> {
         object(&value["overrides"])?;
-        let kind = kind
-            .or_else(|| saved_override_kind(source))
-            .unwrap_or_else(|| level_kind(value["location"].as_str().unwrap_or_default()));
+        let kind =
+            kind.unwrap_or_else(|| level_kind(value["location"].as_str().unwrap_or_default()));
         value["overrides"] = json!({"kind":kind, "values":value["overrides"]});
         for field in [
             "background_node_range",
