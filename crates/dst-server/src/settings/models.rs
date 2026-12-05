@@ -1,94 +1,80 @@
 // Fixed configuration fields and INI sections.
 
+const MAX_SAFE_I64: i64 = crate::model::MAX_SAFE_INTEGER as i64;
+const MIN_SAFE_I64: i64 = -MAX_SAFE_I64;
+
 ini_model! { ClusterSettings {
     "MISC" {
         #[garde(range(min = 1, max = 2_147_483_647))]
         max_snapshots: u64 = 6,
-        #[garde(skip)]
         console_enabled: bool = true,
-        #[garde(skip)]
-        use_alternate_gc: bool = false,
-        #[garde(skip)]
+        use_alternate_gc: bool,
         mods_enabled: bool = true,
     }
     "SHARD" {
-        #[garde(skip)]
-        shard_enabled: bool = false,
+        shard_enabled: bool,
         #[garde(ipv4, pattern(crate::configuration::INI_VALUE))]
         bind_ip: String = "127.0.0.1".into(),
         #[garde(inner(inner(custom(master_host))))]
-        master_ip: Option<String> = None,
+        master_ip: Option<String>,
         #[garde(range(min = 1_024, max = 65_535))]
         master_port: u64 = 10_888,
         #[garde(pattern(crate::configuration::INI_VALUE))]
-        cluster_key: Option<String> = None,
+        cluster_key: Option<String>,
     }
     "STEAM" {
-        #[garde(skip)]
-        steam_group_only: bool = false,
-        #[garde(skip)]
-        steam_group_id: u64 = 0,
-        #[garde(skip)]
-        steam_group_admins: bool = false,
+        steam_group_only: bool,
+        steam_group_id: u64,
+        steam_group_admins: bool,
     }
     "NETWORK" {
         #[garde(length(chars, max = 80), pattern(crate::configuration::INI_VALUE))]
-        cluster_name: Option<String> = None,
+        cluster_name: Option<String>,
         #[garde(length(chars, max = 254), pattern(crate::configuration::INI_VALUE))]
-        cluster_password: Option<String> = None,
+        cluster_password: Option<String>,
         #[garde(length(chars, max = 254), pattern(crate::configuration::INI_VALUE))]
-        cluster_description: String = "".into(),
+        cluster_description: String,
         #[garde(range(min = 1, max = 60))]
         tick_rate: u64 = 15,
-        #[garde(skip)]
-        offline_cluster: bool = false,
-        #[garde(skip)]
-        lan_only_cluster: bool = false,
-        #[garde(skip)]
+        offline_cluster: bool,
+        lan_only_cluster: bool,
         autosaver_enabled: bool = true,
-        #[garde(skip)]
-        whitelist_slots: u64 = 0,
-        #[garde(skip)]
-        cluster_language: ClusterLanguage = ClusterLanguage::En,
+        whitelist_slots: u64,
+        cluster_language: ClusterLanguage,
         #[garde(range(max = 2_147_483_647))]
         connection_timeout: u64 = 8_000,
-        #[garde(skip)]
         internet_broadcasting_enabled: bool = true,
         #[garde(range(max = 2_147_483_647))]
         idle_timeout: u64 = 1_800,
         #[garde(pattern(crate::configuration::INI_VALUE))]
-        override_dns: Option<String> = None,
+        override_dns: Option<String>,
     }
     "GAMEPLAY" {
         #[garde(range(min = 1, max = 64))]
         max_players: u64 = 16,
-        #[garde(skip)]
-        pvp: bool = false,
+        pvp: bool,
         #[garde(length(chars, min = 1), pattern(crate::configuration::INI_VALUE))]
         game_mode: String = "survival".into(),
-        #[garde(skip)]
-        pause_when_empty: bool = false,
-        #[garde(skip)]
+        pause_when_empty: bool,
         vote_enabled: bool = true,
     }
 } }
 
 ini_model! { ShardSettings {
     "SHARD" {
-        #[garde(skip)]
         is_master: bool = true,
         #[garde(pattern(crate::configuration::INI_VALUE))]
-        name: Option<String> = None,
+        name: Option<String>,
         #[garde(range(min = 1, max = 4_294_967_295))]
-        id: Option<u64> = None,
+        id: Option<u64>,
         #[garde(ipv4, pattern(crate::configuration::INI_VALUE))]
-        bind_ip: Option<String> = None,
+        bind_ip: Option<String>,
         #[garde(inner(inner(custom(master_host))))]
-        master_ip: Option<String> = None,
+        master_ip: Option<String>,
         #[garde(range(min = 1_024, max = 65_535))]
-        master_port: Option<u64> = None,
+        master_port: Option<u64>,
         #[garde(pattern(crate::configuration::INI_VALUE))]
-        cluster_key: Option<String> = None,
+        cluster_key: Option<String>,
     }
     "STEAM" {
         #[garde(range(min = 1_024, max = 65_535))]
@@ -99,8 +85,7 @@ ini_model! { ShardSettings {
         server_port: u64 = 10_999,
     }
     "ACCOUNT" {
-        #[garde(skip)]
-        encode_user_path: bool = false,
+        encode_user_path: bool,
     }
 } }
 
@@ -112,19 +97,19 @@ sparse_model! {
         }
         optional {
             #[garde(pattern("^[^\\x00\\r]*$"))]
-            adminlist: String = "".into(),
+            adminlist: String,
             #[garde(pattern("^[^\\x00\\r]*$"))]
-            blocklist: String = "".into(),
+            blocklist: String,
             #[garde(dive)]
-            downloads: WorkshopDownloads = WorkshopDownloads::default(),
+            downloads: WorkshopDownloads,
             #[garde(dive)]
-            mod_settings: ModSettings = ModSettings::default(),
+            mod_settings: ModSettings,
             #[garde(dive)]
-            settings: ClusterSettings = ClusterSettings::default() => for_cluster,
+            settings: ClusterSettings => for_cluster,
             #[garde(pattern("^[!-~]*$"))]
-            token: String = "".into(),
+            token: String,
             #[garde(pattern("^[^\\x00\\r]*$"))]
-            whitelist: String = "".into(),
+            whitelist: String,
         }
         when_present { token, mod_settings, downloads }
     }
@@ -138,11 +123,11 @@ sparse_model! {
         }
         optional {
             #[garde(dive)]
-            level: Option<LevelDataOverride> = None,
+            level: Option<LevelDataOverride>,
             #[garde(dive)]
-            mods: ModOverrides = ModOverrides::default(),
+            mods: ModOverrides,
             #[garde(dive)]
-            world: Option<WorldgenOverride> = None,
+            world: Option<WorldgenOverride>,
         }
     }
 }
@@ -188,13 +173,11 @@ impl ClusterSettings {
 sparse_model! {
     #[derive(Default)]
     ModOverride {
-        required {
-        }
+        required {}
         optional {
             #[garde(dive)]
-            configuration_options: Option<BTreeMap<String, LuaValue>> = None,
-            #[garde(skip)]
-            enabled: Option<bool> = None,
+            configuration_options: Option<BTreeMap<String, LuaValue>>,
+            enabled: Option<bool>,
         }
     }
 }
@@ -202,13 +185,11 @@ sparse_model! {
 sparse_model! {
     #[derive(Default)]
     ModOverrides {
-        required {
-        }
+        required {}
         optional {
-            #[garde(skip)]
-            client_mods_disabled: Option<bool> = None,
+            client_mods_disabled: Option<bool>,
             #[garde(dive)]
-            entries: BTreeMap<String, ModOverride> = BTreeMap::new(),
+            entries: BTreeMap<String, ModOverride>,
         }
     }
 }
@@ -216,19 +197,14 @@ sparse_model! {
 sparse_model! {
     #[derive(Default)]
     ModSettings {
-        required {
-        }
+        required {}
         optional {
-            #[garde(skip)]
-            debug_print: bool = false,
-            #[garde(skip)]
-            disable_local_mod_warning: bool = false,
-            #[garde(skip)]
-            disable_mod_disabling: bool = false,
+            debug_print: bool,
+            disable_local_mod_warning: bool,
+            disable_mod_disabling: bool,
             #[garde(inner(inner(length(chars, min = 1))), custom(unique))]
-            force_enabled: Vec<String> = Vec::new(),
-            #[garde(skip)]
-            mod_errors: bool = false,
+            force_enabled: Vec<String>,
+            mod_errors: bool,
         }
     }
 }
@@ -236,13 +212,12 @@ sparse_model! {
 sparse_model! {
     #[derive(Default)]
     WorkshopDownloads {
-        required {
-        }
+        required {}
         optional {
             #[garde(inner(inner(range(min = 1))), custom(unique))]
-            collections: Vec<u64> = Vec::new(),
+            collections: Vec<u64>,
             #[garde(inner(inner(range(min = 1))), custom(unique))]
-            items: Vec<u64> = Vec::new(),
+            items: Vec<u64>,
         }
     }
 }
@@ -250,17 +225,15 @@ sparse_model! {
 sparse_model! {
     #[derive(Default)]
     WorldgenOverride {
-        required {
-        }
+        required {}
         optional {
-            #[garde(skip)]
             enabled: bool = true,
             #[garde(dive)]
-            overrides: WorldValues = WorldValues::default(),
+            overrides: WorldValues,
             #[garde(length(chars, min = 1))]
-            settings_preset: Option<String> = None,
+            settings_preset: Option<String>,
             #[garde(length(chars, min = 1))]
-            worldgen_preset: Option<String> = None,
+            worldgen_preset: Option<String>,
         }
         when_present { overrides }
     }
@@ -271,9 +244,7 @@ sparse_model! {
         required {
             #[garde(length(chars, min = 1))]
             id: String,
-            #[garde(skip)]
             name: String,
-            #[garde(skip)]
             desc: String,
             #[garde(length(chars, min = 1))]
             location: String,
@@ -281,68 +252,57 @@ sparse_model! {
             overrides: WorldValues,
         }
         optional {
-            #[garde(inner(inner(inner(range(min = -9_007_199_254_740_991, max = 9_007_199_254_740_991)))))]
-            background_node_range: Option<[i64; 2]> = None,
+            #[garde(inner(inner(inner(range(min = MIN_SAFE_I64, max = MAX_SAFE_I64)))))]
+            background_node_range: Option<[i64; 2]>,
             #[garde(length(chars, min = 1))]
-            baseid: Option<String> = None,
+            baseid: Option<String>,
             #[garde(length(chars, min = 1))]
-            blocker_blank_room_name: Option<String> = None,
-            #[garde(skip)]
-            custom_settings_desc: Option<String> = None,
+            blocker_blank_room_name: Option<String>,
+            custom_settings_desc: Option<String>,
             #[garde(length(chars, min = 1))]
-            custom_settings_id: Option<String> = None,
-            #[garde(skip)]
-            custom_settings_name: Option<String> = None,
-            #[garde(skip)]
-            custom_worldgen_desc: Option<String> = None,
+            custom_settings_id: Option<String>,
+            custom_settings_name: Option<String>,
+            custom_worldgen_desc: Option<String>,
             #[garde(length(chars, min = 1))]
-            custom_worldgen_id: Option<String> = None,
-            #[garde(skip)]
-            custom_worldgen_name: Option<String> = None,
-            #[garde(skip)]
-            hideinfrontend: Option<bool> = None,
-            #[garde(skip)]
-            hideminimap: Option<bool> = None,
-            #[garde(range(min = -9_007_199_254_740_991, max = 9_007_199_254_740_991))]
-            max_playlist_position: Option<i64> = None,
-            #[garde(range(min = -9_007_199_254_740_991, max = 9_007_199_254_740_991))]
-            min_playlist_position: Option<i64> = None,
-            #[garde(range(max = 9_007_199_254_740_991))]
-            numrandom_set_pieces: Option<u64> = None,
+            custom_worldgen_id: Option<String>,
+            custom_worldgen_name: Option<String>,
+            hideinfrontend: Option<bool>,
+            hideminimap: Option<bool>,
+            #[garde(range(min = MIN_SAFE_I64, max = MAX_SAFE_I64))]
+            max_playlist_position: Option<i64>,
+            #[garde(range(min = MIN_SAFE_I64, max = MAX_SAFE_I64))]
+            min_playlist_position: Option<i64>,
+            #[garde(range(max = crate::model::MAX_SAFE_INTEGER))]
+            numrandom_set_pieces: Option<u64>,
             #[garde(inner(inner(inner(length(chars, min = 1)))))]
-            ordered_story_setpieces: Option<Vec<String>> = None,
-            #[garde(skip)]
-            override_level_string: Option<bool> = None,
+            ordered_story_setpieces: Option<Vec<String>>,
+            override_level_string: Option<bool>,
             #[garde(dive)]
-            override_triggers: Option<BTreeMap<String, LuaValue>> = None,
+            override_triggers: Option<BTreeMap<String, LuaValue>>,
             #[garde(length(chars, min = 1))]
-            playstyle: Option<String> = None,
+            playstyle: Option<String>,
             #[garde(inner(inner(inner(length(chars, min = 1)))))]
-            random_set_pieces: Option<Vec<String>> = None,
+            random_set_pieces: Option<Vec<String>>,
             #[garde(inner(inner(inner(length(chars, min = 1)))))]
-            required_prefabs: Option<Vec<String>> = None,
+            required_prefabs: Option<Vec<String>>,
             #[garde(inner(inner(inner(length(chars, min = 1)))))]
-            required_setpieces: Option<Vec<String>> = None,
+            required_setpieces: Option<Vec<String>>,
             #[garde(length(chars, min = 1))]
-            settings_baseid: Option<String> = None,
-            #[garde(skip)]
-            settings_desc: Option<String> = None,
+            settings_baseid: Option<String>,
+            settings_desc: Option<String>,
             #[garde(length(chars, min = 1))]
-            settings_id: Option<String> = None,
-            #[garde(skip)]
-            settings_name: Option<String> = None,
+            settings_id: Option<String>,
+            settings_name: Option<String>,
             #[garde(dive)]
-            substitutes: Option<BTreeMap<String, LuaValue>> = None,
-            #[garde(range(min = 1, max = 9_007_199_254_740_991))]
-            version: Option<u64> = None,
+            substitutes: Option<BTreeMap<String, LuaValue>>,
+            #[garde(range(min = 1, max = crate::model::MAX_SAFE_INTEGER))]
+            version: Option<u64>,
             #[garde(length(chars, min = 1))]
-            worldgen_baseid: Option<String> = None,
-            #[garde(skip)]
-            worldgen_desc: Option<String> = None,
+            worldgen_baseid: Option<String>,
+            worldgen_desc: Option<String>,
             #[garde(length(chars, min = 1))]
-            worldgen_id: Option<String> = None,
-            #[garde(skip)]
-            worldgen_name: Option<String> = None,
+            worldgen_id: Option<String>,
+            worldgen_name: Option<String>,
         }
     }
 }

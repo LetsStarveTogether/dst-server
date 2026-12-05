@@ -119,12 +119,12 @@ pub(crate) fn validate_userid(userid: &str) -> anyhow::Result<()> {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Validate)]
 #[serde(transparent)]
 #[garde(transparent)]
-pub struct Counter(#[garde(range(max = 9_007_199_254_740_991))] pub u64);
+pub struct Counter(#[garde(range(max = crate::model::MAX_SAFE_INTEGER))] pub u64);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Validate)]
 #[serde(transparent)]
 #[garde(transparent)]
-pub struct PositiveCounter(#[garde(range(min = 1, max = 9_007_199_254_740_991))] pub u64);
+pub struct PositiveCounter(#[garde(range(min = 1, max = crate::model::MAX_SAFE_INTEGER))] pub u64);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Validate)]
 #[serde(deny_unknown_fields)]

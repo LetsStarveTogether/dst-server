@@ -67,17 +67,27 @@ impl<T: Resolve> Resolve for BTreeMap<String, T> {
     }
 }
 
+macro_rules! field_default {
+    ($ty:ty) => {
+        <$ty as Default>::default()
+    };
+    ($ty:ty, $default:expr) => {
+        $default
+    };
+}
+
 macro_rules! sparse_model {
     (
         $(#[$meta:meta])* $name:ident {
             required { $($(#[$required_meta:meta])* $required:ident: $required_ty:ty,)* }
-            optional { $($(#[$field_meta:meta])* $field:ident: $ty:ty = $default:expr $(=> $adjust:ident)?,)* }
+            optional { $($(#[$field_meta:meta])* $field:ident: $ty:ty $(= $default:expr)? $(=> $adjust:ident)?,)* }
             $(when_present { $($present:ident),+ })?
         }
     ) => {
         $(#[$meta])*
         #[derive(Clone, PartialEq, Serialize, Deserialize, Validate)]
         #[serde(deny_unknown_fields)]
+        #[garde(allow_unvalidated)]
         pub struct $name {
             $($(#[$required_meta])* pub $required: $required_ty,)*
             $(
@@ -89,7 +99,7 @@ macro_rules! sparse_model {
 
         impl $name {
             $(pub fn $field(&self) -> $ty {
-                self.$field.clone().unwrap_or_else(|| $default)$(.$adjust(self))?
+                self.$field.clone().unwrap_or_else(|| field_default!($ty $(, $default)?))$(.$adjust(self))?
             })*
         }
 
@@ -116,10 +126,11 @@ macro_rules! sparse_model {
 }
 
 macro_rules! choices {
-    ($name:ident { $($variant:ident => $value:literal),+ $(,)? }) => {
+    ($(#[$meta:meta])* $name:ident { $($(#[$variant_meta:meta])* $variant:ident => $value:literal),+ $(,)? }) => {
+        $(#[$meta])*
         #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
         pub enum $name {
-            $(#[serde(rename = $value)] $variant),+
+            $($(#[$variant_meta])* #[serde(rename = $value)] $variant),+
         }
         scalar_resolve!($name);
         impl IniValue for $name {
@@ -132,19 +143,20 @@ macro_rules! choices {
 
 macro_rules! world_model {
     ($name:ident, $loaded:ident {
-        $($(#[$meta:meta])* $field:ident: $ty:ty = $default:expr,)*
+        $($(#[$meta:meta])* $field:ident: $ty:ty $(= $default:expr)?,)*
     } loaded {
-        $($(#[$extra_meta:meta])* $extra:ident: $extra_ty:ty = $extra_default:expr,)*
+        $($(#[$extra_meta:meta])* $extra:ident: $extra_ty:ty $(= $extra_default:expr)?,)*
     }) => {
         sparse_model! {
             #[derive(Default)]
             $name {
                 required {}
-                optional { $($(#[$meta])* $field: $ty = $default,)* }
+                optional { $($(#[$meta])* $field: $ty $(= $default)?,)* }
             }
         }
 
         #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Validate)]
+        #[garde(allow_unvalidated)]
         pub struct $loaded {
             $(
                 $(#[$meta])*
@@ -164,8 +176,8 @@ macro_rules! world_model {
         impl Resolve for $loaded {
             fn resolved(&self) -> Value {
                 let mut value = Value::Object([
-                    $((stringify!($field).trim_start_matches("r#").into(), self.$field.clone().unwrap_or_else(|| $default).resolved()),)*
-                    $((stringify!($extra).trim_start_matches("r#").into(), self.$extra.clone().unwrap_or_else(|| $extra_default).resolved()),)*
+                    $((stringify!($field).trim_start_matches("r#").into(), self.$field.clone().unwrap_or_else(|| field_default!($ty $(, $default)?)).resolved()),)*
+                    $((stringify!($extra).trim_start_matches("r#").into(), self.$extra.clone().unwrap_or_else(|| field_default!($extra_ty $(, $extra_default)?)).resolved()),)*
                 ].into_iter().collect());
                 value.as_object_mut().expect("world fields").extend(
                     self.custom.iter().map(|(key, value)| (key.clone(), value.resolved()))
@@ -215,12 +227,12 @@ impl<T: IniValue> IniValue for Option<T> {
 }
 
 macro_rules! ini_model {
-    ($name:ident { $($section:literal { $($(#[$meta:meta])* $field:ident: $ty:ty = $default:expr,)* })* }) => {
+    ($name:ident { $($section:literal { $($(#[$meta:meta])* $field:ident: $ty:ty $(= $default:expr)?,)* })* }) => {
         sparse_model! {
             #[derive(Default)]
             $name {
                 required {}
-                optional { $($($(#[$meta])* $field: $ty = $default,)*)* }
+                optional { $($($(#[$meta])* $field: $ty $(= $default)?,)*)* }
             }
         }
 

@@ -1,6 +1,10 @@
 // Native world customization choices and defaults.
 
-choices! { ClusterLanguage {
+choices! {
+    #[derive(Default)]
+    ClusterLanguage {
+    #[default]
+
     En => "en",
     Fr => "fr",
     Es => "es",
@@ -15,75 +19,113 @@ choices! { ClusterLanguage {
     Zh => "zh",
     Zht => "zht",
     Zhr => "zhr",
-} }
+}
+}
 
-choices! { Frequency {
+choices! {
+    #[derive(Default)]
+    Frequency {
     Never => "never",
     Rare => "rare",
+    #[default]
     Default => "default",
     Often => "often",
     Always => "always",
-} }
+}
+}
 
-choices! { WorldgenFrequency {
+choices! {
+    #[derive(Default)]
+    WorldgenFrequency {
     Never => "never",
     Rare => "rare",
     Uncommon => "uncommon",
+    #[default]
     Default => "default",
     Often => "often",
     Mostly => "mostly",
     Always => "always",
     Insane => "insane",
-} }
+}
+}
 
-choices! { SeasonLength {
+choices! {
+    #[derive(Default)]
+    SeasonLength {
     Noseason => "noseason",
     Veryshortseason => "veryshortseason",
     Shortseason => "shortseason",
+    #[default]
     Default => "default",
     Longseason => "longseason",
     Verylongseason => "verylongseason",
     Random => "random",
-} }
+}
+}
 
-choices! { YesNo {
+choices! {
+    #[derive(Default)]
+    YesNo {
     Never => "never",
+    #[default]
     Default => "default",
-} }
+}
+}
 
 choices! { EnabledDisabled {
     None => "none",
     Always => "always",
 } }
 
-choices! { Branching {
+choices! {
+    #[derive(Default)]
+    Branching {
     Never => "never",
     Least => "least",
+    #[default]
     Default => "default",
     Most => "most",
     Random => "random",
-} }
+}
+}
 
-choices! { RegrowthSpeed {
+choices! {
+    #[derive(Default)]
+    RegrowthSpeed {
     Never => "never",
     Veryslow => "veryslow",
     Slow => "slow",
+    #[default]
     Default => "default",
     Fast => "fast",
     Veryfast => "veryfast",
-} }
+}
+}
 
-choices! { EventSetting {
+choices! {
+    #[derive(Default)]
+    EventSetting {
+    #[default]
+
     Default => "default",
     Enabled => "enabled",
-} }
+}
+}
 
-choices! { DamageSetting {
+choices! {
+    #[derive(Default)]
+    DamageSetting {
     Nonlethal => "nonlethal",
+    #[default]
     Default => "default",
-} }
+}
+}
 
-choices! { Day {
+choices! {
+    #[derive(Default)]
+    Day {
+    #[default]
+
     Default => "default",
     Longday => "longday",
     Longdusk => "longdusk",
@@ -94,73 +136,111 @@ choices! { Day {
     Onlyday => "onlyday",
     Onlydusk => "onlydusk",
     Onlynight => "onlynight",
-} }
+}
+}
 
-choices! { DropEverything {
+choices! {
+    #[derive(Default)]
+    DropEverything {
+    #[default]
+
     Default => "default",
     Always => "always",
-} }
+}
+}
 
-choices! { ExtraStartingItems {
+choices! {
+    #[derive(Default)]
+    ExtraStartingItems {
     Count0 => "0",
     Count5 => "5",
+    #[default]
     Default => "default",
     Count15 => "15",
     Count20 => "20",
     None => "none",
-} }
+}
+}
 
 choices! { LayoutMode {
     LinkNodesByKeys => "LinkNodesByKeys",
     RestrictNodesByKey => "RestrictNodesByKey",
 } }
 
-choices! { DamageTaken {
+choices! {
+    #[derive(Default)]
+    DamageTaken {
     Always => "always",
+    #[default]
     None => "none",
     More => "more",
-} }
+}
+}
 
-choices! { AutoDetect {
+choices! {
+    #[derive(Default)]
+    AutoDetect {
     Never => "never",
+    #[default]
     Default => "default",
     Always => "always",
-} }
+}
+}
 
-choices! { OceanWorldgenFrequency {
+choices! {
+    #[derive(Default)]
+    OceanWorldgenFrequency {
     OceanNever => "ocean_never",
     OceanRare => "ocean_rare",
     OceanUncommon => "ocean_uncommon",
+    #[default]
     OceanDefault => "ocean_default",
     OceanOften => "ocean_often",
     OceanMostly => "ocean_mostly",
     OceanAlways => "ocean_always",
     OceanInsane => "ocean_insane",
-} }
+}
+}
 
-choices! { Petrification {
+choices! {
+    #[derive(Default)]
+    Petrification {
     None => "none",
     Few => "few",
+    #[default]
     Default => "default",
     Many => "many",
     Max => "max",
-} }
+}
+}
 
-choices! { StartingSwaps {
+choices! {
+    #[derive(Default)]
+    StartingSwaps {
     Classic => "classic",
+    #[default]
     Default => "default",
     HighlyRandom => "highly random",
-} }
+}
+}
 
-choices! { ResetTime {
+choices! {
+    #[derive(Default)]
+    ResetTime {
     None => "none",
     Slow => "slow",
+    #[default]
     Default => "default",
     Fast => "fast",
     Always => "always",
-} }
+}
+}
 
-choices! { SeasonStart {
+choices! {
+    #[derive(Default)]
+    SeasonStart {
+    #[default]
+
     Default => "default",
     Winter => "winter",
     Spring => "spring",
@@ -168,35 +248,59 @@ choices! { SeasonStart {
     AutumnSpring => "autumn|spring",
     WinterSummer => "winter|summer",
     AutumnWinterSpringSummer => "autumn|winter|spring|summer",
-} }
+}
+}
 
-choices! { SpawnMode {
+choices! {
+    #[derive(Default)]
+    SpawnMode {
+    #[default]
+
     Fixed => "fixed",
     Scatter => "scatter",
-} }
+}
+}
 
-choices! { SpecialEvent {
+choices! {
+    #[derive(Default)]
+    SpecialEvent {
     None => "none",
+    #[default]
     Default => "default",
-} }
+}
+}
 
-choices! { ForestStartLocation {
+choices! {
+    #[derive(Default)]
+    ForestStartLocation {
+    #[default]
+
     Default => "default",
     Plus => "plus",
     Darkness => "darkness",
-} }
+}
+}
 
-choices! { ForestTaskSet {
+choices! {
+    #[derive(Default)]
+    ForestTaskSet {
+    #[default]
+
     Default => "default",
     Classic => "classic",
-} }
+}
+}
 
-choices! { WorldSize {
+choices! {
+    #[derive(Default)]
+    WorldSize {
     Small => "small",
     Medium => "medium",
+    #[default]
     Default => "default",
     Huge => "huge",
-} }
+}
+}
 
 choices! { LoadedForestIslands {
     Always => "always",
@@ -206,49 +310,87 @@ choices! { LoadedForestIslands {
     Often => "often",
 } }
 
-choices! { AtriumSpeed {
+choices! {
+    #[derive(Default)]
+    AtriumSpeed {
     Veryslow => "veryslow",
     Slow => "slow",
+    #[default]
     Default => "default",
     Fast => "fast",
     Veryfast => "veryfast",
-} }
+}
+}
 
-choices! { CaveStartLocation {
+choices! {
+    #[derive(Default)]
+    CaveStartLocation {
+    #[default]
+
     Caves => "caves",
-} }
+}
+}
 
-choices! { CaveTaskSet {
+choices! {
+    #[derive(Default)]
+    CaveTaskSet {
+    #[default]
+
     CaveDefault => "cave_default",
-} }
+}
+}
 
 choices! { LoadedCaveRoads {
     Never => "never",
 } }
 
-choices! { DiseaseDelay {
+choices! {
+    #[derive(Default)]
+    DiseaseDelay {
     None => "none",
     Random => "random",
     Long => "long",
+    #[default]
     Default => "default",
     Short => "short",
-} }
+}
+}
 
-choices! { QuagmireOverridesStartLocation {
+choices! {
+    #[derive(Default)]
+    QuagmireOverridesStartLocation {
+    #[default]
+
     QuagmireStartlocation => "quagmire_startlocation",
-} }
+}
+}
 
-choices! { QuagmireOverridesTaskSet {
+choices! {
+    #[derive(Default)]
+    QuagmireOverridesTaskSet {
+    #[default]
+
     QuagmireTaskset => "quagmire_taskset",
-} }
+}
+}
 
-choices! { LavaArenaOverridesStartLocation {
+choices! {
+    #[derive(Default)]
+    LavaArenaOverridesStartLocation {
+    #[default]
+
     Lavaarena => "lavaarena",
-} }
+}
+}
 
-choices! { LavaArenaOverridesTaskSet {
+choices! {
+    #[derive(Default)]
+    LavaArenaOverridesTaskSet {
+    #[default]
+
     LavaarenaTaskset => "lavaarena_taskset",
-} }
+}
+}
 
 sparse_model! {
     #[derive(Default)]
@@ -260,673 +402,344 @@ sparse_model! {
 }
 
 world_model! { ForestOverrides, LoadedForestOverrides {
-    #[garde(skip)]
-    alternatehunt: Frequency = Frequency::Default,
-    #[garde(skip)]
-    angrybees: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    antliontribute: Frequency = Frequency::Default,
-    #[garde(skip)]
-    autumn: SeasonLength = SeasonLength::Default,
-    #[garde(skip)]
-    balatro: YesNo = YesNo::Default,
-    #[garde(skip)]
-    bananabush_portalrate: Frequency = Frequency::Default,
-    #[garde(skip)]
+    alternatehunt: Frequency,
+    angrybees: WorldgenFrequency,
+    antliontribute: Frequency,
+    autumn: SeasonLength,
+    balatro: YesNo,
+    bananabush_portalrate: Frequency,
     basicresource_regrowth: EnabledDisabled = EnabledDisabled::None,
-    #[garde(skip)]
-    bats_setting: Frequency = Frequency::Default,
-    #[garde(skip)]
-    bearger: Frequency = Frequency::Default,
-    #[garde(skip)]
-    beefalo: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    beefaloheat: Frequency = Frequency::Default,
-    #[garde(skip)]
-    beequeen: Frequency = Frequency::Default,
-    #[garde(skip)]
-    bees: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    bees_setting: Frequency = Frequency::Default,
-    #[garde(skip)]
-    berrybush: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    birds: Frequency = Frequency::Default,
-    #[garde(skip)]
-    boons: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    branching: Branching = Branching::Default,
-    #[garde(skip)]
-    brightmarecreatures: Frequency = Frequency::Default,
-    #[garde(skip)]
-    bunnymen_setting: Frequency = Frequency::Default,
-    #[garde(skip)]
-    butterfly: Frequency = Frequency::Default,
-    #[garde(skip)]
-    buzzard: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    cactus: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    cactus_regrowth: RegrowthSpeed = RegrowthSpeed::Default,
-    #[garde(skip)]
-    carrot: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    carrots_regrowth: RegrowthSpeed = RegrowthSpeed::Default,
-    #[garde(skip)]
-    catcoon: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    catcoons: Frequency = Frequency::Default,
-    #[garde(skip)]
-    chess: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    cookiecutters: Frequency = Frequency::Default,
-    #[garde(skip)]
-    crabking: Frequency = Frequency::Default,
-    #[garde(skip)]
-    crow_carnival: EventSetting = EventSetting::Default,
-    #[garde(skip)]
-    darkness: DamageSetting = DamageSetting::Default,
-    #[garde(skip)]
-    day: Day = Day::Default,
-    #[garde(skip)]
-    daywalker2: Frequency = Frequency::Default,
-    #[garde(skip)]
-    deciduousmonster: Frequency = Frequency::Default,
-    #[garde(skip)]
-    deciduoustree_regrowth: RegrowthSpeed = RegrowthSpeed::Default,
-    #[garde(skip)]
-    deerclops: Frequency = Frequency::Default,
-    #[garde(skip)]
-    dragonfly: Frequency = Frequency::Default,
-    #[garde(skip)]
-    dropeverythingondespawn: DropEverything = DropEverything::Default,
-    #[garde(skip)]
-    evergreen_regrowth: RegrowthSpeed = RegrowthSpeed::Default,
-    #[garde(skip)]
-    extrastartingitems: ExtraStartingItems = ExtraStartingItems::Default,
-    #[garde(skip)]
-    eyeofterror: Frequency = Frequency::Default,
-    #[garde(skip)]
-    fishschools: Frequency = Frequency::Default,
-    #[garde(skip)]
-    flint: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    flowers: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    flowers_regrowth: RegrowthSpeed = RegrowthSpeed::Default,
-    #[garde(skip)]
-    frograin: Frequency = Frequency::Default,
-    #[garde(skip)]
-    frogs: Frequency = Frequency::Default,
-    #[garde(skip)]
-    fruitfly: Frequency = Frequency::Default,
-    #[garde(skip)]
+    bats_setting: Frequency,
+    bearger: Frequency,
+    beefalo: WorldgenFrequency,
+    beefaloheat: Frequency,
+    beequeen: Frequency,
+    bees: WorldgenFrequency,
+    bees_setting: Frequency,
+    berrybush: WorldgenFrequency,
+    birds: Frequency,
+    boons: WorldgenFrequency,
+    branching: Branching,
+    brightmarecreatures: Frequency,
+    bunnymen_setting: Frequency,
+    butterfly: Frequency,
+    buzzard: WorldgenFrequency,
+    cactus: WorldgenFrequency,
+    cactus_regrowth: RegrowthSpeed,
+    carrot: WorldgenFrequency,
+    carrots_regrowth: RegrowthSpeed,
+    catcoon: WorldgenFrequency,
+    catcoons: Frequency,
+    chess: WorldgenFrequency,
+    cookiecutters: Frequency,
+    crabking: Frequency,
+    crow_carnival: EventSetting,
+    darkness: DamageSetting,
+    day: Day,
+    daywalker2: Frequency,
+    deciduousmonster: Frequency,
+    deciduoustree_regrowth: RegrowthSpeed,
+    deerclops: Frequency,
+    dragonfly: Frequency,
+    dropeverythingondespawn: DropEverything,
+    evergreen_regrowth: RegrowthSpeed,
+    extrastartingitems: ExtraStartingItems,
+    eyeofterror: Frequency,
+    fishschools: Frequency,
+    flint: WorldgenFrequency,
+    flowers: WorldgenFrequency,
+    flowers_regrowth: RegrowthSpeed,
+    frograin: Frequency,
+    frogs: Frequency,
+    fruitfly: Frequency,
     ghostenabled: EnabledDisabled = EnabledDisabled::Always,
-    #[garde(skip)]
     ghostsanitydrain: EnabledDisabled = EnabledDisabled::Always,
-    #[garde(skip)]
-    gnarwail: Frequency = Frequency::Default,
-    #[garde(skip)]
-    goosemoose: Frequency = Frequency::Default,
-    #[garde(skip)]
-    grass: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    grassgekkos: Frequency = Frequency::Default,
-    #[garde(skip)]
-    hallowed_nights: EventSetting = EventSetting::Default,
-    #[garde(skip)]
+    gnarwail: Frequency,
+    goosemoose: Frequency,
+    grass: WorldgenFrequency,
+    grassgekkos: Frequency,
+    hallowed_nights: EventSetting,
     has_ocean: bool = true,
-    #[garde(skip)]
     healthpenalty: EnabledDisabled = EnabledDisabled::Always,
-    #[garde(skip)]
-    hound_mounds: Frequency = Frequency::Default,
-    #[garde(skip)]
-    houndmound: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    hounds: Frequency = Frequency::Default,
-    #[garde(skip)]
-    hunger: DamageSetting = DamageSetting::Default,
-    #[garde(skip)]
-    hunt: Frequency = Frequency::Default,
-    #[garde(skip)]
-    junkyard: YesNo = YesNo::Default,
-    #[garde(skip)]
+    hound_mounds: Frequency,
+    houndmound: WorldgenFrequency,
+    hounds: Frequency,
+    hunger: DamageSetting,
+    hunt: Frequency,
+    junkyard: YesNo,
     keep_disconnected_tiles: bool = true,
-    #[garde(skip)]
-    klaus: Frequency = Frequency::Default,
-    #[garde(skip)]
-    krampus: Frequency = Frequency::Default,
-    #[garde(skip)]
+    klaus: Frequency,
+    krampus: Frequency,
     layout_mode: LayoutMode = LayoutMode::LinkNodesByKeys,
-    #[garde(skip)]
-    lessdamagetaken: DamageTaken = DamageTaken::None,
-    #[garde(skip)]
-    liefs: Frequency = Frequency::Default,
-    #[garde(skip)]
-    lightcrab_portalrate: Frequency = Frequency::Default,
-    #[garde(skip)]
-    lightning: Frequency = Frequency::Default,
-    #[garde(skip)]
-    lightninggoat: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    r#loop: AutoDetect = AutoDetect::Default,
-    #[garde(skip)]
-    lunarhail_frequency: Frequency = Frequency::Default,
-    #[garde(skip)]
-    lureplants: Frequency = Frequency::Default,
-    #[garde(skip)]
-    malbatross: Frequency = Frequency::Default,
-    #[garde(skip)]
-    marshbush: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    merm: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    merms: Frequency = Frequency::Default,
-    #[garde(skip)]
-    meteorshowers: Frequency = Frequency::Default,
-    #[garde(skip)]
-    meteorspawner: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    moles: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    moles_setting: Frequency = Frequency::Default,
-    #[garde(skip)]
-    monkeytail_portalrate: Frequency = Frequency::Default,
-    #[garde(skip)]
-    moon_berrybush: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    moon_bullkelp: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    moon_carrot: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    moon_fissure: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    moon_fruitdragon: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    moon_hotspring: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    moon_rock: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    moon_sapling: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    moon_spider: Frequency = Frequency::Default,
-    #[garde(skip)]
-    moon_spiders: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    moon_starfish: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    moon_tree: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    moon_tree_regrowth: RegrowthSpeed = RegrowthSpeed::Default,
-    #[garde(skip)]
-    mosquitos: Frequency = Frequency::Default,
-    #[garde(skip)]
-    mushroom: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    mutated_bearger: YesNo = YesNo::Default,
-    #[garde(skip)]
-    mutated_bird_gestalt: YesNo = YesNo::Default,
-    #[garde(skip)]
-    mutated_birds: YesNo = YesNo::Default,
-    #[garde(skip)]
-    mutated_buzzard_gestalt: YesNo = YesNo::Default,
-    #[garde(skip)]
-    mutated_deerclops: YesNo = YesNo::Default,
-    #[garde(skip)]
-    mutated_hounds: YesNo = YesNo::Default,
-    #[garde(skip)]
-    mutated_merm: YesNo = YesNo::Default,
-    #[garde(skip)]
-    mutated_spiderqueen: YesNo = YesNo::Default,
-    #[garde(skip)]
-    mutated_warg: YesNo = YesNo::Default,
-    #[garde(skip)]
+    lessdamagetaken: DamageTaken,
+    liefs: Frequency,
+    lightcrab_portalrate: Frequency,
+    lightning: Frequency,
+    lightninggoat: WorldgenFrequency,
+    r#loop: AutoDetect,
+    lunarhail_frequency: Frequency,
+    lureplants: Frequency,
+    malbatross: Frequency,
+    marshbush: WorldgenFrequency,
+    merm: WorldgenFrequency,
+    merms: Frequency,
+    meteorshowers: Frequency,
+    meteorspawner: WorldgenFrequency,
+    moles: WorldgenFrequency,
+    moles_setting: Frequency,
+    monkeytail_portalrate: Frequency,
+    moon_berrybush: WorldgenFrequency,
+    moon_bullkelp: WorldgenFrequency,
+    moon_carrot: WorldgenFrequency,
+    moon_fissure: WorldgenFrequency,
+    moon_fruitdragon: WorldgenFrequency,
+    moon_hotspring: WorldgenFrequency,
+    moon_rock: WorldgenFrequency,
+    moon_sapling: WorldgenFrequency,
+    moon_spider: Frequency,
+    moon_spiders: WorldgenFrequency,
+    moon_starfish: WorldgenFrequency,
+    moon_tree: WorldgenFrequency,
+    moon_tree_regrowth: RegrowthSpeed,
+    mosquitos: Frequency,
+    mushroom: WorldgenFrequency,
+    mutated_bearger: YesNo,
+    mutated_bird_gestalt: YesNo,
+    mutated_birds: YesNo,
+    mutated_buzzard_gestalt: YesNo,
+    mutated_deerclops: YesNo,
+    mutated_hounds: YesNo,
+    mutated_merm: YesNo,
+    mutated_spiderqueen: YesNo,
+    mutated_warg: YesNo,
     no_joining_islands: bool = true,
-    #[garde(skip)]
     no_wormholes_to_disconnected_tiles: bool = true,
-    #[garde(skip)]
-    ocean_bullkelp: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    ocean_otterdens: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    ocean_seastack: OceanWorldgenFrequency = OceanWorldgenFrequency::OceanDefault,
-    #[garde(skip)]
-    ocean_shoal: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    ocean_waterplant: OceanWorldgenFrequency = OceanWorldgenFrequency::OceanDefault,
-    #[garde(skip)]
-    ocean_wobsterden: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    otters_setting: Frequency = Frequency::Default,
-    #[garde(skip)]
-    palmcone_seed_portalrate: Frequency = Frequency::Default,
-    #[garde(skip)]
-    palmconetree: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    palmconetree_regrowth: RegrowthSpeed = RegrowthSpeed::Default,
-    #[garde(skip)]
-    penguins: Frequency = Frequency::Default,
-    #[garde(skip)]
-    penguins_moon: YesNo = YesNo::Default,
-    #[garde(skip)]
-    perd: Frequency = Frequency::Default,
-    #[garde(skip)]
-    petrification: Petrification = Petrification::Default,
-    #[garde(skip)]
-    pigs: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    pigs_setting: Frequency = Frequency::Default,
-    #[garde(skip)]
-    pirateraids: Frequency = Frequency::Default,
-    #[garde(skip)]
-    ponds: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    portal_spawnrate: Frequency = Frequency::Default,
-    #[garde(skip)]
+    ocean_bullkelp: WorldgenFrequency,
+    ocean_otterdens: WorldgenFrequency,
+    ocean_seastack: OceanWorldgenFrequency,
+    ocean_shoal: WorldgenFrequency,
+    ocean_waterplant: OceanWorldgenFrequency,
+    ocean_wobsterden: WorldgenFrequency,
+    otters_setting: Frequency,
+    palmcone_seed_portalrate: Frequency,
+    palmconetree: WorldgenFrequency,
+    palmconetree_regrowth: RegrowthSpeed,
+    penguins: Frequency,
+    penguins_moon: YesNo,
+    perd: Frequency,
+    petrification: Petrification,
+    pigs: WorldgenFrequency,
+    pigs_setting: Frequency,
+    pirateraids: Frequency,
+    ponds: WorldgenFrequency,
+    portal_spawnrate: Frequency,
     portalresurection: EnabledDisabled = EnabledDisabled::None,
-    #[garde(skip)]
-    powder_monkey_portalrate: Frequency = Frequency::Default,
-    #[garde(skip)]
-    prefabswaps_start: StartingSwaps = StartingSwaps::Default,
-    #[garde(skip)]
-    rabbits: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    rabbits_setting: Frequency = Frequency::Default,
-    #[garde(skip)]
-    reeds: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    reeds_regrowth: RegrowthSpeed = RegrowthSpeed::Default,
-    #[garde(skip)]
-    regrowth: RegrowthSpeed = RegrowthSpeed::Default,
-    #[garde(skip)]
-    resettime: ResetTime = ResetTime::Default,
-    #[garde(skip)]
-    rifts_enabled: AutoDetect = AutoDetect::Default,
-    #[garde(skip)]
-    rifts_frequency: Frequency = Frequency::Default,
-    #[garde(skip)]
-    roads: YesNo = YesNo::Default,
-    #[garde(skip)]
-    rock: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    rock_ice: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    saltstack_regrowth: RegrowthSpeed = RegrowthSpeed::Default,
-    #[garde(skip)]
-    sapling: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    season_start: SeasonStart = SeasonStart::Default,
-    #[garde(skip)]
-    seasonalstartingitems: YesNo = YesNo::Default,
-    #[garde(skip)]
-    shadowcreatures: Frequency = Frequency::Default,
-    #[garde(skip)]
-    sharkboi: Frequency = Frequency::Default,
-    #[garde(skip)]
-    sharks: Frequency = Frequency::Default,
-    #[garde(skip)]
-    spawnmode: SpawnMode = SpawnMode::Fixed,
-    #[garde(skip)]
-    spawnprotection: AutoDetect = AutoDetect::Default,
-    #[garde(skip)]
-    specialevent: SpecialEvent = SpecialEvent::Default,
-    #[garde(skip)]
-    spider_warriors: YesNo = YesNo::Default,
-    #[garde(skip)]
-    spiderqueen: Frequency = Frequency::Default,
-    #[garde(skip)]
-    spiders: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    spiders_setting: Frequency = Frequency::Default,
-    #[garde(skip)]
-    spring: SeasonLength = SeasonLength::Default,
-    #[garde(skip)]
-    squid: Frequency = Frequency::Default,
-    #[garde(skip)]
-    stageplays: YesNo = YesNo::Default,
-    #[garde(skip)]
-    start_location: ForestStartLocation = ForestStartLocation::Default,
-    #[garde(skip)]
-    summer: SeasonLength = SeasonLength::Default,
-    #[garde(skip)]
-    summerhounds: YesNo = YesNo::Default,
-    #[garde(skip)]
-    tallbirds: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    task_set: ForestTaskSet = ForestTaskSet::Default,
-    #[garde(skip)]
-    temperaturedamage: DamageSetting = DamageSetting::Default,
-    #[garde(skip)]
-    tentacles: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    terrariumchest: YesNo = YesNo::Default,
-    #[garde(skip)]
-    touchstone: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    trees: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    tumbleweed: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    twiggytrees_regrowth: RegrowthSpeed = RegrowthSpeed::Default,
-    #[garde(skip)]
-    walrus: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    walrus_setting: Frequency = Frequency::Default,
-    #[garde(skip)]
+    powder_monkey_portalrate: Frequency,
+    prefabswaps_start: StartingSwaps,
+    rabbits: WorldgenFrequency,
+    rabbits_setting: Frequency,
+    reeds: WorldgenFrequency,
+    reeds_regrowth: RegrowthSpeed,
+    regrowth: RegrowthSpeed,
+    resettime: ResetTime,
+    rifts_enabled: AutoDetect,
+    rifts_frequency: Frequency,
+    roads: YesNo,
+    rock: WorldgenFrequency,
+    rock_ice: WorldgenFrequency,
+    saltstack_regrowth: RegrowthSpeed,
+    sapling: WorldgenFrequency,
+    season_start: SeasonStart,
+    seasonalstartingitems: YesNo,
+    shadowcreatures: Frequency,
+    sharkboi: Frequency,
+    sharks: Frequency,
+    spawnmode: SpawnMode,
+    spawnprotection: AutoDetect,
+    specialevent: SpecialEvent,
+    spider_warriors: YesNo,
+    spiderqueen: Frequency,
+    spiders: WorldgenFrequency,
+    spiders_setting: Frequency,
+    spring: SeasonLength,
+    squid: Frequency,
+    stageplays: YesNo,
+    start_location: ForestStartLocation,
+    summer: SeasonLength,
+    summerhounds: YesNo,
+    tallbirds: WorldgenFrequency,
+    task_set: ForestTaskSet,
+    temperaturedamage: DamageSetting,
+    tentacles: WorldgenFrequency,
+    terrariumchest: YesNo,
+    touchstone: WorldgenFrequency,
+    trees: WorldgenFrequency,
+    tumbleweed: WorldgenFrequency,
+    twiggytrees_regrowth: RegrowthSpeed,
+    walrus: WorldgenFrequency,
+    walrus_setting: Frequency,
     wanderingtrader_enabled: EnabledDisabled = EnabledDisabled::Always,
-    #[garde(skip)]
-    wasps: Frequency = Frequency::Default,
-    #[garde(skip)]
-    weather: Frequency = Frequency::Default,
-    #[garde(skip)]
-    wildfires: Frequency = Frequency::Default,
-    #[garde(skip)]
-    winter: SeasonLength = SeasonLength::Default,
-    #[garde(skip)]
-    winterhounds: YesNo = YesNo::Default,
-    #[garde(skip)]
-    winters_feast: EventSetting = EventSetting::Default,
-    #[garde(skip)]
-    wobsters: Frequency = Frequency::Default,
-    #[garde(skip)]
-    world_size: WorldSize = WorldSize::Default,
+    wasps: Frequency,
+    weather: Frequency,
+    wildfires: Frequency,
+    winter: SeasonLength,
+    winterhounds: YesNo,
+    winters_feast: EventSetting,
+    wobsters: Frequency,
+    world_size: WorldSize,
     #[garde(length(chars, min = 1))]
     wormhole_prefab: String = "wormhole".into(),
-    #[garde(skip)]
-    year_of_the_beefalo: EventSetting = EventSetting::Default,
-    #[garde(skip)]
-    year_of_the_bunnyman: EventSetting = EventSetting::Default,
-    #[garde(skip)]
-    year_of_the_carrat: EventSetting = EventSetting::Default,
-    #[garde(skip)]
-    year_of_the_catcoon: EventSetting = EventSetting::Default,
-    #[garde(skip)]
-    year_of_the_dragonfly: EventSetting = EventSetting::Default,
-    #[garde(skip)]
-    year_of_the_gobbler: EventSetting = EventSetting::Default,
-    #[garde(skip)]
-    year_of_the_knight: EventSetting = EventSetting::Default,
-    #[garde(skip)]
-    year_of_the_pig: EventSetting = EventSetting::Default,
-    #[garde(skip)]
-    year_of_the_snake: EventSetting = EventSetting::Default,
-    #[garde(skip)]
-    year_of_the_varg: EventSetting = EventSetting::Default,
+    year_of_the_beefalo: EventSetting,
+    year_of_the_bunnyman: EventSetting,
+    year_of_the_carrat: EventSetting,
+    year_of_the_catcoon: EventSetting,
+    year_of_the_dragonfly: EventSetting,
+    year_of_the_gobbler: EventSetting,
+    year_of_the_knight: EventSetting,
+    year_of_the_pig: EventSetting,
+    year_of_the_snake: EventSetting,
+    year_of_the_varg: EventSetting,
 } loaded {
-    #[garde(skip)]
-    islands: Option<LoadedForestIslands> = None,
+    islands: Option<LoadedForestIslands>,
 } }
 
 world_model! { CaveOverrides, LoadedCaveOverrides {
-    #[garde(skip)]
     acidrain_enabled: EnabledDisabled = EnabledDisabled::Always,
-    #[garde(skip)]
-    atriumgate: AtriumSpeed = AtriumSpeed::Default,
-    #[garde(skip)]
-    autumn: SeasonLength = SeasonLength::Default,
-    #[garde(skip)]
-    banana: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
+    atriumgate: AtriumSpeed,
+    autumn: SeasonLength,
+    banana: WorldgenFrequency,
     basicresource_regrowth: EnabledDisabled = EnabledDisabled::None,
-    #[garde(skip)]
-    bat_boss: Frequency = Frequency::Default,
-    #[garde(skip)]
-    bats: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    bats_setting: Frequency = Frequency::Default,
-    #[garde(skip)]
-    beefaloheat: Frequency = Frequency::Default,
-    #[garde(skip)]
-    berrybush: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    boons: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    branching: Branching = Branching::Default,
-    #[garde(skip)]
-    brightmarecreatures: Frequency = Frequency::Default,
-    #[garde(skip)]
-    bunnymen: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    bunnymen_setting: Frequency = Frequency::Default,
-    #[garde(skip)]
-    cave_ponds: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    cave_spiders: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    cavelight: RegrowthSpeed = RegrowthSpeed::Default,
-    #[garde(skip)]
-    chess: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    chest_mimics: Frequency = Frequency::Default,
-    #[garde(skip)]
-    crow_carnival: EventSetting = EventSetting::Default,
-    #[garde(skip)]
-    darkness: DamageSetting = DamageSetting::Default,
-    #[garde(skip)]
-    day: Day = Day::Default,
-    #[garde(skip)]
-    daywalker: Frequency = Frequency::Default,
-    #[garde(skip)]
-    dropeverythingondespawn: DropEverything = DropEverything::Default,
-    #[garde(skip)]
-    dustmoths: Frequency = Frequency::Default,
-    #[garde(skip)]
-    earthquakes: Frequency = Frequency::Default,
-    #[garde(skip)]
-    evergreen_regrowth: RegrowthSpeed = RegrowthSpeed::Default,
-    #[garde(skip)]
-    extrastartingitems: ExtraStartingItems = ExtraStartingItems::Default,
-    #[garde(skip)]
-    fern: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    fissure: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    flint: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    flower_cave: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    flower_cave_regrowth: RegrowthSpeed = RegrowthSpeed::Default,
-    #[garde(skip)]
-    fruitfly: Frequency = Frequency::Default,
-    #[garde(skip)]
+    bat_boss: Frequency,
+    bats: WorldgenFrequency,
+    bats_setting: Frequency,
+    beefaloheat: Frequency,
+    berrybush: WorldgenFrequency,
+    boons: WorldgenFrequency,
+    branching: Branching,
+    brightmarecreatures: Frequency,
+    bunnymen: WorldgenFrequency,
+    bunnymen_setting: Frequency,
+    cave_ponds: WorldgenFrequency,
+    cave_spiders: WorldgenFrequency,
+    cavelight: RegrowthSpeed,
+    chess: WorldgenFrequency,
+    chest_mimics: Frequency,
+    crow_carnival: EventSetting,
+    darkness: DamageSetting,
+    day: Day,
+    daywalker: Frequency,
+    dropeverythingondespawn: DropEverything,
+    dustmoths: Frequency,
+    earthquakes: Frequency,
+    evergreen_regrowth: RegrowthSpeed,
+    extrastartingitems: ExtraStartingItems,
+    fern: WorldgenFrequency,
+    fissure: WorldgenFrequency,
+    flint: WorldgenFrequency,
+    flower_cave: WorldgenFrequency,
+    flower_cave_regrowth: RegrowthSpeed,
+    fruitfly: Frequency,
     ghostenabled: EnabledDisabled = EnabledDisabled::Always,
-    #[garde(skip)]
     ghostsanitydrain: EnabledDisabled = EnabledDisabled::Always,
-    #[garde(skip)]
-    grass: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    grassgekkos: Frequency = Frequency::Default,
-    #[garde(skip)]
-    hallowed_nights: EventSetting = EventSetting::Default,
-    #[garde(skip)]
-    has_ocean: Option<bool> = None,
-    #[garde(skip)]
+    grass: WorldgenFrequency,
+    grassgekkos: Frequency,
+    hallowed_nights: EventSetting,
+    has_ocean: Option<bool>,
     healthpenalty: EnabledDisabled = EnabledDisabled::Always,
-    #[garde(skip)]
-    hunger: DamageSetting = DamageSetting::Default,
-    #[garde(skip)]
-    itemmimics: Frequency = Frequency::Default,
-    #[garde(skip)]
-    keep_disconnected_tiles: Option<bool> = None,
-    #[garde(skip)]
-    krampus: Frequency = Frequency::Default,
-    #[garde(skip)]
+    hunger: DamageSetting,
+    itemmimics: Frequency,
+    keep_disconnected_tiles: Option<bool>,
+    krampus: Frequency,
     layout_mode: LayoutMode = LayoutMode::RestrictNodesByKey,
-    #[garde(skip)]
-    lessdamagetaken: DamageTaken = DamageTaken::None,
-    #[garde(skip)]
-    lichen: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    liefs: Frequency = Frequency::Default,
-    #[garde(skip)]
-    lightflier_flower_regrowth: RegrowthSpeed = RegrowthSpeed::Default,
-    #[garde(skip)]
-    lightfliers: Frequency = Frequency::Default,
-    #[garde(skip)]
-    r#loop: AutoDetect = AutoDetect::Default,
-    #[garde(skip)]
-    marshbush: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    merms: Frequency = Frequency::Default,
-    #[garde(skip)]
-    molebats: Frequency = Frequency::Default,
-    #[garde(skip)]
-    moles_setting: Frequency = Frequency::Default,
-    #[garde(skip)]
-    monkey: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    monkey_setting: Frequency = Frequency::Default,
-    #[garde(skip)]
-    moon_spider: Frequency = Frequency::Default,
-    #[garde(skip)]
-    mushgnome: Frequency = Frequency::Default,
-    #[garde(skip)]
-    mushroom: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    mushtree: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    mushtree_moon_regrowth: RegrowthSpeed = RegrowthSpeed::Default,
-    #[garde(skip)]
-    mushtree_regrowth: RegrowthSpeed = RegrowthSpeed::Default,
-    #[garde(skip)]
-    mutated_birds: YesNo = YesNo::Default,
-    #[garde(skip)]
-    mutated_merm: YesNo = YesNo::Default,
-    #[garde(skip)]
-    mutated_spiderqueen: YesNo = YesNo::Default,
-    #[garde(skip)]
-    nightmarecreatures: Frequency = Frequency::Default,
-    #[garde(skip)]
-    no_joining_islands: Option<bool> = None,
-    #[garde(skip)]
-    no_wormholes_to_disconnected_tiles: Option<bool> = None,
-    #[garde(skip)]
-    pigs_setting: Frequency = Frequency::Default,
-    #[garde(skip)]
+    lessdamagetaken: DamageTaken,
+    lichen: WorldgenFrequency,
+    liefs: Frequency,
+    lightflier_flower_regrowth: RegrowthSpeed,
+    lightfliers: Frequency,
+    r#loop: AutoDetect,
+    marshbush: WorldgenFrequency,
+    merms: Frequency,
+    molebats: Frequency,
+    moles_setting: Frequency,
+    monkey: WorldgenFrequency,
+    monkey_setting: Frequency,
+    moon_spider: Frequency,
+    mushgnome: Frequency,
+    mushroom: WorldgenFrequency,
+    mushtree: WorldgenFrequency,
+    mushtree_moon_regrowth: RegrowthSpeed,
+    mushtree_regrowth: RegrowthSpeed,
+    mutated_birds: YesNo,
+    mutated_merm: YesNo,
+    mutated_spiderqueen: YesNo,
+    nightmarecreatures: Frequency,
+    no_joining_islands: Option<bool>,
+    no_wormholes_to_disconnected_tiles: Option<bool>,
+    pigs_setting: Frequency,
     portalresurection: EnabledDisabled = EnabledDisabled::None,
-    #[garde(skip)]
-    prefabswaps_start: StartingSwaps = StartingSwaps::Default,
-    #[garde(skip)]
-    reeds: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    reeds_regrowth: RegrowthSpeed = RegrowthSpeed::Default,
-    #[garde(skip)]
-    regrowth: RegrowthSpeed = RegrowthSpeed::Default,
-    #[garde(skip)]
-    resettime: ResetTime = ResetTime::Default,
-    #[garde(skip)]
-    rifts_enabled_cave: AutoDetect = AutoDetect::Default,
-    #[garde(skip)]
-    rifts_frequency_cave: Frequency = Frequency::Default,
-    #[garde(skip)]
-    rock: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    rocky: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    rocky_boss: Frequency = Frequency::Default,
-    #[garde(skip)]
-    rocky_setting: Frequency = Frequency::Default,
-    #[garde(skip)]
-    sapling: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    season_start: SeasonStart = SeasonStart::Default,
-    #[garde(skip)]
-    seasonalstartingitems: YesNo = YesNo::Default,
-    #[garde(skip)]
-    shadowcreatures: Frequency = Frequency::Default,
-    #[garde(skip)]
-    slurper: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    slurtles: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    slurtles_setting: Frequency = Frequency::Default,
-    #[garde(skip)]
-    snurtles: Frequency = Frequency::Default,
-    #[garde(skip)]
-    spawnmode: SpawnMode = SpawnMode::Fixed,
-    #[garde(skip)]
-    spawnprotection: AutoDetect = AutoDetect::Default,
-    #[garde(skip)]
-    specialevent: SpecialEvent = SpecialEvent::Default,
-    #[garde(skip)]
-    spider_dropper: Frequency = Frequency::Default,
-    #[garde(skip)]
-    spider_hider: Frequency = Frequency::Default,
-    #[garde(skip)]
-    spider_spitter: Frequency = Frequency::Default,
-    #[garde(skip)]
-    spider_warriors: YesNo = YesNo::Default,
-    #[garde(skip)]
-    spiderqueen: Frequency = Frequency::Default,
-    #[garde(skip)]
-    spiders: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    spiders_setting: Frequency = Frequency::Default,
-    #[garde(skip)]
-    spring: SeasonLength = SeasonLength::Default,
-    #[garde(skip)]
-    start_location: CaveStartLocation = CaveStartLocation::Caves,
-    #[garde(skip)]
-    summer: SeasonLength = SeasonLength::Default,
-    #[garde(skip)]
-    task_set: CaveTaskSet = CaveTaskSet::CaveDefault,
-    #[garde(skip)]
-    temperaturedamage: DamageSetting = DamageSetting::Default,
-    #[garde(skip)]
-    tentacles: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    toadstool: Frequency = Frequency::Default,
-    #[garde(skip)]
-    touchstone: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    tree_rock: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    tree_rock_regrowth: RegrowthSpeed = RegrowthSpeed::Default,
-    #[garde(skip)]
-    trees: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    twiggytrees_regrowth: RegrowthSpeed = RegrowthSpeed::Default,
-    #[garde(skip)]
-    weather: Frequency = Frequency::Default,
-    #[garde(skip)]
-    winter: SeasonLength = SeasonLength::Default,
-    #[garde(skip)]
-    winters_feast: EventSetting = EventSetting::Default,
-    #[garde(skip)]
-    world_size: WorldSize = WorldSize::Default,
-    #[garde(skip)]
-    wormattacks: Frequency = Frequency::Default,
-    #[garde(skip)]
-    wormattacks_boss: Frequency = Frequency::Default,
+    prefabswaps_start: StartingSwaps,
+    reeds: WorldgenFrequency,
+    reeds_regrowth: RegrowthSpeed,
+    regrowth: RegrowthSpeed,
+    resettime: ResetTime,
+    rifts_enabled_cave: AutoDetect,
+    rifts_frequency_cave: Frequency,
+    rock: WorldgenFrequency,
+    rocky: WorldgenFrequency,
+    rocky_boss: Frequency,
+    rocky_setting: Frequency,
+    sapling: WorldgenFrequency,
+    season_start: SeasonStart,
+    seasonalstartingitems: YesNo,
+    shadowcreatures: Frequency,
+    slurper: WorldgenFrequency,
+    slurtles: WorldgenFrequency,
+    slurtles_setting: Frequency,
+    snurtles: Frequency,
+    spawnmode: SpawnMode,
+    spawnprotection: AutoDetect,
+    specialevent: SpecialEvent,
+    spider_dropper: Frequency,
+    spider_hider: Frequency,
+    spider_spitter: Frequency,
+    spider_warriors: YesNo,
+    spiderqueen: Frequency,
+    spiders: WorldgenFrequency,
+    spiders_setting: Frequency,
+    spring: SeasonLength,
+    start_location: CaveStartLocation,
+    summer: SeasonLength,
+    task_set: CaveTaskSet,
+    temperaturedamage: DamageSetting,
+    tentacles: WorldgenFrequency,
+    toadstool: Frequency,
+    touchstone: WorldgenFrequency,
+    tree_rock: WorldgenFrequency,
+    tree_rock_regrowth: RegrowthSpeed,
+    trees: WorldgenFrequency,
+    twiggytrees_regrowth: RegrowthSpeed,
+    weather: Frequency,
+    winter: SeasonLength,
+    winters_feast: EventSetting,
+    world_size: WorldSize,
+    wormattacks: Frequency,
+    wormattacks_boss: Frequency,
     #[garde(length(chars, min = 1))]
     wormhole_prefab: String = "tentacle_pillar".into(),
-    #[garde(skip)]
-    wormlights: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    worms: WorldgenFrequency = WorldgenFrequency::Default,
-    #[garde(skip)]
-    year_of_the_beefalo: EventSetting = EventSetting::Default,
-    #[garde(skip)]
-    year_of_the_bunnyman: EventSetting = EventSetting::Default,
-    #[garde(skip)]
-    year_of_the_carrat: EventSetting = EventSetting::Default,
-    #[garde(skip)]
-    year_of_the_catcoon: EventSetting = EventSetting::Default,
-    #[garde(skip)]
-    year_of_the_dragonfly: EventSetting = EventSetting::Default,
-    #[garde(skip)]
-    year_of_the_gobbler: EventSetting = EventSetting::Default,
-    #[garde(skip)]
-    year_of_the_knight: EventSetting = EventSetting::Default,
-    #[garde(skip)]
-    year_of_the_pig: EventSetting = EventSetting::Default,
-    #[garde(skip)]
-    year_of_the_snake: EventSetting = EventSetting::Default,
-    #[garde(skip)]
-    year_of_the_varg: EventSetting = EventSetting::Default,
+    wormlights: WorldgenFrequency,
+    worms: WorldgenFrequency,
+    year_of_the_beefalo: EventSetting,
+    year_of_the_bunnyman: EventSetting,
+    year_of_the_carrat: EventSetting,
+    year_of_the_catcoon: EventSetting,
+    year_of_the_dragonfly: EventSetting,
+    year_of_the_gobbler: EventSetting,
+    year_of_the_knight: EventSetting,
+    year_of_the_pig: EventSetting,
+    year_of_the_snake: EventSetting,
+    year_of_the_varg: EventSetting,
 } loaded {
-    #[garde(skip)]
-    roads: Option<LoadedCaveRoads> = None,
+    roads: Option<LoadedCaveRoads>,
 } }
 
 sparse_model! {
@@ -934,122 +747,65 @@ sparse_model! {
     QuagmireOverrides {
         required {}
         optional {
-            #[garde(skip)]
-            autumn: SeasonLength = SeasonLength::Default,
-            #[garde(skip)]
+            autumn: SeasonLength,
             basicresource_regrowth: EnabledDisabled = EnabledDisabled::None,
-            #[garde(skip)]
-            beefaloheat: Frequency = Frequency::Default,
-            #[garde(skip)]
+            beefaloheat: Frequency,
             boons: WorldgenFrequency = WorldgenFrequency::Never,
-            #[garde(skip)]
             branching: Branching = Branching::Random,
-            #[garde(skip)]
-            brightmarecreatures: Frequency = Frequency::Default,
-            #[garde(skip)]
-            crow_carnival: EventSetting = EventSetting::Default,
-            #[garde(skip)]
-            darkness: DamageSetting = DamageSetting::Default,
-            #[garde(skip)]
-            day: Day = Day::Default,
-            #[garde(skip)]
+            brightmarecreatures: Frequency,
+            crow_carnival: EventSetting,
+            darkness: DamageSetting,
+            day: Day,
             disease_delay: DiseaseDelay = DiseaseDelay::None,
-            #[garde(skip)]
-            dropeverythingondespawn: DropEverything = DropEverything::Default,
-            #[garde(skip)]
-            extrastartingitems: ExtraStartingItems = ExtraStartingItems::Default,
-            #[garde(skip)]
+            dropeverythingondespawn: DropEverything,
+            extrastartingitems: ExtraStartingItems,
             ghostenabled: EnabledDisabled = EnabledDisabled::Always,
-            #[garde(skip)]
             ghostsanitydrain: EnabledDisabled = EnabledDisabled::Always,
-            #[garde(skip)]
-            hallowed_nights: EventSetting = EventSetting::Default,
-            #[garde(skip)]
+            hallowed_nights: EventSetting,
             healthpenalty: EnabledDisabled = EnabledDisabled::Always,
-            #[garde(skip)]
-            hunger: DamageSetting = DamageSetting::Default,
-            #[garde(skip)]
-            keep_disconnected_tiles: bool = false,
-            #[garde(skip)]
-            krampus: Frequency = Frequency::Default,
-            #[garde(skip)]
+            hunger: DamageSetting,
+            keep_disconnected_tiles: bool,
+            krampus: Frequency,
             layout_mode: LayoutMode = LayoutMode::RestrictNodesByKey,
-            #[garde(skip)]
-            lessdamagetaken: DamageTaken = DamageTaken::None,
+            lessdamagetaken: DamageTaken,
             #[garde(dive)]
             loop_percent: UnitInterval = UnitInterval(Number::from(0)),
-            #[garde(skip)]
             no_joining_islands: bool = true,
-            #[garde(skip)]
             no_wormholes_to_disconnected_tiles: bool = true,
-            #[garde(skip)]
             petrification: Petrification = Petrification::None,
-            #[garde(skip)]
             poi: WorldgenFrequency = WorldgenFrequency::Never,
-            #[garde(skip)]
             portalresurection: EnabledDisabled = EnabledDisabled::None,
-            #[garde(skip)]
             prefabswaps_start: StartingSwaps = StartingSwaps::Classic,
-            #[garde(skip)]
             protected: WorldgenFrequency = WorldgenFrequency::Never,
-            #[garde(skip)]
-            resettime: ResetTime = ResetTime::Default,
-            #[garde(skip)]
+            resettime: ResetTime,
             roads: YesNo = YesNo::Never,
-            #[garde(skip)]
-            season_start: SeasonStart = SeasonStart::Default,
-            #[garde(skip)]
-            seasonalstartingitems: YesNo = YesNo::Default,
-            #[garde(skip)]
-            shadowcreatures: Frequency = Frequency::Default,
-            #[garde(skip)]
-            spawnmode: SpawnMode = SpawnMode::Fixed,
-            #[garde(skip)]
-            spawnprotection: AutoDetect = AutoDetect::Default,
-            #[garde(skip)]
-            specialevent: SpecialEvent = SpecialEvent::Default,
-            #[garde(skip)]
-            spring: SeasonLength = SeasonLength::Default,
-            #[garde(skip)]
-            start_location: QuagmireOverridesStartLocation = QuagmireOverridesStartLocation::QuagmireStartlocation,
-            #[garde(skip)]
-            summer: SeasonLength = SeasonLength::Default,
-            #[garde(skip)]
-            task_set: QuagmireOverridesTaskSet = QuagmireOverridesTaskSet::QuagmireTaskset,
-            #[garde(skip)]
-            temperaturedamage: DamageSetting = DamageSetting::Default,
-            #[garde(skip)]
+            season_start: SeasonStart,
+            seasonalstartingitems: YesNo,
+            shadowcreatures: Frequency,
+            spawnmode: SpawnMode,
+            spawnprotection: AutoDetect,
+            specialevent: SpecialEvent,
+            spring: SeasonLength,
+            start_location: QuagmireOverridesStartLocation,
+            summer: SeasonLength,
+            task_set: QuagmireOverridesTaskSet,
+            temperaturedamage: DamageSetting,
             touchstone: WorldgenFrequency = WorldgenFrequency::Never,
-            #[garde(skip)]
             traps: WorldgenFrequency = WorldgenFrequency::Never,
-            #[garde(skip)]
             wildfires: Frequency = Frequency::Never,
-            #[garde(skip)]
-            winter: SeasonLength = SeasonLength::Default,
-            #[garde(skip)]
-            winters_feast: EventSetting = EventSetting::Default,
-            #[garde(skip)]
+            winter: SeasonLength,
+            winters_feast: EventSetting,
             world_size: WorldSize = WorldSize::Small,
-            #[garde(skip)]
-            year_of_the_beefalo: EventSetting = EventSetting::Default,
-            #[garde(skip)]
-            year_of_the_bunnyman: EventSetting = EventSetting::Default,
-            #[garde(skip)]
-            year_of_the_carrat: EventSetting = EventSetting::Default,
-            #[garde(skip)]
-            year_of_the_catcoon: EventSetting = EventSetting::Default,
-            #[garde(skip)]
-            year_of_the_dragonfly: EventSetting = EventSetting::Default,
-            #[garde(skip)]
-            year_of_the_gobbler: EventSetting = EventSetting::Default,
-            #[garde(skip)]
-            year_of_the_knight: EventSetting = EventSetting::Default,
-            #[garde(skip)]
-            year_of_the_pig: EventSetting = EventSetting::Default,
-            #[garde(skip)]
-            year_of_the_snake: EventSetting = EventSetting::Default,
-            #[garde(skip)]
-            year_of_the_varg: EventSetting = EventSetting::Default,
+            year_of_the_beefalo: EventSetting,
+            year_of_the_bunnyman: EventSetting,
+            year_of_the_carrat: EventSetting,
+            year_of_the_catcoon: EventSetting,
+            year_of_the_dragonfly: EventSetting,
+            year_of_the_gobbler: EventSetting,
+            year_of_the_knight: EventSetting,
+            year_of_the_pig: EventSetting,
+            year_of_the_snake: EventSetting,
+            year_of_the_varg: EventSetting,
         }
     }
 }
@@ -1059,110 +815,58 @@ sparse_model! {
     LavaArenaOverrides {
         required {}
         optional {
-            #[garde(skip)]
-            autumn: SeasonLength = SeasonLength::Default,
-            #[garde(skip)]
+            autumn: SeasonLength,
             basicresource_regrowth: EnabledDisabled = EnabledDisabled::None,
-            #[garde(skip)]
-            beefaloheat: Frequency = Frequency::Default,
-            #[garde(skip)]
+            beefaloheat: Frequency,
             boons: WorldgenFrequency = WorldgenFrequency::Never,
-            #[garde(skip)]
-            brightmarecreatures: Frequency = Frequency::Default,
-            #[garde(skip)]
-            crow_carnival: EventSetting = EventSetting::Default,
-            #[garde(skip)]
-            darkness: DamageSetting = DamageSetting::Default,
-            #[garde(skip)]
-            day: Day = Day::Default,
-            #[garde(skip)]
-            dropeverythingondespawn: DropEverything = DropEverything::Default,
-            #[garde(skip)]
-            extrastartingitems: ExtraStartingItems = ExtraStartingItems::Default,
-            #[garde(skip)]
+            brightmarecreatures: Frequency,
+            crow_carnival: EventSetting,
+            darkness: DamageSetting,
+            day: Day,
+            dropeverythingondespawn: DropEverything,
+            extrastartingitems: ExtraStartingItems,
             ghostenabled: EnabledDisabled = EnabledDisabled::Always,
-            #[garde(skip)]
             ghostsanitydrain: EnabledDisabled = EnabledDisabled::Always,
-            #[garde(skip)]
-            hallowed_nights: EventSetting = EventSetting::Default,
-            #[garde(skip)]
+            hallowed_nights: EventSetting,
             healthpenalty: EnabledDisabled = EnabledDisabled::Always,
-            #[garde(skip)]
-            hunger: DamageSetting = DamageSetting::Default,
-            #[garde(skip)]
+            hunger: DamageSetting,
             keep_disconnected_tiles: bool = true,
-            #[garde(skip)]
-            krampus: Frequency = Frequency::Default,
-            #[garde(skip)]
+            krampus: Frequency,
             layout_mode: LayoutMode = LayoutMode::RestrictNodesByKey,
-            #[garde(skip)]
-            lessdamagetaken: DamageTaken = DamageTaken::None,
-            #[garde(skip)]
+            lessdamagetaken: DamageTaken,
             no_joining_islands: bool = true,
-            #[garde(skip)]
             no_wormholes_to_disconnected_tiles: bool = true,
-            #[garde(skip)]
             poi: WorldgenFrequency = WorldgenFrequency::Never,
-            #[garde(skip)]
             portalresurection: EnabledDisabled = EnabledDisabled::None,
-            #[garde(skip)]
             protected: WorldgenFrequency = WorldgenFrequency::Never,
-            #[garde(skip)]
-            resettime: ResetTime = ResetTime::Default,
-            #[garde(skip)]
+            resettime: ResetTime,
             roads: YesNo = YesNo::Never,
-            #[garde(skip)]
-            season_start: SeasonStart = SeasonStart::Default,
-            #[garde(skip)]
-            seasonalstartingitems: YesNo = YesNo::Default,
-            #[garde(skip)]
-            shadowcreatures: Frequency = Frequency::Default,
-            #[garde(skip)]
-            spawnmode: SpawnMode = SpawnMode::Fixed,
-            #[garde(skip)]
-            spawnprotection: AutoDetect = AutoDetect::Default,
-            #[garde(skip)]
-            specialevent: SpecialEvent = SpecialEvent::Default,
-            #[garde(skip)]
-            spring: SeasonLength = SeasonLength::Default,
-            #[garde(skip)]
-            start_location: LavaArenaOverridesStartLocation = LavaArenaOverridesStartLocation::Lavaarena,
-            #[garde(skip)]
-            summer: SeasonLength = SeasonLength::Default,
-            #[garde(skip)]
-            task_set: LavaArenaOverridesTaskSet = LavaArenaOverridesTaskSet::LavaarenaTaskset,
-            #[garde(skip)]
-            temperaturedamage: DamageSetting = DamageSetting::Default,
-            #[garde(skip)]
+            season_start: SeasonStart,
+            seasonalstartingitems: YesNo,
+            shadowcreatures: Frequency,
+            spawnmode: SpawnMode,
+            spawnprotection: AutoDetect,
+            specialevent: SpecialEvent,
+            spring: SeasonLength,
+            start_location: LavaArenaOverridesStartLocation,
+            summer: SeasonLength,
+            task_set: LavaArenaOverridesTaskSet,
+            temperaturedamage: DamageSetting,
             touchstone: WorldgenFrequency = WorldgenFrequency::Never,
-            #[garde(skip)]
             traps: WorldgenFrequency = WorldgenFrequency::Never,
-            #[garde(skip)]
-            winter: SeasonLength = SeasonLength::Default,
-            #[garde(skip)]
-            winters_feast: EventSetting = EventSetting::Default,
-            #[garde(skip)]
+            winter: SeasonLength,
+            winters_feast: EventSetting,
             world_size: WorldSize = WorldSize::Small,
-            #[garde(skip)]
-            year_of_the_beefalo: EventSetting = EventSetting::Default,
-            #[garde(skip)]
-            year_of_the_bunnyman: EventSetting = EventSetting::Default,
-            #[garde(skip)]
-            year_of_the_carrat: EventSetting = EventSetting::Default,
-            #[garde(skip)]
-            year_of_the_catcoon: EventSetting = EventSetting::Default,
-            #[garde(skip)]
-            year_of_the_dragonfly: EventSetting = EventSetting::Default,
-            #[garde(skip)]
-            year_of_the_gobbler: EventSetting = EventSetting::Default,
-            #[garde(skip)]
-            year_of_the_knight: EventSetting = EventSetting::Default,
-            #[garde(skip)]
-            year_of_the_pig: EventSetting = EventSetting::Default,
-            #[garde(skip)]
-            year_of_the_snake: EventSetting = EventSetting::Default,
-            #[garde(skip)]
-            year_of_the_varg: EventSetting = EventSetting::Default,
+            year_of_the_beefalo: EventSetting,
+            year_of_the_bunnyman: EventSetting,
+            year_of_the_carrat: EventSetting,
+            year_of_the_catcoon: EventSetting,
+            year_of_the_dragonfly: EventSetting,
+            year_of_the_gobbler: EventSetting,
+            year_of_the_knight: EventSetting,
+            year_of_the_pig: EventSetting,
+            year_of_the_snake: EventSetting,
+            year_of_the_varg: EventSetting,
         }
     }
 }

@@ -299,7 +299,7 @@ fn recovery_requests(
             ensure!(
                 target["snapshot_id"]
                     .as_u64()
-                    .is_some_and(|id| (1..=9_007_199_254_740_991).contains(&id)),
+                    .is_some_and(|id| (1..=crate::model::MAX_SAFE_INTEGER).contains(&id)),
                 "recovery snapshot_id must be a positive Lua-safe integer"
             );
             crate::recovery::require_target_file(lock.directory(), name, session, file, |path| {

@@ -339,7 +339,7 @@ fn parse_catalog(room: &RoomReader, shard: &str, record: &Value) -> anyhow::Resu
     for snapshot in &mut snapshots {
         ensure!(
             snapshot.snapshot_id > 0
-                && snapshot.snapshot_id <= crate::lua::MAX_SAFE_INTEGER as u64
+                && snapshot.snapshot_id <= crate::model::MAX_SAFE_INTEGER
                 && ids.insert(snapshot.snapshot_id),
             invalid(
                 Reason::InvalidCatalog,

@@ -18,7 +18,6 @@ use serde::{Deserialize, Serialize};
 use crate::{
     driver::{DriverErrorCode, DriverState},
     files::{RoomLock, RoomReader},
-    lua,
     model::{Error, ErrorCode, SessionIdentity},
     process::{ExitSummary, NativeDiagnostics},
 };
@@ -553,7 +552,7 @@ fn verify_saved(saved: &SavedShard) -> Result<()> {
         "invalid session identity"
     );
     ensure!(
-        saved.snapshot_id > 0 && saved.snapshot_id <= lua::MAX_SAFE_INTEGER as u64,
+        saved.snapshot_id > 0 && saved.snapshot_id <= crate::model::MAX_SAFE_INTEGER,
         "invalid snapshot identity"
     );
     ensure!(

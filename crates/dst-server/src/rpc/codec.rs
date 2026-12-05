@@ -85,21 +85,43 @@ fn check_depth(depth: usize) -> Result<()> {
     }
 }
 
+macro_rules! check_encoded_size {
+    ($encoded:expr, $limit:expr) => {{
+        let size = $encoded
+            .get_root_as_reader()
+            .map_err(invalid)?
+            .total_size()
+            .map_err(invalid)?;
+        check_size(size, $limit)?;
+        size
+    }};
+}
+
 pub(super) fn encode_value(value: &Value, limit: usize) -> Result<EncodedValue> {
     let mut encoded = message::<wire::value::Owned>();
     let mut budget = Budget::new(limit);
     write_value(encoded.init_root(), value, &mut budget, 0)?;
-    let size = encoded
-        .get_root_as_reader()
-        .map_err(invalid)?
-        .total_size()
-        .map_err(invalid)?;
-    check_size(size, limit)?;
+    let size = check_encoded_size!(encoded, limit);
     Ok(EncodedValue {
         message: encoded,
         expanded_bytes: limit - budget.0,
         native_bytes: size.word_count as usize * 8,
     })
+}
+
+fn write_entries<'a>(
+    mut entries: capnp::struct_list::Builder<'_, wire::value::entry::Owned>,
+    items: impl Iterator<Item = (&'a String, &'a Value)>,
+    budget: &mut Budget,
+    value_depth: usize,
+) -> Result<()> {
+    for (index, (key, value)) in items.enumerate() {
+        budget.text(key)?;
+        let mut entry = entries.reborrow().get(index as u32);
+        entry.set_key(key.as_str());
+        write_value(entry.init_value(), value, budget, value_depth)?;
+    }
+    Ok(())
 }
 
 fn write_value(
@@ -142,13 +164,12 @@ fn write_value(
         Value::Object(values) => {
             budget.list(values.len(), 40)?;
             budget.take(values.len() * 16)?;
-            let mut entries = builder.init_object(values.len() as u32);
-            for (index, (key, value)) in values.iter().enumerate() {
-                budget.text(key)?;
-                let mut entry = entries.reborrow().get(index as u32);
-                entry.set_key(key.as_str());
-                write_value(entry.init_value(), value, budget, depth + 1)?;
-            }
+            write_entries(
+                builder.init_object(values.len() as u32),
+                values.iter(),
+                budget,
+                depth + 1,
+            )?;
         }
     }
     Ok(())
@@ -245,14 +266,7 @@ pub(super) fn encode_envelope(envelope: &Envelope) -> Result<EnvelopeMessage> {
     if let Some(timeout) = envelope.timeout {
         builder.init_timeout().set_value(timeout);
     }
-    check_size(
-        encoded
-            .get_root_as_reader()
-            .map_err(invalid)?
-            .total_size()
-            .map_err(invalid)?,
-        MAX_MESSAGE,
-    )?;
+    check_encoded_size!(encoded, MAX_MESSAGE);
     Ok(encoded)
 }
 
@@ -291,14 +305,12 @@ fn write_countdown(mut builder: wire::countdown::Builder<'_>, value: &Countdown)
     let mut budget = Budget::new(MAX_MESSAGE);
     budget.list(value.parameters.len(), 40)?;
     budget.take(value.parameters.len() * 16)?;
-    let mut entries = builder.init_parameters(value.parameters.len() as u32);
-    for (index, (key, value)) in value.parameters.iter().enumerate() {
-        budget.text(key)?;
-        let mut entry = entries.reborrow().get(index as u32);
-        entry.set_key(key.as_str());
-        write_value(entry.init_value(), value, &mut budget, 0)?;
-    }
-    Ok(())
+    write_entries(
+        builder.init_parameters(value.parameters.len() as u32),
+        value.parameters.iter(),
+        &mut budget,
+        0,
+    )
 }
 
 fn read_countdown(reader: wire::countdown::Reader<'_>) -> Result<Countdown> {
@@ -370,639 +382,261 @@ pub(super) fn encode_outcome(result: &Result<Value>) -> Result<TypedBuilder<wire
             write_value(output.init_details(), &error.details, &mut budget, 0)?;
         }
     }
-    check_size(
-        encoded
-            .get_root_as_reader()
-            .map_err(invalid)?
-            .total_size()
-            .map_err(invalid)?,
-        MAX_OUTCOME,
-    )?;
+    check_encoded_size!(encoded, MAX_OUTCOME);
     Ok(encoded)
 }
-fn write_request(mut builder: wire::request::Builder<'_>, request: &Request) -> Result<()> {
-    match request {
-        Request::Status {} => builder.set_status(()),
-        Request::Start {} => builder.set_start(()),
-        Request::Stop { notice } => {
-            let mut args = builder.init_stop();
-            if let Some(value) = notice {
-                write_countdown(args.reborrow().init_notice(), value)?;
+
+macro_rules! request_codec {
+    (
+        unit { $($u_var:ident => $u_set:ident),* $(,)? }
+        source { $($s_var:ident => $s_init:ident),* $(,)? }
+        userid { $($id_var:ident => $id_init:ident),* $(,)? }
+        fields {
+            $($var:ident => $init:ident {
+                $($field:ident: $kind:ident($($accessor:ident),+)),* $(,)?
+            }),* $(,)?
+        }
+    ) => {
+        fn write_request(mut builder: wire::request::Builder<'_>, request: &Request) -> Result<()> {
+            match request {
+                $(Request::$u_var {} => builder.$u_set(()),)*
+                $(Request::$s_var { source } => builder.$s_init().set_source(source.as_str()),)*
+                $(Request::$id_var { userid } => builder.$id_init().set_userid(userid.as_str()),)*
+                $(Request::$var { $($field),* } => {
+                    let mut args = builder.$init();
+                    $(request_codec!(@write args, $field, $kind($($accessor),+));)*
+                })*
+                Request::EditConfiguration { changes, unset } => {
+                    let mut args = builder.init_edit_configuration();
+                    let mut budget = Budget::new(MAX_MESSAGE);
+                    write_value(
+                        args.reborrow().init_changes(),
+                        &serde_json::to_value(changes).map_err(invalid)?,
+                        &mut budget,
+                        0,
+                    )?;
+                    budget.list(unset.len(), 8)?;
+                    let mut pointers = args.init_unset(unset.len() as u32);
+                    for (index, pointer) in unset.iter().enumerate() {
+                        budget.text(pointer)?;
+                        pointers.set(index as u32, pointer.as_str());
+                    }
+                }
             }
+            Ok(())
         }
-        Request::Restart { notice } => {
-            let mut args = builder.init_restart();
-            if let Some(value) = notice {
-                write_countdown(args.reborrow().init_notice(), value)?;
-            }
+
+        fn read_request(reader: wire::request::Reader<'_>) -> Result<Request> {
+            use wire::request::Which;
+            Ok(match reader.which().map_err(invalid)? {
+                $(Which::$u_var(()) => Request::$u_var {},)*
+                $(Which::$s_var(args) => Request::$s_var {
+                    source: text(args.map_err(invalid)?.get_source())?,
+                },)*
+                $(Which::$id_var(args) => Request::$id_var {
+                    userid: text(args.map_err(invalid)?.get_userid())?,
+                },)*
+                $(Which::$var(args) => {
+                    let args = args.map_err(invalid)?;
+                    Request::$var {
+                        $($field: request_codec!(@read args, $kind($($accessor),+))),*
+                    }
+                })*
+                Which::EditConfiguration(args) => {
+                    let args = args.map_err(invalid)?;
+                    Request::EditConfiguration {
+                        changes: serde_json::from_value(read_value(
+                            args.get_changes().map_err(invalid)?,
+                        )?)
+                        .map_err(invalid)?,
+                        unset: args
+                            .get_unset()
+                            .map_err(invalid)?
+                            .iter()
+                            .map(text)
+                            .collect::<Result<_>>()?,
+                    }
+                }
+            })
         }
-        Request::Kill {} => builder.set_kill(()),
-        Request::UpdateMods { restart, notice } => {
-            let mut args = builder.init_update_mods();
-            args.set_restart(*restart);
-            if let Some(value) = notice {
-                write_countdown(args.reborrow().init_notice(), value)?;
-            }
+    };
+    (@write $args:ident, $val:ident, scalar($set:ident, $_get:ident)) => {
+        $args.$set(*$val);
+    };
+    (@write $args:ident, $val:ident, text($set:ident, $_get:ident)) => {
+        $args.$set($val.as_str());
+    };
+    (@write $args:ident, $val:ident, opt_text($set:ident, $_has:ident, $_get:ident)) => {
+        if let Some(value) = $val {
+            $args.$set(value.as_str());
         }
-        Request::ReadConfiguration {} => builder.set_read_configuration(()),
-        Request::Configure {
-            configuration,
-            replace_permissions,
-        } => {
-            let mut args = builder.init_configure();
-            write_value(
-                args.reborrow().init_configuration(),
-                configuration,
-                &mut Budget::new(MAX_MESSAGE),
-                0,
-            )?;
-            args.set_replace_permissions(*replace_permissions);
+    };
+    (@write $args:ident, $val:ident, opt_box($init:ident, $_has:ident, $_get:ident)) => {
+        if let Some(value) = $val {
+            $args.reborrow().$init().set_value(*value);
         }
-        Request::EditConfiguration { changes, unset } => {
-            let mut args = builder.init_edit_configuration();
-            let mut budget = Budget::new(MAX_MESSAGE);
-            write_value(
-                args.reborrow().init_changes(),
-                &serde_json::to_value(changes).map_err(invalid)?,
-                &mut budget,
-                0,
-            )?;
-            budget.list(unset.len(), 8)?;
-            let mut pointers = args.init_unset(unset.len() as u32);
-            for (index, pointer) in unset.iter().enumerate() {
-                budget.text(pointer)?;
-                pointers.set(index as u32, pointer.as_str());
-            }
+    };
+    (@write $args:ident, $val:ident, opt_countdown($init:ident, $_has:ident, $_get:ident)) => {
+        if let Some(value) = $val {
+            write_countdown($args.reborrow().$init(), value)?;
         }
-        Request::SetPolicy { policy } => {
-            let mut args = builder.init_set_policy();
-            write_value(
-                args.reborrow().init_policy(),
-                policy,
-                &mut Budget::new(MAX_MESSAGE),
-                0,
-            )?;
-        }
-        Request::Execute { source } => {
-            let mut args = builder.init_execute();
-            args.set_source(source.as_str());
-        }
-        Request::ExecuteJson { source } => {
-            let mut args = builder.init_execute_json();
-            args.set_source(source.as_str());
-        }
-        Request::Evaluate { source } => {
-            let mut args = builder.init_evaluate();
-            args.set_source(source.as_str());
-        }
-        Request::ExecuteAll { source } => {
-            let mut args = builder.init_execute_all();
-            args.set_source(source.as_str());
-        }
-        Request::Announce {
-            message,
-            count,
-            interval,
-        } => {
-            let mut args = builder.init_announce();
-            args.set_message(message.as_str());
-            args.set_count(*count);
-            args.set_interval(*interval);
-        }
-        Request::Save {} => builder.set_save(()),
-        Request::SaveMapSnapshot {} => builder.set_save_map_snapshot(()),
-        Request::Pause { paused } => {
-            let mut args = builder.init_pause();
-            args.set_paused(*paused);
-        }
-        Request::Reset {} => builder.set_reset(()),
-        Request::Rollback { count } => {
-            let mut args = builder.init_rollback();
-            args.set_count(*count);
-        }
-        Request::Regenerate {
-            expected_session_id,
-            require_empty,
-        } => {
-            let mut args = builder.init_regenerate();
-            if let Some(value) = expected_session_id {
-                args.set_expected_session_id(value.as_str());
-            }
-            if let Some(value) = require_empty {
-                args.reborrow().init_require_empty().set_value(*value);
-            }
-        }
-        Request::RegenerateShard { preserve_settings } => {
-            let mut args = builder.init_regenerate_shard();
-            args.set_preserve_settings(*preserve_settings);
-        }
-        Request::Snapshots { limit, before } => {
-            let mut args = builder.init_snapshots();
-            args.set_limit(*limit);
-            if let Some(value) = before {
-                args.reborrow().init_before().set_value(*value);
-            }
-        }
-        Request::RollbackToDay { day } => {
-            let mut args = builder.init_rollback_to_day();
-            args.set_day(*day);
-        }
-        Request::RollbackToSnapshot {
-            session_id,
-            snapshot_id,
-        } => {
-            let mut args = builder.init_rollback_to_snapshot();
-            args.set_session_id(session_id.as_str());
-            args.set_snapshot_id(*snapshot_id);
-        }
-        Request::Health {} => builder.set_health(()),
-        Request::Presence {} => builder.set_presence(()),
-        Request::Room {} => builder.set_room(()),
-        Request::World {} => builder.set_world(()),
-        Request::Runtime {} => builder.set_runtime(()),
-        Request::Mods {} => builder.set_mods(()),
-        Request::ConnectedShards {} => builder.set_connected_shards(()),
-        Request::ListPlayers {} => builder.set_list_players(()),
-        Request::GetPlayer { userid } => {
-            let mut args = builder.init_get_player();
-            args.set_userid(userid.as_str());
-        }
-        Request::Inventory { userid } => {
-            let mut args = builder.init_inventory();
-            args.set_userid(userid.as_str());
-        }
-        Request::Kick { userid } => {
-            let mut args = builder.init_kick();
-            args.set_userid(userid.as_str());
-        }
-        Request::Ban { userid, seconds } => {
-            let mut args = builder.init_ban();
-            args.set_userid(userid.as_str());
-            if let Some(value) = seconds {
-                args.reborrow().init_seconds().set_value(*value);
-            }
-        }
-        Request::Blocklist {} => builder.set_blocklist(()),
-        Request::IsBlocked { userid } => {
-            let mut args = builder.init_is_blocked();
-            args.set_userid(userid.as_str());
-        }
-        Request::Unban { userid } => {
-            let mut args = builder.init_unban();
-            args.set_userid(userid.as_str());
-        }
-        Request::IsAdmin { userid } => {
-            let mut args = builder.init_is_admin();
-            args.set_userid(userid.as_str());
-        }
-        Request::ReadPermissions {} => builder.set_read_permissions(()),
-        Request::SetAdmin { userid, enabled } => {
-            let mut args = builder.init_set_admin();
-            args.set_userid(userid.as_str());
-            args.set_enabled(*enabled);
-        }
-        Request::SetVitals {
-            userid,
-            health,
-            hunger,
-            sanity,
-            temperature,
-            moisture,
-        } => {
-            let mut args = builder.init_set_vitals();
-            args.set_userid(userid.as_str());
-            if let Some(value) = health {
-                args.reborrow().init_health().set_value(*value);
-            }
-            if let Some(value) = hunger {
-                args.reborrow().init_hunger().set_value(*value);
-            }
-            if let Some(value) = sanity {
-                args.reborrow().init_sanity().set_value(*value);
-            }
-            if let Some(value) = temperature {
-                args.reborrow().init_temperature().set_value(*value);
-            }
-            if let Some(value) = moisture {
-                args.reborrow().init_moisture().set_value(*value);
-            }
-        }
-        Request::KillPlayer { userid } => {
-            let mut args = builder.init_kill_player();
-            args.set_userid(userid.as_str());
-        }
-        Request::Revive { userid } => {
-            let mut args = builder.init_revive();
-            args.set_userid(userid.as_str());
-        }
-        Request::Despawn { userid } => {
-            let mut args = builder.init_despawn();
-            args.set_userid(userid.as_str());
-        }
-        Request::Migrate {
-            userid,
-            shard_id,
-            portal_id,
-        } => {
-            let mut args = builder.init_migrate();
-            args.set_userid(userid.as_str());
-            args.set_shard_id(shard_id.as_str());
-            args.set_portal_id(*portal_id);
-        }
-        Request::Teleport { userid, x, y, z } => {
-            let mut args = builder.init_teleport();
-            args.set_userid(userid.as_str());
-            args.set_x(*x);
-            args.set_y(*y);
-            args.set_z(*z);
-        }
-        Request::Give {
-            userid,
-            item,
-            count,
-        } => {
-            let mut args = builder.init_give();
-            args.set_userid(userid.as_str());
-            args.set_item(item.as_str());
-            args.set_count(*count);
-        }
-        Request::Remove {
-            userid,
-            item,
-            count,
-        } => {
-            let mut args = builder.init_remove();
-            args.set_userid(userid.as_str());
-            args.set_item(item.as_str());
-            args.set_count(*count);
-        }
-        Request::IsWhitelisted { userid } => {
-            let mut args = builder.init_is_whitelisted();
-            args.set_userid(userid.as_str());
-        }
-        Request::Whitelist { userid } => {
-            let mut args = builder.init_whitelist();
-            args.set_userid(userid.as_str());
-        }
-        Request::Unwhitelist { userid } => {
-            let mut args = builder.init_unwhitelist();
-            args.set_userid(userid.as_str());
-        }
-        Request::VoteCommands {} => builder.set_vote_commands(()),
-        Request::GetVote {} => builder.set_get_vote(()),
-        Request::CancelVote {} => builder.set_cancel_vote(()),
-        Request::StartVote {
-            command,
-            starter_userid,
-            target_userid,
-        } => {
-            let mut args = builder.init_start_vote();
-            args.set_command(command.as_str());
-            args.set_starter_userid(starter_userid.as_str());
-            if let Some(userid) = target_userid {
-                args.set_target_userid(userid.as_str());
-            }
-        }
-    }
-    Ok(())
+    };
+    (@write $args:ident, $val:ident, value($init:ident, $_get:ident)) => {
+        write_value($args.reborrow().$init(), $val, &mut Budget::new(MAX_MESSAGE), 0)?;
+    };
+    (@read $args:ident, scalar($_set:ident, $get:ident)) => {
+        $args.$get()
+    };
+    (@read $args:ident, text($_set:ident, $get:ident)) => {
+        text($args.$get())?
+    };
+    (@read $args:ident, opt_text($_set:ident, $has:ident, $get:ident)) => {
+        if $args.$has() { Some(text($args.$get())?) } else { None }
+    };
+    (@read $args:ident, opt_box($_init:ident, $has:ident, $get:ident)) => {
+        if $args.$has() { Some($args.$get().map_err(invalid)?.get_value()) } else { None }
+    };
+    (@read $args:ident, opt_countdown($_init:ident, $has:ident, $get:ident)) => {
+        if $args.$has() { Some(read_countdown($args.$get().map_err(invalid)?)?) } else { None }
+    };
+    (@read $args:ident, value($_init:ident, $get:ident)) => {
+        read_value($args.$get().map_err(invalid)?)?
+    };
 }
 
-fn read_request(reader: wire::request::Reader<'_>) -> Result<Request> {
-    use wire::request::Which;
-    Ok(match reader.which().map_err(invalid)? {
-        Which::Status(()) => Request::Status {},
-        Which::Start(()) => Request::Start {},
-        Which::Stop(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Stop {
-                notice: if args.has_notice() {
-                    Some(read_countdown(args.get_notice().map_err(invalid)?)?)
-                } else {
-                    None
-                },
-            }
-        }
-        Which::Restart(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Restart {
-                notice: if args.has_notice() {
-                    Some(read_countdown(args.get_notice().map_err(invalid)?)?)
-                } else {
-                    None
-                },
-            }
-        }
-        Which::Kill(()) => Request::Kill {},
-        Which::UpdateMods(args) => {
-            let args = args.map_err(invalid)?;
-            Request::UpdateMods {
-                restart: args.get_restart(),
-                notice: if args.has_notice() {
-                    Some(read_countdown(args.get_notice().map_err(invalid)?)?)
-                } else {
-                    None
-                },
-            }
-        }
-        Which::ReadConfiguration(()) => Request::ReadConfiguration {},
-        Which::Configure(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Configure {
-                configuration: read_value(args.get_configuration().map_err(invalid)?)?,
-                replace_permissions: args.get_replace_permissions(),
-            }
-        }
-        Which::EditConfiguration(args) => {
-            let args = args.map_err(invalid)?;
-            Request::EditConfiguration {
-                changes: serde_json::from_value(read_value(args.get_changes().map_err(invalid)?)?)
-                    .map_err(invalid)?,
-                unset: args
-                    .get_unset()
-                    .map_err(invalid)?
-                    .iter()
-                    .map(text)
-                    .collect::<Result<_>>()?,
-            }
-        }
-        Which::SetPolicy(args) => {
-            let args = args.map_err(invalid)?;
-            Request::SetPolicy {
-                policy: read_value(args.get_policy().map_err(invalid)?)?,
-            }
-        }
-        Which::Execute(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Execute {
-                source: text(args.get_source())?,
-            }
-        }
-        Which::ExecuteJson(args) => {
-            let args = args.map_err(invalid)?;
-            Request::ExecuteJson {
-                source: text(args.get_source())?,
-            }
-        }
-        Which::Evaluate(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Evaluate {
-                source: text(args.get_source())?,
-            }
-        }
-        Which::ExecuteAll(args) => {
-            let args = args.map_err(invalid)?;
-            Request::ExecuteAll {
-                source: text(args.get_source())?,
-            }
-        }
-        Which::Announce(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Announce {
-                message: text(args.get_message())?,
-                count: args.get_count(),
-                interval: args.get_interval(),
-            }
-        }
-        Which::Save(()) => Request::Save {},
-        Which::SaveMapSnapshot(()) => Request::SaveMapSnapshot {},
-        Which::Pause(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Pause {
-                paused: args.get_paused(),
-            }
-        }
-        Which::Reset(()) => Request::Reset {},
-        Which::Rollback(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Rollback {
-                count: args.get_count(),
-            }
-        }
-        Which::Regenerate(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Regenerate {
-                expected_session_id: if args.has_expected_session_id() {
-                    Some(text(args.get_expected_session_id())?)
-                } else {
-                    None
-                },
-                require_empty: if args.has_require_empty() {
-                    Some(args.get_require_empty().map_err(invalid)?.get_value())
-                } else {
-                    None
-                },
-            }
-        }
-        Which::RegenerateShard(args) => {
-            let args = args.map_err(invalid)?;
-            Request::RegenerateShard {
-                preserve_settings: args.get_preserve_settings(),
-            }
-        }
-        Which::Snapshots(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Snapshots {
-                limit: args.get_limit(),
-                before: if args.has_before() {
-                    Some(args.get_before().map_err(invalid)?.get_value())
-                } else {
-                    None
-                },
-            }
-        }
-        Which::RollbackToDay(args) => {
-            let args = args.map_err(invalid)?;
-            Request::RollbackToDay {
-                day: args.get_day(),
-            }
-        }
-        Which::RollbackToSnapshot(args) => {
-            let args = args.map_err(invalid)?;
-            Request::RollbackToSnapshot {
-                session_id: text(args.get_session_id())?,
-                snapshot_id: args.get_snapshot_id(),
-            }
-        }
-        Which::Health(()) => Request::Health {},
-        Which::Presence(()) => Request::Presence {},
-        Which::Room(()) => Request::Room {},
-        Which::World(()) => Request::World {},
-        Which::Runtime(()) => Request::Runtime {},
-        Which::Mods(()) => Request::Mods {},
-        Which::ConnectedShards(()) => Request::ConnectedShards {},
-        Which::ListPlayers(()) => Request::ListPlayers {},
-        Which::GetPlayer(args) => {
-            let args = args.map_err(invalid)?;
-            Request::GetPlayer {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::Inventory(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Inventory {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::Kick(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Kick {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::Ban(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Ban {
-                userid: text(args.get_userid())?,
-                seconds: if args.has_seconds() {
-                    Some(args.get_seconds().map_err(invalid)?.get_value())
-                } else {
-                    None
-                },
-            }
-        }
-        Which::Blocklist(()) => Request::Blocklist {},
-        Which::IsBlocked(args) => {
-            let args = args.map_err(invalid)?;
-            Request::IsBlocked {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::Unban(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Unban {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::IsAdmin(args) => {
-            let args = args.map_err(invalid)?;
-            Request::IsAdmin {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::ReadPermissions(()) => Request::ReadPermissions {},
-        Which::SetAdmin(args) => {
-            let args = args.map_err(invalid)?;
-            Request::SetAdmin {
-                userid: text(args.get_userid())?,
-                enabled: args.get_enabled(),
-            }
-        }
-        Which::SetVitals(args) => {
-            let args = args.map_err(invalid)?;
-            Request::SetVitals {
-                userid: text(args.get_userid())?,
-                health: if args.has_health() {
-                    Some(args.get_health().map_err(invalid)?.get_value())
-                } else {
-                    None
-                },
-                hunger: if args.has_hunger() {
-                    Some(args.get_hunger().map_err(invalid)?.get_value())
-                } else {
-                    None
-                },
-                sanity: if args.has_sanity() {
-                    Some(args.get_sanity().map_err(invalid)?.get_value())
-                } else {
-                    None
-                },
-                temperature: if args.has_temperature() {
-                    Some(args.get_temperature().map_err(invalid)?.get_value())
-                } else {
-                    None
-                },
-                moisture: if args.has_moisture() {
-                    Some(args.get_moisture().map_err(invalid)?.get_value())
-                } else {
-                    None
-                },
-            }
-        }
-        Which::KillPlayer(args) => {
-            let args = args.map_err(invalid)?;
-            Request::KillPlayer {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::Revive(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Revive {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::Despawn(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Despawn {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::Migrate(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Migrate {
-                userid: text(args.get_userid())?,
-                shard_id: text(args.get_shard_id())?,
-                portal_id: args.get_portal_id(),
-            }
-        }
-        Which::Teleport(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Teleport {
-                userid: text(args.get_userid())?,
-                x: args.get_x(),
-                y: args.get_y(),
-                z: args.get_z(),
-            }
-        }
-        Which::Give(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Give {
-                userid: text(args.get_userid())?,
-                item: text(args.get_item())?,
-                count: args.get_count(),
-            }
-        }
-        Which::Remove(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Remove {
-                userid: text(args.get_userid())?,
-                item: text(args.get_item())?,
-                count: args.get_count(),
-            }
-        }
-        Which::IsWhitelisted(args) => {
-            let args = args.map_err(invalid)?;
-            Request::IsWhitelisted {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::Whitelist(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Whitelist {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::Unwhitelist(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Unwhitelist {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::VoteCommands(()) => Request::VoteCommands {},
-        Which::GetVote(()) => Request::GetVote {},
-        Which::CancelVote(()) => Request::CancelVote {},
-        Which::StartVote(args) => {
-            let args = args.map_err(invalid)?;
-            Request::StartVote {
-                command: text(args.get_command())?,
-                starter_userid: text(args.get_starter_userid())?,
-                target_userid: if args.has_target_userid() {
-                    Some(text(args.get_target_userid())?)
-                } else {
-                    None
-                },
-            }
-        }
-    })
+request_codec! {
+    unit {
+        Status => set_status,
+        Start => set_start,
+        Kill => set_kill,
+        ReadConfiguration => set_read_configuration,
+        Save => set_save,
+        SaveMapSnapshot => set_save_map_snapshot,
+        Reset => set_reset,
+        Health => set_health,
+        Presence => set_presence,
+        Room => set_room,
+        World => set_world,
+        Runtime => set_runtime,
+        Mods => set_mods,
+        ConnectedShards => set_connected_shards,
+        ListPlayers => set_list_players,
+        Blocklist => set_blocklist,
+        ReadPermissions => set_read_permissions,
+        VoteCommands => set_vote_commands,
+        GetVote => set_get_vote,
+        CancelVote => set_cancel_vote,
+    }
+    source {
+        Execute => init_execute,
+        ExecuteJson => init_execute_json,
+        Evaluate => init_evaluate,
+        ExecuteAll => init_execute_all,
+    }
+    userid {
+        GetPlayer => init_get_player,
+        Inventory => init_inventory,
+        Kick => init_kick,
+        IsBlocked => init_is_blocked,
+        Unban => init_unban,
+        IsAdmin => init_is_admin,
+        KillPlayer => init_kill_player,
+        Revive => init_revive,
+        Despawn => init_despawn,
+        IsWhitelisted => init_is_whitelisted,
+        Whitelist => init_whitelist,
+        Unwhitelist => init_unwhitelist,
+    }
+    fields {
+        Stop => init_stop {
+            notice: opt_countdown(init_notice, has_notice, get_notice),
+        },
+        Restart => init_restart {
+            notice: opt_countdown(init_notice, has_notice, get_notice),
+        },
+        UpdateMods => init_update_mods {
+            restart: scalar(set_restart, get_restart),
+            notice: opt_countdown(init_notice, has_notice, get_notice),
+        },
+        Configure => init_configure {
+            configuration: value(init_configuration, get_configuration),
+            replace_permissions: scalar(set_replace_permissions, get_replace_permissions),
+        },
+        SetPolicy => init_set_policy {
+            policy: value(init_policy, get_policy),
+        },
+        Announce => init_announce {
+            message: text(set_message, get_message),
+            count: scalar(set_count, get_count),
+            interval: scalar(set_interval, get_interval),
+        },
+        Pause => init_pause {
+            paused: scalar(set_paused, get_paused),
+        },
+        Rollback => init_rollback {
+            count: scalar(set_count, get_count),
+        },
+        Regenerate => init_regenerate {
+            expected_session_id: opt_text(set_expected_session_id, has_expected_session_id, get_expected_session_id),
+            require_empty: opt_box(init_require_empty, has_require_empty, get_require_empty),
+        },
+        RegenerateShard => init_regenerate_shard {
+            preserve_settings: scalar(set_preserve_settings, get_preserve_settings),
+        },
+        Snapshots => init_snapshots {
+            limit: scalar(set_limit, get_limit),
+            before: opt_box(init_before, has_before, get_before),
+        },
+        RollbackToDay => init_rollback_to_day {
+            day: scalar(set_day, get_day),
+        },
+        RollbackToSnapshot => init_rollback_to_snapshot {
+            session_id: text(set_session_id, get_session_id),
+            snapshot_id: scalar(set_snapshot_id, get_snapshot_id),
+        },
+        Ban => init_ban {
+            userid: text(set_userid, get_userid),
+            seconds: opt_box(init_seconds, has_seconds, get_seconds),
+        },
+        SetAdmin => init_set_admin {
+            userid: text(set_userid, get_userid),
+            enabled: scalar(set_enabled, get_enabled),
+        },
+        SetVitals => init_set_vitals {
+            userid: text(set_userid, get_userid),
+            health: opt_box(init_health, has_health, get_health),
+            hunger: opt_box(init_hunger, has_hunger, get_hunger),
+            sanity: opt_box(init_sanity, has_sanity, get_sanity),
+            temperature: opt_box(init_temperature, has_temperature, get_temperature),
+            moisture: opt_box(init_moisture, has_moisture, get_moisture),
+        },
+        Migrate => init_migrate {
+            userid: text(set_userid, get_userid),
+            shard_id: text(set_shard_id, get_shard_id),
+            portal_id: scalar(set_portal_id, get_portal_id),
+        },
+        Teleport => init_teleport {
+            userid: text(set_userid, get_userid),
+            x: scalar(set_x, get_x),
+            y: scalar(set_y, get_y),
+            z: scalar(set_z, get_z),
+        },
+        Give => init_give {
+            userid: text(set_userid, get_userid),
+            item: text(set_item, get_item),
+            count: scalar(set_count, get_count),
+        },
+        Remove => init_remove {
+            userid: text(set_userid, get_userid),
+            item: text(set_item, get_item),
+            count: scalar(set_count, get_count),
+        },
+        StartVote => init_start_vote {
+            command: text(set_command, get_command),
+            starter_userid: text(set_starter_userid, get_starter_userid),
+            target_userid: opt_text(set_target_userid, has_target_userid, get_target_userid),
+        },
+    }
 }
 
 #[cfg(test)]

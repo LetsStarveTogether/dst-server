@@ -153,15 +153,6 @@ fn notice_delay() -> f64 {
 fn notice_interval() -> f64 {
     30.0
 }
-fn one() -> u64 {
-    1
-}
-fn hundred() -> u64 {
-    100
-}
-fn yes() -> bool {
-    true
-}
 
 fn default_notice(message: &str) -> Option<Countdown> {
     Some(Countdown {
@@ -336,8 +327,20 @@ macro_rules! requests {
                     }),*
                 }
             }
+
+            pub fn userid(&self) -> Option<&str> {
+                match self {
+                    $(Self::$variant { $($field),* } => {
+                        let _ = ($($field,)*);
+                        requests!(@userid $(($field, $field)),*)
+                    }),*
+                }
+            }
         }
     };
+    (@userid (userid, $val:ident) $(, $rest:tt)*) => { Some($val.as_str()) };
+    (@userid ($other:ident, $_val:ident) $(, $rest:tt)*) => { requests!(@userid $($rest),*) };
+    (@userid) => { None };
     (@default $kind:ty, $default:expr) => { Some(|| {
         let value: $kind = $default;
         json!(value)
@@ -366,11 +369,11 @@ requests! {
         => ("restart", true, ROOM, RESTART_TIMEOUT),
     Kill {} => ("kill", true, ROOM, STOP_TIMEOUT + OUTPUT_DRAIN_TIMEOUT),
     UpdateMods {
-        restart: bool = Default::default(),
+        restart: bool = false,
         notice: Option<Countdown> = mod_notice(),
     } => ("update_mods", true, ROOM, 7210.0),
     ReadConfiguration {} => ("read_configuration", false, ROOM, COMMAND_TIMEOUT),
-    Configure { configuration: Value, replace_permissions: bool = Default::default() }
+    Configure { configuration: Value, replace_permissions: bool = false }
         => ("configure", true, ROOM, COMMAND_TIMEOUT),
     EditConfiguration {
         changes: Vec<(String, Value)> = Default::default(),
@@ -384,23 +387,23 @@ requests! {
     ExecuteAll { source: String } => ("execute_all", true, ROOM, COMMAND_TIMEOUT),
     Announce {
         message: String,
-        count: u64 = one(),
+        count: u64 = 1,
         interval: f64 = notice_interval(),
     } => ("announce", true, ROOM, COMMAND_TIMEOUT),
     Save {} => ("save", true, ROOM, COMMAND_TIMEOUT),
     SaveMapSnapshot {} => ("save_map_snapshot", true, ROOM, COMMAND_TIMEOUT),
     Pause { paused: bool } => ("pause", true, BOTH, COMMAND_TIMEOUT),
     Reset {} => ("reset", true, ROOM, RELOAD_TIMEOUT),
-    Rollback { count: u64 = one() }
+    Rollback { count: u64 = 1 }
         => ("rollback", true, ROOM, RELOAD_TIMEOUT),
     Regenerate {
         expected_session_id: Option<String>,
         require_empty: Option<bool>,
     } => ("regenerate", true, ROOM, RELOAD_TIMEOUT),
-    RegenerateShard { preserve_settings: bool = yes() }
+    RegenerateShard { preserve_settings: bool = true }
         => ("regenerate_shard", true, SHARD, RELOAD_TIMEOUT),
     Snapshots {
-        limit: u64 = hundred(),
+        limit: u64 = 100,
         before: Option<u64>,
     } => ("list_snapshots", false, BOTH, COMMAND_TIMEOUT),
     RollbackToDay { day: u64 } => ("rollback_to_day", true, ROOM, RELOAD_TIMEOUT),
@@ -438,13 +441,13 @@ requests! {
     KillPlayer { userid: String } => ("kill_player", true, BOTH, COMMAND_TIMEOUT),
     Revive { userid: String } => ("revive", true, BOTH, COMMAND_TIMEOUT),
     Despawn { userid: String } => ("despawn", true, BOTH, COMMAND_TIMEOUT),
-    Migrate { userid: String, shard_id: String, portal_id: u64 = one() }
+    Migrate { userid: String, shard_id: String, portal_id: u64 = 1 }
         => ("migrate", true, BOTH, COMMAND_TIMEOUT),
     Teleport { userid: String, x: f64, y: f64, z: f64 }
         => ("teleport", true, BOTH, COMMAND_TIMEOUT),
-    Give { userid: String, item: String, count: u64 = one() }
+    Give { userid: String, item: String, count: u64 = 1 }
         => ("give", true, BOTH, COMMAND_TIMEOUT),
-    Remove { userid: String, item: String, count: u64 = one() }
+    Remove { userid: String, item: String, count: u64 = 1 }
         => ("remove", true, BOTH, COMMAND_TIMEOUT),
     IsWhitelisted { userid: String } => ("is_whitelisted", false, ROOM, COMMAND_TIMEOUT),
     Whitelist { userid: String } => ("whitelist", true, ROOM, COMMAND_TIMEOUT),
@@ -490,31 +493,6 @@ impl Request {
             .get_mut("arguments")
             .map(Value::take)
             .unwrap_or_else(|| json!({})))
-    }
-
-    pub fn userid(&self) -> Option<&str> {
-        match self {
-            Self::GetPlayer { userid }
-            | Self::Inventory { userid }
-            | Self::Kick { userid }
-            | Self::Ban { userid, .. }
-            | Self::IsBlocked { userid }
-            | Self::Unban { userid }
-            | Self::IsAdmin { userid }
-            | Self::SetAdmin { userid, .. }
-            | Self::SetVitals { userid, .. }
-            | Self::KillPlayer { userid }
-            | Self::Revive { userid }
-            | Self::Despawn { userid }
-            | Self::Migrate { userid, .. }
-            | Self::Teleport { userid, .. }
-            | Self::Give { userid, .. }
-            | Self::Remove { userid, .. }
-            | Self::IsWhitelisted { userid }
-            | Self::Whitelist { userid }
-            | Self::Unwhitelist { userid } => Some(userid),
-            _ => None,
-        }
     }
 }
 

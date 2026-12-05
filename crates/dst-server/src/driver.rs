@@ -39,7 +39,6 @@ use crate::{
 const MAX_PENDING: usize = 64;
 const RELAY_SLOTS: usize = 1024;
 const RELAY_BYTES: usize = 8 * 1024 * 1024;
-const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const NATIVE_BUSY_RETRY: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -964,7 +963,9 @@ fn valid_method(method: &str) -> bool {
 }
 
 fn safe_integer(value: &Value) -> Option<u64> {
-    value.as_u64().filter(|value| *value <= MAX_SAFE_INTEGER)
+    value
+        .as_u64()
+        .filter(|value| *value <= crate::model::MAX_SAFE_INTEGER)
 }
 
 pub(crate) fn control_ready(health: &Value) -> bool {
