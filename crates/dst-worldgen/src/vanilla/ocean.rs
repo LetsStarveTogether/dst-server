@@ -30,8 +30,9 @@ const BRINE: u16 = 205;
 const HAZARDOUS: u16 = 207;
 const WATERLOG: u16 = 208;
 
+#[inline(always)]
 pub(super) fn ocean(tile: u16) -> bool {
-    matches!(tile, 201..=247 | 10_498..=14_594)
+    (tile.wrapping_sub(201) <= 247 - 201) | (tile.wrapping_sub(10_498) <= 14_594 - 10_498)
 }
 
 fn impassable(tile: u16) -> bool {
@@ -112,14 +113,38 @@ impl Grid<'_> {
         // Tracks the highest painted row+1 per column; since y increases monotonically,
         // overlapping squares from later rows only need to paint the newly exposed suffix.
         let mut col_painted_until = vec![0_usize; width];
+        // Rolling count of wet tiles in the current 9-row band [y..y+SPAN) for each padded column.
+        let mut col_wet = vec![0_u8; stride];
+        for row in wet.chunks_exact(stride).take(SPAN - 1) {
+            for (cnt, &w) in col_wet.iter_mut().zip(row) {
+                *cnt += w;
+            }
+        }
         for y in 0..height {
+            let add_row = &wet[(y + SPAN - 1) * stride..(y + SPAN) * stride];
+            if y == 0 {
+                for (cnt, &a) in col_wet.iter_mut().zip(add_row) {
+                    *cnt += a;
+                }
+            } else {
+                let sub_row = &wet[(y - 1) * stride..y * stride];
+                for ((cnt, &a), &s) in col_wet.iter_mut().zip(add_row).zip(sub_row) {
+                    *cnt = *cnt + a - s;
+                }
+            }
+
             let mut painted_until = 0;
             let row_tiles = y * width;
             let row_wet = y * stride;
             let y_lo = y.saturating_sub(RADIUS);
             let y_hi = (y + RADIUS + 1).min(height);
+            let mut box_wet: u32 = col_wet[..SPAN - 1].iter().map(|&c| u32::from(c)).sum();
             for x in 0..width {
-                if !land(self.tiles[row_tiles + x]) {
+                box_wet += u32::from(col_wet[x + SPAN - 1]);
+                if x > 0 {
+                    box_wet -= u32::from(col_wet[x - 1]);
+                }
+                if box_wet == 0 || !land(self.tiles[row_tiles + x]) {
                     continue;
                 }
                 let top = row_wet + x;
@@ -143,12 +168,24 @@ impl Grid<'_> {
                 for (xx, col_done) in col_painted_until[start..end].iter_mut().enumerate() {
                     let xx = start + xx;
                     let yy_start = y_lo.max(*col_done);
+                    let mut newly_wet = 0_u8;
                     for yy in yy_start..y_hi {
                         let tile = &mut self.tiles[yy * width + xx];
                         if !land(*tile) {
                             *tile = COASTAL;
                             // Unclassified tiles can now trigger a later square.
-                            wet[(yy + RADIUS) * stride + xx + RADIUS] = 1;
+                            let w = &mut wet[(yy + RADIUS) * stride + xx + RADIUS];
+                            if *w == 0 {
+                                *w = 1;
+                                newly_wet += 1;
+                            }
+                        }
+                    }
+                    if newly_wet != 0 {
+                        let col = xx + RADIUS;
+                        col_wet[col] += newly_wet;
+                        if col >= x && col < x + SPAN {
+                            box_wet += u32::from(newly_wet);
                         }
                     }
                     *col_done = (*col_done).max(y_hi);
@@ -167,31 +204,10 @@ impl Grid<'_> {
         let mut next = vec![0; dry.len()];
         // Water one tile from land starts a fill, followed by three cardinal jumps of eight.
         for step in [1, JUMP, JUMP, JUMP] {
-            let vertical = step * stride;
-            for y in 0..height {
-                let start = (y + JUMP) * stride + JUMP;
-                for i in start..start + width {
-                    next[i] = (1 - dry[i])
-                        & (reached[i]
-                            | reached[i - step]
-                            | reached[i + step]
-                            | reached[i - vertical]
-                            | reached[i + vertical]);
-                }
-            }
+            ground_fill_step(&dry, &reached, &mut next, width, height, stride, step);
             std::mem::swap(&mut reached, &mut next);
         }
-        for (row, flags) in self
-            .tiles
-            .chunks_exact_mut(width)
-            .zip(reached.chunks_exact(stride).skip(JUMP))
-        {
-            for (tile, &flag) in row.iter_mut().zip(&flags[JUMP..]) {
-                if flag != 0 {
-                    *tile = COASTAL;
-                }
-            }
-        }
+        apply_ground_fill(self.tiles, &reached, width, stride, JUMP);
     }
 
     fn noise(&mut self, random: &mut impl FnMut() -> f64) {
@@ -207,139 +223,69 @@ impl Grid<'_> {
         let grave_y = axis_octaves::<4>(self.height, grave[1], 18.0);
         let water_oct0 = OctaveRowAxis::from_octaves(&water_x, 0);
         let water_oct1 = OctaveRowAxis::from_octaves(&water_x, 1);
+        let water_oct2 = OctaveRowAxis::from_octaves(&water_x, 2);
+        let water_oct3 = OctaveRowAxis::from_octaves(&water_x, 3);
         let grave_oct0 = OctaveRowAxis::from_octaves(&grave_x, 0);
+        let grave_oct1 = OctaveRowAxis::from_octaves(&grave_x, 1);
 
         let width = self.width as usize;
-        let mut w0 = vec![0.0_f64; width];
-        let mut w1 = vec![0.0_f64; width];
-        let mut g0 = vec![0.0_f64; width];
-        let mut water_gray = Vec::with_capacity(width);
-        let mut grave_todo = Vec::with_capacity(width);
-
-        const WATER_TOTAL: f64 = 1.96875; // 2.0 - 0.5^5
-        const WATER_THRESH: f64 = 0.55;
-        const WATER_HI: f64 = WATER_THRESH * WATER_TOTAL + 1e-11;
-        const WATER_LO: f64 = WATER_THRESH * WATER_TOTAL - 1e-11;
-        const WATER_REM0_HALF: f64 = 0.5 * (WATER_TOTAL - 1.0);
-        const WATER_REM1: f64 = WATER_TOTAL - 1.5;
-        const WATER_REM1_HALF: f64 = 0.5 * WATER_REM1;
-
-        const GRAVE_TOTAL: f64 = 1.875; // 2.0 - 0.5^3
-        const GRAVE_THRESH: f64 = 0.65;
-        const GRAVE_HI: f64 = GRAVE_THRESH * GRAVE_TOTAL + 1e-11;
-        const GRAVE_LO: f64 = GRAVE_THRESH * GRAVE_TOTAL - 1e-11;
-        const GRAVE_REM0: f64 = GRAVE_TOTAL - 1.0;
-        const GRAVE_REM0_HALF: f64 = 0.5 * GRAVE_REM0;
-
-        for (y, row) in self.tiles.chunks_exact_mut(width).enumerate() {
-            if !row.contains(&IMPASSABLE) {
-                continue;
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                // SAFETY: AVX-512F is available on this host.
+                unsafe {
+                    noise_avx512(
+                        self.tiles,
+                        width,
+                        &water_x,
+                        &water_y,
+                        &grave_x,
+                        &grave_y,
+                        &water_oct0,
+                        &water_oct1,
+                        &water_oct2,
+                        &water_oct3,
+                        &grave_oct0,
+                        &grave_oct1,
+                    );
+                }
+                return;
             }
-            let wy = &water_y[y];
-            let gy = &grave_y[y];
-
-            eval_octave_row(&water_oct0, wy.axes[0], &mut w0);
-            water_gray.clear();
-            grave_todo.clear();
-            let wy_rem0 = wy.rem_span[0];
-            for (x, ((tile, &w0_val), &x_rem0)) in row
-                .iter_mut()
-                .zip(&w0)
-                .zip(&water_oct0.rem_span)
-                .enumerate()
-            {
-                if *tile != IMPASSABLE {
-                    continue;
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 is available on this host.
+                unsafe {
+                    noise_avx2(
+                        self.tiles,
+                        width,
+                        &water_x,
+                        &water_y,
+                        &grave_x,
+                        &grave_y,
+                        &water_oct0,
+                        &water_oct1,
+                        &water_oct2,
+                        &water_oct3,
+                        &grave_oct0,
+                        &grave_oct1,
+                    );
                 }
-                let mid = w0_val + WATER_REM0_HALF;
-                let hw = x_rem0 + wy_rem0;
-                if mid - hw > WATER_HI {
-                    *tile = SWELL;
-                } else if mid + hw < WATER_LO {
-                    grave_todo.push(x);
-                } else {
-                    water_gray.push(x);
-                }
-            }
-
-            if water_gray.len() >= 24 {
-                eval_octave_row(&water_oct1, wy.axes[1], &mut w1);
-                let wy_rem1 = wy.rem_span[1];
-                for &x in &water_gray {
-                    let n1 = w0[x] + 0.5 * w1[x];
-                    let mid = n1 + WATER_REM1_HALF;
-                    let hw = water_oct1.rem_span[x] + wy_rem1;
-                    if mid - hw > WATER_HI {
-                        row[x] = SWELL;
-                    } else if mid + hw < WATER_LO {
-                        grave_todo.push(x);
-                    } else if exceeds_octave_noise_from(
-                        &water_x[x],
-                        wy,
-                        WATER_THRESH,
-                        2,
-                        n1,
-                        WATER_REM1,
-                        0.25,
-                    ) {
-                        row[x] = SWELL;
-                    } else {
-                        grave_todo.push(x);
-                    }
-                }
-            } else {
-                for &x in &water_gray {
-                    if exceeds_octave_noise_from(
-                        &water_x[x],
-                        wy,
-                        WATER_THRESH,
-                        1,
-                        w0[x],
-                        WATER_TOTAL - 1.0,
-                        0.5,
-                    ) {
-                        row[x] = SWELL;
-                    } else {
-                        grave_todo.push(x);
-                    }
-                }
-            }
-
-            if grave_todo.len() >= 24 {
-                eval_octave_row(&grave_oct0, gy.axes[0], &mut g0);
-                let gy_rem0 = gy.rem_span[0];
-                for &x in &grave_todo {
-                    let n0 = g0[x];
-                    let mid = n0 + GRAVE_REM0_HALF;
-                    let hw = grave_oct0.rem_span[x] + gy_rem0;
-                    row[x] = if mid - hw > GRAVE_HI {
-                        HAZARDOUS
-                    } else if mid + hw < GRAVE_LO {
-                        ROUGH
-                    } else if exceeds_octave_noise_from(
-                        &grave_x[x],
-                        gy,
-                        GRAVE_THRESH,
-                        1,
-                        n0,
-                        GRAVE_REM0,
-                        0.5,
-                    ) {
-                        HAZARDOUS
-                    } else {
-                        ROUGH
-                    };
-                }
-            } else {
-                for &x in &grave_todo {
-                    row[x] = if exceeds_octave_noise(&grave_x[x], gy, GRAVE_THRESH) {
-                        HAZARDOUS
-                    } else {
-                        ROUGH
-                    };
-                }
+                return;
             }
         }
+        noise_impl(
+            self.tiles,
+            width,
+            &water_x,
+            &water_y,
+            &grave_x,
+            &grave_y,
+            &water_oct0,
+            &water_oct1,
+            &water_oct2,
+            &water_oct3,
+            &grave_oct0,
+            &grave_oct1,
+        );
     }
 
     fn add_shore(&mut self) {
@@ -349,19 +295,7 @@ impl Grid<'_> {
         let seeds = self.padded_mask(1, |tile| {
             !ocean(tile) && !impassable(tile) && tile != u16::MAX
         });
-        let mut nearby = vec![0; stride];
-        for (y, row) in self.tiles.chunks_exact_mut(width).enumerate() {
-            let top = y * stride;
-            for (x, flag) in nearby.iter_mut().enumerate() {
-                *flag = seeds[top + x] | seeds[top + stride + x] | seeds[top + 2 * stride + x];
-            }
-            for (tile, neighbors) in row.iter_mut().zip(nearby.windows(3)) {
-                if neighbors[0] | neighbors[1] | neighbors[2] != 0 && ocean(*tile) && *tile != BRINE
-                {
-                    *tile = SHORE;
-                }
-            }
-        }
+        apply_shore(self.tiles, &seeds, width, stride);
     }
 
     fn void_outline(&mut self, random: &mut impl FnMut() -> f64) {
@@ -408,6 +342,145 @@ impl Grid<'_> {
                     }
                 }
             }
+        }
+    }
+}
+
+fn apply_ground_fill(tiles: &mut [u16], reached: &[u8], width: usize, stride: usize, jump: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is available on this host.
+        unsafe { apply_ground_fill_avx2(tiles, reached, width, stride, jump) };
+        return;
+    }
+    apply_ground_fill_impl(tiles, reached, width, stride, jump);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn apply_ground_fill_avx2(
+    tiles: &mut [u16],
+    reached: &[u8],
+    width: usize,
+    stride: usize,
+    jump: usize,
+) {
+    apply_ground_fill_impl(tiles, reached, width, stride, jump);
+}
+
+#[inline(always)]
+fn apply_ground_fill_impl(
+    tiles: &mut [u16],
+    reached: &[u8],
+    width: usize,
+    stride: usize,
+    jump: usize,
+) {
+    for (row, flags) in tiles
+        .chunks_exact_mut(width)
+        .zip(reached.chunks_exact(stride).skip(jump))
+    {
+        for (tile, &flag) in row.iter_mut().zip(&flags[jump..jump + width]) {
+            let mask = 0_u16.wrapping_sub(u16::from(flag));
+            *tile = (*tile & !mask) | (COASTAL & mask);
+        }
+    }
+}
+
+fn apply_shore(tiles: &mut [u16], seeds: &[u8], width: usize, stride: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is available on this host.
+        unsafe { apply_shore_avx2(tiles, seeds, width, stride) };
+        return;
+    }
+    apply_shore_impl(tiles, seeds, width, stride);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn apply_shore_avx2(tiles: &mut [u16], seeds: &[u8], width: usize, stride: usize) {
+    apply_shore_impl(tiles, seeds, width, stride);
+}
+
+#[inline(always)]
+fn apply_shore_impl(tiles: &mut [u16], seeds: &[u8], width: usize, stride: usize) {
+    let mut nearby = vec![0_u8; stride];
+    for (y, row) in tiles.chunks_exact_mut(width).enumerate() {
+        let top = y * stride;
+        let s0 = &seeds[top..top + stride];
+        let s1 = &seeds[top + stride..top + 2 * stride];
+        let s2 = &seeds[top + 2 * stride..top + 3 * stride];
+        for (((flag, &a), &b), &c) in nearby.iter_mut().zip(s0).zip(s1).zip(s2) {
+            *flag = a | b | c;
+        }
+        let n0 = &nearby[..width];
+        let n1 = &nearby[1..1 + width];
+        let n2 = &nearby[2..2 + width];
+        for (tile, ((&a, &b), &c)) in row.iter_mut().zip(n0.iter().zip(n1).zip(n2)) {
+            let t = *tile;
+            let near = (a | b | c) != 0;
+            let mask = 0_u16.wrapping_sub(u16::from(near & ocean(t) & (t != BRINE)));
+            *tile = (t & !mask) | (SHORE & mask);
+        }
+    }
+}
+
+fn ground_fill_step(
+    dry: &[u8],
+    reached: &[u8],
+    next: &mut [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    step: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is available on this host.
+        unsafe { ground_fill_step_avx2(dry, reached, next, width, height, stride, step) };
+        return;
+    }
+    ground_fill_step_impl(dry, reached, next, width, height, stride, step);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn ground_fill_step_avx2(
+    dry: &[u8],
+    reached: &[u8],
+    next: &mut [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    step: usize,
+) {
+    ground_fill_step_impl(dry, reached, next, width, height, stride, step);
+}
+
+#[inline(always)]
+fn ground_fill_step_impl(
+    dry: &[u8],
+    reached: &[u8],
+    next: &mut [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    step: usize,
+) {
+    const JUMP: usize = 8;
+    let vertical = step * stride;
+    for y in 0..height {
+        let start = (y + JUMP) * stride + JUMP;
+        let dst = &mut next[start..start + width];
+        let d = &dry[start..start + width];
+        let c = &reached[start..start + width];
+        let l = &reached[start - step..start - step + width];
+        let r = &reached[start + step..start + step + width];
+        let u = &reached[start - vertical..start - vertical + width];
+        let b = &reached[start + vertical..start + vertical + width];
+        for i in 0..width {
+            dst[i] = (1 - d[i]) & (c[i] | l[i] | r[i] | u[i] | b[i]);
         }
     }
 }
@@ -480,37 +553,250 @@ impl OctaveRowAxis {
     }
 }
 
-fn eval_octave_row(oct: &OctaveRowAxis, y: NoiseAxis, out: &mut [f64]) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx512f") {
-            // SAFETY: AVX-512F is available on this host.
-            unsafe { eval_octave_row_avx512(oct, y, out) };
-            return;
-        }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 is available on this host.
-            unsafe { eval_octave_row_avx2(oct, y, out) };
-            return;
-        }
-    }
-    eval_octave_row_impl(oct, y, out);
-}
-
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn eval_octave_row_avx512(oct: &OctaveRowAxis, y: NoiseAxis, out: &mut [f64]) {
-    eval_octave_row_impl(oct, y, out);
+#[allow(clippy::too_many_arguments)]
+unsafe fn noise_avx512(
+    tiles: &mut [u16],
+    width: usize,
+    water_x: &[AxisOctaves<6>],
+    water_y: &[AxisOctaves<6>],
+    grave_x: &[AxisOctaves<4>],
+    grave_y: &[AxisOctaves<4>],
+    water_oct0: &OctaveRowAxis,
+    water_oct1: &OctaveRowAxis,
+    water_oct2: &OctaveRowAxis,
+    water_oct3: &OctaveRowAxis,
+    grave_oct0: &OctaveRowAxis,
+    grave_oct1: &OctaveRowAxis,
+) {
+    noise_impl(
+        tiles, width, water_x, water_y, grave_x, grave_y, water_oct0, water_oct1, water_oct2,
+        water_oct3, grave_oct0, grave_oct1,
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn eval_octave_row_avx2(oct: &OctaveRowAxis, y: NoiseAxis, out: &mut [f64]) {
-    eval_octave_row_impl(oct, y, out);
+#[allow(clippy::too_many_arguments)]
+unsafe fn noise_avx2(
+    tiles: &mut [u16],
+    width: usize,
+    water_x: &[AxisOctaves<6>],
+    water_y: &[AxisOctaves<6>],
+    grave_x: &[AxisOctaves<4>],
+    grave_y: &[AxisOctaves<4>],
+    water_oct0: &OctaveRowAxis,
+    water_oct1: &OctaveRowAxis,
+    water_oct2: &OctaveRowAxis,
+    water_oct3: &OctaveRowAxis,
+    grave_oct0: &OctaveRowAxis,
+    grave_oct1: &OctaveRowAxis,
+) {
+    noise_impl(
+        tiles, width, water_x, water_y, grave_x, grave_y, water_oct0, water_oct1, water_oct2,
+        water_oct3, grave_oct0, grave_oct1,
+    );
 }
 
 #[inline(always)]
-fn eval_octave_row_impl(oct: &OctaveRowAxis, y: NoiseAxis, out: &mut [f64]) {
+#[allow(clippy::too_many_arguments)]
+fn noise_impl(
+    tiles: &mut [u16],
+    width: usize,
+    water_x: &[AxisOctaves<6>],
+    water_y: &[AxisOctaves<6>],
+    grave_x: &[AxisOctaves<4>],
+    grave_y: &[AxisOctaves<4>],
+    water_oct0: &OctaveRowAxis,
+    water_oct1: &OctaveRowAxis,
+    water_oct2: &OctaveRowAxis,
+    water_oct3: &OctaveRowAxis,
+    grave_oct0: &OctaveRowAxis,
+    grave_oct1: &OctaveRowAxis,
+) {
+    const WATER_TOTAL: f64 = 1.96875; // 2.0 - 0.5^5
+    const WATER_THRESH: f64 = 0.55;
+    const WATER_HI: f64 = WATER_THRESH * WATER_TOTAL + 1e-11;
+    const WATER_LO: f64 = WATER_THRESH * WATER_TOTAL - 1e-11;
+    const WATER_REM3: f64 = WATER_TOTAL - 1.875;
+    const WATER_REM3_HALF: f64 = 0.5 * WATER_REM3;
+
+    const GRAVE_TOTAL: f64 = 1.875; // 2.0 - 0.5^3
+    const GRAVE_THRESH: f64 = 0.65;
+    const GRAVE_HI: f64 = GRAVE_THRESH * GRAVE_TOTAL + 1e-11;
+    const GRAVE_LO: f64 = GRAVE_THRESH * GRAVE_TOTAL - 1e-11;
+    const GRAVE_REM1: f64 = GRAVE_TOTAL - 1.5;
+    const GRAVE_REM1_HALF: f64 = 0.5 * GRAVE_REM1;
+
+    let mut w_acc = vec![0.0_f64; width];
+    let mut g_acc = vec![0.0_f64; width];
+    let mut gray_flag = vec![0_u8; width];
+    let mut grave_flag = vec![0_u8; width];
+
+    for (y, row) in tiles.chunks_exact_mut(width).enumerate() {
+        if !row.contains(&IMPASSABLE) {
+            continue;
+        }
+        let wy = &water_y[y];
+        let gy = &grave_y[y];
+
+        // Evaluate octaves 0..=3 in exact left-to-right order so ~87% of ocean tiles decide
+        // branchlessly in one vectorized pass before touching scalar octave 4..5 fallback.
+        eval_octave_row_set(water_oct0, wy.axes[0], &mut w_acc);
+        eval_octave_row_add(water_oct1, wy.axes[1], 0.5, &mut w_acc);
+        eval_octave_row_add(water_oct2, wy.axes[2], 0.25, &mut w_acc);
+        eval_octave_row_add(water_oct3, wy.axes[3], 0.125, &mut w_acc);
+
+        let wy_rem3 = wy.rem_span[3];
+        let mut any_gray = 0_u8;
+        let mut any_grave = 0_u8;
+        for ((((tile, &n3), &x_rem3), gr), gv) in row
+            .iter_mut()
+            .zip(&w_acc)
+            .zip(&water_oct3.rem_span)
+            .zip(&mut gray_flag)
+            .zip(&mut grave_flag)
+        {
+            let t = *tile;
+            let is_imp = t == IMPASSABLE;
+            let mid = n3 + WATER_REM3_HALF;
+            let hw = x_rem3 + wy_rem3;
+            let is_swell = (mid - hw) > WATER_HI;
+            let is_grave = (mid + hw) < WATER_LO;
+            let swell_mask = 0_u16.wrapping_sub(u16::from(is_imp & is_swell));
+            *tile = (t & !swell_mask) | (SWELL & swell_mask);
+            let rem = is_imp & !is_swell;
+            let g_f = u8::from(rem & is_grave);
+            let y_f = u8::from(rem & !is_grave);
+            *gv = g_f;
+            *gr = y_f;
+            any_grave |= g_f;
+            any_gray |= y_f;
+        }
+
+        if any_gray != 0 {
+            let mut x = 0;
+            while x + 8 <= width {
+                let mut word = u64::from_le_bytes(gray_flag[x..x + 8].try_into().unwrap());
+                while word != 0 {
+                    let k = (word.trailing_zeros() >> 3) as usize;
+                    word &= !(0xFF_u64 << (k << 3));
+                    let idx = x + k;
+                    if exceeds_octave_noise_from(
+                        &water_x[idx],
+                        wy,
+                        WATER_THRESH,
+                        4,
+                        w_acc[idx],
+                        WATER_REM3,
+                        0.0625,
+                    ) {
+                        row[idx] = SWELL;
+                    } else {
+                        grave_flag[idx] = 1;
+                        any_grave = 1;
+                    }
+                }
+                x += 8;
+            }
+            while x < width {
+                if gray_flag[x] != 0 {
+                    if exceeds_octave_noise_from(
+                        &water_x[x],
+                        wy,
+                        WATER_THRESH,
+                        4,
+                        w_acc[x],
+                        WATER_REM3,
+                        0.0625,
+                    ) {
+                        row[x] = SWELL;
+                    } else {
+                        grave_flag[x] = 1;
+                        any_grave = 1;
+                    }
+                }
+                x += 1;
+            }
+        }
+
+        if any_grave != 0 {
+            eval_octave_row_set(grave_oct0, gy.axes[0], &mut g_acc);
+            eval_octave_row_add(grave_oct1, gy.axes[1], 0.5, &mut g_acc);
+            let gy_rem1 = gy.rem_span[1];
+            let mut any_g_gray = 0_u8;
+            for ((((tile, &n1), &x_rem1), &gv), gr) in row
+                .iter_mut()
+                .zip(&g_acc)
+                .zip(&grave_oct1.rem_span)
+                .zip(&grave_flag)
+                .zip(&mut gray_flag)
+            {
+                let t = *tile;
+                let active = gv != 0;
+                let mid = n1 + GRAVE_REM1_HALF;
+                let hw = x_rem1 + gy_rem1;
+                let is_haz = (mid - hw) > GRAVE_HI;
+                let is_rough = (mid + hw) < GRAVE_LO;
+                let haz_mask = 0_u16.wrapping_sub(u16::from(active & is_haz));
+                let rough_mask = 0_u16.wrapping_sub(u16::from(active & !is_haz & is_rough));
+                let keep_mask = !(haz_mask | rough_mask);
+                *tile = (t & keep_mask) | (HAZARDOUS & haz_mask) | (ROUGH & rough_mask);
+                let g_f = u8::from(active & !is_haz & !is_rough);
+                *gr = g_f;
+                any_g_gray |= g_f;
+            }
+
+            if any_g_gray != 0 {
+                let mut x = 0;
+                while x + 8 <= width {
+                    let mut word = u64::from_le_bytes(gray_flag[x..x + 8].try_into().unwrap());
+                    while word != 0 {
+                        let k = (word.trailing_zeros() >> 3) as usize;
+                        word &= !(0xFF_u64 << (k << 3));
+                        let idx = x + k;
+                        row[idx] = if exceeds_octave_noise_from(
+                            &grave_x[idx],
+                            gy,
+                            GRAVE_THRESH,
+                            2,
+                            g_acc[idx],
+                            GRAVE_REM1,
+                            0.25,
+                        ) {
+                            HAZARDOUS
+                        } else {
+                            ROUGH
+                        };
+                    }
+                    x += 8;
+                }
+                while x < width {
+                    if gray_flag[x] != 0 {
+                        row[x] = if exceeds_octave_noise_from(
+                            &grave_x[x],
+                            gy,
+                            GRAVE_THRESH,
+                            2,
+                            g_acc[x],
+                            GRAVE_REM1,
+                            0.25,
+                        ) {
+                            HAZARDOUS
+                        } else {
+                            ROUGH
+                        };
+                    }
+                    x += 1;
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn eval_octave_row_set(oct: &OctaveRowAxis, y: NoiseAxis, out: &mut [f64]) {
     let yf = y.fraction;
     let yfm1 = y.fraction_m1;
     let yfade = y.fade;
@@ -539,19 +825,39 @@ fn eval_octave_row_impl(oct: &OctaveRowAxis, y: NoiseAxis, out: &mut [f64]) {
     }
 }
 
+#[inline(always)]
+fn eval_octave_row_add(oct: &OctaveRowAxis, y: NoiseAxis, amp: f64, out: &mut [f64]) {
+    let yf = y.fraction;
+    let yfm1 = y.fraction_m1;
+    let yfade = y.fade;
+    for &(start, end, c0, c1) in &oct.runs {
+        let [dx00, dy00] = PLANAR_GRADIENTS[c0.wrapping_add(y.lattice) as usize];
+        let [dx10, dy10] = PLANAR_GRADIENTS[c1.wrapping_add(y.lattice) as usize];
+        let [dx01, dy01] = PLANAR_GRADIENTS[c0.wrapping_add(y.lattice_p1) as usize];
+        let [dx11, dy11] = PLANAR_GRADIENTS[c1.wrapping_add(y.lattice_p1) as usize];
+        let cy00 = dy00 * yf;
+        let cy10 = dy10 * yf;
+        let cy01 = dy01 * yfm1;
+        let cy11 = dy11 * yfm1;
+        let frac = &oct.fraction[start..end];
+        let frac_m1 = &oct.fraction_m1[start..end];
+        let fade = &oct.fade[start..end];
+        let dst = &mut out[start..end];
+        for (((&f, &fm1), &fd), slot) in frac.iter().zip(frac_m1).zip(fade).zip(dst) {
+            let g00 = dx00 * f + cy00;
+            let g10 = dx10 * fm1 + cy10;
+            let g01 = dx01 * f + cy01;
+            let g11 = dx11 * fm1 + cy11;
+            let lo = g00 + fd * (g10 - g00);
+            let hi = g01 + fd * (g11 - g01);
+            *slot += amp * ((1.0 + (lo + yfade * (hi - lo))) * 0.5);
+        }
+    }
+}
+
 // For every (x, y), sample_perlin(x, y) lies in [0.5 - (x.span + y.span), 0.5 + (x.span + y.span)].
 // Using precomputed suffix spans per axis narrows remaining octave bounds by ~2x, letting most tiles
 // decide after 1-2 octaves while keeping a 1e-11 margin for exact floating-point rounding.
-#[inline(always)]
-fn exceeds_octave_noise<const N: usize>(
-    x: &AxisOctaves<N>,
-    y: &AxisOctaves<N>,
-    threshold: f64,
-) -> bool {
-    let total = 2.0 - 0.5_f64.powi((N - 1) as i32);
-    exceeds_octave_noise_from(x, y, threshold, 0, 0.0, total, 1.0)
-}
-
 #[inline(always)]
 fn exceeds_octave_noise_from<const N: usize>(
     x: &AxisOctaves<N>,

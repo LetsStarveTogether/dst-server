@@ -75,6 +75,105 @@ fn a_painted_unknown_tile_can_start_the_next_coastal_square() {
     assert_eq!(tiles, expected);
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn simd_ocean_noise_matches_portable_bit_for_bit() {
+    let image = image::load_from_memory_with_format(
+        include_bytes!("../../../tests/fixtures/ocean/81731.png"),
+        ImageFormat::Png,
+    )
+    .unwrap()
+    .into_luma16();
+    let (width, height) = (image.width() as usize, image.height() as usize);
+    let mut base_tiles = image.into_raw();
+    {
+        let mut grid = super::Grid {
+            width: width as i64,
+            height: height as i64,
+            tiles: &mut base_tiles,
+        };
+        grid.square_fill();
+        grid.ground_fill();
+    }
+
+    let mut rng = WorldRng::seeded(81731);
+    for _ in 0..213265 {
+        rng.unit();
+    }
+    let mut offset = |extent: i64| ((2 * extent + 1) as f64 * rng.unit()).floor() - extent as f64;
+    let mut pair = || [offset(width as i64), offset(height as i64)];
+    let water = pair();
+    let _ = pair();
+    let grave = pair();
+    let water_x = super::axis_octaves::<6>(width as i64, water[0], 3.0);
+    let water_y = super::axis_octaves::<6>(height as i64, water[1], 3.0);
+    let grave_x = super::axis_octaves::<4>(width as i64, grave[0], 18.0);
+    let grave_y = super::axis_octaves::<4>(height as i64, grave[1], 18.0);
+    let water_oct0 = super::OctaveRowAxis::from_octaves(&water_x, 0);
+    let water_oct1 = super::OctaveRowAxis::from_octaves(&water_x, 1);
+    let water_oct2 = super::OctaveRowAxis::from_octaves(&water_x, 2);
+    let water_oct3 = super::OctaveRowAxis::from_octaves(&water_x, 3);
+    let grave_oct0 = super::OctaveRowAxis::from_octaves(&grave_x, 0);
+    let grave_oct1 = super::OctaveRowAxis::from_octaves(&grave_x, 1);
+
+    let mut port = base_tiles.clone();
+    super::noise_impl(
+        &mut port,
+        width,
+        &water_x,
+        &water_y,
+        &grave_x,
+        &grave_y,
+        &water_oct0,
+        &water_oct1,
+        &water_oct2,
+        &water_oct3,
+        &grave_oct0,
+        &grave_oct1,
+    );
+
+    if std::arch::is_x86_feature_detected!("avx2") {
+        let mut avx2 = base_tiles.clone();
+        unsafe {
+            super::noise_avx2(
+                &mut avx2,
+                width,
+                &water_x,
+                &water_y,
+                &grave_x,
+                &grave_y,
+                &water_oct0,
+                &water_oct1,
+                &water_oct2,
+                &water_oct3,
+                &grave_oct0,
+                &grave_oct1,
+            );
+        }
+        assert_eq!(port, avx2);
+    }
+    if std::arch::is_x86_feature_detected!("avx512f") {
+        let mut avx512 = base_tiles.clone();
+        unsafe {
+            super::noise_avx512(
+                &mut avx512,
+                width,
+                &water_x,
+                &water_y,
+                &grave_x,
+                &grave_y,
+                &water_oct0,
+                &water_oct1,
+                &water_oct2,
+                &water_oct3,
+                &grave_oct0,
+                &grave_oct1,
+            );
+        }
+        assert_eq!(port, avx512);
+    }
+}
+
 #[derive(Deserialize)]
 struct DockCase {
     seed: u32,

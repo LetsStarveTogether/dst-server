@@ -43,6 +43,7 @@ fn smooth_impl(grid: &mut Grid<'_>) {
     let mut elev_src = vec![0.0_f32; width + 2 * RADIUS];
     let mut grave_src = vec![0.0_f32; width + 2 * RADIUS];
     let mut coral_src = vec![0.0_f32; width + 2 * RADIUS];
+    let mut row_has_special = vec![false; height];
 
     for (y, (tiles, elev_row)) in grid
         .tiles
@@ -52,24 +53,27 @@ fn smooth_impl(grid: &mut Grid<'_>) {
     {
         let mut has_grave = false;
         let mut has_coral = false;
+        let mut has_waterlog = false;
         let elev_mid = &mut elev_src[RADIUS..RADIUS + width];
         for (dst, &tile) in elev_mid.iter_mut().zip(tiles) {
-            *dst = match tile {
-                COASTAL => 0.9,
-                SWELL => 0.4,
-                ROUGH | HAZARDOUS | IMPASSABLE => {
-                    if tile == HAZARDOUS {
-                        has_grave = true;
-                    }
-                    0.0
-                }
-                BRINE => {
-                    has_coral = true;
-                    1.0
-                }
-                _ => 1.0,
+            let is_coastal = tile == COASTAL;
+            let is_swell = tile == SWELL;
+            let is_haz = tile == HAZARDOUS;
+            let is_zero = (tile == ROUGH) | is_haz | (tile == IMPASSABLE);
+            has_grave |= is_haz;
+            has_coral |= tile == BRINE;
+            has_waterlog |= tile == WATERLOG;
+            *dst = if is_zero {
+                0.0
+            } else if is_coastal {
+                0.9
+            } else if is_swell {
+                0.4
+            } else {
+                1.0
             };
         }
+        row_has_special[y] = has_coral | has_waterlog;
         blur_row(elev_row, &elev_src, &kernel);
 
         if has_grave {
@@ -93,6 +97,7 @@ fn smooth_impl(grid: &mut Grid<'_>) {
     }
 
     let mut elev_v = vec![0.0_f32; width];
+    let mut grave_v = vec![0.0_f32; width];
     for (y, tiles) in grid.tiles.chunks_exact_mut(width).enumerate() {
         elev_v.fill(0.0);
         let start = y.saturating_sub(RADIUS);
@@ -105,55 +110,128 @@ fn smooth_impl(grid: &mut Grid<'_>) {
             add_row(&mut elev_v, row, weight);
         }
         let edge_y = y.min(height - y);
-        let has_grave_window = grave_row_off[start..end]
-            .iter()
-            .any(|&off| off != usize::MAX);
-        for (x, (tile, &elev)) in tiles.iter_mut().zip(&elev_v).enumerate() {
-            if !ocean(*tile) && *tile != IMPASSABLE {
-                continue;
-            }
-            let elevation = f64::from(elev);
-            let distance = x.min(width - x).min(edge_y);
-            let falloff = distance.saturating_sub(15).min(4) as f64 / 4.0;
-            *tile = if elevation > 0.45 {
-                if *tile == WATERLOG {
-                    WATERLOG
-                } else if *tile == BRINE
-                    && falloff > 0.0
-                    && f64::from(vertical_at(
-                        &coral_h,
-                        &coral_row_off,
-                        start,
-                        end,
-                        k_start,
-                        x,
-                        &kernel,
-                    )) * falloff
-                        > 0.2
-                {
-                    BRINE
-                } else {
-                    COASTAL
+        let has_grave_window = edge_y > 15
+            && grave_row_off[start..end]
+                .iter()
+                .any(|&off| off != usize::MAX);
+        if has_grave_window {
+            grave_v.fill(0.0);
+            for (&off, &weight) in grave_row_off[start..end].iter().zip(&kernel[k_start..]) {
+                if off != usize::MAX {
+                    add_row(&mut grave_v, &grave_h[off..off + width], weight);
                 }
-            } else if elevation > 0.05 {
-                SWELL
-            } else if has_grave_window
-                && falloff > 0.0
-                && f64::from(vertical_at(
-                    &grave_h,
-                    &grave_row_off,
-                    start,
-                    end,
-                    k_start,
-                    x,
-                    &kernel,
-                )) * falloff
-                    > 0.3
-            {
-                HAZARDOUS
+            }
+        }
+
+        if !row_has_special[y] && (!has_grave_window || edge_y >= 19) {
+            if !has_grave_window {
+                for (tile, &elev) in tiles.iter_mut().zip(&elev_v) {
+                    let t = *tile;
+                    let is_target = ocean(t) | (t == IMPASSABLE);
+                    let next = if elev > 0.45_f32 {
+                        COASTAL
+                    } else if elev >= 0.05_f32 {
+                        SWELL
+                    } else {
+                        ROUGH
+                    };
+                    *tile = if is_target { next } else { t };
+                }
             } else {
-                ROUGH
-            };
+                let mid_lo = 19.min(width);
+                let mid_hi = width.saturating_sub(18).max(mid_lo);
+                for (x, (tile, (&elev, &gv))) in tiles[..mid_lo]
+                    .iter_mut()
+                    .zip(elev_v[..mid_lo].iter().zip(&grave_v[..mid_lo]))
+                    .enumerate()
+                {
+                    if !ocean(*tile) && *tile != IMPASSABLE {
+                        continue;
+                    }
+                    let falloff = x.min(width - x).saturating_sub(15).min(4) as f64 / 4.0;
+                    *tile = if elev > 0.45_f32 {
+                        COASTAL
+                    } else if elev >= 0.05_f32 {
+                        SWELL
+                    } else if falloff > 0.0 && f64::from(gv) * falloff > 0.3 {
+                        HAZARDOUS
+                    } else {
+                        ROUGH
+                    };
+                }
+                for (tile, (&elev, &gv)) in tiles[mid_lo..mid_hi]
+                    .iter_mut()
+                    .zip(elev_v[mid_lo..mid_hi].iter().zip(&grave_v[mid_lo..mid_hi]))
+                {
+                    let t = *tile;
+                    let is_target = ocean(t) | (t == IMPASSABLE);
+                    let deep = if gv >= 0.3_f32 { HAZARDOUS } else { ROUGH };
+                    let next = if elev > 0.45_f32 {
+                        COASTAL
+                    } else if elev >= 0.05_f32 {
+                        SWELL
+                    } else {
+                        deep
+                    };
+                    *tile = if is_target { next } else { t };
+                }
+                for (off_x, (tile, (&elev, &gv))) in tiles[mid_hi..]
+                    .iter_mut()
+                    .zip(elev_v[mid_hi..].iter().zip(&grave_v[mid_hi..]))
+                    .enumerate()
+                {
+                    if !ocean(*tile) && *tile != IMPASSABLE {
+                        continue;
+                    }
+                    let x = mid_hi + off_x;
+                    let falloff = x.min(width - x).saturating_sub(15).min(4) as f64 / 4.0;
+                    *tile = if elev > 0.45_f32 {
+                        COASTAL
+                    } else if elev >= 0.05_f32 {
+                        SWELL
+                    } else if falloff > 0.0 && f64::from(gv) * falloff > 0.3 {
+                        HAZARDOUS
+                    } else {
+                        ROUGH
+                    };
+                }
+            }
+        } else {
+            for (x, (tile, &elev)) in tiles.iter_mut().zip(&elev_v).enumerate() {
+                if !ocean(*tile) && *tile != IMPASSABLE {
+                    continue;
+                }
+                let distance = x.min(width - x).min(edge_y);
+                let falloff = distance.saturating_sub(15).min(4) as f64 / 4.0;
+                *tile = if elev > 0.45_f32 {
+                    if *tile == WATERLOG {
+                        WATERLOG
+                    } else if *tile == BRINE
+                        && falloff > 0.0
+                        && f64::from(vertical_at(
+                            &coral_h,
+                            &coral_row_off,
+                            start,
+                            end,
+                            k_start,
+                            x,
+                            &kernel,
+                        )) * falloff
+                            > 0.2
+                    {
+                        BRINE
+                    } else {
+                        COASTAL
+                    }
+                } else if elev >= 0.05_f32 {
+                    SWELL
+                } else if has_grave_window && falloff > 0.0 && f64::from(grave_v[x]) * falloff > 0.3
+                {
+                    HAZARDOUS
+                } else {
+                    ROUGH
+                };
+            }
         }
     }
 }
@@ -215,4 +293,17 @@ fn vertical_at(
         }
     }
     sum
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn f32_blend_thresholds_match_f64_comparisons() {
+        assert!(f64::from(0.45_f32) <= 0.45);
+        assert!(f64::from(0.45_f32.next_up()) > 0.45);
+        assert!(f64::from(0.05_f32) > 0.05);
+        assert!(f64::from(0.05_f32.next_down()) <= 0.05);
+        assert!(f64::from(0.3_f32) > 0.3);
+        assert!(f64::from(0.3_f32.next_down()) <= 0.3);
+    }
 }
