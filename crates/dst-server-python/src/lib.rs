@@ -2,10 +2,13 @@ use std::path::PathBuf;
 
 use dst_server::{model, rpc};
 use pyo3::{
-    exceptions::{PyException, PyOSError, PyTimeoutError, PyTypeError, PyValueError},
+    exceptions::{
+        PyException, PyOSError, PyRuntimeError, PyTimeoutError, PyTypeError, PyValueError,
+    },
     prelude::*,
-    types::{PyAny, PyBool, PyDict, PyFloat, PyInt, PyList, PyMapping, PyString, PyTuple},
+    types::{PyAny, PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PyString, PyTuple},
 };
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Number, Value, json};
 
 mod archive;
@@ -17,6 +20,89 @@ mod maps;
 mod settings;
 
 pyo3::create_exception!(_native, DstError, PyException);
+
+macro_rules! register_module {
+    (
+        $module:expr;
+        $(classes: [$($class:ty),* $(,)?];)?
+        $(functions: [$($func:ident),* $(,)?];)?
+        $(exceptions: [$($exc:ty),* $(,)?];)?
+    ) => {{
+        let module: &Bound<'_, PyModule> = $module;
+        $($(module.add_class::<$class>()?;)*)?
+        $($(module.add_function(wrap_pyfunction!($func, module)?)?;)*)?
+        $($(module.add(stringify!($exc), module.py().get_type::<$exc>())?;)*)?
+        Ok(())
+    }};
+}
+pub(crate) use register_module;
+
+/// JSON value converted to Python objects directly via `IntoPyObject`.
+pub(crate) struct PyJson(pub Value);
+
+impl PyJson {
+    pub(crate) fn serialize(value: impl Serialize) -> PyResult<Self> {
+        serde_json::to_value(value)
+            .map(Self)
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    pub(crate) fn serialize_with(value: impl Serialize, message: &str) -> PyResult<Self> {
+        serde_json::to_value(value)
+            .map(Self)
+            .map_err(|_| PyValueError::new_err(message.to_owned()))
+    }
+}
+
+impl<'py> IntoPyObject<'py> for PyJson {
+    type Target = PyAny;
+    type Output = Bound<'py, PyAny>;
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+        to_python(py, self.0)
+    }
+}
+
+/// Owned byte buffer returned to Python as `bytes` rather than `list[int]`.
+pub(crate) struct PyBytesBuf(pub Vec<u8>);
+
+impl<'py> IntoPyObject<'py> for PyBytesBuf {
+    type Target = PyBytes;
+    type Output = Bound<'py, PyBytes>;
+    type Error = std::convert::Infallible;
+
+    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+        Ok(PyBytes::new(py, &self.0))
+    }
+}
+
+pub(crate) fn deserialize_py<T: DeserializeOwned>(value: &Bound<'_, PyAny>) -> PyResult<T> {
+    serde_json::from_value(from_python(value)?)
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+pub(crate) fn bounded_int<T: TryFrom<u64>>(
+    value: &Bound<'_, PyAny>,
+    min: u64,
+    max: u64,
+    message: &str,
+) -> PyResult<T> {
+    from_python(value)?
+        .as_u64()
+        .filter(|number| (min..=max).contains(number))
+        .and_then(|number| T::try_from(number).ok())
+        .ok_or_else(|| PyValueError::new_err(message.to_owned()))
+}
+
+pub(crate) async fn spawn_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> PyResult<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
+        .map_err(anyhow_error)
+}
 
 pub(crate) fn py_error(error: model::Error) -> PyErr {
     Python::attach(|py| {
@@ -108,17 +194,10 @@ fn read_json_fields(
         }
         return Ok(Value::Object(result));
     }
-    if let Ok(values) = value.cast::<PyList>() {
-        return values
-            .iter()
-            .map(|value| read_json_fields(&value, depth + 1, count, max, integer_keys))
-            .collect::<PyResult<Vec<_>>>()
-            .map(Value::Array);
-    }
-    if let Ok(values) = value.cast::<PyTuple>() {
-        return values
-            .iter()
-            .map(|value| read_json_fields(&value, depth + 1, count, max, integer_keys))
+    if value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>() {
+        return value
+            .try_iter()?
+            .map(|item| read_json_fields(&item?, depth + 1, count, max, integer_keys))
             .collect::<PyResult<Vec<_>>>()
             .map(Value::Array);
     }
@@ -127,25 +206,20 @@ fn read_json_fields(
     ))
 }
 
-pub(crate) fn to_python(py: Python<'_>, value: Value) -> PyResult<Py<PyAny>> {
+pub(crate) fn to_python<'py>(py: Python<'py>, value: Value) -> PyResult<Bound<'py, PyAny>> {
     Ok(match value {
-        Value::Null => py.None(),
-        Value::Bool(value) => value.into_pyobject(py)?.to_owned().into_any().unbind(),
-        Value::String(value) => value.into_pyobject(py)?.into_any().unbind(),
+        Value::Null => py.None().into_bound(py),
+        Value::Bool(value) => value.into_pyobject(py)?.to_owned().into_any(),
+        Value::String(value) => value.into_pyobject(py)?.into_any(),
         Value::Number(value) => {
             if let Some(value) = value.as_i64() {
-                value.into_pyobject(py)?.into_any().unbind()
+                value.into_pyobject(py)?.into_any()
             } else if let Some(value) = value.as_u64() {
-                value.into_pyobject(py)?.into_any().unbind()
-            } else if value.is_f64() {
-                value
-                    .as_f64()
-                    .unwrap()
-                    .into_pyobject(py)?
-                    .into_any()
-                    .unbind()
+                value.into_pyobject(py)?.into_any()
+            } else if let Some(value) = value.as_f64() {
+                value.into_pyobject(py)?.into_any()
             } else {
-                py.get_type::<PyInt>().call1((value.to_string(),))?.unbind()
+                py.get_type::<PyInt>().call1((value.to_string(),))?
             }
         }
         Value::Array(values) => {
@@ -153,14 +227,14 @@ pub(crate) fn to_python(py: Python<'_>, value: Value) -> PyResult<Py<PyAny>> {
             for value in values {
                 result.append(to_python(py, value)?)?;
             }
-            result.into_any().unbind()
+            result.into_any()
         }
         Value::Object(values) => {
             let result = PyDict::new(py);
             for (key, value) in values {
                 result.set_item(key, to_python(py, value)?)?;
             }
-            result.into_any().unbind()
+            result.into_any()
         }
     })
 }
@@ -176,7 +250,7 @@ impl Client {
     fn connect(py: Python<'_>, path: PathBuf) -> PyResult<Bound<'_, PyAny>> {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let inner = rpc::Client::connect(path).await.map_err(py_error)?;
-            Python::attach(|py| Py::new(py, Client { inner }))
+            Ok(Client { inner })
         })
     }
 
@@ -209,16 +283,14 @@ impl Client {
         envelope.validate().map_err(py_error)?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let value = client.call(envelope).await.map_err(py_error)?;
-            Python::attach(|py| to_python(py, value))
+            client.call(envelope).await.map(PyJson).map_err(py_error)
         })
     }
 
     fn describe<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let value = client.describe().await.map_err(py_error)?;
-            Python::attach(|py| to_python(py, value))
+            client.describe().await.map(PyJson).map_err(py_error)
         })
     }
 
@@ -227,7 +299,7 @@ impl Client {
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let inner = client.subscribe(kind).await.map_err(py_error)?;
-            Python::attach(|py| Py::new(py, Subscription { inner }))
+            Ok(Subscription { inner })
         })
     }
 
@@ -251,13 +323,11 @@ impl Subscription {
         let subscription = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let batch = subscription.next(max_items).await.map_err(py_error)?;
-            Python::attach(|py| {
-                let result = PyDict::new(py);
-                result.set_item("records", to_python(py, Value::Array(batch.records))?)?;
-                result.set_item("dropped", batch.dropped)?;
-                result.set_item("closed", batch.closed)?;
-                Ok(result.unbind())
-            })
+            Ok(PyJson(json!({
+                "records": batch.records,
+                "dropped": batch.dropped,
+                "closed": batch.closed,
+            })))
         })
     }
 
@@ -271,21 +341,21 @@ impl Subscription {
 
 #[pyfunction]
 #[pyo3(signature = (scope="room"))]
-fn describe(py: Python<'_>, scope: &str) -> PyResult<Py<PyAny>> {
+fn describe(scope: &str) -> PyResult<PyJson> {
     let scope = match scope {
         "room" => model::Scope::Room,
         "shard" => model::Scope::Shard,
         _ => return Err(PyValueError::new_err("scope must be room or shard")),
     };
-    to_python(py, serde_json::to_value(model::describe(scope)).unwrap())
+    PyJson::serialize(model::describe(scope))
 }
 
 #[pyfunction]
-fn inspect(py: Python<'_>, directory: PathBuf) -> PyResult<Py<PyAny>> {
+fn inspect(py: Python<'_>, directory: PathBuf) -> PyResult<PyJson> {
     let cluster = py
         .detach(|| dst_server::configuration::discover(directory))
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    to_python(py, serde_json::to_value(cluster).unwrap())
+    PyJson::serialize(cluster)
 }
 
 #[pyfunction]
@@ -302,11 +372,10 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     logs::register(module)?;
     maps::register(module)?;
     settings::register(module)?;
-    module.add_class::<Client>()?;
-    module.add_class::<Subscription>()?;
-    module.add("DstError", module.py().get_type::<DstError>())?;
-    module.add_function(wrap_pyfunction!(describe, module)?)?;
-    module.add_function(wrap_pyfunction!(inspect, module)?)?;
-    module.add_function(wrap_pyfunction!(run_cli, module)?)?;
-    Ok(())
+    register_module! {
+        module;
+        classes: [Client, Subscription];
+        functions: [describe, inspect, run_cli];
+        exceptions: [DstError];
+    }
 }

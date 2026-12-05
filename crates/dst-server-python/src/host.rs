@@ -12,28 +12,31 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 use serde_json::Value;
 
 use crate::{
-    Client, anyhow_error as error, from_python, logs,
+    Client, PyJson, anyhow_error as error, bounded_int, deserialize_py, logs, register_module,
     settings::{Room, RoomStore},
-    to_python,
 };
 
 fn operation(value: &Bound<'_, PyAny>) -> PyResult<HostOperation> {
-    let operation: HostOperation = serde_json::from_value(from_python(value)?)
-        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let operation: HostOperation = deserialize_py(value)?;
     operation.validate().map_err(error)?;
     Ok(operation)
 }
 
 pub(crate) fn room_number(value: &Bound<'_, PyAny>) -> PyResult<u16> {
-    from_python(value)?
-        .as_u64()
-        .filter(|number| *number <= u64::from(rooms::MAX_ROOM_SLOT))
-        .map(|number| number as u16)
-        .ok_or_else(|| PyValueError::new_err("room number must be an integer from 0 through 299"))
+    bounded_int(
+        value,
+        0,
+        u64::from(rooms::MAX_ROOM_SLOT),
+        "room number must be an integer from 0 through 299",
+    )
 }
 
-fn room_numbers(values: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<u16>> {
-    values.iter().map(room_number).collect()
+fn room_numbers(value: &Bound<'_, PyAny>) -> PyResult<Vec<u16>> {
+    value
+        .extract::<Vec<Bound<'_, PyAny>>>()?
+        .iter()
+        .map(room_number)
+        .collect()
 }
 
 #[pyclass(name = "Host", module = "dst_server._native")]
@@ -85,21 +88,27 @@ impl Host {
         }
     }
 
-    fn is_managed(&self, py: Python<'_>, number: &Bound<'_, PyAny>) -> PyResult<bool> {
-        let number = room_number(number)?;
+    fn is_managed(
+        &self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = room_number)] number: u16,
+    ) -> PyResult<bool> {
         py.detach(|| self.inner.is_managed(number)).map_err(error)
     }
 
-    fn units(&self, number: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
-        self.inner.units(room_number(number)?).map_err(error)
+    fn units(&self, #[pyo3(from_py_with = room_number)] number: u16) -> PyResult<Vec<String>> {
+        self.inner.units(number).map_err(error)
     }
 
-    fn load<'py>(&self, py: Python<'py>, number: &Bound<'_, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-        let number = room_number(number)?;
+    fn load<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = room_number)] number: u16,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let host = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let inner = host.load(number).await.map_err(error)?;
-            Python::attach(|py| Py::new(py, Room { inner }))
+            Ok(Room { inner })
         })
     }
 
@@ -112,7 +121,7 @@ impl Host {
         let definition = definition.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let inner = host.create(&definition).await.map_err(error)?;
-            Python::attach(|py| Py::new(py, Room { inner }))
+            Ok(Room { inner })
         })
     }
 
@@ -125,57 +134,55 @@ impl Host {
         let definition = definition.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let inner = host.edit(&definition).await.map_err(error)?;
-            Python::attach(|py| Py::new(py, Room { inner }))
+            Ok(Room { inner })
         })
     }
 
     fn edit_fields<'py>(
         &self,
         py: Python<'py>,
-        number: &Bound<'_, PyAny>,
+        #[pyo3(from_py_with = room_number)] number: u16,
         changes: &Bound<'_, PyAny>,
         unset: Vec<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let number = room_number(number)?;
-        let changes: Vec<(String, Value)> = serde_json::from_value(from_python(changes)?)
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let changes: Vec<(String, Value)> = deserialize_py(changes)?;
         let host = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let inner = host
                 .edit_fields(number, &changes, &unset)
                 .await
                 .map_err(error)?;
-            Python::attach(|py| Py::new(py, Room { inner }))
+            Ok(Room { inner })
         })
     }
 
     fn operate<'py>(
         &self,
         py: Python<'py>,
-        number: &Bound<'_, PyAny>,
+        #[pyo3(from_py_with = room_number)] number: u16,
         request: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let number = room_number(number)?;
         let request = operation(request)?;
         let host = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let result = host.operate(number, &request).await.map_err(error)?;
-            Python::attach(|py| to_python(py, result))
+            host.operate(number, &request)
+                .await
+                .map(PyJson)
+                .map_err(error)
         })
     }
 
     fn batch<'py>(
         &self,
         py: Python<'py>,
-        numbers: Vec<Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = room_numbers)] numbers: Vec<u16>,
         request: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let numbers = room_numbers(numbers)?;
         let request = operation(request)?;
         let host = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let result = host.batch(&numbers, &request).await.map_err(error)?;
-            Python::attach(|py| to_python(py, Value::Array(result)))
+            Ok(PyJson(Value::Array(result)))
         })
     }
 
@@ -189,7 +196,7 @@ impl Host {
         let host = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let result = host.provision(&definitions).await.map_err(error)?;
-            Python::attach(|py| to_python(py, Value::Array(result)))
+            Ok(PyJson(Value::Array(result)))
         })
     }
 
@@ -197,20 +204,19 @@ impl Host {
         let host = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let result = host.list().await.map_err(error)?;
-            Python::attach(|py| to_python(py, Value::Array(result)))
+            Ok(PyJson(Value::Array(result)))
         })
     }
 
     fn connect<'py>(
         &self,
         py: Python<'py>,
-        number: &Bound<'_, PyAny>,
+        #[pyo3(from_py_with = room_number)] number: u16,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let number = room_number(number)?;
         let host = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let inner = host.connect(number).await.map_err(error)?;
-            Python::attach(|py| Py::new(py, Client { inner }))
+            Ok(Client { inner })
         })
     }
 
@@ -219,9 +225,7 @@ impl Host {
         py: Python<'py>,
         request: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mut query: dst_server::logs::history::HistoryQuery =
-            serde_json::from_value(from_python(request)?)
-                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let mut query: dst_server::logs::history::HistoryQuery = deserialize_py(request)?;
         let host = self.inner.clone();
         query.selection.user = host.systemd.user;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -233,22 +237,16 @@ impl Host {
                 )
                 .await
                 .map_err(logs::error)?;
-            Python::attach(|py| {
-                to_python(
-                    py,
-                    serde_json::to_value(page).expect("serializable history page"),
-                )
-            })
+            PyJson::serialize(page)
         })
     }
 
     fn journal<'py>(
         &self,
         py: Python<'py>,
-        numbers: Vec<Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = room_numbers)] numbers: Vec<u16>,
         request: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let numbers = room_numbers(numbers)?;
         let request = logs::journal_query(request)?;
         let host = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -256,17 +254,16 @@ impl Host {
                 .journal(&numbers, &request)
                 .await
                 .map_err(logs::error)?;
-            Python::attach(|py| to_python(py, logs::journal_result(&result)))
+            Ok(PyJson(logs::journal_result(&result)))
         })
     }
 
     fn follow_journal<'py>(
         &self,
         py: Python<'py>,
-        numbers: Vec<Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = room_numbers)] numbers: Vec<u16>,
         request: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let numbers = room_numbers(numbers)?;
         let request = logs::journal_query(request)?;
         let host = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -274,11 +271,14 @@ impl Host {
                 .follow_journal(&numbers, &request)
                 .await
                 .map_err(logs::error)?;
-            Python::attach(|py| logs::wrap_stream(py, stream))
+            Ok(logs::JournalStream::from_native(stream))
         })
     }
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<Host>()
+    register_module! {
+        module;
+        classes: [Host];
+    }
 }

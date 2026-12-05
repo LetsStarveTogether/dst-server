@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal, Self
 
 from .history import CoverageChange, EventFilter, HistoryRecord
-from .logs import NetdataLogRecord
+from .logs import NetdataLogRecord, _pairs
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,7 +88,7 @@ class TelemetryHistory:
         def page(rows: dict[str, Any]) -> TelemetryPage:
             hits = rows.pop("hits")
             for hit in hits:
-                hit["fields"] = tuple(tuple(pair) for pair in hit["fields"])
+                hit["fields"] = _pairs(hit["fields"])
             return TelemetryPage(
                 hits=tuple(TelemetryHit(**hit) for hit in hits), **rows
             )

@@ -9,16 +9,17 @@ use std::{
 
 use dst_server::archive as native;
 use pyo3::{
-    exceptions::{PyRuntimeError, PyTypeError, PyValueError},
+    exceptions::{PyOSError, PyTypeError, PyValueError},
     prelude::*,
     types::PyBytes,
 };
 
 use crate::{
-    anyhow_error as error, from_python,
+    PyJson, anyhow_error as error, bounded_int, from_python,
     host::room_number,
+    register_module,
     settings::{Configuration, RoomStore},
-    to_python,
+    spawn_blocking,
 };
 
 #[pyfunction]
@@ -71,11 +72,8 @@ impl ImportedCluster {
     fn save<'py>(&self, py: Python<'py>, destination: PathBuf) -> PyResult<Bound<'py, PyAny>> {
         let imported = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            tokio::task::spawn_blocking(move || imported.save(destination))
-                .await
-                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
-                .map_err(error)?;
-            Ok(Python::attach(|py| py.None()))
+            spawn_blocking(move || imported.save(destination)).await?;
+            Ok(None::<()>)
         })
     }
 
@@ -90,11 +88,7 @@ impl ImportedCluster {
             .map_err(|_| PyValueError::new_err("level must be data, runtime or all"))?;
         let imported = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let configuration =
-                tokio::task::spawn_blocking(move || imported.apply(destination, level))
-                    .await
-                    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
-                    .map_err(error)?;
+            let configuration = spawn_blocking(move || imported.apply(destination, level)).await?;
             Ok(Configuration::from_cluster(configuration))
         })
     }
@@ -141,8 +135,8 @@ impl ClusterArchive {
 impl ClusterArchive {
     #[new]
     fn new(py: Python<'_>, filename: String, stream: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let mut file = native::memory_file()
-            .map_err(|error| pyo3::exceptions::PyOSError::new_err(error.to_string()))?;
+        let mut file =
+            native::memory_file().map_err(|error| PyOSError::new_err(error.to_string()))?;
         stream.call_method1("seek", (0,))?;
         loop {
             let value = stream.call_method1("read", (8 * 1024 * 1024,))?;
@@ -159,7 +153,7 @@ impl ClusterArchive {
             }
             let bytes = bytes.as_bytes();
             py.detach(|| file.write_all(bytes))
-                .map_err(|error| pyo3::exceptions::PyOSError::new_err(error.to_string()))?;
+                .map_err(|error| PyOSError::new_err(error.to_string()))?;
         }
         Self::from_native(
             py,
@@ -186,10 +180,7 @@ impl ClusterArchive {
     fn save<'py>(&self, py: Python<'py>, path: PathBuf) -> PyResult<Bound<'py, PyAny>> {
         let archive = self.copy()?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            tokio::task::spawn_blocking(move || archive.save(path))
-                .await
-                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
-                .map_err(error)
+            spawn_blocking(move || archive.save(path)).await
         })
     }
 
@@ -197,7 +188,6 @@ impl ClusterArchive {
     #[allow(clippy::too_many_arguments)]
     fn start_upload(
         &self,
-        py: Python<'_>,
         bucket: Option<String>,
         endpoint: Option<String>,
         region: Option<String>,
@@ -206,7 +196,7 @@ impl ClusterArchive {
         session_token: Option<String>,
         object_prefix: &str,
         url_prefix: Option<String>,
-    ) -> PyResult<Py<Upload>> {
+    ) -> PyResult<Upload> {
         let archive = self.copy()?;
         let options = native::S3Options {
             bucket,
@@ -236,7 +226,7 @@ impl ClusterArchive {
                 .map_err(|error| format!("{error:#}"));
             complete.send_replace(Some(outcome));
         });
-        Py::new(py, Upload { cancel, completion })
+        Ok(Upload { cancel, completion })
     }
 }
 
@@ -272,7 +262,7 @@ impl Upload {
             let result = Self::result(completion)
                 .await
                 .map_err(PyValueError::new_err)?;
-            Python::attach(|py| to_python(py, serde_json::to_value(result).unwrap()))
+            PyJson::serialize(result)
         })
     }
 
@@ -294,11 +284,10 @@ impl Upload {
 fn export_archive<'py>(
     py: Python<'py>,
     rooms: PyRef<'_, RoomStore>,
-    number: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = room_number)] number: u16,
     options: Option<&Bound<'_, PyAny>>,
     #[pyo3(from_py_with = level)] compression_level: u32,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let number = room_number(number)?;
     let options = options
         .map(from_python)
         .transpose()?
@@ -310,25 +299,23 @@ fn export_archive<'py>(
         let archive = native::export_room(&rooms, number, options, compression_level)
             .await
             .map_err(error)?;
-        Python::attach(|py| Py::new(py, ClusterArchive::from_native(py, archive)?))
+        Python::attach(|py| ClusterArchive::from_native(py, archive))
     })
 }
 
 fn level(value: &Bound<'_, PyAny>) -> PyResult<u32> {
-    from_python(value)?
-        .as_u64()
-        .filter(|value| (1..=9).contains(value))
-        .map(|value| value as u32)
-        .ok_or_else(|| {
-            PyValueError::new_err("compression_level must be an integer from 1 through 9")
-        })
+    bounded_int(
+        value,
+        1,
+        9,
+        "compression_level must be an integer from 1 through 9",
+    )
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<ClusterArchive>()?;
-    module.add_class::<ImportedCluster>()?;
-    module.add_class::<Upload>()?;
-    module.add_function(wrap_pyfunction!(export_archive, module)?)?;
-    module.add_function(wrap_pyfunction!(import_archive, module)?)?;
-    Ok(())
+    register_module! {
+        module;
+        classes: [ClusterArchive, ImportedCluster, Upload];
+        functions: [export_archive, import_archive];
+    }
 }

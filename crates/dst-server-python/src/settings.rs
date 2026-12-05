@@ -14,7 +14,7 @@ use pyo3::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::{anyhow_error as error, from_python, to_python};
+use crate::{PyJson, anyhow_error as error, bounded_int, from_python, register_module};
 
 fn settings_patch(source: &Bound<'_, PyAny>) -> PyResult<Map<String, Value>> {
     match from_python(source)? {
@@ -54,6 +54,35 @@ fn configuration_input(model: &str, source: &Bound<'_, PyAny>) -> PyResult<Value
     Ok(value)
 }
 
+fn extend_object(
+    target: &mut Value,
+    fields: Option<&Bound<'_, PyDict>>,
+    model: Option<&str>,
+    object_error: &str,
+) -> PyResult<()> {
+    let object = target
+        .as_object_mut()
+        .ok_or_else(|| PyValueError::new_err(object_error.to_owned()))?;
+    if let Some(fields) = fields {
+        let converted = match model {
+            Some(model) => configuration_input(model, fields.as_any())?,
+            None => from_python(fields.as_any())?,
+        };
+        if let Value::Object(entries) = converted {
+            object.extend(entries);
+        }
+    }
+    Ok(())
+}
+
+fn dump_value(value: Value, secrets: bool) -> PyJson {
+    PyJson(if secrets {
+        value
+    } else {
+        native::redact(value)
+    })
+}
+
 pub(crate) fn configuration_value(value: &Bound<'_, PyAny>) -> Option<Value> {
     value
         .extract::<PyRef<'_, Configuration>>()
@@ -61,22 +90,36 @@ pub(crate) fn configuration_value(value: &Bound<'_, PyAny>) -> Option<Value> {
         .map(|value| value.value.clone())
 }
 
+fn check_typed<T>(
+    value: &Value,
+    message: &str,
+    validate: impl FnOnce(&T) -> anyhow::Result<()>,
+) -> PyResult<()>
+where
+    T: serde::de::DeserializeOwned,
+{
+    let parsed: T = serde_json::from_value(value.clone())
+        .map_err(|_| PyValueError::new_err(message.to_owned()))?;
+    validate(&parsed).map_err(error)
+}
+
 fn checked(model: &str, value: Value) -> PyResult<Configuration> {
     match model {
-        "Policy" => serde_json::from_value::<dst_server::policy::Policy>(value.clone())
-            .map_err(|_| PyValueError::new_err("invalid Policy configuration"))?
-            .validate()
-            .map_err(error)?,
-        "DeploymentOptions" => {
-            serde_json::from_value::<dst_server::deployment::DeploymentOptions>(value.clone())
-                .map_err(|_| PyValueError::new_err("invalid DeploymentOptions configuration"))?
-                .validate()
-                .map_err(error)?
-        }
-        "DailyWindow" => serde_json::from_value::<dst_server::policy::DailyWindow>(value.clone())
-            .map_err(|_| PyValueError::new_err("invalid DailyWindow configuration"))?
-            .validate()
-            .map_err(error)?,
+        "Policy" => check_typed::<dst_server::policy::Policy>(
+            &value,
+            "invalid Policy configuration",
+            dst_server::policy::Policy::validate,
+        )?,
+        "DeploymentOptions" => check_typed::<dst_server::deployment::DeploymentOptions>(
+            &value,
+            "invalid DeploymentOptions configuration",
+            dst_server::deployment::DeploymentOptions::validate,
+        )?,
+        "DailyWindow" => check_typed::<dst_server::policy::DailyWindow>(
+            &value,
+            "invalid DailyWindow configuration",
+            dst_server::policy::DailyWindow::validate,
+        )?,
         "Room" | "RoomDeployment" => {
             return Err(PyValueError::new_err("use Room or DeploymentOptions"));
         }
@@ -86,6 +129,24 @@ fn checked(model: &str, value: Value) -> PyResult<Configuration> {
         model: model.into(),
         value,
     })
+}
+
+fn roundtrip_defaults<T>(value: &Value, message: &str) -> PyResult<Value>
+where
+    T: serde::de::DeserializeOwned + serde::Serialize,
+{
+    let parsed: T = serde_json::from_value(value.clone())
+        .map_err(|_| PyValueError::new_err(message.to_owned()))?;
+    Ok(serde_json::to_value(parsed).unwrap())
+}
+
+macro_rules! render_native_model {
+    ($model:expr, $value:expr, $($name:literal => $ty:path),+ $(,)?) => {
+        match $model {
+            $($name => <$ty>::from_value($value.clone()).and_then(|v| v.render()),)+
+            _ => unreachable!(),
+        }
+    };
 }
 
 #[derive(Clone)]
@@ -102,23 +163,19 @@ impl Configuration {
             value: cluster.into_value(),
         }
     }
+
     fn defaults(&self) -> PyResult<Value> {
-        Ok(match self.model.as_str() {
-            "Policy" => serde_json::to_value(
-                serde_json::from_value::<dst_server::policy::Policy>(self.value.clone())
-                    .map_err(|_| PyValueError::new_err("invalid policy"))?,
-            )
-            .unwrap(),
-            "DeploymentOptions" => serde_json::to_value(
-                serde_json::from_value::<dst_server::deployment::DeploymentOptions>(
-                    self.value.clone(),
-                )
-                .map_err(|_| PyValueError::new_err("invalid deployment"))?,
-            )
-            .unwrap(),
-            "DailyWindow" => self.value.clone(),
-            model => native::resolved(model, &self.value).map_err(error)?,
-        })
+        match self.model.as_str() {
+            "Policy" => {
+                roundtrip_defaults::<dst_server::policy::Policy>(&self.value, "invalid policy")
+            }
+            "DeploymentOptions" => roundtrip_defaults::<dst_server::deployment::DeploymentOptions>(
+                &self.value,
+                "invalid deployment",
+            ),
+            "DailyWindow" => Ok(self.value.clone()),
+            model => native::resolved(model, &self.value).map_err(error),
+        }
     }
 }
 
@@ -135,17 +192,12 @@ impl Configuration {
             .map(|value| configuration_input(model, value))
             .transpose()?
             .unwrap_or_else(|| json!({}));
-        let object = value
-            .as_object_mut()
-            .ok_or_else(|| PyValueError::new_err("configuration must be an object"))?;
-        if let Some(fields) = fields {
-            object.extend(
-                configuration_input(model, fields.as_any())?
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            );
-        }
+        extend_object(
+            &mut value,
+            fields,
+            Some(model),
+            "configuration must be an object",
+        )?;
         checked(model, value)
     }
 
@@ -155,33 +207,24 @@ impl Configuration {
     }
 
     #[pyo3(signature = (*, defaults=false, secrets=false))]
-    fn dump(&self, py: Python<'_>, defaults: bool, secrets: bool) -> PyResult<Py<PyAny>> {
+    fn dump(&self, defaults: bool, secrets: bool) -> PyResult<PyJson> {
         let value = if defaults {
             self.defaults()?
         } else {
             self.value.clone()
         };
-        to_python(
-            py,
-            if secrets {
-                value
-            } else {
-                native::redact(value)
-            },
-        )
+        Ok(dump_value(value, secrets))
     }
 
     #[pyo3(signature = (**changes))]
     fn replace(&self, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
         let mut value = self.value.clone();
-        if let Some(changes) = changes {
-            value.as_object_mut().unwrap().extend(
-                configuration_input(&self.model, changes.as_any())?
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            );
-        }
+        extend_object(
+            &mut value,
+            changes,
+            Some(&self.model),
+            "configuration must be an object",
+        )?;
         checked(&self.model, value)
     }
 
@@ -241,17 +284,16 @@ impl Configuration {
             "ClusterSettings" | "ShardSettings" => {
                 native::render_ini(&self.model, &self.value, multi_shard)
             }
-            "WorldgenOverride" => native::WorldgenOverride::from_value(self.value.clone())
-                .and_then(|value| value.render()),
-            "LevelDataOverride" => native::LevelDataOverride::from_value(self.value.clone())
-                .and_then(|value| value.render()),
-            "ModOverrides" => native::ModOverrides::from_value(self.value.clone())
-                .and_then(|value| value.render()),
-            "ModSettings" => {
-                native::ModSettings::from_value(self.value.clone()).and_then(|value| value.render())
-            }
-            "WorkshopDownloads" => native::WorkshopDownloads::from_value(self.value.clone())
-                .and_then(|value| value.render()),
+            "WorldgenOverride" | "LevelDataOverride" | "ModOverrides" | "ModSettings"
+            | "WorkshopDownloads" => render_native_model!(
+                self.model.as_str(),
+                self.value,
+                "WorldgenOverride" => native::WorldgenOverride,
+                "LevelDataOverride" => native::LevelDataOverride,
+                "ModOverrides" => native::ModOverrides,
+                "ModSettings" => native::ModSettings,
+                "WorkshopDownloads" => native::WorkshopDownloads,
+            ),
             _ => {
                 return Err(PyValueError::new_err(
                     "use files() for complete cluster configuration",
@@ -261,18 +303,14 @@ impl Configuration {
         .map_err(error)
     }
 
-    fn files(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    fn files(&self) -> PyResult<PyJson> {
         if self.model != "ClusterConfig" {
             return Err(PyValueError::new_err("files requires ClusterConfig"));
         }
         let files = native::ClusterConfig::from_value(self.value.clone())
             .and_then(|cluster| cluster.files())
             .map_err(error)?;
-        to_python(
-            py,
-            serde_json::to_value(files)
-                .map_err(|_| PyValueError::new_err("configuration path is not UTF-8"))?,
-        )
+        PyJson::serialize_with(files, "configuration path is not UTF-8")
     }
 
     #[pyo3(signature = (directory, *, replace_permissions=false))]
@@ -311,11 +349,10 @@ impl Configuration {
     }
 
     #[staticmethod]
-    fn compose(py: Python<'_>, parts: Vec<Py<Configuration>>) -> PyResult<Self> {
+    fn compose(parts: Vec<PyRef<'_, Configuration>>) -> PyResult<Self> {
         let parts = parts
             .iter()
             .map(|part| {
-                let part = part.borrow(py);
                 if part.model != "RoomPreset" {
                     return Err(PyValueError::new_err("compose requires RoomPreset values"));
                 }
@@ -367,44 +404,39 @@ impl Room {
             .map(from_python)
             .transpose()?
             .unwrap_or_else(|| json!({}));
-        if let Some(fields) = fields {
-            value
-                .as_object_mut()
-                .ok_or_else(|| PyValueError::new_err("room must be an object"))?
-                .extend(from_python(fields.as_any())?.as_object().unwrap().clone());
+        if fields.is_some() {
+            extend_object(&mut value, fields, None, "room must be an object")?;
         }
         rooms::Room::from_value(value)
             .map(|inner| Self { inner })
             .map_err(error)
     }
+
     #[getter]
     fn number(&self) -> u16 {
         self.inner.number
     }
+
     #[getter]
     fn cluster(&self) -> Configuration {
         Configuration::from_cluster(self.inner.cluster.clone())
     }
+
     #[pyo3(signature = (*, defaults=false, secrets=false))]
-    fn dump(&self, py: Python<'_>, defaults: bool, secrets: bool) -> PyResult<Py<PyAny>> {
+    fn dump(&self, defaults: bool, secrets: bool) -> PyJson {
         let value = if defaults {
             self.inner.resolved()
         } else {
             self.inner.as_value()
         };
-        to_python(
-            py,
-            if secrets {
-                value
-            } else {
-                native::redact(value)
-            },
-        )
+        dump_value(value, secrets)
     }
+
     #[pyo3(signature = (pointer=""))]
-    fn get(&self, py: Python<'_>, pointer: &str) -> PyResult<Py<PyAny>> {
-        to_python(py, self.inner.get(pointer).map_err(error)?)
+    fn get(&self, pointer: &str) -> PyResult<PyJson> {
+        self.inner.get(pointer).map(PyJson).map_err(error)
     }
+
     #[pyo3(signature = (pointer, value=None, *, unset=false))]
     fn edit(&self, pointer: &str, value: Option<&Bound<'_, PyAny>>, unset: bool) -> PyResult<Self> {
         self.inner
@@ -416,48 +448,48 @@ impl Room {
             .map(|inner| Self { inner })
             .map_err(error)
     }
+
     #[pyo3(signature = (changes=None, *, unset=None))]
     fn edit_many(
         &self,
         changes: Option<&Bound<'_, PySequence>>,
         unset: Option<Vec<String>>,
     ) -> PyResult<Self> {
-        let changes = changes
-            .map(|sequence| {
-                let mut nodes = 1; // Include the outer sequence in the JSON conversion budget.
-                sequence
-                    .try_iter()?
-                    .map(|pair| crate::read_json_value(&pair?, 1, &mut nodes))
-                    .collect::<PyResult<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
-        let changes = changes
-            .iter()
-            .map(|pair| {
-                let pair = pair
-                    .as_array()
-                    .filter(|pair| pair.len() == 2)
-                    .ok_or_else(|| {
-                        PyValueError::new_err("changes must contain (pointer,value) pairs")
-                    })?;
-                Ok((
-                    pair[0]
-                        .as_str()
-                        .ok_or_else(|| PyValueError::new_err("JSON Pointer must be text"))?,
-                    pair[1].clone(),
-                ))
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let mut pointers = Vec::new();
+        let mut values = Vec::new();
+        if let Some(sequence) = changes {
+            let mut nodes = 1; // Include the outer sequence in the JSON conversion budget.
+            for pair in sequence.try_iter()? {
+                let Value::Array(mut pair) = crate::read_json_value(&pair?, 1, &mut nodes)? else {
+                    return Err(PyValueError::new_err(
+                        "changes must contain (pointer,value) pairs",
+                    ));
+                };
+                if pair.len() != 2 {
+                    return Err(PyValueError::new_err(
+                        "changes must contain (pointer,value) pairs",
+                    ));
+                }
+                let value = pair.pop().unwrap();
+                let Value::String(pointer) = pair.pop().unwrap() else {
+                    return Err(PyValueError::new_err("JSON Pointer must be text"));
+                };
+                pointers.push(pointer);
+                values.push(value);
+            }
+        }
+        let borrowed: Vec<(&str, Value)> =
+            pointers.iter().map(String::as_str).zip(values).collect();
         let unset = unset.unwrap_or_default();
         self.inner
             .edit_many(
-                &changes,
+                &borrowed,
                 &unset.iter().map(String::as_str).collect::<Vec<_>>(),
             )
             .map(|inner| Self { inner })
             .map_err(error)
     }
+
     fn __repr__(&self) -> String {
         format!("{:?}", self.inner)
     }
@@ -470,10 +502,12 @@ pub(crate) struct RoomStore {
 }
 
 fn number(value: &Bound<'_, PyAny>) -> PyResult<u16> {
-    from_python(value)?
-        .as_u64()
-        .and_then(|value| value.try_into().ok())
-        .ok_or_else(|| PyValueError::new_err("room number must be an unsigned integer"))
+    bounded_int(
+        value,
+        0,
+        u64::from(u16::MAX),
+        "room number must be an unsigned integer",
+    )
 }
 
 #[pymethods]
@@ -490,30 +524,40 @@ impl RoomStore {
             },
         }
     }
+
     #[getter]
     fn root(&self) -> PathBuf {
         self.inner.root().to_owned()
     }
-    fn path(&self, room_number: &Bound<'_, PyAny>) -> PyResult<PathBuf> {
-        self.inner.path(number(room_number)?).map_err(error)
+
+    fn path(&self, #[pyo3(from_py_with = number)] room_number: u16) -> PyResult<PathBuf> {
+        self.inner.path(room_number).map_err(error)
     }
+
     fn numbers(&self, py: Python<'_>) -> PyResult<Vec<u16>> {
         py.detach(|| self.inner.numbers()).map_err(error)
     }
-    fn load(&self, py: Python<'_>, room_number: &Bound<'_, PyAny>) -> PyResult<Room> {
-        let number = number(room_number)?;
-        py.detach(|| self.inner.load(number))
+
+    fn load(
+        &self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = number)] room_number: u16,
+    ) -> PyResult<Room> {
+        py.detach(|| self.inner.load(room_number))
             .map(|inner| Room { inner })
             .map_err(error)
     }
+
     fn list(&self, py: Python<'_>) -> PyResult<Vec<Room>> {
         py.detach(|| self.inner.list())
             .map(|rooms| rooms.into_iter().map(|inner| Room { inner }).collect())
             .map_err(error)
     }
+
     fn save(&self, py: Python<'_>, room: &Room) -> PyResult<Vec<PathBuf>> {
         py.detach(|| self.inner.save(&room.inner)).map_err(error)
     }
+
     fn save_policy(&self, py: Python<'_>, room: &Room) -> PyResult<()> {
         py.detach(|| self.inner.save_policy(&room.inner))
             .map_err(error)
@@ -559,45 +603,39 @@ fn build_template(
 #[pyfunction]
 #[pyo3(signature = (room_number, *, token="", cluster_key=None))]
 fn fleet_room(
-    room_number: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = number)] room_number: u16,
     token: &str,
     cluster_key: Option<&str>,
 ) -> PyResult<Room> {
-    rooms::fleet_room(number(room_number)?, token, cluster_key)
+    rooms::fleet_room(room_number, token, cluster_key)
         .map(|inner| Room { inner })
         .map_err(error)
 }
 #[pyfunction]
-fn room_name(room_number: &Bound<'_, PyAny>) -> PyResult<String> {
-    rooms::room_name(number(room_number)?).map_err(error)
+fn room_name(#[pyo3(from_py_with = number)] room_number: u16) -> PyResult<String> {
+    rooms::room_name(room_number).map_err(error)
 }
 #[pyfunction]
-fn room_schedule(room_number: &Bound<'_, PyAny>) -> PyResult<Option<(&'static str, u8, u8)>> {
-    rooms::room_schedule(number(room_number)?).map_err(error)
+fn room_schedule(
+    #[pyo3(from_py_with = number)] room_number: u16,
+) -> PyResult<Option<(&'static str, u8, u8)>> {
+    rooms::room_schedule(room_number).map_err(error)
 }
 
 #[pyfunction]
-fn build_bundle(py: Python<'_>, source: PathBuf, output: PathBuf) -> PyResult<Py<PyAny>> {
+fn build_bundle(py: Python<'_>, source: PathBuf, output: PathBuf) -> PyResult<PyJson> {
     let bundle = py
         .detach(|| scripts::build_bundle(source, output))
         .map_err(error)?;
-    to_python(
-        py,
-        serde_json::to_value(bundle)
-            .map_err(|_| PyValueError::new_err("bundle result is not JSON"))?,
-    )
+    PyJson::serialize_with(bundle, "bundle result is not JSON")
 }
 #[pyfunction]
 #[pyo3(signature = (path, *, source=None))]
-fn verify_bundle(py: Python<'_>, path: PathBuf, source: Option<PathBuf>) -> PyResult<Py<PyAny>> {
+fn verify_bundle(py: Python<'_>, path: PathBuf, source: Option<PathBuf>) -> PyResult<PyJson> {
     let bundle = py
         .detach(|| scripts::verify_bundle(path, source.as_deref()))
         .map_err(error)?;
-    to_python(
-        py,
-        serde_json::to_value(bundle)
-            .map_err(|_| PyValueError::new_err("bundle result is not JSON"))?,
-    )
+    PyJson::serialize_with(bundle, "bundle result is not JSON")
 }
 #[pyfunction]
 fn generate_components(py: Python<'_>, directory: PathBuf) -> PyResult<String> {
@@ -623,12 +661,12 @@ fn parse_modutil(source: &str, filename: &str) -> PyResult<Vec<String>> {
     annotations::parse_modutil(source, filename).map_err(error)
 }
 #[pyfunction]
-fn parse_lua_literal(py: Python<'_>, source: &str) -> PyResult<Py<PyAny>> {
-    to_python(py, lua::parse_literal(source).map_err(error)?)
+fn parse_lua_literal(source: &str) -> PyResult<PyJson> {
+    lua::parse_literal(source).map(PyJson).map_err(error)
 }
 #[pyfunction]
-fn parse_lua_return_table(py: Python<'_>, source: &str) -> PyResult<Py<PyAny>> {
-    to_python(py, lua::parse_return_table(source).map_err(error)?)
+fn parse_lua_return_table(source: &str) -> PyResult<PyJson> {
+    lua::parse_return_table(source).map(PyJson).map_err(error)
 }
 #[pyfunction]
 fn render_lua_literal(value: &Bound<'_, PyAny>) -> PyResult<String> {
@@ -636,25 +674,27 @@ fn render_lua_literal(value: &Bound<'_, PyAny>) -> PyResult<String> {
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<Configuration>()?;
-    module.add_class::<Room>()?;
-    module.add_class::<RoomStore>()?;
-    module.add_function(wrap_pyfunction!(template_names, module)?)?;
-    module.add_function(wrap_pyfunction!(preset_names, module)?)?;
-    module.add_function(wrap_pyfunction!(preset, module)?)?;
-    module.add_function(wrap_pyfunction!(room_numbers, module)?)?;
-    module.add_function(wrap_pyfunction!(build_template, module)?)?;
-    module.add_function(wrap_pyfunction!(fleet_room, module)?)?;
-    module.add_function(wrap_pyfunction!(room_name, module)?)?;
-    module.add_function(wrap_pyfunction!(room_schedule, module)?)?;
-    module.add_function(wrap_pyfunction!(build_bundle, module)?)?;
-    module.add_function(wrap_pyfunction!(verify_bundle, module)?)?;
-    module.add_function(wrap_pyfunction!(generate_components, module)?)?;
-    module.add_function(wrap_pyfunction!(generate_modutil, module)?)?;
-    module.add_function(wrap_pyfunction!(parse_component, module)?)?;
-    module.add_function(wrap_pyfunction!(parse_modutil, module)?)?;
-    module.add_function(wrap_pyfunction!(parse_lua_literal, module)?)?;
-    module.add_function(wrap_pyfunction!(parse_lua_return_table, module)?)?;
-    module.add_function(wrap_pyfunction!(render_lua_literal, module)?)?;
-    Ok(())
+    register_module! {
+        module;
+        classes: [Configuration, Room, RoomStore];
+        functions: [
+            template_names,
+            preset_names,
+            preset,
+            room_numbers,
+            build_template,
+            fleet_room,
+            room_name,
+            room_schedule,
+            build_bundle,
+            verify_bundle,
+            generate_components,
+            generate_modutil,
+            parse_component,
+            parse_modutil,
+            parse_lua_literal,
+            parse_lua_return_table,
+            render_lua_literal,
+        ];
+    }
 }

@@ -1,9 +1,8 @@
 """Game observations and batches delivered by an Agent subscription."""
 
-from typing import Any, TypedDict, cast
+from typing import Any, TypedDict
 
-lazy from ._native import event_names, validate_coverage
-lazy from ._native import validate_event as _validate_event
+lazy from ._native import event_names, validate_coverage, validate_event
 
 __all__ = [
     "GameEvent",
@@ -34,16 +33,3 @@ class GameEvent(TypedDict, closed=True):
     monotonic_ms: int
     cycle: int | None
     data: dict[str, Any]
-
-
-def validate_event(value: object) -> GameEvent:
-    """Validate a Python value against the native game event schema.
-
-    Unsupported Python types and non-string object keys raise TypeError.
-    Nonfinite numbers and values over the JSON conversion limits raise ValueError.
-    The native validator raises DstError when converted JSON violates the event schema.
-
-    Returns:
-        A validated copy of the game event.
-    """
-    return cast("GameEvent", _validate_event(value))

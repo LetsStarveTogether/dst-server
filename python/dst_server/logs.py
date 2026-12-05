@@ -1,6 +1,6 @@
 """Typed local log queries backed by the native journal and Netdata readers."""
 
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -76,10 +76,20 @@ class JournalRecord:
         return unit if isinstance(unit, str) and unit else None
 
 
+def _from_us(microseconds: int) -> datetime:
+    return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=microseconds)
+
+
+def _pairs(rows: Iterable[Sequence[str]]) -> tuple[tuple[str, str], ...]:
+    return tuple((row[0], row[1]) for row in rows)
+
+
+def _query_native(request: JournalQuery | None) -> dict[str, Any]:
+    return (request or JournalQuery()).to_native()
+
+
 def _journal_record(value: dict[str, Any]) -> JournalRecord:
-    value["timestamp"] = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(
-        microseconds=value.pop("timestamp_us")
-    )
+    value["timestamp"] = _from_us(value.pop("timestamp_us"))
     return JournalRecord(**value)
 
 
@@ -168,7 +178,7 @@ class JournalLogs:
         completion_timeout: float = 120.0,
     ) -> JournalResult:
         result = await self._reader.query(
-            units, (request or JournalQuery()).to_native(), completion_timeout
+            units, _query_native(request), completion_timeout
         )
         return _journal_result(result)
 
@@ -177,10 +187,7 @@ class JournalLogs:
         self, units: Sequence[str] | None, request: JournalQuery | None = None
     ) -> AsyncGenerator[JournalStream]:
         async with JournalStream(
-            await self._reader.follow(
-                units,
-                (request or JournalQuery()).to_native(),
-            )
+            await self._reader.follow(units, _query_native(request))
         ) as stream:
             yield stream
 
@@ -290,7 +297,7 @@ class NetdataLogs:
         result["records"] = tuple(
             NetdataLogRecord(
                 timestamp_ns=record["timestamp_ns"],
-                fields=tuple(tuple(pair) for pair in record["fields"]),
+                fields=_pairs(record["fields"]),
             )
             for record in result["records"]
         )

@@ -3,7 +3,7 @@
 from collections import Counter
 from collections.abc import AsyncIterator, Iterable, Iterator, MutableSet, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from typing import Any, Literal, NamedTuple, Self
 
 from ._native import (
@@ -14,7 +14,7 @@ from ._native import (
 )
 from .events import GameEvent
 from .host import Host
-from .logs import JournalRecord, _utc
+from .logs import JournalRecord, _from_us, _utc
 
 __all__ = [
     "CoverageChange",
@@ -70,6 +70,8 @@ class EventFilter:
     userid: str | None = None
 
     def __post_init__(self) -> None:
+        if self.events == () and self.shards == () and self.userid is None:
+            return
         values = normalize_event_filter(asdict(self))
         object.__setattr__(self, "events", tuple(values["events"]))
         object.__setattr__(self, "shards", tuple(values["shards"]))
@@ -322,9 +324,7 @@ def _observation(
 
 
 def _receipt(raw: dict[str, Any]) -> datetime:
-    return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(
-        microseconds=raw.pop("receipt_timestamp_us")
-    )
+    return _from_us(raw.pop("receipt_timestamp_us"))
 
 
 async def read_history(

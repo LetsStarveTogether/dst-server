@@ -3,6 +3,7 @@
 
 import builtins
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 lazy from collections.abc import AsyncGenerator, Mapping, Sequence
 lazy from os import PathLike
 lazy from typing import Any, Self
@@ -10,7 +11,13 @@ lazy from typing import Any, Self
 lazy import dst_server
 
 lazy from ._native import Host as _Host
-lazy from .logs import JournalQuery, JournalResult, JournalStream, _journal_result
+lazy from .logs import (
+    JournalQuery,
+    JournalResult,
+    JournalStream,
+    _journal_result,
+    _query_native,
+)
 lazy from .management import Permissions, VoteCommand, VoteStatus
 lazy from .settings import Room, RoomStore
 
@@ -99,51 +106,40 @@ class Host:  # ruff: ignore[too-many-public-methods]
         """Return one result per room, in input order, with up to eight in flight."""
         return await self._host.batch(numbers, request)
 
+    async def _op(self, number: int, operation: str, /, **fields: Any) -> Any:
+        return await self._host.operate(number, {"operation": operation, **fields})
+
     async def status(self, number: int, *, game: bool = True) -> dict[str, Any]:
-        return await self._host.operate(number, {"operation": "status", "game": game})
+        return await self._op(number, "status", game=game)
 
     async def diagnose(self, number: int) -> dict[str, Any]:
-        return await self._host.operate(number, {"operation": "diagnose"})
+        return await self._op(number, "diagnose")
 
     async def start(
         self, number: int, *, wait: bool = True, timeout: float = 900.0
     ) -> dict[str, Any]:
-        return await self._host.operate(
-            number, {"operation": "start", "wait": wait, "timeout": timeout}
-        )
+        return await self._op(number, "start", wait=wait, timeout=timeout)
 
     async def stop(
         self, number: int, *, wait: bool = True, timeout: float = 900.0
     ) -> dict[str, Any]:
-        return await self._host.operate(
-            number, {"operation": "stop", "wait": wait, "timeout": timeout}
-        )
+        return await self._op(number, "stop", wait=wait, timeout=timeout)
 
     async def restart(
         self, number: int, *, wait: bool = True, timeout: float = 900.0
     ) -> dict[str, Any]:
-        return await self._host.operate(
-            number, {"operation": "restart", "wait": wait, "timeout": timeout}
-        )
+        return await self._op(number, "restart", wait=wait, timeout=timeout)
 
     async def wait_ready(
         self, number: int, *, timeout: float = 900.0
     ) -> dict[str, Any]:
-        return await self._host.operate(
-            number, {"operation": "wait_ready", "timeout": timeout}
-        )
+        return await self._op(number, "wait_ready", timeout=timeout)
 
     async def announce(
         self, number: int, message: str, *, count: int = 1, interval: float = 1.0
     ) -> Any:
-        return await self._host.operate(
-            number,
-            {
-                "operation": "announce",
-                "message": message,
-                "count": count,
-                "interval": interval,
-            },
+        return await self._op(
+            number, "announce", message=message, count=count, interval=interval
         )
 
     async def update_mods(
@@ -153,23 +149,16 @@ class Host:  # ruff: ignore[too-many-public-methods]
         restart: bool = False,
         notice: Mapping[str, Any] | None = None,
     ) -> Any:
-        return await self._host.operate(
-            number,
-            {"operation": "update_mods", "restart": restart, "notice": notice},
-        )
+        return await self._op(number, "update_mods", restart=restart, notice=notice)
 
     async def set_policy(self, number: int, policy: Mapping[str, Any]) -> None:
-        await self._host.operate(number, {"operation": "set_policy", "policy": policy})
+        await self._op(number, "set_policy", policy=policy)
 
     async def call(
         self, number: int, method: str, arguments: Mapping[str, Any] | None = None
     ) -> Any:
-        return await self._host.operate(
-            number,
-            {
-                "operation": "call",
-                "request": {"method": method, "arguments": arguments or {}},
-            },
+        return await self._op(
+            number, "call", request={"method": method, "arguments": arguments or {}}
         )
 
     async def kick(self, number: int, userid: str) -> bool:
@@ -260,18 +249,14 @@ class Host:  # ruff: ignore[too-many-public-methods]
             "selection": selection.to_native(),
             "cursor": cursor,
             "page_size": page_size,
-            "checkpoint": {"scope": checkpoint.scope, "cursor": checkpoint.cursor}
-            if checkpoint
-            else None,
+            "checkpoint": asdict(checkpoint) if checkpoint else None,
         })
         return dst_server.HistoryPage.from_native(raw)
 
     async def journal(
         self, numbers: Sequence[int], request: JournalQuery | None = None
     ) -> JournalResult:
-        result = await self._host.journal(
-            numbers, (request or JournalQuery()).to_native()
-        )
+        result = await self._host.journal(numbers, _query_native(request))
         return _journal_result(result)
 
     @asynccontextmanager
@@ -279,10 +264,7 @@ class Host:  # ruff: ignore[too-many-public-methods]
         self, numbers: Sequence[int], request: JournalQuery | None = None
     ) -> AsyncGenerator[JournalStream]:
         async with JournalStream(
-            await self._host.follow_journal(
-                numbers,
-                (request or JournalQuery()).to_native(),
-            )
+            await self._host.follow_journal(numbers, _query_native(request))
         ) as stream:
             yield stream
 
