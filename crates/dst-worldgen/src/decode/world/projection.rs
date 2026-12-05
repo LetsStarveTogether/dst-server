@@ -40,7 +40,7 @@ impl<'a> WorldValue<'a> {
         Ok(n as u64)
     }
 
-    fn json_table(self) -> Result<Value> {
+    pub(crate) fn json_table(self) -> Result<Value> {
         ensure!(matches!(self, Self::Table(_)), "expected a Lua table");
         self.json()
     }

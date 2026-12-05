@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use super::SurfaceTerrain;
 use super::terrain::{Terrain, with_terrain};
-use crate::{Road, WorldKey, WorldValue};
+use crate::Road;
 
 mod raster;
 mod spline;
@@ -55,20 +55,6 @@ impl SurfaceRoads {
                 )
             })
             .collect())
-    }
-
-    pub(super) fn saved_table(&self, minimum_points: usize) -> Result<WorldValue<'static>> {
-        let mut table = BTreeMap::new();
-        for (key, road) in self.saved_roads(minimum_points)? {
-            let points = road
-                .points
-                .into_iter()
-                .map(|point| WorldValue::array(point.map(WorldValue::Number)));
-            let entry =
-                WorldValue::array(std::iter::once(WorldValue::Number(road.weight)).chain(points));
-            table.insert(WorldKey::Index(i64::from(key)), entry);
-        }
-        Ok(WorldValue::Table(table))
     }
 }
 

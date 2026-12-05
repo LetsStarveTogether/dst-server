@@ -25,7 +25,7 @@ pub use world::{GeneratedWorld, WorldTable, WorldValue};
 pub const MAX_SAVE_BYTES: usize = 128 * 1024 * 1024;
 
 impl MapOrigin {
-    fn read_native_field(
+    pub(crate) fn read_native_field(
         &mut self,
         name: &str,
         read: impl FnOnce() -> Result<Value>,

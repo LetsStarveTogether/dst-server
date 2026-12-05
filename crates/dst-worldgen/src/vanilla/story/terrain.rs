@@ -153,14 +153,12 @@ impl<'a> Terrain<'a> {
         })
     }
 
-    /// GetEncodedMap repairs isolated tiles before exporting navigation and room adjacency.
-    pub(super) fn encode_map(&self, map: &mut SurfaceTerrain) -> Result<(Vec<u16>, Vec<Vec<u16>>)> {
+    /// GetEncodedMap repairs isolated tiles and exports room adjacency.
+    /// The navigation grid is derived directly from `tiles` only when needed.
+    pub(super) fn finish_map(&self, map: &mut SurfaceTerrain) -> Result<Vec<Vec<u16>>> {
         let side = self.side as usize;
         crate::vanilla::ground_cleanup::replace_singles(side, side, &mut map.tiles);
-        Ok((
-            geometry::encoding::navigation(&map.tiles),
-            self.landmasses().adjacency()?,
-        ))
+        self.landmasses().adjacency()
     }
 
     pub(super) fn bake(
