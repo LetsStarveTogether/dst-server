@@ -1,0 +1,564 @@
+{
+  "complete_worlds": [
+    {
+      "attempt": 2,
+      "overrides": {
+        "prefabswaps_start": "classic"
+      },
+      "seed": 342893,
+      "sha256": "0c5de2524130d58ad4f0b36d8dee3a08f3b19f60e5e4d6e7d588c56ee0aa1aa0"
+    },
+    {
+      "attempt": 4,
+      "overrides": {
+        "prefabswaps_start": "highly random"
+      },
+      "seed": 427153,
+      "sha256": "21aae5964af729db919b6e3f53d79bc1c1504d14d6c556259dae236da089bfe1"
+    },
+    {
+      "attempt": 1,
+      "seed": 12346,
+      "sha256": "fd478be02e6a8075ca446e95ce731d2f324b6264fa2f80dbbba5c42eb4b83b6c"
+    },
+    {
+      "attempt": 1,
+      "overrides": {
+        "world_size": "medium"
+      },
+      "seed": 12346,
+      "sha256": "1c49368b4000137c3f99b36548821070d391fe4fbf0513c0c3274ded026f04f5"
+    },
+    {
+      "attempt": 1,
+      "overrides": {
+        "world_size": "huge"
+      },
+      "seed": 12346,
+      "sha256": "6da5099954efc2454c47d8b0b9aff1d57238d6b01f2d1b67f710f28c1078d70e"
+    },
+    {
+      "attempt": 1,
+      "overrides": {
+        "world_size": "default"
+      },
+      "seed": 694927,
+      "sha256": "ee0634fd2f63fb5f841996debf2d479f13a2c8dc129cbbc98c8a53416a41a6cb"
+    },
+    {
+      "attempt": 1,
+      "overrides": {
+        "roads": "default",
+        "world_size": "default"
+      },
+      "seed": 694927,
+      "sha256": "f0aaef9b6c73df4dc17ec5c062f79778ef9a1887e012b8c6d1b363cbcef5baa9"
+    },
+    {
+      "attempt": 4,
+      "seed": 947801,
+      "sha256": "a31886739b74f8044eb4aaf2479b2b6f5e67387691047ddd99bdf6b0ccae670b"
+    },
+    {
+      "attempt": 1,
+      "seed": 816007,
+      "sha256": "3d84814237cf967d12828bf6e5352a2b79581900ff859af0899a6485f5d83726"
+    },
+    {
+      "attempt": 1,
+      "overrides": {
+        "season_start": "winter"
+      },
+      "seed": 12346,
+      "sha256": "aadd8edccb0bb7a00266d1bfb29fc5aecfb2f1d28afe115b6b452ae54d0a4362"
+    },
+    {
+      "attempt": 1,
+      "overrides": {
+        "roads": "default"
+      },
+      "seed": 12346,
+      "sha256": "86bda65312426f390ecd9df59a09bda200488de3be8229900afcdc1d1a604d9a"
+    },
+    {
+      "attempt": 4,
+      "overrides": {
+        "roads": "default"
+      },
+      "seed": 81731,
+      "sha256": "3960d5018dedbdb423e1cee3b728a29fb1e5efabbdb480b05d42ddd43ec39ead"
+    },
+    {
+      "attempt": 3,
+      "overrides": {
+        "roads": "default"
+      },
+      "seed": 9302147,
+      "sha256": "fd5873f990ce6c4b008c26a63365ec2138b10927c37b86820513d6f49b74af63"
+    },
+    {
+      "attempt": 2,
+      "overrides": {
+        "roads": "default",
+        "season_start": "winter|summer"
+      },
+      "seed": 1530791,
+      "sha256": "0a1d1833a6c7a644dd0a465c43f2dc8c60367c9934bc15b304dd4a27bbfa74b1"
+    },
+    {
+      "attempt": 2,
+      "preset": "DST_CAVE",
+      "seed": 12346,
+      "sha256": "0f08c4662f63412e596dff399d3e11ca64ecb36ac2e46f4f7327e60d7b1c0323"
+    },
+    {
+      "attempt": 4,
+      "preset": "DST_CAVE",
+      "seed": 4610731,
+      "sha256": "7769e5854b837b32ac6e614cd4b9e37adc1707c890fb5850abae192af930d300"
+    },
+    {
+      "attempt": 1,
+      "preset": "DST_CAVE",
+      "seed": 10541,
+      "sha256": "10ff215016ef1944fd31c3a30c2b38b63edc191de1e3e01f51f6535ad6c25632"
+    },
+    {
+      "attempt": 1,
+      "overrides": {
+        "world_size": "default"
+      },
+      "preset": "DST_CAVE",
+      "seed": 4827569,
+      "sha256": "7c4f0d4884564d1f214e5fea105ff46ba5d13ee7d243c8587787d4fb26e15b56"
+    },
+    {
+      "attempt": 1,
+      "preset": "DST_CAVE",
+      "seed": 318735,
+      "sha256": "680c8059dba8e2180ca3572a686e78dcbb8e18c159b746a39cee685f1938afaa"
+    },
+    {
+      "attempt": 4,
+      "preset": "DST_CAVE",
+      "seed": 12347,
+      "sha256": "b4a9fd677f379897b7ca78d094cdc2feb721a110bf27ad1a8fb922b9c21269cc"
+    },
+    {
+      "attempt": 1,
+      "seed": 81731,
+      "sha256": "a0de17cca54b0bb8438ebfd8c96e4309ebee8438a4e0800a67819ef57c74eb76"
+    },
+    {
+      "attempt": 1,
+      "seed": 20261215,
+      "sha256": "279c00e42c979b37330dede444f03c43ece71e4924bb8abb05ec2b24e93c1e73"
+    },
+    {
+      "attempt": 1,
+      "overrides": {
+        "prefabswaps_start": "highly random",
+        "roads": "default",
+        "season_start": "autumn|spring",
+        "world_size": "medium"
+      },
+      "seed": 177086,
+      "sha256": "e434ff3d9cba68f57538a322c0ce8f0cf257b78c14f1ef974742215b939edd0d"
+    },
+    {
+      "attempt": 1,
+      "overrides": {
+        "world_size": "huge"
+      },
+      "preset": "DST_CAVE",
+      "seed": 938511,
+      "sha256": "aaaf83fd21432b4da71e3bf52517517f4700cc5e56100caf3fa3fbf0b3a94131"
+    },
+    {
+      "attempt": 1,
+      "overrides": {
+        "world_size": "medium"
+      },
+      "preset": "DST_CAVE",
+      "seed": 20261110,
+      "sha256": "3968c78a6b9f8e5e32f78d3d94534b6f2e971120e426b2e72f8141b0857736e4"
+    },
+    {
+      "attempt": 1,
+      "seed": 43041228,
+      "sha256": "2d35052b3480b803013a0d8da7d459d4538eeafa57954e7aa41383a32890f199"
+    },
+    {
+      "attempt": 3,
+      "preset": "DST_CAVE",
+      "seed": 202165501,
+      "sha256": "60d623d022a1bc733e3c7f38471f6daee3796c182bcedaa689d070f34b5a0a5a"
+    },
+    {
+      "attempt": 3,
+      "seed": 1056129766,
+      "sha256": "a9335245410c5ba4487a53814ba9198980c70335fd951dd2160cfc8720f2f7bc"
+    },
+    {
+      "attempt": 2,
+      "preset": "DST_CAVE",
+      "seed": 1022040164,
+      "sha256": "a23d2b2f4a355d9b79ece0b3cb6fb70a735337f9dbfbf5d3c211dbe749954cb4"
+    },
+    {
+      "attempt": 3,
+      "seed": 20016,
+      "sha256": "c9118c132e1d57dc31ed73013cf31519b9e4fd34604abe9a2610a997fe878e4a"
+    },
+    {
+      "attempt": 3,
+      "seed": 678731173,
+      "sha256": "c3010d495acdc718fa0614ea3fee5bcda030a83903b6d3d1c0b26d376e0668a3"
+    },
+    {
+      "attempt": 4,
+      "preset": "DST_CAVE",
+      "seed": 20011,
+      "sha256": "7881c2351e294774783f5558cf846eab6a7b2c4756b86296789cd30f1b3470bf"
+    },
+    {
+      "attempt": 1,
+      "overrides": {
+        "world_size": "huge"
+      },
+      "seed": 678731173,
+      "sha256": "9ca97800dd45153842fc23f1a7baff6290362b2e8803d9c99736d9ff160f864f"
+    },
+    {
+      "attempt": 4,
+      "seed": 2160,
+      "sha256": "bf906454274226b93f7a87f609e9c391480a457e7ce996297ef781bec6aad44b"
+    },
+    {
+      "attempt": 2,
+      "seed": 2256,
+      "sha256": "31ca9fee3a91d03877f6700c77bce1aa226ee613b5285b8d76c384c98055b1b9"
+    },
+    {
+      "attempt": 2,
+      "seed": 2873,
+      "sha256": "d5731bc74ddec08e841f45b2cdc2f85bfe4182b5e75ebcb40b97190445b974ec"
+    },
+    {
+      "attempt": 2,
+      "seed": 881267289,
+      "sha256": "a019f579e8fd9919466374d0c3753b3f073cb34acca050748ed6f434f8eb1a1a"
+    },
+    {
+      "attempt": 2,
+      "overrides": {
+        "prefabswaps_start": "classic"
+      },
+      "seed": 2626277707,
+      "sha256": "3d83e26aaaa8be6bb9a25ffdfbcec31b65f2db8e9ef9bd9e9eca727b6a05acbe"
+    },
+    {
+      "attempt": 4,
+      "seed": 915524210,
+      "sha256": "423f30d0afdfcd0938b3909e00f782da8932ab798e647e86877d09807a4cbf15"
+    },
+    {
+      "attempt": 3,
+      "seed": 1008287247,
+      "sha256": "4de3440e85529fdd0766b396acd88a5b983fb3d09c32d98b6fd015f627eedad8"
+    },
+    {
+      "attempt": 1,
+      "preset": "DST_CAVE",
+      "seed": 287683763,
+      "sha256": "39c709cf413c1677df586760d35003d10207544ece312d255bba116317851126"
+    },
+    {
+      "attempt": 1,
+      "seed": 1804183836,
+      "sha256": "b12c70f466e0032a93fcb4f637bbd0cc9a1e6b56d74792a91c3830e8d0c1975a"
+    },
+    {
+      "attempt": 1,
+      "preset": "DST_CAVE",
+      "seed": 3057813519,
+      "sha256": "b7ff86e9b03710e8335cc9e36eee7d93feb72d5d68e7149a335e17326b2ee962"
+    },
+    {
+      "attempt": 3,
+      "seed": 1792024524,
+      "sha256": "aa4fa43d1f7c04a8511a52206a2e2f364bdb015bee3d746a3a6c4edafe797441"
+    },
+    {
+      "attempt": 3,
+      "seed": 2191321538,
+      "sha256": "06ff3eade77bb0add3d175b766e4c43edc7536c0b0a0c964871271064f4b1698"
+    },
+    {
+      "attempt": 1,
+      "overrides": {
+        "roads": "default",
+        "world_size": "large"
+      },
+      "seed": 694927,
+      "sha256": "1939dafc3970ccc6f24c09f90fa20a684346e2c81ac280e4be1aa7de0c85debb"
+    },
+    {
+      "attempt": 1,
+      "overrides": {
+        "world_size": "large"
+      },
+      "preset": "DST_CAVE",
+      "seed": 4827569,
+      "sha256": "f71e2679f97f2fb0b81fdf8549d771df2cf20177034dc51710f0fb7bd08d34dd"
+    },
+    {
+      "attempt": 1,
+      "overrides": {
+        "season_start": "autumn"
+      },
+      "seed": 12346,
+      "sha256": "2d84f27b43cde78983224b3de04a992f358f893410b9dd8c2ddeada666aaaacb"
+    },
+    {
+      "attempt": 2,
+      "overrides": {
+        "prefabswaps_start": "default"
+      },
+      "preset": "DST_CAVE",
+      "seed": 12346,
+      "sha256": "374611a650c578a027a9d8ee4ae62b64f6139f05f3e5cab2df6ae1ab52936c4f"
+    },
+    {
+      "attempt": 5,
+      "preset": "DST_CAVE",
+      "seed": 20019,
+      "sha256": "09da0ffdd78ccf2fa39c95eee782b26dfa555cad0e0a6e0ca9c9fd473a119116"
+    },
+    {
+      "attempt": 3,
+      "preset": "DST_CAVE",
+      "seed": 20006,
+      "sha256": "4f62d12ec054180933dff2ba557a523c5b7301393c9be5dfbc7e2a17870eda35"
+    },
+    {
+      "attempt": 1,
+      "overrides": {
+        "prefabswaps_start": "default",
+        "roads": "default",
+        "season_start": "winter",
+        "world_size": "default"
+      },
+      "seed": 2170552653,
+      "sha256": "279041c83cfac7cefa63b6e6d16b02448b4ae0fb2a78c6b530a6d70979c20bef"
+    },
+    {
+      "attempt": 3,
+      "preset": "DST_CAVE",
+      "seed": 1526541233,
+      "sha256": "92d08b267a9f8447fcd8651ef1760b2835a48e26d8dc0c3c14e1fd2a15b21cea"
+    },
+    {
+      "attempt": 1,
+      "preset": "DST_CAVE",
+      "seed": 3552611852,
+      "sha256": "2cf8348028b0ca4a1c88b3a48a097d83f4acf508cf80ae42a8a0594debe739a6"
+    },
+    {
+      "attempt": 2,
+      "overrides": {
+        "prefabswaps_start": "classic",
+        "roads": "default",
+        "season_start": "autumn|winter|spring|summer"
+      },
+      "seed": 2945726449,
+      "sha256": "1a4b05bcdee146ccc331169647751696a5a558766255aeb0d01dc83526bfe5aa"
+    },
+    {
+      "attempt": 1,
+      "overrides": {
+        "prefabswaps_start": "classic",
+        "season_start": "winter"
+      },
+      "preset": "DST_CAVE",
+      "seed": 12346,
+      "sha256": "a7ba9f08ccaa4601101eb07f263f0cafc663053bec46bbd1824032861090b78c"
+    },
+    {
+      "attempt": 2,
+      "overrides": {
+        "prefabswaps_start": "highly random",
+        "season_start": "winter"
+      },
+      "preset": "DST_CAVE",
+      "seed": 12346,
+      "sha256": "533e48d94fab6b6fbf36b0f391a8bee7a405244180930883cdd160758d7859ee"
+    },
+    {
+      "attempt": 1,
+      "overrides": {
+        "prefabswaps_start": "highly random",
+        "season_start": "winter|summer",
+        "world_size": "medium"
+      },
+      "preset": "DST_CAVE",
+      "seed": 76737,
+      "sha256": "76cb892848c4758d1ea1f90856814b632220f51ad8df0c182228e53534fa083b"
+    },
+    {
+      "attempt": 1,
+      "overrides": {
+        "prefabswaps_start": "highly random",
+        "season_start": "autumn|winter|spring|summer",
+        "world_size": "huge"
+      },
+      "preset": "DST_CAVE",
+      "seed": 76739,
+      "sha256": "0abfe0f290b5f25565565edf8bb7c858babc96adfa750486357b12395280a3d4"
+    }
+  ],
+  "ground_layouts": {
+    "12346": {
+      "all_sha256": "d21cab4bb5ba100003000cfb82f81b4bcabec9b817dfc758441b50f19b276a7a",
+      "count": 85,
+      "first_sha256": "4ea229ba6120840643f3460216ab21293dd391c6ae0b3d3b7482d72d8208c650",
+      "next_word": 4255038445,
+      "nodeid_sha256": "38eb3fce4049592bf1534eb2c21628c2647eb64a06bc0aa798870c352f2364c2",
+      "rules_sha256": "24385afacc3858a047a19a93b09ae4a8ae2d19a388a3f5b73a0b210a654eea8a",
+      "tiledata_sha256": "7314162cf32c0d8440c9063ab66354c5a453931e08b3ff0472146f0aed0aa071",
+      "tiles_sha256": "b8dc2777ee00fca86eda7574a45fd690be148053be9e52c9110aa5b1f5a3af3b"
+    },
+    "240731": {
+      "all_sha256": "4287e6e3dafeae8c6ca3e3a329bb75cbe6698815101de635c91b14324edba6cb",
+      "count": 83,
+      "first_sha256": "ead12ec0c837836c570077d16cd8583ff3ea7a6e467506f13a11f9353e44244a",
+      "next_word": 1837334420,
+      "nodeid_sha256": "88ad231521c05a3e00864d7ca8af971501e6705a5161098605e31fac3c303b04",
+      "rules_sha256": "70d26110a6243325bc7a8075f1a5d2856345791c13f83ca661300d142d5669b3",
+      "tiledata_sha256": "c85112f206473f62ea795ffdb33e132b9caea691ac8ccb57ebb3614325785277",
+      "tiles_sha256": "556e637175604ea0d45a2a7b42755a10b3158d790b54c82706cb54e7b1f8f4c5"
+    },
+    "580927": {
+      "all_sha256": "29c612969991ca7c03d245ee7fe8f6ade78893d6e9eab66c4d135040fcfdf7e2",
+      "count": 80,
+      "first_sha256": "acfa2c293e00dd8291b38112f13af430067a0e35538a8bd1c26af6755be504cd",
+      "next_word": 2294534222,
+      "nodeid_sha256": "b5ddd11a082dcc26639bdf8124e84bd6f3b040cb2597d37a7f26e1a0f44fa861",
+      "rules_sha256": "949e371830fbaa3888a60a8f1f215a023ce8f518162aac10ae0bcdffa26bae65",
+      "tiledata_sha256": "dda0f388eb7eadaf66f3fe7c66bacffab195c881e4ec384813597e517359d8e1",
+      "tiles_sha256": "f80715fc78250ffcce882e9bdc5a56455e9333984999b1af1bfb47e3e6a2eb4a"
+    },
+    "81731": {
+      "all_sha256": "8c084b90090c4737a0d0a7857b46be992dc39b9e3b98edd7abc2115de5d19b34",
+      "count": 80,
+      "first_sha256": "0c3f05c2fce204b5165551455a692dde1e22d9d1094f38cb9dbf15ba4755c2bb",
+      "next_word": 3289282791,
+      "nodeid_sha256": "9a4342487c12b2fb9dccd8cbf71d0e768c260fa0a41eee7714a3456b41eb8375",
+      "rules_sha256": "9b76f049664068fd057452ab125e623d2d3d135a6fa65a27c9c488761faca51c",
+      "tiledata_sha256": "6d947268c3fa28971609ee22455ad96ea53feafda67a24269a8c91eb8557c296",
+      "tiles_sha256": "49d850a7f29663717afdeff5919c5bbfe968af25b7f2a763c8dd5b95ef9752b5"
+    },
+    "947801": {
+      "all_sha256": "546135edb947321d414a2c1890308af29c9310de9508e2ecb453ca364fcf5e6a",
+      "count": 80,
+      "first_sha256": "c2eef976687056ec71fbc1e92a7544efcb36eff8125344df2eb206e4ead41d90",
+      "next_word": 1966184171,
+      "nodeid_sha256": "c975cd095e8eb0ff58f02ed67d2d0a5ebc0e270c8a587fc49d4d917faf694715",
+      "rules_sha256": "e96c20222158033d7cbf97d54cd0bed99c02be81370ba01876d983845e966853",
+      "tiledata_sha256": "fce02c36a06da4bd198b987f52a69be7a4c086f127389a07a085e775b4e0ed79",
+      "tiles_sha256": "b221288ff8fd24307b1d476967ba37f4a7d0181588761236aad3cee22128cda2"
+    }
+  },
+  "ocean_population": {
+    "12346": {
+      "entities_per_room": [
+        14,
+        287,
+        185,
+        614,
+        89
+      ],
+      "next_word": 2729519668,
+      "sha256": "ccf2e1feca8a17641383b812c066fd1088e3ebd8b8a90753b5888d7c59753c38"
+    },
+    "81731": {
+      "entities_per_room": [
+        20,
+        246,
+        117,
+        134,
+        18
+      ],
+      "next_word": 2575015737,
+      "sha256": "1b95ed79c2c638417bafd7926fabc7b6c3ce97dd3fd7f9eb1058c736653f2345"
+    }
+  },
+  "ocean_surface": {
+    "12346": {
+      "entities": {
+        "count": 11755,
+        "groups": 224,
+        "sha256": "9607adb3d641f428975728c9e4ae31694eae9180c5b15f87b7f862e50b9cd59a"
+      },
+      "next_word": 3507012259,
+      "nodeids": "cd03eaba66ef6964b3187acd179718807f22cdab84686dc2c45d7ced0dd17b21",
+      "tiledata": "c495ca1c2b61572b3751f0aef0f9e3872fedfbe5319b4de408979661677052b8",
+      "tiles": "a43eec5f13110ed0d37da98c0c7f951cf725113940555b12a9ead8bf6952a323",
+      "topology": "05ba2392f85c0e6e104915d3bb2da103ec5719f1f0e42b60b54096c194e02fd1"
+    },
+    "580927": {
+      "entities": {
+        "count": 13236,
+        "groups": 220,
+        "sha256": "bd38e6989771a28b013ffd3b96f1d3bd064352cff01bbba47692f1a986270cf6"
+      },
+      "next_word": 4141115773,
+      "nodeids": "c69e55f22dc3b7087ea8eb2873d06d81f801bfef4c3efa3d0f1102c0c404d925",
+      "tiledata": "9b0642a3f5115c075cecd6e49ac598ca5ed74371c3937ac1fbd97b9b5866229f",
+      "tiles": "dc487c953904a243dab7f326cf3d5581999b379e764b50a2e70b959caa1256a6",
+      "topology": "045decc449c3f9d3bcf60b7034caa0e68d61e5a3fa8c7211eb13eaebe61ad826"
+    },
+    "81731": {
+      "next_word": 3289040452,
+      "nodeids": "09ca9a3e01560e0dc341de38a80d5da7db08e94d557d59207a7c7efc4fc2c79b",
+      "tiledata": "7442ef2e8cc78717329d094a4f23f7dff8424379bbc916ddfb3cd2184e32847a",
+      "tiles": "7f2d4b3904537577cc919105100fbb829cb0e77e9432281e6cf9853206d9af12",
+      "topology": "7bb7ec3824be1ed04e98151dfee8c3a73436d5d1c3eb822dd827134028e7e9e9"
+    }
+  },
+  "population": [
+    {
+      "density_sha256": "cd5d1aff357abc42b0032ff1b050db5fa5b1390b4303a15a3c9e71eab0542ba1",
+      "entities": 8874,
+      "next_word": 2340835812,
+      "rooms": 211,
+      "seed": 12346,
+      "sha256": "6f3af8976955870d9266edfb53e19c9222448c4ea479be78db92e89062e42fd9"
+    },
+    {
+      "density_sha256": "08e8807b46a903a44e733df5ab608212d8e5f52856e91b3df3525c2b8f7a15aa",
+      "entities": 6369,
+      "next_word": 2197413083,
+      "rooms": 201,
+      "seed": 81731,
+      "sha256": "e9e88b4b55790f791ad4ab09b76dc63e663cad4a66f91a9d0c8001e6a929f2b2"
+    },
+    {
+      "density_sha256": "6f7363d8b8d33ebc5fcbffd3a03c860d659cc2bb423201c98ae48adea77f0db0",
+      "entities": 7304,
+      "next_word": 2922234470,
+      "rooms": 207,
+      "seed": 20261118,
+      "sha256": "d7d774f452bc3d47ecf46a236bbafbf0d51464ac399adb968f42c23a00b42ecf"
+    },
+    {
+      "density_sha256": "40bdd80db1edd600e6795ce3069207ab87e5cb188547477e48c6811e1f6b1302",
+      "entities": 9617,
+      "next_word": 2099401728,
+      "rooms": 220,
+      "seed": 240731,
+      "sha256": "fc1ec79111c265776e96dbb5eb71aae0902b863b9af6514ce3c51ba4e56ca695"
+    }
+  ],
+  "target_build": 765779
+}
