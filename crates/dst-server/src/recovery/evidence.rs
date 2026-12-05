@@ -12,8 +12,7 @@ use crate::{files::RoomReader, saves};
 pub struct RecordedLoad {
     #[serde(flatten)]
     pub(crate) file: FailedLoad,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) sha256: Option<String>,
+    pub(crate) sha256: String,
 }
 
 impl FailedLoad {
@@ -39,11 +38,10 @@ impl FailedLoad {
 
 impl RecordedLoad {
     fn still_current(&self, room: &RoomReader, shard: &str) -> Result<bool> {
-        let path = self.file.current_file(room, shard)?;
-        if let (Some(path), Some(expected)) = (path, &self.sha256) {
-            return Ok(progress::world_digest(room, &path)? == *expected);
-        }
-        Ok(false)
+        let Some(path) = self.file.current_file(room, shard)? else {
+            return Ok(false);
+        };
+        Ok(progress::world_digest(room, &path)? == self.sha256)
     }
 }
 
@@ -68,7 +66,7 @@ pub(super) fn record(
                 shard.clone(),
                 RecordedLoad {
                     file: file.clone(),
-                    sha256: Some(progress::world_digest(room, &path)?),
+                    sha256: progress::world_digest(room, &path)?,
                 },
             );
         }
@@ -90,7 +88,10 @@ pub(super) fn record(
                 current &= old.still_current(room, shard)?;
             }
         }
-        if current && observed.len() == failures.len() && rollback_before.is_some() {
+        if current
+            && observed.len() == failures.len()
+            && let Some(rollback_before) = rollback_before
+        {
             // Every witnessed file protects current progress. Only repeated failures choose the bound.
             for (shard, old) in previous {
                 observed.entry(shard.clone()).or_insert_with(|| old.clone());

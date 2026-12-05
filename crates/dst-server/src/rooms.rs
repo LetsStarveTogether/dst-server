@@ -25,7 +25,7 @@ use crate::{
 
 pub use crate::management::{RoomId, RoomSpec};
 pub use info::{RoomInfo, ShardInfo};
-pub(crate) use pointer::{edit_fields, edit_parts, pointer_within};
+pub(crate) use pointer::{edit_fields, edit_path, online_field, pointer_within};
 pub use presets::{Catalog, TemplateOptions};
 
 pub const MAX_ROOM_SLOT: u16 = 299;
@@ -58,13 +58,13 @@ pub(crate) fn without_permissions(mut cluster: Value) -> Value {
 
 impl Serialize for Room {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        settings::redact(self.as_value()).serialize(serializer)
+        settings::redact(self.to_value()).serialize(serializer)
     }
 }
 
 impl std::fmt::Debug for Room {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Room({})", settings::redact(self.as_value()))
+        write!(f, "Room({})", settings::redact(self.to_value()))
     }
 }
 
@@ -94,7 +94,7 @@ impl Room {
     }
 
     pub fn new(number: u16, cluster: impl Into<crate::ClusterConfig>) -> crate::Result<Self> {
-        RoomSpec::from(cluster.into()).definition(number)
+        RoomSpec::from(cluster.into()).into_room(number)
     }
 
     pub fn from_value(mut value: Value) -> crate::Result<Self> {
@@ -105,7 +105,7 @@ impl Room {
         let number = serde_json::from_value(number).context("invalid room number")?;
         RoomSpec::deserialize(value)
             .map_err(anyhow::Error::from)?
-            .definition(number)
+            .into_room(number)
     }
 
     pub fn validate(&self) -> crate::Result<()> {
@@ -134,8 +134,8 @@ impl Room {
     }
 
     /// The editable representation retains sparse native fields and secret values.
-    pub fn as_value(&self) -> Value {
-        self.with_cluster(self.cluster.as_value())
+    pub fn to_value(&self) -> Value {
+        self.with_cluster(self.cluster.to_value())
     }
 
     pub fn resolved(&self) -> Value {
@@ -146,7 +146,7 @@ impl Room {
         let mut value = json!({
             "number": self.number,
             "template": self.template,
-            "deployment": self.deployment.as_value(),
+            "deployment": self.deployment.to_value(),
             "policy": self.policy,
         });
         value["cluster"] = without_permissions(cluster);
@@ -155,29 +155,31 @@ impl Room {
 
     pub fn get(&self, pointer: &str) -> crate::Result<Value> {
         self.validate()?;
-        pointer::check_pointer(pointer)?;
+        let pointer = pointer::parse(pointer)?;
         settings::redact(self.resolved())
-            .pointer(pointer)
+            .pointer(pointer.as_str())
             .cloned()
             .ok_or_else(|| crate::Error::invalid("pointer", "JSON Pointer field is absent"))
     }
 
-    pub fn edit(&self, pointer: &str, value: Value, unset: bool) -> crate::Result<Self> {
-        if unset {
-            self.edit_many(&[], &[pointer])
-        } else {
-            self.edit_many(&[(pointer, value)], &[])
-        }
+    /// Return a copy with an explicit value, including JSON null.
+    pub fn with_field(&self, pointer: &str, value: Value) -> crate::Result<Self> {
+        self.edit_fields(&[(pointer, value)], &[])
     }
 
-    pub fn edit_many<S: AsRef<str>>(
+    /// Remove the field from a copy so its inherited value can take effect.
+    pub fn without_field(&self, pointer: &str) -> crate::Result<Self> {
+        self.edit_fields(&[], &[pointer])
+    }
+
+    pub fn edit_fields<S: AsRef<str>>(
         &self,
         changes: &[(S, Value)],
         unset: &[S],
     ) -> crate::Result<Self> {
         self.validate()?;
         let mut edited = Self::from_value(edit_fields(
-            self.as_value(),
+            self.to_value(),
             self.resolved(),
             changes,
             unset,
@@ -208,7 +210,7 @@ impl RoomEdit {
         let mut data = json!({"policy": policy});
         if let Some(deployment) = deployment {
             data["template"] = json!(saved_template(&state)?);
-            data["deployment"] = deployment.as_value();
+            data["deployment"] = deployment.to_value();
         }
 
         let mut defaults = data.clone();
@@ -217,9 +219,12 @@ impl RoomEdit {
         let replace = first_cluster.is_some_and(|p| p == "/cluster");
         let needs_cluster =
             first_cluster.is_some() || paths.any(|p| pointer_within(p, "/deployment"));
-        if needs_cluster && !replace {
+        if replace {
+            use settings::types::Resolve;
+            defaults["cluster"] = settings::types::ClusterConfig::default().resolved();
+        } else if needs_cluster {
             let current = ClusterConfig::load(reader)?;
-            data["cluster"] = without_permissions(current.as_value());
+            data["cluster"] = without_permissions(current.to_value());
             defaults["cluster"] = current.resolved();
         }
 

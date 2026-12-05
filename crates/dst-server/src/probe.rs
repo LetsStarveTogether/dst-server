@@ -9,6 +9,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use rustix::fs::FileType;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
@@ -22,8 +23,8 @@ use crate::process::{
 };
 use crate::{
     driver::{
-        ControlEvent, DriverControl, DriverOptions, Peer, RecoveryRequest, Runtime,
-        TelemetryProfile, protocol, shard_process,
+        ControlEvent, DriverControl, DriverOptions, Peer, Recording, RecoveryRequest, Runtime,
+        protocol, shard_process,
     },
     files::{RoomLock, RoomReader},
     preloader,
@@ -220,7 +221,7 @@ fn disposable(path: &Path) -> Result<(RoomLock, Cluster)> {
     let marker = Path::new(".dst-rust-probe");
     let check_marker = |reader: &RoomReader| {
         ensure!(
-            reader.entry_type(marker)? == Some(libc::S_IFREG),
+            reader.entry_type(marker)? == Some(FileType::RegularFile),
             "probe requires a regular .dst-rust-probe marker in a disposable room"
         );
         Ok::<_, anyhow::Error>(())
@@ -370,7 +371,7 @@ impl Room {
     ) -> Result<()> {
         let mut options = DriverOptions::default();
         let shards = if let Some((shard, request)) = recovery {
-            options.profile = TelemetryProfile::Off;
+            options.recording = Recording::OFF;
             options.control = DriverControl::Recovery(request.clone());
             std::slice::from_ref(shard)
         } else {

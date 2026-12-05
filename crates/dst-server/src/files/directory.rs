@@ -1,27 +1,36 @@
 //! Directory-descriptor-relative file operations that refuse symlinks.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{CString, OsStr};
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, fchown};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, RenameFlags, XattrFlags};
+use rustix::io::Errno;
 
-use super::{AGENT_SOCKET, RoomReader, WRITE_TEMPORARY, relative_components};
+use super::{
+    AGENT_SOCKET, DIRECTORY_MODE, RoomReader, WRITE_TEMPORARY, optional, relative_components,
+};
 
 /// Operations are relative to open directory descriptors. O_NOFOLLOW applies to
 /// every traversed component, including existing targets and temporary files.
 pub(super) struct Directory(pub(super) File);
 
+impl AsFd for Directory {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
 pub(crate) struct StagedDirectory {
     // TempDir removes through /proc/self/fd, so it must drop before the parent descriptor.
     temporary: tempfile::TempDir,
     parent: Directory,
-    name: CString,
+    name: OsString,
     pub(crate) reader: RoomReader,
 }
 
@@ -30,6 +39,10 @@ impl StagedDirectory {
         let name = destination
             .file_name()
             .context("destination must name a new directory")?;
+        ensure!(
+            !name.as_encoded_bytes().contains(&0),
+            "destination name contains NUL"
+        );
         let parent = Directory::open_with_creation(
             destination
                 .parent()
@@ -39,11 +52,11 @@ impl StagedDirectory {
         )?;
         let temporary = parent.import_directory()?;
         let directory = temporary.path().to_owned();
-        let root = parent.child_os(directory.file_name().unwrap(), false, 0o700)?;
+        let root = parent.child(directory.file_name().unwrap(), None)?;
         Ok(Self {
             temporary,
             parent,
-            name: CString::new(name.as_bytes())?,
+            name: name.to_owned(),
             reader: RoomReader { directory, root },
         })
     }
@@ -56,22 +69,16 @@ impl StagedDirectory {
     }
 
     pub(crate) fn publish(&self) -> Result<()> {
-        let source = CString::new(self.temporary.path().file_name().unwrap().as_bytes())?;
-        let fd = self.parent.0.as_raw_fd();
-        // SAFETY: both names are NUL terminated and parent owns the directory descriptor.
-        if unsafe {
-            libc::renameat2(
-                fd,
-                source.as_ptr(),
-                fd,
-                self.name.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        } != 0
-        {
-            return Err(std::io::Error::last_os_error())
-                .context("publish imported directory (must not already exist)");
-        }
+        let source = self.temporary.path().file_name().unwrap();
+        fs::renameat_with(
+            &self.parent,
+            source,
+            &self.parent,
+            &self.name,
+            RenameFlags::NOREPLACE,
+        )
+        .map_err(io::Error::from)
+        .context("publish imported directory (must not already exist)")?;
         self.parent.sync().context(
             "directory published but durability is unconfirmed because parent directory sync failed",
         )
@@ -98,8 +105,7 @@ impl Directory {
         for entry in self.fd_path().read_dir()? {
             let entry = entry?;
             if entry.file_type()?.is_dir() {
-                self.child_os(&entry.file_name(), false, 0)?
-                    .allow_removal()?;
+                self.child(entry.file_name(), None)?.allow_removal()?;
             }
         }
         Ok(())
@@ -119,15 +125,12 @@ impl Directory {
         mut source: impl Read,
         owner: &std::fs::Metadata,
     ) -> Result<u64> {
-        let mut parts = relative_components(path)?;
-        let name = parts.pop().expect("validated path");
-        let mut directory = self.duplicate()?;
-        for part in parts {
-            directory = directory.child(part, true, 0o755)?;
-            set_owner(&directory.0, owner)?;
-        }
-        let mut file =
-            directory.open_file(name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o600)?;
+        let (directory, name) = self.parent(path, true)?;
+        let mut file = directory.open_file(
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+            Mode::from(0o600),
+        )?;
         let written =
             std::io::copy(&mut source, &mut file).context("write imported native file")?;
         set_owner(&file, owner)?;
@@ -150,10 +153,7 @@ impl Directory {
             }
             let path = relative.join(&name);
             if relative.as_os_str().is_empty() && name == AGENT_SOCKET && kind.is_socket() {
-                match std::os::unix::net::UnixStream::connect(format!(
-                    "/proc/self/fd/{}/{name}",
-                    self.0.as_raw_fd()
-                )) {
+                match std::os::unix::net::UnixStream::connect(self.fd_path().join(&name)) {
                     Ok(_) => bail!("room Agent socket is still active"),
                     Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => continue,
                     Err(error) => return Err(error).context("inspect room Agent socket"),
@@ -175,27 +175,15 @@ impl Directory {
                 }
             }
             if kind.is_dir() {
-                self.child(&name, false, 0)?.preserve_import(
-                    &destination.child(&name, true, 0o700)?,
+                self.child(&name, None)?.preserve_import(
+                    &destination.child(&name, Some(Mode::RWXU))?,
                     &path,
                     replaced,
                 )?;
             } else {
-                let name = CString::new(name)?;
-                // SAFETY: both directories are owned, and the name is NUL terminated.
-                if unsafe {
-                    libc::linkat(
-                        self.0.as_raw_fd(),
-                        name.as_ptr(),
-                        destination.0.as_raw_fd(),
-                        name.as_ptr(),
-                        0,
-                    )
-                } != 0
-                {
-                    return Err(std::io::Error::last_os_error())
-                        .context("preserve existing room file");
-                }
+                fs::linkat(self, &name, destination, &name, AtFlags::empty())
+                    .map_err(io::Error::from)
+                    .context("preserve existing room file")?;
             }
         }
         let metadata = self.0.metadata()?;
@@ -209,41 +197,19 @@ impl Directory {
         // Restore ACLs before chmod can expose the copied files through group permissions.
         let mut value = vec![0_u8; 64 * 1024];
         for name in [c"system.posix_acl_access", c"system.posix_acl_default"] {
-            // SAFETY: owned descriptors and a writable buffer remain live during the call.
-            let size = unsafe {
-                libc::fgetxattr(
-                    self.0.as_raw_fd(),
-                    name.as_ptr(),
-                    value.as_mut_ptr().cast(),
-                    value.len(),
-                )
-            };
-            if size < 0 {
-                let error = std::io::Error::last_os_error();
-                if !matches!(error.raw_os_error(), Some(libc::ENODATA | libc::ENOTSUP)) {
-                    return Err(error).context("read room directory ACL");
-                }
-                // SAFETY: the descriptor and attribute name remain live during the call.
-                if unsafe { libc::fremovexattr(destination.0.as_raw_fd(), name.as_ptr()) } != 0 {
-                    let error = std::io::Error::last_os_error();
-                    if !matches!(error.raw_os_error(), Some(libc::ENODATA | libc::ENOTSUP)) {
-                        return Err(error).context("remove inherited directory ACL");
+            match fs::fgetxattr(self, name, &mut value) {
+                Ok(size) => fs::fsetxattr(destination, name, &value[..size], XattrFlags::empty())
+                    .map_err(io::Error::from)
+                    .context("preserve room directory ACL")?,
+                Err(Errno::NODATA | Errno::NOTSUP) => match fs::fremovexattr(destination, name) {
+                    Ok(()) | Err(Errno::NODATA | Errno::NOTSUP) => {}
+                    Err(error) => {
+                        return Err(io::Error::from(error))
+                            .context("remove inherited directory ACL");
                     }
-                }
-            } else {
-                // SAFETY: fgetxattr initialized size bytes, and both arguments remain live.
-                if unsafe {
-                    libc::fsetxattr(
-                        destination.0.as_raw_fd(),
-                        name.as_ptr(),
-                        value.as_ptr().cast(),
-                        size as usize,
-                        0,
-                    )
-                } != 0
-                {
-                    return Err(std::io::Error::last_os_error())
-                        .context("preserve room directory ACL");
+                },
+                Err(error) => {
+                    return Err(io::Error::from(error)).context("read room directory ACL");
                 }
             }
         }
@@ -265,7 +231,11 @@ impl Directory {
         for component in absolute.components() {
             match component {
                 Component::RootDir | Component::CurDir => {}
-                Component::Normal(name) => current = current.child_os(name, create, 0o755)?,
+                Component::Normal(name) => {
+                    current = current
+                        .open_child(name, create.then_some(DIRECTORY_MODE))?
+                        .0
+                }
                 _ => bail!("room directory cannot contain parent traversal"),
             }
         }
@@ -292,136 +262,79 @@ impl Directory {
         Ok(entries)
     }
 
-    pub(super) fn existing_parent(&self, relative: &Path) -> Result<Option<(Self, String)>> {
-        let mut parts = relative_components(relative)?;
-        let name = parts.pop().expect("validated path").to_owned();
-        let mut directory = self.duplicate()?;
-        for part in parts {
-            if directory.kind(part)?.is_none() {
-                return Ok(None);
-            }
-            directory = directory.child(part, false, 0o755)?;
+    pub(super) fn child(&self, name: impl AsRef<OsStr>, create: Option<Mode>) -> Result<Self> {
+        let (child, created) = self.open_child(name.as_ref(), create)?;
+        if created {
+            set_owner(&child.0, &self.0.metadata()?)?;
         }
-        Ok(Some((directory, name)))
+        Ok(child)
     }
 
-    pub(super) fn child(&self, name: &str, create: bool, mode: libc::mode_t) -> Result<Self> {
-        self.child_os(OsStr::new(name), create, mode)
-    }
-
-    pub(super) fn child_os(&self, name: &OsStr, create: bool, mode: libc::mode_t) -> Result<Self> {
-        let name = CString::new(name.as_bytes()).context("directory name contains NUL")?;
-        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        // SAFETY: name is NUL-terminated and self owns a directory descriptor.
-        let mut descriptor = unsafe { libc::openat(self.0.as_raw_fd(), name.as_ptr(), flags) };
-        if descriptor < 0
-            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound
-            && create
-        {
-            // SAFETY: same descriptor and name validity as openat above.
-            if unsafe { libc::mkdirat(self.0.as_raw_fd(), name.as_ptr(), mode) } != 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() != std::io::ErrorKind::AlreadyExists {
-                    return Err(error).context("create configuration directory");
+    fn open_child(&self, name: &OsStr, create: Option<Mode>) -> Result<(Self, bool)> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let open = || fs::openat(self, name, flags, Mode::empty());
+        let mut created = false;
+        let descriptor = match (open(), create) {
+            (Err(Errno::NOENT), Some(mode)) => {
+                match fs::mkdirat(self, name, mode) {
+                    Ok(()) => created = true,
+                    Err(Errno::EXIST) => {}
+                    Err(error) => {
+                        return Err(io::Error::from(error))
+                            .context("create configuration directory");
+                    }
                 }
+                self.sync()?;
+                open()
             }
-            self.sync()?;
-            // SAFETY: same descriptor and name validity as openat above.
-            descriptor = unsafe { libc::openat(self.0.as_raw_fd(), name.as_ptr(), flags) };
+            (result, _) => result,
         }
-        if descriptor < 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("cannot open configuration directory without following symlinks");
-        }
-        // SAFETY: successful openat returns a newly owned descriptor.
-        Ok(Self(unsafe { File::from_raw_fd(descriptor) }))
+        .map_err(io::Error::from)
+        .context("cannot open configuration directory without following symlinks")?;
+        Ok((Self(descriptor.into()), created))
     }
 
-    pub(super) fn parent(&self, relative: &Path, create: bool) -> Result<(Self, String)> {
+    pub(super) fn parent<'a>(&self, relative: &'a Path, create: bool) -> Result<(Self, &'a str)> {
         let mut parts = relative_components(relative)?;
-        let name = parts.pop().expect("validated non-empty path").to_owned();
+        let name = parts.pop().expect("validated non-empty path");
         let mut directory = self.duplicate()?;
         for part in parts {
-            directory = directory.child(part, create, 0o755)?;
+            directory = directory.child(part, create.then_some(DIRECTORY_MODE))?;
         }
         Ok((directory, name))
     }
 
     pub(super) fn check_target(&self, relative: &Path) -> Result<()> {
-        let mut parts = relative_components(relative)?;
-        let name = parts.pop().expect("validated non-empty path");
-        let mut directory = self.duplicate()?;
-        for part in parts {
-            match directory.kind(part)? {
-                None => return Ok(()),
-                Some(kind) => ensure!(
-                    kind == libc::S_IFDIR,
-                    "configuration parent must be a directory without symlinks"
-                ),
-            }
-            directory = directory.child(part, false, 0o755)?;
-        }
-        directory.require_regular_or_absent(name)
-    }
-
-    pub(super) fn kind(&self, name: &str) -> Result<Option<libc::mode_t>> {
-        let name = CString::new(name).context("file name contains NUL")?;
-        let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: stat writes to the provided properly sized output buffer.
-        let result = unsafe {
-            libc::fstatat(
-                self.0.as_raw_fd(),
-                name.as_ptr(),
-                metadata.as_mut_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        if result < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::NotFound {
-                return Ok(None);
-            }
-            return Err(error).context("inspect configuration path");
-        }
-        // SAFETY: fstatat initialized the output on success.
-        Ok(Some(
-            unsafe { metadata.assume_init() }.st_mode & libc::S_IFMT,
-        ))
-    }
-
-    fn require_regular_or_absent(&self, name: &str) -> Result<()> {
-        if let Some(kind) = self.kind(name)? {
-            ensure!(
-                kind == libc::S_IFREG,
-                "configuration target must be a regular file without symlinks"
-            );
+        if let Some((parent, name)) = optional(self.parent(relative, false))? {
+            parent.require_regular_or_absent(name)?;
         }
         Ok(())
     }
 
-    pub(super) fn open_file(
-        &self,
-        name: &str,
-        flags: libc::c_int,
-        mode: libc::mode_t,
-    ) -> Result<File> {
-        self.require_regular_or_absent(name)?;
-        let name = CString::new(name).context("file name contains NUL")?;
-        // SAFETY: the descriptor, name and flags are valid; mode is provided for O_CREAT.
-        let descriptor = unsafe {
-            libc::openat(
-                self.0.as_raw_fd(),
-                name.as_ptr(),
-                flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-                mode,
-            )
-        };
-        if descriptor < 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("cannot open configuration file without following symlinks");
+    pub(super) fn kind(&self, name: &str) -> Result<Option<FileType>> {
+        match fs::statat(self, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(metadata) => Ok(Some(FileType::from_raw_mode(metadata.st_mode))),
+            Err(Errno::NOENT) => Ok(None),
+            Err(error) => Err(io::Error::from(error)).context("inspect configuration path"),
         }
-        // SAFETY: successful openat returns a newly owned descriptor.
-        let file = unsafe { File::from_raw_fd(descriptor) };
+    }
+
+    fn require_regular_or_absent(&self, name: &str) -> Result<bool> {
+        match self.kind(name)? {
+            None => Ok(false),
+            Some(FileType::RegularFile) => Ok(true),
+            Some(_) => bail!("configuration target must be a regular file without symlinks"),
+        }
+    }
+
+    pub(super) fn open_file(&self, name: &str, flags: OFlags, mode: Mode) -> Result<File> {
+        self.require_regular_or_absent(name)?;
+        let flags = flags | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let file = File::from(
+            fs::openat(self, name, flags, mode)
+                .map_err(io::Error::from)
+                .context("cannot open configuration file without following symlinks")?,
+        );
         ensure!(
             file.metadata()?.is_file(),
             "configuration must be a regular file"
@@ -429,54 +342,56 @@ impl Directory {
         Ok(file)
     }
 
+    pub(super) fn open_lock(&self) -> Result<File> {
+        let name = super::ROOM_LOCK_FILE;
+        match self.open_file(
+            name,
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL,
+            Mode::from(0o600),
+        ) {
+            Ok(file) => {
+                set_owner(&file, &self.0.metadata()?)?;
+                Ok(file)
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::AlreadyExists) =>
+            {
+                self.open_file(name, OFlags::RDWR, Mode::empty())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub(super) fn replace(&self, name: &str, contents: &[u8], mode: u32) -> Result<()> {
         self.require_regular_or_absent(name)?;
         self.remove_regular_if_present(WRITE_TEMPORARY)?;
         let mut temporary = self.open_file(
             WRITE_TEMPORARY,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-            0o600,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+            Mode::from(0o600),
         )?;
         temporary
             .write_all(contents)
             .context("write configuration replacement")?;
+        set_owner(&temporary, &self.0.metadata()?)?;
         temporary.set_permissions(std::fs::Permissions::from_mode(mode))?;
         temporary
             .sync_all()
             .context("sync configuration replacement")?;
         self.require_regular_or_absent(name)?;
-        self.rename(WRITE_TEMPORARY, name)?;
+        fs::renameat(self, WRITE_TEMPORARY, self, name)
+            .map_err(io::Error::from)
+            .context("publish configuration replacement")?;
         self.sync()
     }
 
-    fn rename(&self, from: &str, to: &str) -> Result<()> {
-        let from = CString::new(from)?;
-        let to = CString::new(to)?;
-        // SAFETY: both names and directory descriptors remain live for the call.
-        if unsafe {
-            libc::renameat(
-                self.0.as_raw_fd(),
-                from.as_ptr(),
-                self.0.as_raw_fd(),
-                to.as_ptr(),
-            )
-        } != 0
-        {
-            return Err(std::io::Error::last_os_error())
-                .context("publish configuration replacement");
-        }
-        Ok(())
-    }
-
     pub(super) fn remove_regular_if_present(&self, name: &str) -> Result<()> {
-        if self.kind(name)?.is_none() {
-            return Ok(());
-        }
-        self.require_regular_or_absent(name)?;
-        let name = CString::new(name)?;
-        // SAFETY: name and the owned directory descriptor are valid.
-        if unsafe { libc::unlinkat(self.0.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-            return Err(std::io::Error::last_os_error()).context("remove configuration file");
+        if self.require_regular_or_absent(name)? {
+            fs::unlinkat(self, name, AtFlags::empty())
+                .map_err(io::Error::from)
+                .context("remove configuration file")?;
         }
         Ok(())
     }
@@ -486,30 +401,42 @@ impl Directory {
     }
 }
 
-pub(super) fn set_owner(file: &File, owner: &std::fs::Metadata) -> Result<()> {
+pub(crate) fn set_owner(file: &File, owner: &std::fs::Metadata) -> Result<()> {
     let current = file.metadata()?;
     if (current.uid(), current.gid()) != (owner.uid(), owner.gid()) {
-        // SAFETY: file owns the descriptor, and uid/gid come from existing metadata.
-        if unsafe { libc::fchown(file.as_raw_fd(), owner.uid(), owner.gid()) } != 0 {
-            return Err(std::io::Error::last_os_error()).context("preserve room ownership");
-        }
+        fchown(file, Some(owner.uid()), Some(owner.gid())).context("preserve room ownership")?;
     }
     Ok(())
 }
 
 #[test]
-fn directory_stays_published_when_parent_sync_fails() -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
+fn publish_rejects_a_destination_created_after_staging() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let output = root.path().join("room");
+    let staged = StagedDirectory::new(&output)?;
+    staged.write(Path::new("save"), &b"new"[..])?;
+    std::fs::create_dir(&output)?;
+    let error = crate::Error::from(staged.publish().unwrap_err());
+    assert_eq!(error.code, crate::ErrorCode::Conflict);
+    assert_eq!(error.details()["errno"], Errno::EXIST.raw_os_error());
+    drop(staged);
+    assert_eq!(std::fs::read_dir(root.path())?.count(), 1);
+    assert!(std::fs::read_dir(output)?.next().is_none());
+    Ok(())
+}
 
+#[test]
+fn directory_stays_published_when_parent_sync_fails() -> Result<()> {
     let root = tempfile::tempdir()?;
     let output = root.path().join("room");
     let mut staged = StagedDirectory::new(&output)?;
     staged.write(Path::new("save"), &b"contents"[..])?;
     // O_PATH permits renameat2 but rejects fsync.
-    let parent = File::options()
-        .read(true)
-        .custom_flags(libc::O_PATH)
-        .open(root.path())?;
+    let parent = File::from(fs::open(
+        root.path(),
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
     let _original = std::mem::replace(&mut staged.parent.0, parent);
     let error = staged.publish().unwrap_err();
     drop(staged);

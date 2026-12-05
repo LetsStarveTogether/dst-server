@@ -14,8 +14,8 @@ use crate::operation::OperationContext;
 
 use crate::configuration::{self, Cluster};
 use crate::driver::{
-    ControlEvent, DriverControl, DriverOptions, DriverState, OriginalSnapshot, RecoveryRequest,
-    TelemetryProfile,
+    ControlEvent, DriverControl, DriverOptions, DriverState, OriginalSnapshot, Recording,
+    RecoveryRequest,
 };
 use crate::files::RoomReader;
 use crate::model::{Error, ErrorCode, Result};
@@ -258,7 +258,7 @@ async fn native(
         .ok_or_else(|| Error::invalid("timeout", "preloader timeout is too large"))?;
     let command = request.mode();
     let options = DriverOptions {
-        profile: TelemetryProfile::Off,
+        recording: Recording::OFF,
         control: DriverControl::Recovery(request),
         extra_args: vec!["-skip_update_server_mods".into(), "-offline".into()],
     };

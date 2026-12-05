@@ -1,30 +1,22 @@
 //! RFC 6901 JSON Pointer lookup and sparse field editing for Room values.
 
 use anyhow::{Context, Result, bail, ensure};
+use jsonptr::{Pointer, Token};
 use serde_json::{Value, json};
 
 use crate::settings::{self, types::Resolve};
 
-pub(crate) fn pointer_within(pointer: &str, prefix: &str) -> bool {
-    pointer == prefix
-        || pointer
-            .strip_prefix(prefix)
-            .is_some_and(|rest| rest.starts_with('/'))
+pub(super) fn parse(path: &str) -> Result<&Pointer> {
+    Pointer::parse(path).context("invalid JSON Pointer")
 }
 
-pub(super) fn check_pointer(pointer: &str) -> Result<()> {
-    ensure!(
-        pointer.is_empty() || pointer.starts_with('/'),
-        "invalid JSON Pointer"
-    );
-    ensure!(
-        pointer
-            .split('~')
-            .skip(1)
-            .all(|tail| tail.starts_with(['0', '1'])),
-        "invalid JSON Pointer escape"
-    );
-    Ok(())
+pub(crate) fn pointer_within(path: &str, prefix: &'static str) -> bool {
+    Pointer::parse(path).is_ok_and(|path| path.starts_with(Pointer::from_static(prefix)))
+}
+
+pub(crate) fn online_field(path: &Pointer) -> bool {
+    path.starts_with(Pointer::from_static("/cluster"))
+        || path.starts_with(Pointer::from_static("/policy"))
 }
 
 pub(crate) fn edit_fields<S: AsRef<str>>(
@@ -43,48 +35,41 @@ pub(crate) fn edit_fields<S: AsRef<str>>(
             .or_insert_with(|| settings::types::WorkshopDownloads::default().resolved());
     }
     for (pointer, change) in changes {
-        edit_pointer(&mut value, &defaults, pointer.as_ref(), change, false)?;
+        edit_pointer(&mut value, &defaults, pointer.as_ref(), Some(change))?;
     }
     for pointer in unset {
-        edit_pointer(&mut value, &defaults, pointer.as_ref(), &Value::Null, true)?;
+        edit_pointer(&mut value, &defaults, pointer.as_ref(), None)?;
     }
     Ok(value)
 }
 
-fn pointer_index(part: &str, length: usize) -> Result<usize> {
-    ensure!(
-        !part.is_empty()
-            && part.bytes().all(|byte| byte.is_ascii_digit())
-            && (part == "0" || !part.starts_with('0')),
-        "invalid JSON Pointer array index"
-    );
-    let index = part
-        .parse::<usize>()
-        .context("invalid JSON Pointer array index")?;
-    ensure!(index < length, "JSON Pointer array index is out of range");
-    Ok(index)
+fn array_index(token: &Token<'_>, len: usize) -> Result<usize> {
+    token
+        .to_index()
+        .context("invalid JSON Pointer array index")?
+        .for_len(len)
+        .context("JSON Pointer array index is out of range")
 }
 
-pub(crate) fn edit_parts(pointer: &str, value: &Value) -> Result<Vec<String>> {
-    check_pointer(pointer)?;
-    let parts: Vec<_> = pointer
-        .split('/')
-        .skip(1)
-        .map(|part| part.replace("~1", "/").replace("~0", "~"))
-        .collect();
+pub(crate) fn edit_path<'a>(path: &'a str, value: Option<&Value>) -> Result<&'a Pointer> {
+    let path = parse(path)?;
+    let (root, tail) = path
+        .split_front()
+        .context("room identity cannot be changed through a configuration field")?;
     ensure!(
-        !parts.is_empty() && parts[0] != "number",
+        root.encoded() != "number",
         "room identity cannot be changed through a configuration field"
     );
     ensure!(
-        matches!(parts[0].as_str(), "cluster" | "policy" | "deployment") || pointer == "/template",
+        matches!(root.encoded(), "cluster" | "policy" | "deployment")
+            || path.as_str() == "/template",
         "edits must target /cluster, /policy, /deployment or the /template label"
     );
-    if parts[0] == "cluster" {
-        let permission = if let Some(field) = parts.get(1) {
-            settings::PERMISSION_FIELDS.contains(&field.as_str())
+    if root.encoded() == "cluster" {
+        let permission = if let Some(field) = tail.first() {
+            settings::PERMISSION_FIELDS.contains(&field.encoded())
         } else {
-            value.as_object().is_some_and(|fields| {
+            value.and_then(Value::as_object).is_some_and(|fields| {
                 settings::PERMISSION_FIELDS
                     .iter()
                     .any(|field| fields.contains_key(*field))
@@ -95,56 +80,57 @@ pub(crate) fn edit_parts(pointer: &str, value: &Value) -> Result<Vec<String>> {
             "permission lists are managed through player commands"
         );
     }
-    Ok(parts)
+    Ok(path)
 }
 
 fn edit_pointer(
     data: &mut Value,
     defaults: &Value,
     pointer: &str,
-    value: &Value,
-    unset: bool,
+    value: Option<&Value>,
 ) -> Result<()> {
-    let mut parts = edit_parts(pointer, value)?;
-    let key = parts.pop().expect("nonempty pointer");
+    let (parent, key) = edit_path(pointer, value)?
+        .split_back()
+        .expect("validated nonempty edit path");
     let mut target = data;
     let mut fallback = defaults;
-    for part in parts {
+    for part in parent.tokens() {
         match target {
             Value::Object(object) => {
-                fallback = &fallback[&part];
-                target = object.entry(part).or_insert_with(|| match fallback {
+                let field = part.decoded();
+                fallback = &fallback[field.as_ref()];
+                // Only inherit the container shape. A prior edit may have cleared the old entries.
+                target = object.entry(field).or_insert_with(|| match fallback {
                     Value::Object(_) => json!({}),
-                    Value::Array(_) => fallback.clone(),
+                    Value::Array(_) => json!([]),
                     _ => Value::Null,
                 });
             }
             Value::Array(array) => {
-                let index = pointer_index(&part, array.len())?;
+                let index = array_index(&part, array.len())?;
                 fallback = &fallback[index];
                 target = &mut array[index];
             }
             _ => bail!("JSON Pointer cannot traverse a scalar"),
         }
     }
-    match target {
-        Value::Object(object) => {
-            if unset {
-                ensure!(
-                    object.remove(&key).is_some(),
-                    "JSON Pointer field is absent"
-                );
-            } else {
-                object.insert(key, value.clone());
-            }
+    match (target, value) {
+        (Value::Object(object), Some(value)) => {
+            object.insert(key.decoded().into_owned(), value.clone());
         }
-        Value::Array(array) if key == "-" && !unset => array.push(value.clone()),
-        Value::Array(array) => {
-            let index = pointer_index(&key, array.len())?;
-            if unset {
-                array.remove(index);
-            } else {
+        (Value::Object(object), None) => {
+            ensure!(
+                object.remove(key.decoded().as_ref()).is_some(),
+                "JSON Pointer field is absent"
+            );
+        }
+        (Value::Array(array), Some(value)) if key.is_next() => array.push(value.clone()),
+        (Value::Array(array), value) => {
+            let index = array_index(&key, array.len())?;
+            if let Some(value) = value {
                 array[index] = value.clone();
+            } else {
+                array.remove(index);
             }
         }
         _ => bail!("JSON Pointer parent is not an object or array"),

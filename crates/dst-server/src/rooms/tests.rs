@@ -293,9 +293,20 @@ fn edits_reject_positional_arrays_that_would_reset_room_configuration() -> Resul
         ("/cluster/shards/forest/settings", json!([])),
         ("/deployment/ports", json!([[31000, 10999]])),
     ] {
-        assert!(room.edit(path, value, false).is_err(), "{path}");
+        assert!(room.with_field(path, value).is_err(), "{path}");
     }
-    let cleared = room.edit("/cluster/downloads/items", json!([]), false)?;
+    let reset = ("/cluster/downloads", json!({}));
+    let append = ("/cluster/downloads/items/-", json!(50));
+    let updated = room.edit_fields(&[reset.clone(), append], &[])?;
+    assert_eq!(updated.get("/cluster/downloads/items")?, json!([50]));
+    let index = "/cluster/downloads/items/0";
+    assert!(
+        room.edit_fields(&[reset.clone(), (index, json!(7))], &[])
+            .is_err()
+    );
+    assert!(room.edit_fields(&[reset], &[index]).is_err());
+
+    let cleared = room.with_field("/cluster/downloads/items", json!([]))?;
     assert_eq!(cleared.get("/cluster/downloads/items")?, json!([]));
     assert_eq!(cleared.get("/cluster/settings/max_players")?, 7);
     Ok(())
@@ -309,7 +320,7 @@ fn edits_validate_once_preserve_secrets_and_handle_defaults_arrays_and_escapes()
         "authorization=fixture-credential".into(),
     );
     let changed = original
-        .edit_many(
+        .edit_fields(
             &[
                 ("/cluster/settings/whitelist_slots", json!(12)),
                 ("/cluster/settings/max_players", json!(12)),
@@ -320,6 +331,10 @@ fn edits_validate_once_preserve_secrets_and_handle_defaults_arrays_and_escapes()
                 ),
                 ("/policy/schedule/0/end", json!("06:00")),
                 ("/deployment/image", json!("quay.io/example/dst:beta")),
+                (
+                    "/deployment/environment/API_KEY",
+                    json!("fixture-credential"),
+                ),
             ],
             &[],
         )
@@ -341,8 +356,16 @@ fn edits_validate_once_preserve_secrets_and_handle_defaults_arrays_and_escapes()
             .contains("fixture-credential")
     );
     assert_eq!(
-        changed.as_value()["deployment"]["environment"]["OTEL_EXPORTER_OTLP_LOGS_HEADERS"],
+        changed.to_value()["deployment"]["environment"]["OTEL_EXPORTER_OTLP_LOGS_HEADERS"],
         "authorization=fixture-credential"
+    );
+    assert_eq!(
+        changed.get("/deployment/environment/API_KEY").unwrap(),
+        "**********"
+    );
+    assert_eq!(
+        changed.deployment.environment["API_KEY"],
+        "fixture-credential"
     );
     assert_eq!(changed.cluster.resolved()["token"], "test-token");
     assert_eq!(original.get("/cluster/settings/max_players").unwrap(), 9);
@@ -354,40 +377,38 @@ fn edits_validate_once_preserve_secrets_and_handle_defaults_arrays_and_escapes()
     );
     assert!(
         original
-            .edit("/cluster/settings/whitelist_slots", json!(12), false)
+            .with_field("/cluster/settings/whitelist_slots", json!(12))
             .is_err()
     );
     assert!(
         changed
-            .edit("/cluster/settings/max_players", json!(65), false)
+            .with_field("/cluster/settings/max_players", json!(65))
             .is_err()
     );
     let reset = changed
-        .edit("/policy/schedule/0", Value::Null, true)
+        .without_field("/policy/schedule/0")
         .unwrap()
-        .edit("/deployment/image", Value::Null, true)
+        .without_field("/deployment/image")
         .unwrap()
-        .edit("/cluster/settings/max_snapshots", Value::Null, true)
+        .without_field("/cluster/settings/max_snapshots")
         .unwrap();
     assert!(reset.policy.schedule.is_empty());
     assert_eq!(reset.deployment.image, DeploymentOptions::default().image);
     assert_eq!(reset.get("/cluster/settings/max_snapshots").unwrap(), 6);
     assert!(
         reset
-            .edit("/cluster/settings/max_snapshots", Value::Null, true)
+            .without_field("/cluster/settings/max_snapshots")
             .is_err()
     );
     let changed = changed
-        .edit(
+        .with_field(
             "/cluster/shards/forest/mods/entries/custom",
             json!({"configuration_options":{"a/b~c":"old"}}),
-            false,
         )
         .unwrap()
-        .edit(
+        .with_field(
             "/cluster/shards/forest/mods/entries/custom/configuration_options/a~1b~0c",
             json!("new"),
-            false,
         )
         .unwrap();
     assert_eq!(
@@ -406,24 +427,21 @@ fn edits_validate_once_preserve_secrets_and_handle_defaults_arrays_and_escapes()
         "/policy/schedule/-1",
         "/policy/schedule/1",
     ] {
-        assert!(
-            changed.edit(pointer, Value::Null, true).is_err(),
-            "{pointer}"
-        );
+        assert!(changed.without_field(pointer).is_err(), "{pointer}");
     }
     assert!(
         changed
-            .edit("/cluster", json!({"blocklist":"new"}), false)
+            .with_field("/cluster", json!({"blocklist":"new"}))
             .is_err()
     );
     assert!(
         changed
-            .edit("/policy/timezone", json!("invalid"), false)
+            .with_field("/policy/timezone", json!("invalid"))
             .is_err()
     );
     assert!(
         changed
-            .edit("/policy/schedule", json!([["20:00", "02:00"]]), false)
+            .with_field("/policy/schedule", json!([["20:00", "02:00"]]))
             .is_err()
     );
 }
@@ -433,12 +451,12 @@ fn saving_an_unset_ini_field_restores_the_native_default() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = RoomStore::new(directory.path());
     let field = "/cluster/settings/max_snapshots";
-    store.save(&ordinary().edit(field, json!(8), false)?)?;
+    store.save(&ordinary().with_field(field, json!(8))?)?;
     let loaded = store.load(299)?;
     assert_eq!(loaded.get(field)?, 8);
-    store.save(&loaded.edit(field, Value::Null, true)?)?;
+    store.save(&loaded.without_field(field)?)?;
     let saved = store.load(299)?;
-    assert!(saved.as_value().pointer(field).is_none());
+    assert!(saved.to_value().pointer(field).is_none());
     assert_eq!(saved.get(field)?, 6);
     Ok(())
 }
@@ -472,7 +490,10 @@ fn store_round_trip_keeps_live_lists_saves_control_state_and_existing_keys() {
     state.save(&mut guard).unwrap();
     guard
         .update_state(|state| {
-            state.insert("recovery".into(), json!({"used":true}));
+            state.insert(
+                "recovery".into(),
+                json!({"phase":"used","shards":["forest","cave"]}),
+            );
             Ok(())
         })
         .unwrap();
@@ -482,7 +503,7 @@ fn store_round_trip_keeps_live_lists_saves_control_state_and_existing_keys() {
     drop(guard);
     let previous = store.load(16).unwrap();
     let changed = previous
-        .edit("/cluster/settings/max_players", json!(12), false)
+        .with_field("/cluster/settings/max_players", json!(12))
         .unwrap();
     assert_eq!(store.save(&changed).unwrap(), [root.join("cluster.ini")]);
     assert_eq!(
@@ -500,10 +521,10 @@ fn store_round_trip_keeps_live_lists_saves_control_state_and_existing_keys() {
             .is_none()
     );
     assert_eq!(loaded.cluster.resolved()["settings"]["cluster_key"], key);
-    let new_label = loaded.edit("/template", json!("custom"), false).unwrap();
+    let new_label = loaded.with_field("/template", json!("custom")).unwrap();
     store.save(&new_label).unwrap();
     let policy_edit = loaded
-        .edit("/policy/mod_auto_update", json!(false), false)
+        .with_field("/policy/mod_auto_update", json!(false))
         .unwrap();
     let native = fs::read(root.join("cluster.ini")).unwrap();
     store.save_policy(&policy_edit).unwrap();
@@ -513,7 +534,7 @@ fn store_round_trip_keeps_live_lists_saves_control_state_and_existing_keys() {
     assert_eq!(control["template"], "custom");
     assert_eq!(control["policy"]["mod_auto_update"], false);
     assert_eq!(crate::policy::PolicyState::load(&guard).unwrap(), state);
-    assert_eq!(control["recovery"]["used"], true);
+    assert_eq!(control["recovery"]["phase"], "used");
     assert!(!control.contains_key("cluster"));
     assert!(!control.contains_key("deployment"));
     drop(guard);

@@ -49,7 +49,7 @@ class RoomSpec(Record):
     def from_room(cls, room: Room) -> Self:
         return cls.from_dict(room._spec())  # ruff: ignore[private-member-access]
 
-    def room(self, number: int) -> Room:
+    def to_room(self, number: int) -> Room:
         """Create a validated snapshot for a numbered room."""
         return Room(
             number=number,

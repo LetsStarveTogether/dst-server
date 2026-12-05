@@ -68,7 +68,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(names: &[&str]) -> Self {
+    async fn new(names: &[&str]) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("cluster");
         fs::create_dir(&root).unwrap();
@@ -115,6 +115,7 @@ impl Fixture {
             EventHub::default(),
             Default::default(),
         )
+        .await
         .unwrap();
         Self {
             _temp: temp,
@@ -179,7 +180,7 @@ impl Fixture {
 
 #[tokio::test]
 async fn replacing_one_failed_world_invalidates_both_before_any_rollback() {
-    let fixture = Fixture::new(&["Master", "Caves"]);
+    let fixture = Fixture::new(&["Master", "Caves"]).await;
     let caves = fixture.root.join("Caves/save/session/SESSION1/0000000003");
     let master = fixture.root.join("Master/save/session/SESSION0/0000000003");
     fixture.fail_load(&["Master", "Caves"]);
@@ -206,7 +207,7 @@ async fn replacing_one_failed_world_invalidates_both_before_any_rollback() {
 
 #[tokio::test]
 async fn replacement_after_catalog_must_still_cancel_before_pinning() {
-    let fixture = Fixture::new(&["Master", "Caves"]);
+    let fixture = Fixture::new(&["Master", "Caves"]).await;
     fixture.confirm();
     let catalogs = fixture.catalog().await.unwrap();
     let world = fixture.root.join("Master/save/session/SESSION0/0000000003");
@@ -225,7 +226,7 @@ async fn replacement_after_catalog_must_still_cancel_before_pinning() {
 #[tokio::test]
 async fn a_shard_that_failed_once_cannot_supply_the_selected_rollback_target() {
     for (both_first, repaired) in [(false, true), (true, true), (false, false), (true, false)] {
-        let fixture = Fixture::new(&["Master", "Caves"]);
+        let fixture = Fixture::new(&["Master", "Caves"]).await;
         let caves = fixture.root.join("Caves/save/session/SESSION1");
         for suffix in ["", ".meta"] {
             fs::remove_file(caves.join(format!("0000000003{suffix}"))).unwrap();
@@ -246,7 +247,7 @@ async fn a_shard_that_failed_once_cannot_supply_the_selected_rollback_target() {
         fs::write(master_catalog, catalog.to_string()).unwrap();
         fixture.fail_load(if both_first { single } else { both });
         assert!(
-            matches!(fixture.state(), RecoveryState::Confirmed {files, rollback_before: Some(3)} if files.len() == 2)
+            matches!(fixture.state(), RecoveryState::Confirmed {files, rollback_before: 3} if files.len() == 2)
         );
 
         let cave_world = caves.join("0000000002");
@@ -271,7 +272,7 @@ async fn a_shard_that_failed_once_cannot_supply_the_selected_rollback_target() {
 
 #[tokio::test]
 async fn requires_exactly_one_control_frame_and_no_world_activity() {
-    let fixture = Fixture::new(&["Master"]);
+    let fixture = Fixture::new(&["Master"]).await;
     for scenario in [
         "empty",
         "duplicate",
@@ -291,7 +292,7 @@ async fn requires_exactly_one_control_frame_and_no_world_activity() {
 
 #[tokio::test]
 async fn native_refusals_preserve_repair_reasons_and_cannot_signal_shutdown() {
-    let fixture = Fixture::new(&["Master"]);
+    let fixture = Fixture::new(&["Master"]).await;
     for (reason, expected, repair) in [
         ("missing_session", "missing_session", true),
         ("fixture refusal", "native_recovery_failed", false),
@@ -309,7 +310,7 @@ async fn native_refusals_preserve_repair_reasons_and_cannot_signal_shutdown() {
 
 #[tokio::test]
 async fn missing_world_file_field_cannot_move_recovery_to_an_older_snapshot() {
-    let fixture = Fixture::new(&["Master"]);
+    let fixture = Fixture::new(&["Master"]).await;
     fixture.confirm();
     let path = fixture.root.join("Master/catalog");
     let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -332,7 +333,7 @@ async fn missing_world_file_field_cannot_move_recovery_to_an_older_snapshot() {
 
 #[tokio::test]
 async fn snapshot_zero_is_only_a_catalog_placeholder() {
-    let fixture = Fixture::new(&["Master"]);
+    let fixture = Fixture::new(&["Master"]).await;
     fixture.confirm();
     let path = fixture.root.join("Master/catalog");
     let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -362,7 +363,7 @@ async fn snapshot_zero_is_only_a_catalog_placeholder() {
 
 #[tokio::test]
 async fn catalog_accepts_extra_snapshot_fields_but_rejects_positional_arrays() {
-    let fixture = Fixture::new(&["Master"]);
+    let fixture = Fixture::new(&["Master"]).await;
     let path = fixture.root.join("Master/catalog");
     let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     record["snapshots"][0]["extra"] = json!(true);
@@ -380,7 +381,7 @@ async fn catalog_accepts_extra_snapshot_fields_but_rejects_positional_arrays() {
 
 #[tokio::test]
 async fn reads_native_catalog_without_metadata_and_rejects_unsafe_evidence() {
-    let fixture = Fixture::new(&["Master", "Caves"]);
+    let fixture = Fixture::new(&["Master", "Caves"]).await;
     fs::remove_file(
         fixture
             .root
@@ -441,7 +442,7 @@ async fn reads_native_catalog_without_metadata_and_rejects_unsafe_evidence() {
 
 #[tokio::test]
 async fn interrupted_preparation_rechecks_the_fixed_target_before_starting() {
-    let fixture = Fixture::new(&["Master", "Caves"]);
+    let fixture = Fixture::new(&["Master", "Caves"]).await;
     fixture.confirm();
     let catalogs = fixture.catalog().await.unwrap();
     let target = fixture
@@ -517,7 +518,7 @@ async fn interrupted_preparation_rechecks_the_fixed_target_before_starting() {
 
 #[tokio::test]
 async fn verifies_player_files_even_after_a_valid_native_receipt() {
-    let fixture = Fixture::new(&["Master", "Caves"]);
+    let fixture = Fixture::new(&["Master", "Caves"]).await;
     fixture.confirm();
     let player = fixture.root.join("Master/save/session/SESSION0/player");
     fs::create_dir(&player).unwrap();
@@ -545,7 +546,7 @@ async fn verifies_player_files_even_after_a_valid_native_receipt() {
 
 #[tokio::test]
 async fn every_native_load_gets_its_own_timeout_and_catalog_is_read_once() {
-    let fixture = Fixture::new(&["Master", "Caves"]);
+    let fixture = Fixture::new(&["Master", "Caves"]).await;
     fixture.confirm();
     for name in ["Master", "Caves"] {
         fs::write(fixture.root.join(name).join("hold-catalog"), "").unwrap();
@@ -577,7 +578,7 @@ async fn every_native_load_gets_its_own_timeout_and_catalog_is_read_once() {
 
 #[tokio::test]
 async fn cancellation_and_timeout_reap_native_before_releasing_room() {
-    let fixture = Fixture::new(&["Master"]);
+    let fixture = Fixture::new(&["Master"]).await;
     fixture.scenario("Master", "sleep");
     let room = fixture.room.clone();
     let task = tokio::spawn(async move { catalog(room, Duration::from_secs(20)).await });
@@ -620,7 +621,7 @@ async fn cancellation_and_timeout_reap_native_before_releasing_room() {
 
 #[tokio::test]
 async fn service_handoff_cancels_the_current_preloader_before_another_shard_can_launch() {
-    let fixture = Fixture::new(&["Master", "Caves"]);
+    let fixture = Fixture::new(&["Master", "Caves"]).await;
     fixture.scenario("Master", "sleep");
     let room = fixture.room.clone();
     let catalog = tokio::spawn(async move { catalog(room, Duration::from_secs(20)).await });

@@ -2,7 +2,6 @@
 
 mod evidence;
 mod failure;
-mod legacy;
 mod progress;
 
 pub use evidence::RecordedLoad;
@@ -10,12 +9,10 @@ pub use evidence::RecordedLoad;
 use failure::classify;
 pub(crate) use failure::verified_load_failure;
 pub use failure::{
-    ClosedReason, ControlFailure, ControlFailureReason, FailedLoad, Failure, FailureCause,
-    FailureRecord, FailureStage, FailureTrigger, FailureTriggerKind, RecoveryErrorReason,
-    ShardCause, ShardFailure,
+    ControlFailure, ControlFailureReason, FailedLoad, Failure, FailureCause, FailureRecord,
+    FailureStage, FailureTrigger, FailureTriggerKind, RecoveryErrorReason, ShardCause,
+    ShardFailure,
 };
-pub use legacy::Legacy as LegacyRecovery;
-pub(crate) use legacy::{legacy_status, upgrade};
 use progress::Progress;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -139,14 +136,12 @@ pub enum RecoveryState {
     },
     Confirmed {
         files: FailedFiles,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        rollback_before: Option<u64>,
+        rollback_before: u64,
     },
     Pinned {
         target: FixedTarget,
     },
     Used {
-        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
         shards: BTreeSet<String>,
     },
 }
@@ -189,14 +184,7 @@ pub fn load(room: &RoomReader) -> Result<RecoveryState> {
 pub(crate) fn decode(
     document: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<RecoveryState> {
-    let Some(value) = document.get("recovery") else {
-        return Ok(RecoveryState::default());
-    };
-    let state = if value.get("phase").is_some() {
-        crate::files::state_section(document, "recovery")?
-    } else {
-        legacy::decode(value)?
-    };
+    let state: RecoveryState = crate::files::state_section(document, "recovery")?;
     state.validate()?;
     Ok(state)
 }
@@ -211,23 +199,23 @@ impl RecoveryState {
                     crate::configuration::validate_configured_shard_name(shard)?;
                     ids.insert(record.file.snapshot(shard)?.0);
                     ensure!(
-                        record.sha256.as_deref().is_none_or(valid_digest),
+                        valid_digest(&record.sha256),
                         "invalid failed world fingerprint on {shard}"
                     );
                 }
                 if let RecoveryState::Confirmed {
-                    rollback_before: Some(id),
-                    ..
+                    rollback_before, ..
                 } = self
                 {
                     ensure!(
-                        ids.contains(id),
+                        ids.contains(rollback_before),
                         "rollback bound does not match a recorded failure"
                     );
                 }
             }
             RecoveryState::Pinned { target } => target.validate()?,
             RecoveryState::Used { shards } => {
+                ensure!(!shards.is_empty(), "no recovered shards");
                 for name in shards {
                     crate::configuration::validate_configured_shard_name(name)?;
                 }
@@ -477,11 +465,7 @@ pub(crate) fn select_target(
         RecoveryState::Confirmed {
             files,
             rollback_before,
-        } => (
-            files,
-            rollback_before
-                .context("confirmed recovery is missing its repeated snapshot number")?,
-        ),
+        } => (files, rollback_before),
         RecoveryState::Clear {} => return Ok(None),
         _ => anyhow::bail!("automatic rollback requires repeated native load evidence"),
     };

@@ -184,25 +184,6 @@ impl RecoveryErrorReason {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClosedReason {
-    Disk,
-    Permission,
-    Configuration,
-    Mods,
-    UnknownFailure,
-    UnprovenSnapshots,
-    SessionChanged,
-    SnapshotGapExceeded,
-    CurrentSaveChanged,
-    UnprovenLoadFailure,
-    CurrentRetriesExhausted,
-    RollbackAlreadyUsed,
-    NoPreviousCompleteSnapshot,
-    RecoveryTargetFailed,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FailureRecord {

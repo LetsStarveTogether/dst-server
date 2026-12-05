@@ -1,6 +1,6 @@
 use super::*;
 use crate::test_support::paused_before_exec;
-use std::os::fd::{AsRawFd, FromRawFd};
+use rustix::io::{FdFlags, fcntl_getfd};
 use std::os::unix::fs::PermissionsExt;
 
 #[test]
@@ -45,10 +45,10 @@ fn dropping_room_lock_releases_it_before_an_unrelated_child_executes() {
     let root = tempfile::tempdir().unwrap();
     let lock = RoomLock::try_acquire(root.path()).unwrap();
     // CLOEXEC closes the child's copy only after exec, not when fork returns.
-    // SAFETY: the lock owns the queried descriptor; F_GETFD has no side effects.
-    assert_ne!(
-        unsafe { libc::fcntl(lock._lock.raw_parts().0, libc::F_GETFD) } & libc::FD_CLOEXEC,
-        0
+    assert!(
+        fcntl_getfd(&lock._lock.file)
+            .unwrap()
+            .contains(FdFlags::CLOEXEC)
     );
     let resume = paused_before_exec(|| Ok(()));
     drop(lock);
@@ -61,39 +61,24 @@ fn dropping_room_lock_releases_it_before_an_unrelated_child_executes() {
 fn dropping_an_inherited_room_lock_cannot_unlock_its_parent() {
     let root = tempfile::tempdir().unwrap();
     let lock = RoomLock::try_acquire(root.path()).unwrap();
-    let (lock_fd, owner_pid) = lock._lock.raw_parts();
-    let directory_fd = lock.root.0.as_raw_fd();
+    // Prepare the copy before fork so Drop never touches the allocator in the child.
+    let mut inherited = Some(RoomLock {
+        _lock: lock._lock.clone_for_child(),
+        reader: RoomReader {
+            directory: PathBuf::new(),
+            root: lock.root.duplicate().unwrap(),
+        },
+    });
     let resume = paused_before_exec(move || {
-        // Reconstruct the inherited guard with an empty path so Drop performs
-        // no allocation/deallocation in the child. dup, getpid, flock and close
-        // are async-signal-safe and refer to the same inherited lock description.
-        // SAFETY: the parent retains both descriptors throughout this callback.
-        let directory_fd = unsafe { libc::dup(directory_fd) };
-        if directory_fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: dup returned a newly owned descriptor.
-        let directory = unsafe { File::from_raw_fd(directory_fd) };
-        // SAFETY: the parent retains the source lock descriptor.
-        let lock_fd = unsafe { libc::dup(lock_fd) };
-        if lock_fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        drop(RoomLock {
-            // SAFETY: dup returned a newly owned descriptor.
-            _lock: unsafe { ProcessFileLock::from_raw_parts(lock_fd, owner_pid) },
-            reader: RoomReader {
-                directory: PathBuf::new(),
-                root: Directory(directory),
-            },
-        });
+        drop(inherited.take());
         Ok(())
     });
     let second = RoomLock::try_acquire(root.path());
+    drop(lock);
+    let reacquired = RoomLock::try_acquire(root.path());
     resume();
     assert!(second.is_err(), "child Drop released its parent's lock");
-    drop(lock);
-    assert!(RoomLock::try_acquire(root.path()).is_ok());
+    assert!(reacquired.is_ok(), "parent Drop did not release its lock");
 }
 use serde_json::json;
 use std::fs;
@@ -118,7 +103,10 @@ fn changes() -> FileChanges {
 
 #[test]
 fn native_data_reads_and_offline_writes_preserve_permissions() {
-    let root = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(parent.path()).unwrap();
+    // Exercise administrator edits when the test environment permits a second UID.
+    let _ = std::os::unix::fs::chown(root.path(), Some(1001), Some(1001));
     fs::write(root.path().join("adminlist.txt"), "KU_new_game_write\n").unwrap();
     let mut lock = RoomLock::try_acquire(root.path()).unwrap();
     let error = RoomLock::try_acquire(root.path())
@@ -133,6 +121,15 @@ fn native_data_reads_and_offline_writes_preserve_permissions() {
         .write_files(changes(), Vec::new(), PermissionFiles::Preserve)
         .unwrap();
     assert_eq!(written.len(), 3);
+    let owner = root.path().metadata().unwrap();
+    for name in [ROOM_LOCK_FILE, "cluster.ini", "A", "A/server.ini"] {
+        let meta = root.path().join(name).metadata().unwrap();
+        assert_eq!(
+            (meta.uid(), meta.gid()),
+            (owner.uid(), owner.gid()),
+            "{name}"
+        );
+    }
     assert_eq!(
         lock.read_ini("cluster.ini").unwrap()["gameplay"]["max_players"],
         "12"
@@ -224,6 +221,9 @@ fn invalid_input_and_permission_replacement_fail_before_writing() {
         "a//b",
         "a/./b",
         ".dst-room.lock",
+        ".dst.turso",
+        ".dst.turso-wal",
+        ".dst.turso-tshm",
         ".dst-server.json",
         "adminlist.txt",
     ] {
@@ -309,7 +309,8 @@ fn symlinks_are_rejected_during_read_and_write() {
 fn setting_driver_options_preserves_room_state_and_updates_shard_launch_files() {
     let root = tempfile::tempdir().unwrap();
     let current = root.path().join(STATE_FILE);
-    let state = r#"{"policy":{"idle_regeneration":false},"recovery":{"restarts_used":2}}"#;
+    let state =
+        r#"{"policy":{"idle_regeneration":false},"recovery":{"phase":"used","shards":["Master"]}}"#;
     fs::write(&current, state).unwrap();
     let room = RoomLock::try_acquire(root.path()).unwrap();
     for shard in ["Master", "Caves"] {
@@ -324,7 +325,10 @@ fn setting_driver_options_preserves_room_state_and_updates_shard_launch_files() 
     for shard in ["Master", "Caves"] {
         let file = root.path().join(shard).join("dst_server_driver.json");
         let launch: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
-        assert_eq!(launch, json!({"driver":{"nonce":nonce,"profile":"play"}}));
+        assert_eq!(
+            launch,
+            json!({"driver":{"nonce":nonce,"recording":{"statistics":true,"game_logs":true}}})
+        );
     }
     assert_eq!(fs::read_to_string(current).unwrap(), state);
 }
@@ -368,13 +372,16 @@ fn state_updates_preserve_other_fields_and_report_bad_data() {
     })
     .unwrap();
     lock.update_state(|control| {
-        control.insert("recovery".into(), json!({"restarts_used": 1}));
+        control.insert(
+            "recovery".into(),
+            json!({"phase":"used","shards":["Master"]}),
+        );
         Ok(())
     })
     .unwrap();
     assert_eq!(
         Value::Object(lock.read_state().unwrap()),
-        json!({"policy": {"mod_auto_update": true}, "recovery": {"restarts_used": 1}})
+        json!({"policy": {"mod_auto_update": true}, "recovery": {"phase":"used","shards":["Master"]}})
     );
     let inode = fs::metadata(root.path().join(STATE_FILE)).unwrap().ino();
     lock.update_state(|_| Ok(())).unwrap();

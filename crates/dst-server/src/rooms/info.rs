@@ -212,7 +212,7 @@ mod tests {
             })
         );
         let disabled = room
-            .edit("/cluster/settings/mods_enabled", json!(false), false)
+            .with_field("/cluster/settings/mods_enabled", json!(false))
             .unwrap();
         assert!(disabled.public_info(None).unwrap().workshop_ids.is_empty());
     }

@@ -148,7 +148,7 @@ fn repeated_decode_pins_the_nearest_common_save_and_resumes_only_old_shards() {
     };
     observe_failure(&mut room, &both).unwrap();
     assert!(
-        matches!(load(&room).unwrap(), RecoveryState::Confirmed { files, rollback_before: Some(54) } if files.len() == 2)
+        matches!(load(&room).unwrap(), RecoveryState::Confirmed { files, rollback_before: 54 } if files.len() == 2)
     );
     let mut gap = catalogs.clone();
     gap.get_mut("Caves")
@@ -296,6 +296,9 @@ fn only_verified_native_decode_failures_allow_rollback() {
     ready.native_ready = true;
     ready.runtime = Some(Runtime {
         session_id: "SESSION".into(),
+        seed: None,
+        app_version: None,
+        seeded_regeneration: false,
         snapshot: 2,
         shard_id: "1".into(),
         is_master_shard: true,

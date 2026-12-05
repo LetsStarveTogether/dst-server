@@ -4,27 +4,31 @@
 mod directory;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{CString, OsStr};
+use std::ffi::OsStr;
 use std::fs::{File, TryLockError};
-use std::io::{ErrorKind, Read};
-use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::io::{self, ErrorKind, Read};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use rustix::fs::{
+    Access, AtFlags, FileType, Mode, OFlags, RenameFlags, accessat, openat, renameat_with,
+};
+use rustix::io::Errno;
 use serde_json::{Map, Value};
 
 use crate::{configuration, lua, policy};
-pub(crate) use directory::StagedDirectory;
-use directory::{Directory, set_owner};
+use directory::Directory;
+pub(crate) use directory::{StagedDirectory, set_owner};
 
 pub const AGENT_SOCKET: &str = ".dst-agent.sock";
 pub const ROOM_LOCK_FILE: &str = ".dst-room.lock";
+pub const ACTIVITY_FILE: &str = ".dst.turso";
 pub const STATE_FILE: &str = ".dst-server.json";
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 pub const MAX_CONFIG_FILES: usize = 1024;
 pub const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
+const DIRECTORY_MODE: Mode = Mode::from_raw_mode(0o755);
 const WRITE_TEMPORARY: &str = ".dst-config-write.tmp";
 const PERMISSION_FILES: [&str; 3] = ["adminlist.txt", "whitelist.txt", "blocklist.txt"];
 
@@ -129,6 +133,16 @@ pub(crate) fn optional<T>(opened: Result<T>) -> Result<Option<T>> {
     }
 }
 
+pub(crate) fn open_regular(path: &Path) -> Result<File> {
+    let parent = RoomReader::open(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?;
+    let name = path.file_name().context("path must name a file")?;
+    parent.open_regular(Path::new(name))
+}
+
 fn read_config(file: &File) -> Result<Vec<u8>> {
     read_bounded_file(
         file,
@@ -156,10 +170,15 @@ impl RoomReader {
     }
 
     pub(crate) fn open_agent_socket(&self) -> Result<File> {
-        let socket = File::options()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
-            .open(self.fd_path().join(AGENT_SOCKET))?;
+        let socket = File::from(
+            openat(
+                &self.root,
+                AGENT_SOCKET,
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)?,
+        );
         let metadata = socket.metadata()?;
         ensure!(
             metadata.file_type().is_socket() && metadata.nlink() == 1,
@@ -193,30 +212,24 @@ impl RoomReader {
     }
 
     pub(crate) fn check_game_storage_access(&self) -> Result<()> {
-        for name in [c".", c"trash", c"Agreements"] {
-            // SAFETY: the room owns the directory descriptor and each name is NUL-terminated.
-            if unsafe {
-                libc::faccessat(
-                    self.root.0.as_raw_fd(),
-                    name.as_ptr(),
-                    libc::W_OK | libc::X_OK,
-                    libc::AT_EACCESS,
-                )
-            } == 0
-            {
-                continue;
+        for name in [".", "trash", "Agreements"] {
+            match accessat(
+                &self.root,
+                name,
+                Access::WRITE_OK | Access::EXEC_OK,
+                AtFlags::EACCESS,
+            ) {
+                Ok(()) => {}
+                Err(Errno::NOENT) if name != "." => {}
+                Err(error) => {
+                    return Err(io::Error::from(error)).with_context(|| {
+                        format!(
+                            "game storage directory {} must be writable and searchable",
+                            self.directory.join(name).display()
+                        )
+                    });
+                }
             }
-            let error = std::io::Error::last_os_error();
-            if name != c"." && error.kind() == ErrorKind::NotFound {
-                continue;
-            }
-            let path = self.directory.join(name.to_str()?);
-            return Err(error).with_context(|| {
-                format!(
-                    "game storage directory {} must be writable and searchable",
-                    path.display()
-                )
-            });
         }
         Ok(())
     }
@@ -247,20 +260,20 @@ impl RoomReader {
 
     pub(crate) fn open_regular(&self, relative: impl AsRef<Path>) -> Result<File> {
         let (parent, name) = self.root.parent(relative.as_ref(), false)?;
-        parent.open_file(&name, libc::O_RDONLY, 0)
+        parent.open_file(name, OFlags::RDONLY, Mode::empty())
     }
 
-    pub(crate) fn entry_type(&self, relative: &Path) -> Result<Option<libc::mode_t>> {
-        let Some((parent, name)) = self.root.existing_parent(relative)? else {
+    pub(crate) fn entry_type(&self, relative: &Path) -> Result<Option<FileType>> {
+        let Some((parent, name)) = optional(self.root.parent(relative, false))? else {
             return Ok(None);
         };
-        parent.kind(&name)
+        parent.kind(name)
     }
 
     pub(crate) fn has_file(&self, relative: &Path) -> Result<bool> {
         match self.entry_type(relative)? {
             None => Ok(false),
-            Some(libc::S_IFREG) => Ok(true),
+            Some(FileType::RegularFile) => Ok(true),
             Some(_) => bail!("{} must be a regular file", relative.display()),
         }
     }
@@ -274,7 +287,7 @@ impl RoomReader {
             return self.root.entries();
         }
         let (parent, name) = self.root.parent(relative, false)?;
-        parent.child(&name, false, 0o755)?.entries()
+        parent.child(name, None)?.entries()
     }
 
     /// Immediate directory names, excluding controller and shared Mod directories.
@@ -335,7 +348,11 @@ impl RoomReader {
     }
 
     fn state_file(&self) -> Result<Option<Map<String, Value>>> {
-        let Some(file) = optional(self.root.open_file(STATE_FILE, libc::O_RDONLY, 0))? else {
+        let Some(file) = optional(
+            self.root
+                .open_file(STATE_FILE, OFlags::RDONLY, Mode::empty()),
+        )?
+        else {
             return Ok(None);
         };
         let value: Value = crate::model::parse_unique_json(&read_config(&file)?)
@@ -373,7 +390,7 @@ impl ProcessFileLock {
     pub(crate) fn try_lock(file: File, busy_context: &'static str) -> Result<Self> {
         file.try_lock()
             .map_err(|error| match error {
-                TryLockError::WouldBlock => std::io::Error::from_raw_os_error(libc::EWOULDBLOCK),
+                TryLockError::WouldBlock => Errno::WOULDBLOCK.into(),
                 TryLockError::Error(error) => error,
             })
             .context(busy_context)?;
@@ -384,17 +401,10 @@ impl ProcessFileLock {
     }
 
     #[cfg(test)]
-    pub(crate) fn raw_parts(&self) -> (std::os::fd::RawFd, u32) {
-        (self.file.as_raw_fd(), self.owner_pid)
-    }
-
-    #[cfg(test)]
-    pub(crate) unsafe fn from_raw_parts(fd: std::os::fd::RawFd, owner_pid: u32) -> Self {
-        use std::os::fd::FromRawFd;
-        // SAFETY: caller transfers a newly owned descriptor (for example from dup).
+    pub(crate) fn clone_for_child(&self) -> Self {
         Self {
-            file: unsafe { File::from_raw_fd(fd) },
-            owner_pid,
+            file: self.file.try_clone().unwrap(),
+            owner_pid: self.owner_pid,
         }
     }
 }
@@ -450,10 +460,7 @@ impl RoomLock {
     }
 
     pub(crate) fn from_reader(reader: RoomReader) -> Result<Self> {
-        let lock = match reader
-            .root
-            .open_file(ROOM_LOCK_FILE, libc::O_RDWR | libc::O_CREAT, 0o600)
-        {
+        let lock = match reader.root.open_lock() {
             Ok(lock) => lock,
             Err(error) => {
                 // Import may have exchanged and already removed our opened directory.
@@ -497,9 +504,9 @@ impl RoomLock {
 
     pub(crate) fn write_driver_options(&self, shard: &str, encoded: &[u8]) -> Result<()> {
         configuration::validate_configured_shard_name(shard)?;
-        let directory = self.root.child(shard, false, 0o755)?;
+        let directory = self.root.child(shard, None)?;
         ensure!(
-            directory.kind("server.ini")? == Some(libc::S_IFREG),
+            directory.kind("server.ini")? == Some(FileType::RegularFile),
             "{shard} has no regular server.ini"
         );
         directory.replace("dst_server_driver.json", encoded, 0o600)
@@ -551,7 +558,7 @@ impl RoomLock {
         let discarded = destination.with_file_name(&temporary_name);
         let mut published = false;
         let result = (|| -> Result<T> {
-            let root = parent.child_os(&temporary_name, false, 0o700)?;
+            let root = parent.child(&temporary_name, None)?;
             set_owner(&root.0, &self.root.0.metadata()?)?;
             root.write_imported(changes)?;
             self.root.preserve_import(&root, Path::new(""), replaced)?;
@@ -559,26 +566,20 @@ impl RoomLock {
                 directory: discarded.clone(),
                 root,
             })?;
-            let current = parent.child_os(name, false, 0)?.0.metadata()?;
+            let current = parent.child(name, None)?.0.metadata()?;
             ensure!(
                 (current.dev(), current.ino()) == (opened.dev(), opened.ino()),
                 "room directory changed during import"
             );
-            let source = CString::new(temporary_name.as_bytes())?;
-            let destination = CString::new(name.as_bytes())?;
-            // SAFETY: both names and their owned parent descriptor remain live.
-            if unsafe {
-                libc::renameat2(
-                    parent.0.as_raw_fd(),
-                    source.as_ptr(),
-                    parent.0.as_raw_fd(),
-                    destination.as_ptr(),
-                    libc::RENAME_EXCHANGE,
-                )
-            } != 0
-            {
-                return Err(std::io::Error::last_os_error()).context("publish imported room");
-            }
+            renameat_with(
+                &parent,
+                &temporary_name,
+                &parent,
+                name,
+                RenameFlags::EXCHANGE,
+            )
+            .map_err(io::Error::from)
+            .context("publish imported room")?;
             published = true;
             parent.sync()?;
             Ok(validated)
@@ -593,9 +594,7 @@ impl RoomLock {
             });
         }
         let cleanup = (|| -> Result<()> {
-            parent
-                .child_os(&temporary_name, false, 0)?
-                .allow_removal()?;
+            parent.child(&temporary_name, None)?.allow_removal()?;
             std::fs::remove_dir_all(&temporary_path)?;
             parent.sync()
         })();
@@ -640,7 +639,7 @@ impl std::ops::Deref for StoppedRoom<'_> {
 impl StoppedRoom<'_> {
     pub(crate) fn create_directory(&mut self, relative: &Path) -> Result<()> {
         let (parent, name) = self.root.parent(relative, true)?;
-        parent.child(&name, true, 0o755)?;
+        parent.child(name, Some(DIRECTORY_MODE))?;
         Ok(())
     }
 
@@ -679,12 +678,11 @@ impl StoppedRoom<'_> {
             let mut written = Vec::with_capacity(files.len() + removed.len());
             for (path, contents) in files {
                 let (parent, name) = self.room.root.parent(&path, true)?;
-                let private = ["cluster.ini", "cluster_token.txt", "server.ini"]
-                    .contains(&name.as_str())
-                    || PERMISSION_FILES.contains(&name.as_str());
+                let private = ["cluster.ini", "cluster_token.txt", "server.ini"].contains(&name)
+                    || PERMISSION_FILES.contains(&name);
                 parent
                     .replace(
-                        &name,
+                        name,
                         contents.as_bytes(),
                         if private { 0o600 } else { 0o644 },
                     )
@@ -692,8 +690,8 @@ impl StoppedRoom<'_> {
                 written.push(path);
             }
             for path in removed {
-                if let Some((parent, name)) = self.room.root.existing_parent(&path)? {
-                    parent.remove_regular_if_present(&name)?;
+                if let Some((parent, name)) = optional(self.room.root.parent(&path, false))? {
+                    parent.remove_regular_if_present(name)?;
                     parent.sync()?;
                 }
                 written.push(path);
@@ -843,7 +841,9 @@ fn validate_changes(
     for (path, contents) in files {
         let components = relative_components(path)?;
         ensure!(
-            !components.iter().any(|name| name.starts_with(".dst-")),
+            !components
+                .iter()
+                .any(|name| name.starts_with(".dst-") || name.starts_with(".dst.")),
             "configuration update cannot replace controller files"
         );
         ensure!(
