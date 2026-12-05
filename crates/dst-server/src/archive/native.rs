@@ -275,12 +275,7 @@ impl NativeFiles {
             self.entries.len() < MAX_ENTRIES,
             "native save has too many files"
         );
-        let mut bytes = Vec::new();
-        source.take(limit + 1).read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() as u64 <= limit,
-            "native save exceeds the byte limit"
-        );
+        let bytes = files::read_bounded(source, limit, "native save exceeds the byte limit")?;
         self.insert(path.to_owned(), bytes)
     }
 

@@ -1,6 +1,8 @@
 use super::*;
+use crate::files::ProcessFileLock;
 use serde_json::json;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::{net::UnixStream, process::CommandExt};
 use std::process::Command;
 use std::time::Duration;
@@ -17,8 +19,7 @@ fn allocation_unlocks_before_an_unrelated_child_executes() {
     let configuration = cluster(1);
     let allocation =
         PortAllocation::reserve(units.path(), 0, &configuration, &[], 43000..=43100).unwrap();
-    let owner_pid = allocation.owner_pid;
-    let lock_fd = allocation._lock.as_raw_fd();
+    let (lock_fd, owner_pid) = allocation._lock.raw_parts();
     let (mut parent, child) = UnixStream::pair().unwrap();
     parent
         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -38,8 +39,7 @@ fn allocation_unlocks_before_an_unrelated_child_executes() {
                 // Empty collections avoid allocation/deallocation after
                 // fork; this Drop must leave the parent's lock in place.
                 drop(PortAllocation {
-                    _lock: File::from_raw_fd(lock_fd),
-                    owner_pid,
+                    _lock: ProcessFileLock::from_raw_parts(lock_fd, owner_pid),
                     mappings: Vec::new(),
                 });
                 let mut byte = 1_u8;

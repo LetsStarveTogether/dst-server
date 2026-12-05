@@ -119,13 +119,12 @@ pub struct SaveReceipt {
 }
 
 fn world_bytes(file: File) -> Result<Vec<u8>> {
-    let size = file.metadata()?.len();
     let limit = dst_worldgen::MAX_SAVE_BYTES;
-    ensure!(size <= limit as u64, "world file exceeds {limit} bytes");
-    let mut bytes = Vec::with_capacity(size as usize);
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= limit, "world file exceeds {limit} bytes");
-    Ok(bytes)
+    crate::files::read_bounded_file(
+        file,
+        limit as u64,
+        &format!("world file exceeds {limit} bytes"),
+    )
 }
 
 fn open_map_file(path: &Path) -> Result<File> {

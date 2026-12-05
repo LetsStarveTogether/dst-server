@@ -172,7 +172,7 @@ fn restart_notice() -> Option<Countdown> {
 }
 
 fn mod_notice() -> Option<Countdown> {
-    default_notice("本房间{when}重启更新 MOD，预计耗时约 5 分钟，请提前安排游戏进度。")
+    default_notice(crate::policy::MOD_UPDATE_TEMPLATE)
 }
 
 impl Countdown {

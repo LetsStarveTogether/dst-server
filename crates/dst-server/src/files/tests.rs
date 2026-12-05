@@ -1,4 +1,7 @@
 use super::*;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::{net::UnixStream, process::CommandExt};
 use std::process::Command;
 use std::time::Duration;
@@ -81,7 +84,7 @@ fn dropping_room_lock_releases_it_before_an_unrelated_child_executes() {
     // CLOEXEC closes the child's copy only after exec, not when fork returns.
     // SAFETY: the lock owns the queried descriptor; F_GETFD has no side effects.
     assert_ne!(
-        unsafe { libc::fcntl(lock._lock.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
+        unsafe { libc::fcntl(lock._lock.raw_parts().0, libc::F_GETFD) } & libc::FD_CLOEXEC,
         0
     );
     let (mut parent, launched) = paused_before_exec(|| Ok(()));
@@ -96,9 +99,8 @@ fn dropping_room_lock_releases_it_before_an_unrelated_child_executes() {
 fn dropping_an_inherited_room_lock_cannot_unlock_its_parent() {
     let root = tempfile::tempdir().unwrap();
     let lock = RoomLock::try_acquire(root.path()).unwrap();
-    let owner_pid = lock.owner_pid;
+    let (lock_fd, owner_pid) = lock._lock.raw_parts();
     let directory_fd = lock.root.0.as_raw_fd();
-    let lock_fd = lock._lock.as_raw_fd();
     let (mut parent, launched) = paused_before_exec(move || {
         // Reconstruct the inherited guard with an empty path so Drop performs
         // no allocation/deallocation in the child. dup, getpid, flock and close
@@ -116,13 +118,12 @@ fn dropping_an_inherited_room_lock_cannot_unlock_its_parent() {
             return Err(std::io::Error::last_os_error());
         }
         drop(RoomLock {
+            // SAFETY: dup returned a newly owned descriptor.
+            _lock: unsafe { ProcessFileLock::from_raw_parts(lock_fd, owner_pid) },
             reader: RoomReader {
                 directory: PathBuf::new(),
                 root: Directory(directory),
             },
-            // SAFETY: dup returned a newly owned descriptor.
-            _lock: unsafe { File::from_raw_fd(lock_fd) },
-            owner_pid,
         });
         Ok(())
     });

@@ -163,13 +163,11 @@ pub(super) fn register(
             .u64_observable_counter(name)
             .with_unit(unit)
             .with_callback(move |observer| {
-                let (calls, changes) = health.counters();
-                for (key, count) in if transitions { changes } else { calls } {
+                for (key, count) in health.counters_for(transitions) {
                     observer.observe(count, &health_labels(key));
                 }
                 if let Some((_, Some(exporter))) = source.as_ref() {
-                    let (calls, changes) = exporter.health_counters();
-                    for (key, count) in if transitions { changes } else { calls } {
+                    for (key, count) in exporter.health_counters_for(transitions) {
                         observer.observe(count, &health_labels(key));
                     }
                 }

@@ -2,7 +2,7 @@
 
 use super::{LogEvent, local::LocalLog};
 use crate::rpc::StreamKind;
-use serde_json::json;
+use serde::Serialize;
 use std::{collections::BTreeMap, sync::Mutex};
 
 #[cfg(test)]
@@ -40,6 +40,36 @@ impl std::fmt::Debug for ExporterHealth {
     }
 }
 
+#[derive(Serialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+enum HealthTransition {
+    Failure {
+        signal: &'static str,
+        stage: &'static str,
+        reason: &'static str,
+        code: Option<i32>,
+        count: u64,
+        records: u64,
+        first_at_ns: u64,
+        previous_count: Option<u64>,
+        previous_code: Option<i32>,
+        previous_records: Option<u64>,
+        previous_first_at_ns: Option<u64>,
+        previous_reason: Option<&'static str>,
+    },
+    Recovered {
+        signal: &'static str,
+        stage: &'static str,
+        reason: &'static str,
+        code: Option<i32>,
+        count: u64,
+        records: u64,
+        first_at_ns: u64,
+        previous_reason: &'static str,
+        previous_code: Option<i32>,
+    },
+}
+
 impl ExporterHealth {
     pub(crate) fn new(local: Option<LocalLog>) -> Self {
         Self {
@@ -48,9 +78,13 @@ impl ExporterHealth {
         }
     }
 
-    pub(crate) fn counters(&self) -> (BTreeMap<HealthKey, u64>, BTreeMap<HealthKey, u64>) {
+    pub(crate) fn counters_for(&self, transitions: bool) -> BTreeMap<HealthKey, u64> {
         let state = self.state.lock().unwrap();
-        (state.calls.clone(), state.transitions.clone())
+        if transitions {
+            state.transitions.clone()
+        } else {
+            state.calls.clone()
+        }
     }
 
     pub(crate) fn observe(
@@ -64,7 +98,7 @@ impl ExporterHealth {
     ) {
         let key = (signal, stage, reason, code, failed);
         let mut state = self.state.lock().unwrap();
-        let body = {
+        let transition = {
             *state.calls.entry(key).or_default() += 1;
             if failed {
                 let current = state.failures.get_mut(&(signal, stage));
@@ -87,10 +121,33 @@ impl ExporterHealth {
                     },
                 );
                 *state.transitions.entry(key).or_default() += 1;
-                json!({"signal":signal,"stage":stage,"reason":reason,"code":code,"result":"failure","count":1,"records":records,"first_at_ns":now,"previous_count":previous.as_ref().map(|previous| previous.count),"previous_code":previous.as_ref().and_then(|previous| previous.code),"previous_records":previous.as_ref().map(|previous| previous.records),"previous_first_at_ns":previous.as_ref().map(|previous| previous.first_at_ns),"previous_reason":previous.map(|previous| previous.reason)})
+                HealthTransition::Failure {
+                    signal,
+                    stage,
+                    reason,
+                    code,
+                    count: 1,
+                    records,
+                    first_at_ns: now,
+                    previous_count: previous.as_ref().map(|previous| previous.count),
+                    previous_code: previous.as_ref().and_then(|previous| previous.code),
+                    previous_records: previous.as_ref().map(|previous| previous.records),
+                    previous_first_at_ns: previous.as_ref().map(|previous| previous.first_at_ns),
+                    previous_reason: previous.map(|previous| previous.reason),
+                }
             } else if let Some(previous) = state.failures.remove(&(signal, stage)) {
                 *state.transitions.entry(key).or_default() += 1;
-                json!({"signal":signal,"stage":stage,"reason":reason,"code":code,"result":"recovered","count":previous.count,"records":previous.records,"first_at_ns":previous.first_at_ns,"previous_reason":previous.reason,"previous_code":previous.code})
+                HealthTransition::Recovered {
+                    signal,
+                    stage,
+                    reason,
+                    code,
+                    count: previous.count,
+                    records: previous.records,
+                    first_at_ns: previous.first_at_ns,
+                    previous_reason: previous.reason,
+                    previous_code: previous.code,
+                }
             } else {
                 return;
             }
@@ -99,7 +156,7 @@ impl ExporterHealth {
             local.publish(
                 &LogEvent::new(
                     "dst.telemetry.exporter_health",
-                    body,
+                    serde_json::to_value(transition).expect("health transition serializes"),
                     if failed { "WARN" } else { "INFO" },
                 ),
                 StreamKind::Lifecycle,
@@ -130,6 +187,7 @@ impl ExporterHealth {
 mod tests {
     use super::*;
     use crate::{rpc::EventHub, telemetry::local::LocalOutput};
+    use serde_json::json;
     use std::sync::Arc;
 
     #[tokio::test]
