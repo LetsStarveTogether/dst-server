@@ -346,27 +346,8 @@ pub async fn update_native(
     emit: &(impl Fn(LogEvent) + Sync),
 ) -> Result<()> {
     let (_keep_open, cancelled) = tokio::sync::watch::channel(0);
-    update_once(
-        executable,
-        ugc,
-        proxy,
-        emit,
-        UPDATE_PROCESS_TIMEOUT,
-        cancelled,
-    )
-    .await
-}
-
-async fn update_once(
-    executable: &Path,
-    ugc: &Path,
-    proxy: Option<&str>,
-    emit: &(impl Fn(LogEvent) + Sync),
-    timeout: Duration,
-    cancelled: tokio::sync::watch::Receiver<u64>,
-) -> Result<()> {
     UpdateProcess::spawn(executable, ugc, proxy)?
-        .wait(proxy, emit, timeout, cancelled)
+        .wait(proxy, emit, UPDATE_PROCESS_TIMEOUT, cancelled)
         .await
 }
 

@@ -155,16 +155,34 @@ impl Host {
             HostOperation::Status { game } => self.status(number, *game).await,
             HostOperation::Diagnose => self.diagnose(number).await,
             HostOperation::Start { wait, timeout } => {
-                self.transition(number, "start", *wait, duration(*timeout)?, reload)
-                    .await
+                self.transition(
+                    number,
+                    crate::host::LifecycleAction::Start,
+                    *wait,
+                    duration(*timeout)?,
+                    reload,
+                )
+                .await
             }
             HostOperation::Stop { wait, timeout } => {
-                self.transition(number, "stop", *wait, duration(*timeout)?, reload)
-                    .await
+                self.transition(
+                    number,
+                    crate::host::LifecycleAction::Stop,
+                    *wait,
+                    duration(*timeout)?,
+                    reload,
+                )
+                .await
             }
             HostOperation::Restart { wait, timeout } => {
-                self.transition(number, "restart", *wait, duration(*timeout)?, reload)
-                    .await
+                self.transition(
+                    number,
+                    crate::host::LifecycleAction::Restart,
+                    *wait,
+                    duration(*timeout)?,
+                    reload,
+                )
+                .await
             }
             HostOperation::WaitReady { timeout } => {
                 self.wait_ready(number, duration(*timeout)?).await

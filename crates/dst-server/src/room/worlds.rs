@@ -49,18 +49,7 @@ impl Room {
         match outcome {
             Ok(_) => Ok(receipt),
             // The save may have taken effect before a Mod failed or the reply was lost.
-            Err(error)
-                if error.written
-                    && matches!(
-                        error.code,
-                        DriverErrorCode::Unknown
-                            | DriverErrorCode::Timeout
-                            | DriverErrorCode::Transport
-                            | DriverErrorCode::Protocol
-                    ) =>
-            {
-                Ok(receipt)
-            }
+            Err(error) if error.is_indeterminate_write() => Ok(receipt),
             Err(error) => Err(driver_error(error)),
         }
     }
@@ -481,18 +470,7 @@ impl Room {
         }
         let dispatch_error = match reply.await {
             Ok(_) => None,
-            Err(error)
-                if error.written
-                    && matches!(
-                        error.code,
-                        DriverErrorCode::Unknown
-                            | DriverErrorCode::Timeout
-                            | DriverErrorCode::Transport
-                            | DriverErrorCode::Protocol
-                    ) =>
-            {
-                Some(driver_error(error))
-            }
+            Err(error) if error.is_indeterminate_write() => Some(driver_error(error)),
             Err(error) => return Err(driver_error(error)),
         };
         self.set_phase(Phase::Starting, None);

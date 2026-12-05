@@ -1,4 +1,5 @@
 use super::*;
+use crate::{driver::DriverState, process::ExitSummary};
 use serde_json::json;
 
 fn path(session: &str, id: u64) -> String {

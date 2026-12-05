@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use dst_server::{driver::TelemetryProfile, rpc::StreamKind};
 use dst_server::{model, rpc, settings};
 use serde_json::{Value, json};
@@ -107,13 +107,8 @@ enum Command {
     },
     /// Exercise a disposable room inside the P0 test container.
     Probe {
-        #[arg(long)]
-        cluster: PathBuf,
-        #[arg(
-            long,
-            default_value = "/install/bin64/dontstarve_dedicated_server_nullrenderer_x64"
-        )]
-        executable: PathBuf,
+        #[command(flatten)]
+        target: ProbeTarget,
         #[arg(long, default_value_t = 300)]
         timeout: u64,
         #[arg(long, default_value_t = 2)]
@@ -121,13 +116,8 @@ enum Command {
     },
     /// Enumerate or apply fixed native snapshots before loading a disposable world.
     ProbeRecovery {
-        #[arg(long)]
-        cluster: PathBuf,
-        #[arg(
-            long,
-            default_value = "/install/bin64/dontstarve_dedicated_server_nullrenderer_x64"
-        )]
-        executable: PathBuf,
+        #[command(flatten)]
+        target: ProbeTarget,
         #[arg(long, default_value_t = 120)]
         timeout: u64,
         #[arg(long)]
@@ -135,18 +125,24 @@ enum Command {
     },
     /// Save or inspect a synthetic native player in a disposable test room.
     ProbePlayer {
-        #[arg(long)]
-        cluster: PathBuf,
-        #[arg(
-            long,
-            default_value = "/install/bin64/dontstarve_dedicated_server_nullrenderer_x64"
-        )]
-        executable: PathBuf,
+        #[command(flatten)]
+        target: ProbeTarget,
         #[arg(long, default_value_t = 300)]
         timeout: u64,
         #[arg(long)]
         health: Option<u32>,
     },
+}
+
+#[derive(Args)]
+struct ProbeTarget {
+    #[arg(long)]
+    cluster: PathBuf,
+    #[arg(
+        long,
+        default_value = "/install/bin64/dontstarve_dedicated_server_nullrenderer_x64"
+    )]
+    executable: PathBuf,
 }
 
 impl ValueEnum for StreamKind {
@@ -263,6 +259,27 @@ fn write_text(output: Option<&Path>, content: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) struct ShutdownSignal {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignal {
+    pub(crate) fn install() -> Result<Self> {
+        Ok(Self {
+            interrupt: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?,
+            terminate: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?,
+        })
+    }
+
+    pub(crate) async fn wait(mut self) -> &'static str {
+        tokio::select! {
+            _ = self.interrupt.recv() => "interrupted",
+            _ = self.terminate.recv() => "terminated",
+        }
+    }
+}
+
 async fn remote(socket: &Path, envelope: model::Envelope) -> model::Result<Value> {
     let client = rpc::Client::connect(socket).await?;
     let result = client.call(envelope).await;
@@ -355,9 +372,8 @@ async fn run(arguments: Arguments) -> Result<u8> {
                 .map(|success| if success { 0 } else { 1 });
         }
         Command::Archive(arguments) => {
-            return archive_cli::run(arguments, compact)
-                .await
-                .map(|success| if success { 0 } else { 1 });
+            archive_cli::run(arguments, compact).await?;
+            return Ok(0);
         }
         Command::Logs(arguments) => {
             return logs_cli::run(arguments, compact)
@@ -419,10 +435,7 @@ async fn run(arguments: Arguments) -> Result<u8> {
             compact,
         )?,
         Command::Subscribe { kind, socket } => {
-            let mut interrupt =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-            let mut terminate =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let stop = ShutdownSignal::install()?;
             let run = async {
                 let client = rpc::Client::connect(socket).await?;
                 let subscription = client.subscribe(kind).await?;
@@ -439,8 +452,7 @@ async fn run(arguments: Arguments) -> Result<u8> {
             };
             tokio::select! {
                 result = run => result?,
-                _ = interrupt.recv() => (),
-                _ = terminate.recv() => (),
+                _ = stop.wait() => (),
             }
         }
         Command::Console {
@@ -564,36 +576,44 @@ async fn run(arguments: Arguments) -> Result<u8> {
             emit(&dst_server::configuration::discover(directory)?, compact)?
         }
         Command::Probe {
-            cluster,
-            executable,
+            target,
             timeout,
             rounds,
         } => {
-            let report = dst_server::probe::run(&cluster, &executable, timeout, rounds).await?;
+            let report =
+                dst_server::probe::run(&target.cluster, &target.executable, timeout, rounds)
+                    .await?;
             emit(&report, compact)?;
         }
         Command::ProbeRecovery {
-            cluster,
-            executable,
+            target,
             timeout,
             targets,
         } => {
             let targets = targets
                 .map(|path| read_json(std::fs::File::open(path)?))
                 .transpose()?;
-            let report =
-                dst_server::probe::recovery(&cluster, &executable, timeout, targets.as_ref())
-                    .await?;
+            let report = dst_server::probe::recovery(
+                &target.cluster,
+                &target.executable,
+                timeout,
+                targets.as_ref(),
+            )
+            .await?;
             emit(&report, compact)?;
         }
         Command::ProbePlayer {
-            cluster,
-            executable,
+            target,
             timeout,
             health,
         } => {
-            let report =
-                dst_server::probe::player_fixture(&cluster, &executable, timeout, health).await?;
+            let report = dst_server::probe::player_fixture(
+                &target.cluster,
+                &target.executable,
+                timeout,
+                health,
+            )
+            .await?;
             emit(&report, compact)?;
         }
     }

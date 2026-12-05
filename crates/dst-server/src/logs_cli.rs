@@ -120,13 +120,9 @@ pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
             .unwrap_or(serde_json::Value::Null),
         Command::Journal { query, .. } | Command::Telemetry { query, .. } => super::input(query)?,
     };
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let stop = super::ShutdownSignal::install()?;
     let cancelled = async {
-        tokio::select! {
-            _ = interrupt.recv() => {},
-            _ = terminate.recv() => {},
-        }
+        let _ = stop.wait().await;
     };
     tokio::pin!(cancelled);
     match arguments.command {

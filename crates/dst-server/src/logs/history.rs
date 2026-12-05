@@ -13,6 +13,7 @@ pub use netdata::{RoomStream, TelemetrySearch, TelemetrySearchResult};
 use std::{collections::BTreeSet, sync::LazyLock};
 
 use anyhow::{Result, ensure};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -86,6 +87,19 @@ fn role_matches(value: &Value, path: &str, userid: &str) -> bool {
     } else {
         matches(&value[key])
     }
+}
+
+pub(super) fn validate_no_leap_seconds(
+    since: DateTime<Utc>,
+    until: DateTime<Utc>,
+    message: &str,
+) -> Result<()> {
+    ensure!(
+        since.timestamp_subsec_nanos() < 1_000_000_000
+            && until.timestamp_subsec_nanos() < 1_000_000_000,
+        "{message}"
+    );
+    Ok(())
 }
 
 pub fn valid_uid(value: &str) -> bool {

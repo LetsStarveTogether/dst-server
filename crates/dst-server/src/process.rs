@@ -106,6 +106,15 @@ pub struct ExitSummary {
     pub stats: OutputStats,
 }
 
+impl ExitSummary {
+    pub(crate) fn is_clean(&self) -> bool {
+        self.output_drained
+            && self.protocol_error.is_none()
+            && !self.forced
+            && self.returncode == Some(0)
+    }
+}
+
 impl From<&ExitReport> for ExitSummary {
     fn from(report: &ExitReport) -> Self {
         Self {
@@ -433,14 +442,13 @@ impl GameProcess {
 
     pub async fn wait(&self) -> io::Result<ExitReport> {
         let mut completion = self.completion.clone();
-        loop {
-            if let Some(result) = completion.borrow_and_update().clone() {
-                return result.map_err(io::Error::other);
-            }
-            completion.changed().await.map_err(|_| {
-                io::Error::other("process supervisor stopped without an exit report")
-            })?;
-        }
+        completion
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| io::Error::other("process supervisor stopped without an exit report"))?
+            .clone()
+            .expect("completed exit report")
+            .map_err(io::Error::other)
     }
 
     /// Send SIGTERM, escalate after the grace period, reap, then drain output.

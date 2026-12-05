@@ -4,6 +4,7 @@ use crate::{
     model::Phase,
     status::{ControlStatus, GameStatus},
 };
+use anyhow::bail;
 
 pub(super) struct HostStatus {
     number: u16,

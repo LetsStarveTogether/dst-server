@@ -102,6 +102,13 @@ impl OperationContext {
         Self::new(self.source, layer, Some(self))
     }
 
+    pub(crate) fn child_or(parent: Option<&Self>, source: Source, layer: Layer) -> Self {
+        parent.map_or_else(
+            || Self::new(source, layer, None),
+            |parent| parent.child(layer),
+        )
+    }
+
     pub(crate) fn with_request_players(mut self, request: &Request) -> Self {
         let target = match request {
             Request::StartVote {

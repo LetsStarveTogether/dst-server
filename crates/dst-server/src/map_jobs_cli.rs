@@ -11,7 +11,6 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, ValueEnum};
 use serde::Serialize;
 use serde_json::json;
-use tokio::signal::unix::{SignalKind, signal};
 
 use crate::{
     maps::{MapFields, MapView},
@@ -277,14 +276,14 @@ async fn consume<T>(
     mut batch: GenerationBatch<T>,
     mut output: impl FnMut(usize, Result<T>) -> Result<()>,
 ) -> Result<()> {
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
+    let stop = crate::cli::ShutdownSignal::install()?;
+    let stopped = stop.wait();
+    tokio::pin!(stopped);
     let result = async {
         loop {
             let next = tokio::select! {
                 biased;
-                _ = interrupt.recv() => bail!("generation interrupted"),
-                _ = terminate.recv() => bail!("generation terminated"),
+                reason = &mut stopped => bail!("generation {reason}"),
                 next = batch.next() => next,
             };
             let Some((index, result)) = next else {

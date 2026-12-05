@@ -86,6 +86,10 @@ impl Error {
         self.requires_repair
     }
 
+    pub(crate) fn internal(message: impl fmt::Display) -> Self {
+        Self::new(ErrorCode::Internal, message.to_string())
+    }
+
     pub(crate) fn shutdown(code: ErrorCode) -> Self {
         Self::new(code, "room shutdown is in progress").with_details(json!({"reason":"shutdown"}))
     }

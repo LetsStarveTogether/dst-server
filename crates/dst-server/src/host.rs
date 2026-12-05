@@ -1,14 +1,11 @@
 //! Host lifecycle and configuration access through one room Agent and one service.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use tokio::process::Command;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use crate::{
@@ -18,242 +15,20 @@ use crate::{
     model::{self, Envelope, ErrorCode, Request, Target},
     permissions::OfflinePermission,
     policy::{ModMaintenance, ModPhase, Policy},
-    rooms::{Room, RoomStore},
+    rooms::{Room, RoomStore, pointer_within},
     rpc::Client,
     settings::ClusterConfig,
 };
 
 mod status;
+mod systemd;
+
+pub(crate) use systemd::LifecycleAction;
+use systemd::systemd_error;
+pub use systemd::{Systemd, UnitStatus};
 
 pub const DEFAULT_LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(900);
 pub const AGENT_SOCKET: &str = ".dst-agent.sock";
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct UnitStatus {
-    pub name: String,
-    pub load: String,
-    pub active: String,
-    pub sub: String,
-    pub job_id: u32,
-    pub result: String,
-    pub exec_main_code: Option<i32>,
-    pub exec_main_status: Option<i32>,
-    pub restart: Option<String>,
-    pub restart_usec: Option<String>,
-    pub start_limit_interval_usec: Option<String>,
-    pub start_limit_burst: Option<u32>,
-    pub restart_prevent_exit_status: Option<String>,
-}
-impl UnitStatus {
-    pub fn running(&self) -> bool {
-        self.job_id != 0 || !matches!(self.active.as_str(), "inactive" | "failed")
-    }
-
-    fn require_startable(&self) -> Result<()> {
-        ensure!(
-            self.active != "failed",
-            "{} failed ({}). Repair the room and use host restart",
-            self.name,
-            self.result
-        );
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Systemd {
-    pub executable: PathBuf,
-    pub user: bool,
-    pub command_timeout: Duration,
-}
-impl Default for Systemd {
-    fn default() -> Self {
-        Self {
-            executable: "systemctl".into(),
-            user: false,
-            command_timeout: Duration::from_secs(30),
-        }
-    }
-}
-impl Systemd {
-    async fn command(&self, arguments: &[&str]) -> Result<std::process::Output> {
-        ensure!(
-            !self.command_timeout.is_zero(),
-            "systemd command timeout must be positive"
-        );
-        let mut command = Command::new(&self.executable);
-        command
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env("LC_ALL", "C")
-            .arg("--no-pager");
-        if self.user {
-            command.arg("--user");
-        }
-        let child = command.args(arguments).spawn()?;
-        let output = timeout(self.command_timeout, child.wait_with_output())
-            .await
-            .map_err(|_| model::Error::new(ErrorCode::Timeout, "systemd command timed out"))?
-            .map_err(|error| model::Error::new(ErrorCode::Transport, error.to_string()))?;
-        ensure!(
-            output.stdout.len() + output.stderr.len() <= 1024 * 1024,
-            "systemd output exceeded limit"
-        );
-        Ok(output)
-    }
-    async fn checked(&self, arguments: &[&str]) -> Result<()> {
-        let output = self.command(arguments).await?;
-        ensure!(
-            output.status.success(),
-            "systemd command failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-        Ok(())
-    }
-    pub async fn status(&self, unit: &str) -> Result<UnitStatus> {
-        validate_service(unit)?;
-        let output = self
-            .command(&[
-                "show",
-                "--property=Id,LoadState,ActiveState,SubState,Job,Result,ExecMainCode,ExecMainStatus,Restart,RestartUSec,StartLimitIntervalUSec,StartLimitBurst,RestartPreventExitStatus",
-                "--",
-                unit,
-            ])
-            .await?;
-        let text = std::str::from_utf8(&output.stdout).context("invalid systemd output")?;
-        let fields: BTreeMap<_, _> = text
-            .lines()
-            .filter_map(|line| line.split_once('='))
-            .collect();
-        ensure!(
-            output.status.success() || fields.get("LoadState") == Some(&"not-found"),
-            "systemd status failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-        let load = fields
-            .get("LoadState")
-            .context("systemd omitted LoadState")?
-            .to_string();
-        let active = fields
-            .get("ActiveState")
-            .context("systemd omitted ActiveState")?
-            .to_string();
-        let sub = fields.get("SubState").unwrap_or(&"dead").to_string();
-        let job_id = fields
-            .get("Job")
-            .and_then(|value| value.split_whitespace().next())
-            .unwrap_or("0")
-            .parse()
-            .context("invalid systemd Job")?;
-        Ok(UnitStatus {
-            name: fields
-                .get("Id")
-                .copied()
-                .filter(|name| !name.is_empty())
-                .unwrap_or(unit)
-                .into(),
-            load,
-            active,
-            sub,
-            job_id,
-            result: fields.get("Result").unwrap_or(&"").to_string(),
-            exec_main_code: fields.get("ExecMainCode").map(|v| v.parse()).transpose()?,
-            exec_main_status: fields
-                .get("ExecMainStatus")
-                .map(|v| v.parse())
-                .transpose()?,
-            restart: fields.get("Restart").map(ToString::to_string),
-            restart_usec: fields.get("RestartUSec").map(ToString::to_string),
-            start_limit_interval_usec: fields
-                .get("StartLimitIntervalUSec")
-                .map(ToString::to_string),
-            start_limit_burst: fields
-                .get("StartLimitBurst")
-                .map(|v| v.parse())
-                .transpose()?,
-            restart_prevent_exit_status: fields
-                .get("RestartPreventExitStatus")
-                .map(ToString::to_string),
-        })
-    }
-    pub async fn list_units(&self, units: &[String]) -> Result<BTreeMap<String, UnitStatus>> {
-        let mut result = BTreeMap::new();
-        for unit in units {
-            result.insert(unit.clone(), self.status(unit).await?);
-        }
-        Ok(result)
-    }
-    pub async fn reload(&self) -> Result<()> {
-        self.checked(&["daemon-reload"]).await
-    }
-    pub(crate) async fn reload_for_jobs(&self) -> model::Result<()> {
-        self.reload().await.map_err(systemd_error)
-    }
-    pub async fn reset_failed(&self, unit: &str) -> Result<()> {
-        validate_service(unit)?;
-        self.checked(&["reset-failed", "--", unit]).await
-    }
-    pub async fn start(&self, unit: &str) -> Result<()> {
-        self.submit("start", unit).await
-    }
-    pub async fn stop(&self, unit: &str) -> Result<()> {
-        self.submit("stop", unit).await
-    }
-    pub async fn restart(&self, unit: &str) -> Result<()> {
-        self.submit("restart", unit).await
-    }
-    async fn submit(&self, action: &str, unit: &str) -> Result<()> {
-        validate_service(unit)?;
-        self.checked(&["--no-block", action, "--", unit]).await
-    }
-    pub async fn wait_idle(
-        &self,
-        units: &[String],
-        duration: Duration,
-    ) -> Result<BTreeMap<String, UnitStatus>> {
-        ensure!(!duration.is_zero(), "systemd wait timeout must be positive");
-        timeout(duration, async {
-            loop {
-                let states = self.list_units(units).await.map_err(systemd_error)?;
-                if states.values().all(|state| {
-                    state.job_id == 0
-                        && !matches!(
-                            state.active.as_str(),
-                            "activating" | "deactivating" | "reloading"
-                        )
-                }) {
-                    return Ok(states);
-                }
-                sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await
-        .map_err(|_| {
-            model::Error::new(
-                ErrorCode::Timeout,
-                "systemd job did not finish before timeout",
-            )
-        })?
-    }
-}
-fn systemd_error(error: anyhow::Error) -> model::Error {
-    error
-        .downcast::<model::Error>()
-        .unwrap_or_else(|error| model::Error::new(ErrorCode::Transport, error.to_string()))
-}
-fn validate_service(unit: &str) -> Result<()> {
-    ensure!(
-        unit.ends_with(".service")
-            && !unit.starts_with('-')
-            && unit
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._:@\\-".contains(&byte)),
-        "invalid systemd service name"
-    );
-    Ok(())
-}
 
 pub(crate) fn applied_error(
     number: u16,
@@ -633,10 +408,7 @@ impl Host {
             .iter()
             .map(|(path, _)| path)
             .chain(unset)
-            .any(|path| {
-                matches!(path.as_str(), "/deployment" | "/deployment/ports")
-                    || path.starts_with("/deployment/ports/")
-            });
+            .any(|path| path == "/deployment" || pointer_within(path, "/deployment/ports"));
         self.finish_offline_edit(definition, room.lock, &unit, explicit_ports)
             .await
     }
@@ -749,22 +521,24 @@ impl Host {
     }
     pub async fn start(&self, number: u16, wait: bool, duration: Duration) -> Result<Value> {
         let reload = self.systemd.reload_for_jobs();
-        self.transition(number, "start", wait, duration, reload)
+        self.transition(number, LifecycleAction::Start, wait, duration, reload)
             .await
     }
     pub async fn stop(&self, number: u16, wait: bool, duration: Duration) -> Result<Value> {
-        self.transition(number, "stop", wait, duration, async { Ok(()) })
-            .await
+        self.transition(number, LifecycleAction::Stop, wait, duration, async {
+            Ok(())
+        })
+        .await
     }
     pub async fn restart(&self, number: u16, wait: bool, duration: Duration) -> Result<Value> {
         let reload = self.systemd.reload_for_jobs();
-        self.transition(number, "restart", wait, duration, reload)
+        self.transition(number, LifecycleAction::Restart, wait, duration, reload)
             .await
     }
     pub(crate) async fn transition(
         &self,
         number: u16,
-        action: &str,
+        action: LifecycleAction,
         wait: bool,
         duration: Duration,
         reload: impl Future<Output = model::Result<()>>,
@@ -778,16 +552,18 @@ impl Host {
         let timed_out = || model::Error::new(ErrorCode::Timeout, "lifecycle deadline exceeded");
         let result = timeout_at(deadline, async {
             let unit = Self::unit(number);
-            if action == "stop" {
+            if action == LifecycleAction::Stop {
                 self.check_service(number, ServiceCheck::Stop)?;
             } else {
                 self.managed_unit(number)?.check_native_ports()?;
                 reload.await?;
                 let state = self.systemd.status(&unit).await?;
-                if action == "start" {
-                    state.require_startable()?;
-                } else if state.active == "failed" {
-                    self.systemd.reset_failed(&unit).await?;
+                match action {
+                    LifecycleAction::Start => state.require_startable()?,
+                    LifecycleAction::Restart if state.active == "failed" => {
+                        self.systemd.reset_failed(&unit).await?;
+                    }
+                    LifecycleAction::Restart | LifecycleAction::Stop => {}
                 }
             }
             if Instant::now() >= deadline {
@@ -797,14 +573,14 @@ impl Host {
             self.systemd.submit(action, &unit).await?;
             stage = JobStage::Submitted;
             if !wait {
-                return Ok(json!({"number":number,"action":action,"waiting":true}));
+                return Ok(json!({"number":number,"action":action.as_str(),"waiting":true}));
             }
             let mut states = self
                 .systemd
                 .wait_idle(std::slice::from_ref(&unit), duration)
                 .await?;
             let state = states.remove(&unit).expect("one requested service");
-            if action == "stop" {
+            if action == LifecycleAction::Stop {
                 ensure!(
                     state.active == "inactive" && state.result == "success",
                     "{unit} did not stop cleanly: ActiveState={}, Result={}",
@@ -818,7 +594,7 @@ impl Host {
         })
         .await
         .unwrap_or_else(|_| Err(timed_out().into()));
-        result.map_err(|error| stage.classify(number, action, error))
+        result.map_err(|error| stage.classify(number, action.as_str(), error))
     }
     pub async fn wait_ready(&self, number: u16, duration: Duration) -> Result<Value> {
         ensure!(!duration.is_zero(), "readiness timeout must be positive");

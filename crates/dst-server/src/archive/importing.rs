@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::{
     compression_worker, configuration,
     native::{self, Kind, NativeFiles, Paths},
-    reader::Reader,
+    reader::{ArchiveFormat, Reader},
 };
 use crate::{
     configuration::{reserved_game_storage, validate_shard_name},
@@ -475,7 +475,7 @@ fn open_archive_path(path: &Path) -> Result<File> {
 }
 
 struct ArchiveDirectory {
-    magic: [u8; 6],
+    format: ArchiveFormat,
     entries: Vec<Entry>,
     paths: Paths,
     root: PathBuf,
@@ -496,47 +496,54 @@ fn inspect_archive(file: &mut File) -> Result<ArchiveDirectory> {
     file.read_exact(&mut magic)
         .context("read archive signature")?;
     file.rewind()?;
-    if magic == *b"7z\xbc\xaf\x27\x1c" {
-        // libarchive does not expose 7z deletion entries or Windows reparse points.
-        let archive = sevenz_rust2::Archive::read(file, &sevenz_rust2::Password::empty())?;
-        ensure!(
-            archive.files.len() <= native::MAX_ENTRIES,
-            "archive has too many entries"
-        );
-        for entry in archive.files {
+    let format = ArchiveFormat::detect(&magic);
+    match format {
+        ArchiveFormat::SevenZ => {
+            // libarchive does not expose 7z deletion entries or Windows reparse points.
+            let archive = sevenz_rust2::Archive::read(file, &sevenz_rust2::Password::empty())?;
             ensure!(
-                !entry.is_anti_item
-                    && (!entry.has_windows_attributes || entry.windows_attributes & 0x400 == 0),
-                "archive links and deletion entries are unsupported"
+                archive.files.len() <= native::MAX_ENTRIES,
+                "archive has too many entries"
             );
-            Entry::new(
-                &entry.name,
-                entry.is_directory,
-                entry.size,
-                entry
-                    .has_windows_attributes
-                    .then_some(entry.windows_attributes >> 16),
-            )?;
+            for entry in archive.files {
+                ensure!(
+                    !entry.is_anti_item
+                        && (!entry.has_windows_attributes || entry.windows_attributes & 0x400 == 0),
+                    "archive links and deletion entries are unsupported"
+                );
+                Entry::new(
+                    &entry.name,
+                    entry.is_directory,
+                    entry.size,
+                    entry
+                        .has_windows_attributes
+                        .then_some(entry.windows_attributes >> 16),
+                )?;
+            }
         }
-    } else if magic.starts_with(b"PK") {
-        super::zip::preflight_directory(file, native::MAX_BYTES, native::MAX_ENTRIES)?;
-    } else if magic == *b"Rar!\x1a\x07" {
-        check_rar(file)?;
-    } else if magic.starts_with(&[0x1f, 0x8b]) {
-        // libarchive's gzip filter does not validate the CRC or uncompressed size.
-        let decoder = flate2::read::MultiGzDecoder::new(&mut *file);
-        ensure!(
-            std::io::copy(
-                &mut decoder.take(native::MAX_BYTES + 1),
-                &mut std::io::sink()
-            )? <= native::MAX_BYTES,
-            "archive exceeds the unpacked byte limit"
-        );
+        ArchiveFormat::Zip => {
+            super::zip::preflight_directory(file, native::MAX_BYTES, native::MAX_ENTRIES)?;
+        }
+        ArchiveFormat::Rar => {
+            check_rar(file)?;
+        }
+        ArchiveFormat::GzipTar => {
+            // libarchive's gzip filter does not validate the CRC or uncompressed size.
+            let decoder = flate2::read::MultiGzDecoder::new(&mut *file);
+            ensure!(
+                std::io::copy(
+                    &mut decoder.take(native::MAX_BYTES + 1),
+                    &mut std::io::sink()
+                )? <= native::MAX_BYTES,
+                "archive exceeds the unpacked byte limit"
+            );
+        }
+        ArchiveFormat::Tar => {}
     }
     file.rewind()?;
     let mut entries = Vec::new();
     {
-        let mut reader = Reader::open(file, &magic)?;
+        let mut reader = Reader::open(file, format)?;
         let mut bytes = 0;
         while let Some(entry) = reader.next()? {
             bytes += entry.size;
@@ -581,7 +588,7 @@ fn inspect_archive(file: &mut File) -> Result<ArchiveDirectory> {
         }
     }
     Ok(ArchiveDirectory {
-        magic,
+        format,
         entries,
         paths,
         root,
@@ -591,7 +598,7 @@ fn inspect_archive(file: &mut File) -> Result<ArchiveDirectory> {
 
 fn read_archive(mut file: File) -> Result<NativeFiles> {
     let ArchiveDirectory {
-        magic,
+        format,
         entries,
         paths,
         root,
@@ -607,7 +614,7 @@ fn read_archive(mut file: File) -> Result<NativeFiles> {
     }
     drop(paths);
     file.rewind()?;
-    let mut reader = Reader::open(&mut file, &magic)?;
+    let mut reader = Reader::open(&mut file, format)?;
     for entry in entries {
         ensure!(
             reader.next()?.as_ref() == Some(&entry),
@@ -655,7 +662,7 @@ fn read_member(
         relative.display()
     );
     file.rewind()?;
-    let mut reader = Reader::open(file, &archive.magic)?;
+    let mut reader = Reader::open(file, archive.format)?;
     for entry in &archive.entries {
         ensure!(
             reader.next()?.as_ref() == Some(entry),

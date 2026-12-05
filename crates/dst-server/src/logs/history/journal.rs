@@ -182,11 +182,7 @@ fn reader_scope(
     digest.update(executable.as_os_str().as_encoded_bytes());
     digest.update([0]);
     digest.update(serde_json::to_vec(selection)?);
-    let scope = digest
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let scope = crate::hex_lower(&digest.finalize());
     Ok((reader, scope))
 }
 
@@ -202,11 +198,11 @@ impl HistoryQuery {
             !selection.rooms.is_empty() && selection.rooms.iter().all(|r| *r <= MAX_ROOM_SLOT),
             "select rooms between 000 and 299"
         );
-        ensure!(
-            selection.since.timestamp_subsec_nanos() < 1_000_000_000
-                && selection.until.timestamp_subsec_nanos() < 1_000_000_000,
-            "journal history cannot represent leap-second time bounds"
-        );
+        super::validate_no_leap_seconds(
+            selection.since,
+            selection.until,
+            "journal history cannot represent leap-second time bounds",
+        )?;
         ensure!(
             self.page_size > 0
                 && selection.since < selection.until

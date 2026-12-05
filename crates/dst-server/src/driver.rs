@@ -208,6 +208,17 @@ impl DriverError {
             accepted: false,
         }
     }
+
+    pub(crate) fn is_indeterminate_write(&self) -> bool {
+        self.written
+            && matches!(
+                self.code,
+                DriverErrorCode::Unknown
+                    | DriverErrorCode::Timeout
+                    | DriverErrorCode::Transport
+                    | DriverErrorCode::Protocol
+            )
+    }
 }
 
 pub type DriverResult<T> = Result<T, DriverError>;
@@ -232,7 +243,7 @@ pub(crate) fn native_query(method: &str) -> bool {
         .any(|entry| entry.name == method && !entry.mutation)
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct DriverState {
     pub shard: String,
     pub pid: u32,
@@ -497,14 +508,12 @@ impl Inner {
             .await
             .map_err(|error| DriverError::new(DriverErrorCode::Transport, error.to_string()))?;
         let mut finished = self.pump_finished.clone();
-        while !*finished.borrow_and_update() {
-            finished.changed().await.map_err(|_| {
-                DriverError::new(
-                    DriverErrorCode::Transport,
-                    "driver pump ended without completing",
-                )
-            })?;
-        }
+        finished.wait_for(|done| *done).await.map_err(|_| {
+            DriverError::new(
+                DriverErrorCode::Transport,
+                "driver pump ended without completing",
+            )
+        })?;
         Ok(report)
     }
 }
@@ -608,30 +617,8 @@ impl Driver {
             pid: process.pid(),
             process_id: Ulid::generate().to_string(),
             nonce,
-            generation: None,
-            generation_changes: 0,
-            native_ready: false,
-            ready: false,
             running: true,
-            stopping: false,
-            exit: None,
-            native_diagnostics: NativeDiagnostics::default(),
-            load_failure: None,
-            session_id: None,
-            health: None,
-            runtime: None,
-            last_native_save: None,
-            last_control: None,
-            control_count: 0,
-            failure: None,
-            telemetry_sequence: 0,
-            telemetry_gaps: 0,
-            invalid_telemetry: 0,
-            stale_telemetry: 0,
-            telemetry_rejections: BTreeMap::new(),
-            last_telemetry_rejection: None,
-            unmatched_replies: 0,
-            recent_request: None,
+            ..DriverState::default()
         };
         let (snapshots, _) = watch::channel(state.clone());
         let (finished, pump_finished) = watch::channel(false);
@@ -671,16 +658,7 @@ impl Driver {
         let mut shared = self.handle.inner.shared.lock().expect("driver state lock");
         let receipt = shared.shutdown_activity.take()?;
         let exit = shared.state.exit.as_ref()?;
-        if exit.returncode == Some(0)
-            && !exit.forced
-            && exit.output_drained
-            && exit.protocol_error.is_none()
-            && shared.state.failure.is_none()
-        {
-            Some(receipt)
-        } else {
-            None
-        }
+        (exit.is_clean() && shared.state.failure.is_none()).then_some(receipt)
     }
 
     pub(crate) fn generated_world(&self) -> Option<Value> {
@@ -930,15 +908,12 @@ impl Driver {
             stopping.tighten(deadlines);
             stopping.completion.clone()
         };
-        loop {
-            if let Some(result) = completion.borrow_and_update().clone() {
-                return result;
-            }
-            completion
-                .changed()
-                .await
-                .map_err(|_| DriverError::new(DriverErrorCode::Transport, "stop worker stopped"))?;
-        }
+        completion
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| DriverError::new(DriverErrorCode::Transport, "stop worker stopped"))?
+            .clone()
+            .expect("completed stop")
     }
 }
 

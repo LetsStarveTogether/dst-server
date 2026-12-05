@@ -21,7 +21,7 @@ impl Room {
             .iter()
             .map(|(path, _)| path)
             .chain(unset)
-            .any(|path| path == "/cluster" || path.starts_with("/cluster/"));
+            .any(|path| crate::rooms::pointer_within(path, "/cluster"));
         let (cluster, policy) = self.with_lock(|lock| {
             Ok((
                 edit_cluster
@@ -74,9 +74,9 @@ impl Room {
         )?;
         if !self.ports.lock().unwrap().is_empty()
             && !crate::deployment::same_shard_ports(&self.cluster.lock().unwrap(), configuration)
-                .map_err(internal)?
+                .map_err(Error::internal)?
         {
-            return Err(internal(
+            return Err(Error::internal(
                 "changing shard names or published game or query ports requires an inactive room service",
             ));
         }
@@ -88,22 +88,10 @@ impl Room {
             };
             configuration.save(&mut lock.while_stopped(), permissions)
         })?;
-        let cluster = configuration::discover(&self.directory).map_err(internal)?;
+        let cluster = configuration::discover(&self.directory).map_err(Error::internal)?;
         self.status.send_modify(|status| {
             status.master = cluster.master().name.clone();
-            status.shards = cluster
-                .shards
-                .iter()
-                .map(|shard| ShardStatus {
-                    name: shard.name.clone(),
-                    is_master: shard.master,
-                    phase: Phase::Stopped,
-                    pid: None,
-                    identity: None,
-                    readiness: Readiness::default(),
-                    error: None,
-                })
-                .collect();
+            status.shards = shard_statuses(&cluster, Phase::Stopped);
         });
         *self.cluster.lock().unwrap() = cluster;
         self.drivers.lock().unwrap().clear();

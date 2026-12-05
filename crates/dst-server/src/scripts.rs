@@ -52,10 +52,7 @@ struct Inspected {
 }
 
 fn digest(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::hex_lower(&Sha256::digest(bytes))
 }
 
 fn source_digest(files: &BTreeMap<String, String>) -> Result<String> {

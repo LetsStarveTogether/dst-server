@@ -409,13 +409,13 @@ impl ModSettings {
         Self::from_value(value)
     }
     pub fn render(&self) -> Result<String> {
-        let value = self.resolved();
         let mut output = String::new();
-        let names: BTreeSet<_> = value["force_enabled"]
-            .as_array()
-            .unwrap()
+        let names: BTreeSet<&str> = self
+            .0
+            .force_enabled
             .iter()
-            .filter_map(Value::as_str)
+            .flatten()
+            .map(String::as_str)
             .collect();
         for name in names {
             output.push_str(&format!(
@@ -423,8 +423,13 @@ impl ModSettings {
                 lua::render_literal(&json!(name))?
             ));
         }
-        for (function, field) in MOD_FUNCTIONS {
-            if value[field] == true {
+        for (function, enabled) in [
+            ("EnableModDebugPrint", self.0.debug_print()),
+            ("EnableModError", self.0.mod_errors()),
+            ("DisableModDisabling", self.0.disable_mod_disabling()),
+            ("DisableLocalModWarning", self.0.disable_local_mod_warning()),
+        ] {
+            if enabled {
                 output.push_str(&format!("{function}()\n"));
             }
         }
@@ -1002,7 +1007,7 @@ pub(crate) fn new_cluster_key() -> Result<String> {
     use std::io::Read;
     let mut bytes = [0_u8; 32];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(crate::hex_lower(&bytes))
 }
 
 fn load_cluster(

@@ -699,60 +699,16 @@ impl Room {
         let Ok(text) = text else {
             return Ok(());
         };
-        if matches!(event.stream, StreamKind::Lifecycle) {
-            if text.starts_with("DST_Master_Ready")
-                || text
-                    .strip_prefix("DST_SessionId|")
-                    .is_some_and(|session| !session.trim().is_empty())
-            {
-                shard.native_ready = true;
-                eprintln!("probe: {} native ready: {}", shard.name, text.trim_end());
-            } else {
-                eprintln!(
-                    "probe: {} native lifecycle: {}",
-                    shard.name,
-                    text.trim_end()
-                );
-            }
-        }
-        if matches!(event.stream, StreamKind::Reply) {
-            match text.trim_end_matches(['\r', '\n']) {
-                "DST_LuaBusy" => {
-                    ensure!(
-                        shard.pending.is_some() && !shard.accepted && shard.result.is_none(),
-                        "{} native busy cannot be attributed to an unaccepted command",
-                        shard.name
-                    );
-                    shard.busy = true;
-                    return Ok(());
-                }
-                "DST_RemoteCommandDone" => {
-                    if shard.pending.is_some() {
-                        shard.native_done = true;
-                    }
-                    return Ok(());
-                }
-                _ => {}
-            }
-        }
-        if self.recovering && matches!(event.stream, StreamKind::Lifecycle) {
-            ensure!(
-                !text.starts_with("DST_Master_Ready") && !text.starts_with("DST_Saved"),
-                "{} native world loaded or saved during recovery",
-                shard.name
-            );
+        if event.stream == StreamKind::Lifecycle {
+            return handle_lifecycle(shard, text, self.recovering);
         }
         if event.stream != StreamKind::Reply {
             return Ok(());
         }
-        let (kind, payload) = if let Some(payload) = text.strip_prefix("DST_DRIVER|") {
-            ("driver", Some(payload))
-        } else if let Some(payload) = text.strip_prefix("DST_RPC|") {
-            ("rpc", Some(payload))
-        } else {
-            ("control", text.strip_prefix("DST_CONTROL|"))
-        };
-        let Some(payload) = payload else {
+        if handle_reply_barrier(shard, text)? {
+            return Ok(());
+        }
+        let Some((kind, payload)) = parse_reply_frame(text) else {
             return Ok(());
         };
         let record: Value =
@@ -762,92 +718,17 @@ impl Room {
             "{} driver nonce mismatch",
             shard.name
         );
-        if kind == "driver" {
-            ensure!(
-                record.get("error").is_none(),
-                "{} bootstrap failed",
-                shard.name
-            );
-            let generation = record.get("health").unwrap_or(&record)["generation"]
-                .as_u64()
-                .context("invalid bootstrap generation")?;
-            ensure!(
-                shard
-                    .generation
-                    .is_none_or(|previous| previous == generation),
-                "{} unexpectedly changed generation",
-                shard.name
-            );
-            shard.generation = Some(generation);
-            if let Some(health) = record.get("health") {
-                ensure!(
-                    !self.recovering,
-                    "{} driver became ready during recovery",
-                    shard.name
-                );
-                ensure!(
-                    crate::driver::control_ready(health),
-                    "{} native control did not initialize",
-                    shard.name
-                );
-                shard.ready = true;
-                eprintln!("probe: {} driver ready generation={generation}", shard.name);
+        match kind {
+            FrameKind::Driver => handle_driver_frame(shard, &record, self.recovering),
+            FrameKind::Rpc => {
+                verify_frame_generation(shard, kind, &record, self.recovering)?;
+                handle_rpc_frame(shard, &record)
             }
-        } else {
-            if shard.generation.is_none()
-                && (self.recovering
-                    || (kind == "control"
-                        && matches!(
-                            record["event"].as_str(),
-                            Some("world_load_started" | "world_load_decoded" | "world_load_failed")
-                        )))
-            {
-                // Native load observation precedes the gameplay driver's ready announcement.
-                shard.generation = record["generation"].as_u64();
-            }
-            ensure!(
-                shard.generation.is_some() && record["generation"].as_u64() == shard.generation,
-                "{} mandatory frame generation mismatch",
-                shard.name
-            );
-            if kind == "rpc" {
-                ensure!(
-                    shard.pending.is_some() && record["id"].as_str() == shard.pending.as_deref(),
-                    "unexpected RPC response"
-                );
-                if let Some(result) = record.get("result") {
-                    shard.result = Some(result.clone());
-                } else {
-                    ensure!(record["accepted"] == true, "invalid RPC acceptance frame");
-                    shard.accepted = true;
-                }
-            } else {
-                ensure!(
-                    !self.recovering
-                        || matches!(
-                            record["event"].as_str(),
-                            Some("recovery_catalog" | "recovery_applied" | "recovery_failed")
-                        ),
-                    "{} published unexpected control during recovery",
-                    shard.name
-                );
-                ensure!(
-                    !matches!(record["event"].as_str(), Some("recovery_failed")),
-                    "{} native recovery failed",
-                    shard.name
-                );
-                eprintln!("probe: {} control frame ({} bytes)", shard.name, line.len());
-                if self.recovering {
-                    ensure!(
-                        shard.recovery_record.is_none(),
-                        "{} recovery published multiple results",
-                        shard.name
-                    );
-                    shard.recovery_record = Some(record);
-                }
+            FrameKind::Control => {
+                verify_frame_generation(shard, kind, &record, self.recovering)?;
+                handle_control_frame(shard, record, line.len(), self.recovering)
             }
         }
-        Ok(())
     }
 
     fn diagnostics(&self) -> String {
@@ -863,6 +744,175 @@ impl Room {
             .collect::<Vec<_>>()
             .join("\n")
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameKind {
+    Driver,
+    Rpc,
+    Control,
+}
+
+fn parse_reply_frame(text: &str) -> Option<(FrameKind, &str)> {
+    if let Some(payload) = text.strip_prefix("DST_DRIVER|") {
+        Some((FrameKind::Driver, payload))
+    } else if let Some(payload) = text.strip_prefix("DST_RPC|") {
+        Some((FrameKind::Rpc, payload))
+    } else {
+        text.strip_prefix("DST_CONTROL|")
+            .map(|payload| (FrameKind::Control, payload))
+    }
+}
+
+fn handle_lifecycle(shard: &mut Shard, text: &str, recovering: bool) -> Result<()> {
+    if text.starts_with("DST_Master_Ready")
+        || text
+            .strip_prefix("DST_SessionId|")
+            .is_some_and(|session| !session.trim().is_empty())
+    {
+        shard.native_ready = true;
+        eprintln!("probe: {} native ready: {}", shard.name, text.trim_end());
+    } else {
+        eprintln!(
+            "probe: {} native lifecycle: {}",
+            shard.name,
+            text.trim_end()
+        );
+    }
+    if recovering {
+        ensure!(
+            !text.starts_with("DST_Master_Ready") && !text.starts_with("DST_Saved"),
+            "{} native world loaded or saved during recovery",
+            shard.name
+        );
+    }
+    Ok(())
+}
+
+fn handle_reply_barrier(shard: &mut Shard, text: &str) -> Result<bool> {
+    match text.trim_end_matches(['\r', '\n']) {
+        "DST_LuaBusy" => {
+            ensure!(
+                shard.pending.is_some() && !shard.accepted && shard.result.is_none(),
+                "{} native busy cannot be attributed to an unaccepted command",
+                shard.name
+            );
+            shard.busy = true;
+            Ok(true)
+        }
+        "DST_RemoteCommandDone" => {
+            if shard.pending.is_some() {
+                shard.native_done = true;
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn handle_driver_frame(shard: &mut Shard, record: &Value, recovering: bool) -> Result<()> {
+    ensure!(
+        record.get("error").is_none(),
+        "{} bootstrap failed",
+        shard.name
+    );
+    let generation = record.get("health").unwrap_or(record)["generation"]
+        .as_u64()
+        .context("invalid bootstrap generation")?;
+    ensure!(
+        shard
+            .generation
+            .is_none_or(|previous| previous == generation),
+        "{} unexpectedly changed generation",
+        shard.name
+    );
+    shard.generation = Some(generation);
+    if let Some(health) = record.get("health") {
+        ensure!(
+            !recovering,
+            "{} driver became ready during recovery",
+            shard.name
+        );
+        ensure!(
+            crate::driver::control_ready(health),
+            "{} native control did not initialize",
+            shard.name
+        );
+        shard.ready = true;
+        eprintln!("probe: {} driver ready generation={generation}", shard.name);
+    }
+    Ok(())
+}
+
+fn verify_frame_generation(
+    shard: &mut Shard,
+    kind: FrameKind,
+    record: &Value,
+    recovering: bool,
+) -> Result<()> {
+    if shard.generation.is_none()
+        && (recovering
+            || (kind == FrameKind::Control
+                && matches!(
+                    record["event"].as_str(),
+                    Some("world_load_started" | "world_load_decoded" | "world_load_failed")
+                )))
+    {
+        // Native load observation precedes the gameplay driver's ready announcement.
+        shard.generation = record["generation"].as_u64();
+    }
+    ensure!(
+        shard.generation.is_some() && record["generation"].as_u64() == shard.generation,
+        "{} mandatory frame generation mismatch",
+        shard.name
+    );
+    Ok(())
+}
+
+fn handle_rpc_frame(shard: &mut Shard, record: &Value) -> Result<()> {
+    ensure!(
+        shard.pending.is_some() && record["id"].as_str() == shard.pending.as_deref(),
+        "unexpected RPC response"
+    );
+    if let Some(result) = record.get("result") {
+        shard.result = Some(result.clone());
+    } else {
+        ensure!(record["accepted"] == true, "invalid RPC acceptance frame");
+        shard.accepted = true;
+    }
+    Ok(())
+}
+
+fn handle_control_frame(
+    shard: &mut Shard,
+    record: Value,
+    line_len: usize,
+    recovering: bool,
+) -> Result<()> {
+    ensure!(
+        !recovering
+            || matches!(
+                record["event"].as_str(),
+                Some("recovery_catalog" | "recovery_applied" | "recovery_failed")
+            ),
+        "{} published unexpected control during recovery",
+        shard.name
+    );
+    ensure!(
+        !matches!(record["event"].as_str(), Some("recovery_failed")),
+        "{} native recovery failed",
+        shard.name
+    );
+    eprintln!("probe: {} control frame ({line_len} bytes)", shard.name);
+    if recovering {
+        ensure!(
+            shard.recovery_record.is_none(),
+            "{} recovery published multiple results",
+            shard.name
+        );
+        shard.recovery_record = Some(record);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -896,13 +946,10 @@ mod tests {
             assert!(result.unwrap_err().to_string().contains("timeout"));
         }
         let game = dir.path().join("probe-game");
-        fs::write(
+        crate::test_support::write_executable(
             &game,
             "#!/bin/sh\nprintf '%s\\n' 'DST_RPC|{\"nonce\":\"private-marker\"}' >&4\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&game, fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let error = run(dir.path(), &game, 3, 1).await.unwrap_err();
         let diagnostic = format!("{error:#}");
         assert!(diagnostic.contains("SDK RPC frame ("));

@@ -96,7 +96,7 @@ enum Command {
     },
 }
 
-pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
+pub async fn run(arguments: Arguments, compact: bool) -> Result<()> {
     let rooms = RoomStore::new(arguments.root);
     match arguments.command {
         Command::Import {
@@ -152,21 +152,15 @@ pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
             }
             .build()?;
             let archive = source.export(&rooms).await?;
-            let mut interrupt =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-            let mut terminate =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let stop = super::ShutdownSignal::install()?;
             let task = archive.start_upload(store, &object_prefix, url_prefix.as_deref())?;
             let result = task
-                .wait_until_cancelled(async move {
-                    tokio::select! {
-                        _ = interrupt.recv() => {},
-                        _ = terminate.recv() => {},
-                    }
+                .wait_until_cancelled(async {
+                    let _ = stop.wait().await;
                 })
                 .await?;
             super::emit(&result, compact)?;
         }
     }
-    Ok(true)
+    Ok(())
 }

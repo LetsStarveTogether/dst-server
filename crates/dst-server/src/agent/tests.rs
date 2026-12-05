@@ -1706,25 +1706,7 @@ if '-only_update_server_mods' in sys.argv:
 }
 
 fn test_controller(room: Arc<Room>) -> Arc<Controller> {
-    Arc::new(Controller {
-        room,
-        last_tick: Mutex::new(None),
-        closing: AtomicBool::new(false),
-        exit: watch::channel(None).0,
-        changed: Notify::new(),
-        mutation: Arc::new(Semaphore::new(1)),
-        interrupted: watch::channel(0).0,
-        closing_game: AtomicBool::new(false),
-        operations: Mutex::new(OperationHistory::default()),
-        stable: Mutex::new(None),
-        unhealthy: Mutex::new(None),
-        idle_clock: Arc::default(),
-        error: Mutex::new(None),
-        mod_check: Mutex::new(Default::default()),
-        mod_check_requested: Notify::new(),
-        pending_start: Mutex::new(None),
-        observed_schedule: Mutex::new(None),
-    })
+    Controller::new(room)
 }
 
 fn loaded_mod_fixture(cluster: &std::path::Path) -> Vec<u8> {

@@ -173,26 +173,24 @@ fn rpc(inner: &Inner, payload: &[u8]) -> DriverResult<()> {
             if result["ok"] == true && result.get("data").is_some() {
                 active.record.accepted = true;
                 let mut data = result["data"].take();
-                if active.record.method == "presence"
-                    && shared.state.generation == Some(active.record.generation)
-                {
-                    identify_observation(
-                        &mut data,
-                        &mut shared.observation,
-                        shared.state.generation_changes,
-                    )?;
-                }
-                if active.record.method == "runtime"
-                    && shared.state.generation == Some(active.record.generation)
-                {
-                    shared.state.runtime = Some(data.clone());
-                    shared.state.session_id = data["session_id"].as_str().map(str::to_owned);
-                }
-                if active.record.method == "health"
-                    && shared.state.generation == Some(active.record.generation)
-                {
-                    shared.state.health = Some(data.clone());
-                    recompute_ready(&mut shared.state);
+                if shared.state.generation == Some(active.record.generation) {
+                    match active.record.method.as_str() {
+                        "presence" => identify_observation(
+                            &mut data,
+                            &mut shared.observation,
+                            shared.state.generation_changes,
+                        )?,
+                        "runtime" => {
+                            shared.state.runtime = Some(data.clone());
+                            shared.state.session_id =
+                                data["session_id"].as_str().map(str::to_owned);
+                        }
+                        "health" => {
+                            shared.state.health = Some(data.clone());
+                            recompute_ready(&mut shared.state);
+                        }
+                        _ => {}
+                    }
                 }
                 active.result = Some(Ok(data));
             } else if result["ok"] == false {

@@ -122,12 +122,11 @@ impl TelemetrySearch {
             self.since < self.until,
             "Netdata search requires a positive time window"
         );
-        ensure!(
-            [self.since, self.until]
-                .iter()
-                .all(|time| time.timestamp_subsec_nanos() < 1_000_000_000),
-            "Netdata Unix time bounds cannot represent leap seconds"
-        );
+        super::validate_no_leap_seconds(
+            self.since,
+            self.until,
+            "Netdata Unix time bounds cannot represent leap seconds",
+        )?;
         self.filter.validate(false)?;
         let since = self
             .since

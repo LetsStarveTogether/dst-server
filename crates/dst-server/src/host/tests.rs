@@ -1,6 +1,7 @@
 use super::*;
 use crate::{policy::PolicyState, test_support::write_executable};
 use chrono::Timelike;
+use std::collections::BTreeMap;
 
 async fn offline_host() -> (tempfile::TempDir, Host) {
     let temporary = tempfile::tempdir().unwrap();
@@ -821,7 +822,7 @@ async fn host_start_and_restart_preserve_the_rollback_budget_for_every_schedule(
             .unwrap()
             .read_state()
             .unwrap();
-        for action in ["start", "restart"] {
+        for action in [LifecycleAction::Start, LifecycleAction::Restart] {
             host.transition(
                 1,
                 action,

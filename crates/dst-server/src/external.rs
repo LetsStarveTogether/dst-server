@@ -667,7 +667,7 @@ impl KleiClient {
     }
 
     async fn read(&self, request: RequestBuilder) -> Result<Vec<u8>> {
-        let mut response = request.send().await.map_err(http_error)?;
+        let response = request.send().await.map_err(http_error)?;
         if !response.status().is_success() {
             return Err(Error::new(
                 ErrorCode::Transport,
@@ -675,27 +675,10 @@ impl KleiClient {
             )
             .with_details(json!({"status": response.status().as_u16()})));
         }
-        let limit = self.config.max_response_bytes;
-        if response
-            .content_length()
-            .is_some_and(|length| length > limit as u64)
-        {
-            return Err(Error::new(
-                ErrorCode::Overflow,
-                "Klei response exceeds the byte limit",
-            ));
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(http_error)? {
-            if chunk.len() > limit.saturating_sub(body.len()) {
-                return Err(Error::new(
-                    ErrorCode::Overflow,
-                    "Klei response exceeds the byte limit",
-                ));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(body)
+        crate::read_http_body(response, self.config.max_response_bytes, http_error, || {
+            Error::new(ErrorCode::Overflow, "Klei response exceeds the byte limit")
+        })
+        .await
     }
 }
 
