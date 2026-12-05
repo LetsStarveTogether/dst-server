@@ -78,27 +78,26 @@ local function attach_conditions(player)
             emit("dst.player.condition_changed", player, { condition = name, active = false })
         end)
     end
-    local fire_damage = false
-    local function fire_changed(active)
-        if fire_damage ~= active then
-            fire_damage = active
-            emit("dst.player.condition_changed", player, { condition = "fire_damage", active = active })
+    local function condition_toggle(condition_name, initial)
+        local current = initial
+        return function(active)
+            if current ~= active then
+                current = active
+                emit("dst.player.condition_changed", player, { condition = condition_name, active = active })
+            end
         end
     end
+    local fire_changed = condition_toggle("fire_damage", false)
     listen(player, "firedamage", function() fire_changed(true) end)
     listen(player, "stopfiredamage", function() fire_changed(false) end)
 
     local has_burn_damage = require("prefabs/wagboss_util").HasLunarBurnDamage
     local health = player.components.health
     local flags = health and health:GetLunarBurnFlags() or 0
-    local burning = flags ~= 0 and has_burn_damage(flags)
-    local function lunar_burn_changed(_, flags)
+    local lunar_burn_toggle = condition_toggle("lunar_burn", flags ~= 0 and has_burn_damage(flags))
+    local function lunar_burn_changed(_, current_flags)
         -- Klei also sends startlunarburn when a nearby supernova is blocked by cover.
-        local active = flags ~= nil and has_burn_damage(flags)
-        if burning ~= active then
-            burning = active
-            emit("dst.player.condition_changed", player, { condition = "lunar_burn", active = active })
-        end
+        lunar_burn_toggle(current_flags ~= nil and has_burn_damage(current_flags))
     end
     listen(player, "startlunarburn", lunar_burn_changed)
     listen(player, "stoplunarburn", lunar_burn_changed)

@@ -1,12 +1,12 @@
 local root, scripts = assert(arg[1]), assert(arg[2])
-package.path = root .. "/resources/lua/?.lua;" .. scripts .. "/?.lua;" .. package.path
-json = require("json")
+dofile(root .. "/tests/lua/setup.lua")(root, scripts)
 require("class")
 Entity = {}
 require("entityscript")
 
+local capture = dofile(root .. "/tests/lua/capture_remote.lua")
 local outputs = {}
-dofile(root .. "/tests/lua/capture_remote.lua")(function(line) outputs[#outputs + 1] = line end)
+capture(function(line) outputs[#outputs + 1] = line end)
 GetTick = function() return 10 end
 GetTimeReal = function() return 20 end
 local function entity(prefab, guid, userid)
@@ -35,11 +35,11 @@ require("dst_server.player_events").install_lifecycle()
 
 player.components.age = {GetAge = function() return 4800.25 end}
 player:PushEvent("ms_respawnedfromghost")
-assert(json.decode(outputs[#outputs]:sub(10)).data.age_seconds == 4800.25)
+assert(capture.decode_json(outputs[#outputs], "DST_OTEL|").data.age_seconds == 4800.25)
 player.components.age.GetAge = function() error("mod age unavailable") end
 player:PushEvent("ms_respawnedfromghost", { corpse = true, reviver = player })
 assert(#outputs == 2)
-assert(json.decode(outputs[#outputs]:sub(10)).data.age_seconds == nil)
+assert(capture.decode_json(outputs[#outputs], "DST_OTEL|").data.age_seconds == nil)
 player.components.age.GetAge = function() return 4800.25 end
 
 -- Exercise the native vine rescue through the actual health restoration.
@@ -67,7 +67,7 @@ extensions.OnRespawnFromVineSave(player)
 assert(not player.charlie_vinesave)
 assert(player.components.health.currenthealth == 50 and announcements == 1)
 assert(#outputs == 3, "a vine rescue emits one revival")
-local rescue = json.decode(outputs[#outputs]:sub(10)).data
+local rescue = capture.decode_json(outputs[#outputs], "DST_OTEL|").data
 assert(rescue.method == "charlie" and rescue.age_seconds == 4800.25)
 local failure = {}
 player.components.inventory.Show = function() error(failure, 0) end

@@ -81,61 +81,43 @@ function player_values.summary(client, player)
     return value, loaded
 end
 
+local function meter(component)
+    if component == nil then return json.null end
+    return {
+        current = component.current,
+        maximum = component.max,
+        percent = component:GetPercent(),
+    }
+end
+
 function player_values.player(client, player)
     local value, loaded = player_values.summary(client, player)
     if player == nil or loaded == false then
         value.vitals, value.state = json.null, json.null
         return value, loaded
     end
-    local vitals = {
-        health = json.null,
-        hunger = json.null,
-        sanity = json.null,
-        temperature = json.null,
-        moisture = json.null,
-    }
-    local health = player.components.health
-    if health ~= nil then
-        vitals.health = {
+    local components = player.components
+    local health, temperature, moisture = components.health, components.temperature, components.moisture
+    value.vitals = {
+        health = health and {
             current = health.currenthealth,
             maximum = health.maxhealth,
             percent = health:GetPercent(),
             is_dead = health:IsDead(),
             is_invincible = health:IsInvincible(),
-        }
-    end
-    local hunger = player.components.hunger
-    if hunger ~= nil then
-        vitals.hunger = {
-            current = hunger.current,
-            maximum = hunger.max,
-            percent = hunger:GetPercent(),
-        }
-    end
-    local sanity = player.components.sanity
-    if sanity ~= nil then
-        vitals.sanity = {
-            current = sanity.current,
-            maximum = sanity.max,
-            percent = sanity:GetPercent(),
-        }
-    end
-    local temperature = player.components.temperature
-    if temperature ~= nil then
-        vitals.temperature = {
+        } or json.null,
+        hunger = meter(components.hunger),
+        sanity = meter(components.sanity),
+        temperature = temperature and {
             current = temperature:GetCurrent(),
             maximum = temperature:GetMax(),
-        }
-    end
-    local moisture = player.components.moisture
-    if moisture ~= nil then
-        vitals.moisture = {
+        } or json.null,
+        moisture = moisture and {
             current = moisture:GetMoisture(),
             maximum = moisture:GetMaxMoisture(),
             percent = moisture:GetMoisturePercent(),
-        }
-    end
-    value.vitals = vitals
+        } or json.null,
+    }
     value.state = state(client, player)
     return value, loaded
 end

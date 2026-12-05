@@ -36,14 +36,16 @@ function vote_events.install()
             command = name, passed = passed, starter_userid = vote.starter_userid, target_userid = target,
         })
     end)
+    local function after_finish(vote, name, params, ...)
+        capture_result(vote, name, params, (...))
+        return ...
+    end
     commands.FinishVote = function(...)
         -- The native voter clears the active vote immediately before calling FinishVote.
         local vote = started
         started = nil
         local name, params = ...
-        local results = telemetry.pack(finish(...))
-        capture_result(vote, name, params, results[1])
-        return unpack(results, 1, results.n)
+        return after_finish(vote, name, params, finish(...))
     end
     return true
 end

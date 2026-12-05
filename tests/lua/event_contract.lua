@@ -33,9 +33,10 @@ local function latest(name)
 end
 local frames = {}
 local nonce = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
-dofile(root .. "/tests/lua/capture_remote.lua")(function(frame)
-    assert(frame:sub(1, 9) == "DST_OTEL|" and #frame < 65536)
-    local record = json.decode(frame:sub(10))
+local capture = dofile(root .. "/tests/lua/capture_remote.lua")
+capture(function(frame)
+    assert(#frame < 65536)
+    local record = capture.decode_json(frame, "DST_OTEL|")
     assert(record.nonce == nonce and record.generation == 1 and record.seq == #frames + 1)
     local list = records(record.event)
     list[#list + 1] = record.data

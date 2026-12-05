@@ -1,6 +1,8 @@
 local state = require("dst_server.state")
 local telemetry = require("dst_server.telemetry")
 local connections = require("dst_server.connections")
+local values = require("dst_server.values")
+local wire = require("dst_server.wire")
 local driver = {}
 local methods = {}
 
@@ -30,8 +32,8 @@ function driver.health()
         errors = state.errors,
         play_queue_dropped = state.play_queue_dropped,
         revision = state.health_revision,
-        capabilities = require("dst_server.wire").object(state.capabilities),
-        faults = require("dst_server.wire").object(state.faults),
+        capabilities = wire.object(state.capabilities),
+        faults = wire.object(state.faults),
     }
 end
 
@@ -41,9 +43,7 @@ function driver.install(options)
         error("driver options must be a table")
     end
     local nonce = options.nonce
-    if type(nonce) ~= "string"
-        or #nonce ~= 26
-        or string.match(nonce, "^[0-7][0-9A-HJKMNP-TV-Z]+$") == nil then
+    if not values.is_ulid(nonce) then
         error("nonce must be a canonical ULID")
     end
     local profile = options.profile
@@ -51,8 +51,7 @@ function driver.install(options)
         error("unknown telemetry profile")
     end
     local generation = options.generation
-    if type(generation) ~= "number" or generation < 0 or generation > 9007199254740991
-        or generation ~= math.floor(generation) then
+    if not values.is_safe_integer(generation) then
         error("generation must be a non-negative safe integer")
     end
     if TheWorld == nil or not TheWorld.ismastersim then
@@ -119,7 +118,7 @@ function driver.call(name, args)
             or state.generation ~= args._expected_generation
             or player == nil or not player:IsValid() or player._despawning
             or player.GUID ~= args._expected_guid or connections.loaded(player) == false then
-            require("dst_server.wire").stale_reference()
+            wire.stale_reference()
         end
     end
     return method(args)

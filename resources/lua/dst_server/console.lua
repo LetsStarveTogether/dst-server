@@ -1,3 +1,4 @@
+local telemetry = require("dst_server.telemetry")
 local values = require("dst_server.values")
 local wire = require("dst_server.wire")
 local console = {}
@@ -5,10 +6,6 @@ local maximum_values = 16
 local maximum_value_bytes = 512
 -- Keep output plus all return values below 64 KiB even with six-byte JSON escapes.
 local maximum_output_bytes = 2048
-
-local function pack(...)
-    return { n = select("#", ...), ... }
-end
 
 function console.evaluate(args)
     local source = values.required_string(args, "source")
@@ -60,7 +57,7 @@ function console.evaluate(args)
     -- Cached references must resume native printing after this evaluation.
     print = function(...) return (capture or original_print)(...) end
 
-    local returned = pack(pcall(callback))
+    local returned = telemetry.pack(pcall(callback))
     if not returned[1] then
         result.error = { kind = "runtime", message = text(returned[2], 1024) }
     else

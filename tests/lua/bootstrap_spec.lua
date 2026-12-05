@@ -14,9 +14,10 @@ TheSim = {
         else callback(true, configuration) end
     end,
 }
-dofile(root .. "/tests/lua/capture_remote.lua")(function(line)
-    assert(line:sub(1, 11) == "DST_DRIVER|" and #line < 65536)
-    local record = require("dst_server.wire").decode(line:sub(12))
+local capture = dofile(root .. "/tests/lua/capture_remote.lua")
+capture(function(line)
+    assert(#line < 65536)
+    local record = capture.decode(line, "DST_DRIVER|")
     assert(record.nonce == nonce and record.v == nil)
     if record.health then
         ready_writes = ready_writes + 1

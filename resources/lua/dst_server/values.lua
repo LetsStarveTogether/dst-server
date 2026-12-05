@@ -1,8 +1,21 @@
 local state = require("dst_server.state")
 local values = {}
 
-local function finite(value)
+local MAX_SAFE_INTEGER = 9007199254740991
+local MAX_SNAPSHOT_CATALOG = 6400
+
+function values.is_finite(value)
     return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
+end
+
+function values.is_safe_integer(value)
+    return type(value) == "number" and value >= 0 and value <= MAX_SAFE_INTEGER
+        and value == math.floor(value)
+end
+
+function values.is_ulid(value)
+    return type(value) == "string" and #value == 26
+        and value:match("^[0-7][0-9A-HJKMNP-TV-Z]+$") ~= nil
 end
 
 function values.required_string(args, name)
@@ -19,17 +32,28 @@ function values.same_world_file(a, b)
         and a:gsub("^save/", "") == b:gsub("^save/", "")
 end
 
-function values.required_integer(args, name, minimum)
+function values.required_integer(args, name, minimum, maximum)
     local value = args[name]
-    if not finite(value) or value ~= math.floor(value) or value < minimum then
+    if not values.is_finite(value) or value ~= math.floor(value) or value < minimum then
         error(name .. " must be an integer >= " .. tostring(minimum))
+    end
+    if maximum ~= nil and value > maximum then
+        error(name .. " must be <= " .. tostring(maximum))
+    end
+    return value
+end
+
+function values.required_number(args, name)
+    local value = args[name]
+    if not values.is_finite(value) then
+        error(name .. " must be a finite number")
     end
     return value
 end
 
 function values.optional_number(args, name)
     local value = args[name]
-    if value ~= nil and not finite(value) then
+    if value ~= nil and not values.is_finite(value) then
         error(name .. " must be a finite number")
     end
     return value
@@ -41,6 +65,30 @@ function values.required_boolean(args, name)
         error(name .. " must be a boolean")
     end
     return value
+end
+
+function values.find_client(userid)
+    for _, client in ipairs(GetPlayerClientTable()) do
+        if client.userid == userid then
+            return client
+        end
+    end
+end
+
+-- Native snapshot enumeration has no cursor; callers reread a doubling prefix up to 6400 entries.
+function values.scan_snapshots(session_id, initial_fetch, visit, on_limit)
+    local fetch = initial_fetch
+    while true do
+        local snapshots, has_more = TheNet:ListSnapshots(session_id, TheNet:IsOnlineMode(), fetch)
+        local done, result = visit(snapshots, has_more)
+        if done then return result end
+        if not has_more then return nil end
+        if fetch >= MAX_SNAPSHOT_CATALOG then
+            if on_limit == "break" then return nil end
+            error("snapshot catalog exceeds 6400 entries")
+        end
+        fetch = math.min(MAX_SNAPSHOT_CATALOG, fetch * 2)
+    end
 end
 
 function values.text(value, maximum)
@@ -63,7 +111,9 @@ function values.text(value, maximum)
 end
 
 local function position(x, y, z)
-    if not finite(x) or not finite(y) or not finite(z) then return json.null end
+    if not values.is_finite(x) or not values.is_finite(y) or not values.is_finite(z) then
+        return json.null
+    end
     return { x = x, y = y, z = z }
 end
 
@@ -121,7 +171,7 @@ local function percent(inst, component)
     local value = inst.components ~= nil and inst.components[component] or nil
     if value == nil then return nil end
     local ok, result = pcall(value.GetPercent, value)
-    return ok and finite(result) and result or nil
+    return ok and values.is_finite(result) and result or nil
 end
 
 function values.item_condition(inst)
@@ -184,7 +234,7 @@ function values.player_age(player)
         and player.components.age or nil
     if age == nil then return json.null end
     local ok, seconds = pcall(age.GetAge, age)
-    return ok and finite(seconds) and seconds >= 0 and seconds or json.null
+    return ok and values.is_finite(seconds) and seconds >= 0 and seconds or json.null
 end
 
 return values

@@ -23,10 +23,8 @@ local function lookup(args, include_details)
     local player = LookupPlayerInstByUserID(userid)
     if player ~= nil and not player:IsValid() then player = nil end
     if player and not include_details then return player end
-    for _, client in ipairs(GetPlayerClientTable()) do
-        if client.userid == userid then return player, client end
-    end
-    return player, player and {userid = userid}
+    local client = values.find_client(userid)
+    return player, client or (player and { userid = userid })
 end
 
 function queries.get_player(args)
@@ -52,46 +50,37 @@ function queries.locate_player(args)
     return location
 end
 
+local function sorted_slots(slots)
+    local result = {}
+    for slot, item in pairs(slots) do
+        result[#result + 1] = { slot = slot, item = player_values.item(item) }
+    end
+    table.sort(result, function(a, b) return a.slot < b.slot end)
+    return result
+end
+
 function queries.inventory(args)
     local player = LookupPlayerInstByUserID(values.required_string(args, "userid"))
     if player == nil or player.components.inventory == nil then
         return json.null
     end
     local inventory = player.components.inventory
-    local items = {}
-    for slot, item in pairs(inventory.itemslots) do
-        items[#items + 1] = { slot = slot, item = player_values.item(item) }
-    end
-    table.sort(items, function(a, b) return a.slot < b.slot end)
-    local equipment = {}
-    for slot, item in pairs(inventory.equipslots) do
-        equipment[#equipment + 1] = {
-            slot = slot,
-            item = player_values.item(item),
-        }
-    end
-    table.sort(equipment, function(a, b) return a.slot < b.slot end)
     local active = inventory.activeitem ~= nil
         and player_values.item(inventory.activeitem)
         or json.null
     local overflow = json.null
     local container = inventory:GetOverflowContainer()
     if container ~= nil then
-        local slots = {}
-        for slot, item in pairs(container.slots) do
-            slots[#slots + 1] = { slot = slot, item = player_values.item(item) }
-        end
-        table.sort(slots, function(a, b) return a.slot < b.slot end)
         overflow = {
             prefab = container.inst.prefab or "",
             guid = container.inst.GUID,
-            slots = slots,
+            slots = sorted_slots(container.slots),
         }
     end
     return {
         userid = player.userid,
-        items = items,
-        equipment = equipment,
+        items = sorted_slots(inventory.itemslots),
+        equipment = sorted_slots(inventory.equipslots),
         active_item = active,
         overflow = overflow,
     }

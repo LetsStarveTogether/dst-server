@@ -91,12 +91,7 @@ def test_votes(
 def test_game_contracts(
     lua: Callable[..., bytes], root: Path, scripts: Path, contract: str
 ) -> None:
-    lua(
-        root / f"tests/lua/{contract}_contract.lua",
-        root / "resources/lua",
-        root / "tests/lua",
-        scripts,
-    )
+    lua(root / f"tests/lua/{contract}_contract.lua", root, scripts)
 
 
 def test_vine_rescue(lua: Callable[..., bytes], root: Path, scripts: Path) -> None:

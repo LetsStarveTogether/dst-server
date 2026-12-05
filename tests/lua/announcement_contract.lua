@@ -1,6 +1,5 @@
-local lua_root = assert(arg[1], "driver Lua root is required")
-local native_root = assert(arg[3], "native DST scripts root is required")
-package.path = lua_root .. "/?.lua;" .. native_root .. "/?.lua;" .. package.path
+local root, scripts = assert(arg[1]), assert(arg[2])
+dofile(root .. "/tests/lua/setup.lua")(root, scripts)
 
 -- Exercise the game's actual console command, scheduler, and entity task cleanup.
 require("class")

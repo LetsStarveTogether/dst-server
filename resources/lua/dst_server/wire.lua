@@ -1,4 +1,5 @@
 local json = require("json")
+local values = require("dst_server.values")
 local wire = {}
 local object_marker = {}
 local indeterminate = {}
@@ -184,10 +185,6 @@ end
 
 local previous_context
 
-local function counter(value)
-    return type(value) == "number" and value >= 0 and value <= 9007199254740991 and value == math.floor(value)
-end
-
 local function event_context(frame, limit)
     local cached = previous_context
     if cached and cached.nonce == frame.nonce
@@ -195,9 +192,9 @@ local function event_context(frame, limit)
         and cached.cycle == frame.cycle then
         return cached.prefix
     end
-    if type(frame.nonce) ~= "string" or not counter(frame.generation)
+    if type(frame.nonce) ~= "string" or not values.is_safe_integer(frame.generation)
         or (frame.session_id ~= json.null and type(frame.session_id) ~= "string")
-        or (frame.cycle ~= json.null and not counter(frame.cycle)) then
+        or (frame.cycle ~= json.null and not values.is_safe_integer(frame.cycle)) then
         error("invalid_json_value", 0)
     end
     local context = {
@@ -212,8 +209,9 @@ end
 -- The driver builds this fixed envelope. Its payload still uses the full JSON encoder.
 function wire.encode_event(frame, limit)
     limit = limit or maximum_line_bytes
-    if type(frame.event) ~= "string" or type(frame.data) ~= "table" or not counter(frame.seq) or frame.seq == 0
-        or not counter(frame.tick) or not counter(frame.monotonic_ms) then
+    if type(frame.event) ~= "string" or type(frame.data) ~= "table"
+        or not values.is_safe_integer(frame.seq) or frame.seq == 0
+        or not values.is_safe_integer(frame.tick) or not values.is_safe_integer(frame.monotonic_ms) then
         error("invalid_json_value", 0)
     end
     local context = event_context(frame, limit)

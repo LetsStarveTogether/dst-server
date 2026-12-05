@@ -1,9 +1,5 @@
-local lua_root = assert(arg[1], "Lua module root is required")
-local test_root = assert(arg[2], "Lua test module root is required")
-local native_root = assert(arg[3], "Native Lua module root is required")
-package.path = lua_root .. "/?.lua;" .. native_root .. "/?.lua;" .. package.path
-
-json = require("json")
+local root, scripts = assert(arg[1]), assert(arg[2])
+dofile(root .. "/tests/lua/setup.lua")(root, scripts)
 local observed = { world_events = {} }
 GetTimeReal = function() return 1000 end
 local blacklist = {
@@ -278,11 +274,6 @@ end
 SetServerPaused = function(paused) observed.paused = paused end
 c_announce = function(message) observed.announcement = message end
 c_save = function() observed.saved = true; snapshot = snapshot + 1 end
-ShardGameIndex = { SaveCurrent = function(_, callback)
-    observed.saved = true
-    snapshot = snapshot + 1
-    callback()
-end }
 c_reset = function() observed.reset = true end
 c_regenerateworld = function() observed.regenerated = true end
 c_regenerateshard = function(erase) observed.regenerated_shard = erase end
@@ -290,6 +281,12 @@ c_rollback = function(count) observed.rollback = count end
 WorldRollbackFromSim = function(count) observed.snapshot_rollback = count end
 
 local driver = require("dst_server")
+local wire = require("dst_server.wire")
+local function reply(method, args)
+    return json.decode(wire.response(function()
+        return driver.call(method, args)
+    end))
+end
 Networking_ModOutOfDateAnnouncement = function() end
 driver.install({ nonce = "01ARZ3NDEKTSV4RRFFQ69G5FAV", generation = 1, profile = "off" })
 
@@ -342,7 +339,7 @@ for _, call in ipairs(calls) do
     elseif call[1] == "set_vitals" then
         assert(result and observed.health == 0.5)
     end
-    print(call[1] .. "|" .. require("dst_server.wire").encode({
+    print(call[1] .. "|" .. wire.encode({
         ok = true,
         data = result,
     }))
@@ -381,24 +378,17 @@ local native_regenerate = c_regenerateworld
 do
     local calls = 0
     c_regenerateworld = function() calls = calls + 1 end
-    local function request_empty_room()
-        return json.decode(require("dst_server.wire").response(function()
-            return driver.call("regenerate", { require_empty = true })
-        end))
-    end
     GetPlayerClientTable = function() return {} end
-    assert(request_empty_room().error == "rejected" and calls == 0)
+    assert(reply("regenerate", { require_empty = true }).error == "rejected" and calls == 0)
     AllPlayers = {}
     GetPlayerClientTable = native_clients
-    assert(request_empty_room().error == "rejected" and calls == 0)
+    assert(reply("regenerate", { require_empty = true }).error == "rejected" and calls == 0)
     GetPlayerClientTable = function() return {} end
-    assert(request_empty_room().ok and calls == 1)
+    assert(reply("regenerate", { require_empty = true }).ok and calls == 1)
     AllPlayers, GetPlayerClientTable = original_players, native_clients
 end
 c_regenerateworld = function() error("lost result after regeneration began") end
-local regeneration = json.decode(require("dst_server.wire").response(function()
-    return driver.call("regenerate", {})
-end))
+local regeneration = reply("regenerate", {})
 assert(not regeneration.ok and regeneration.error == "indeterminate")
 c_regenerateworld = native_regenerate
 assert(observed.rollback == 1)
@@ -432,9 +422,7 @@ assert(#blacklist == 1 and blacklist[1] == keep and temporary.KU_TIMED == 90)
 assert(driver.call("ban", { userid = "KU_TIMED" }) == json.null)
 local previous = blacklist
 TheNet.BanForTime = function() error("native write failed") end
-local failed = json.decode(require("dst_server.wire").response(function()
-    return driver.call("ban", { userid = "KU_TIMED", seconds = 30 })
-end))
+local failed = reply("ban", { userid = "KU_TIMED", seconds = 30 })
 assert(not failed.ok and failed.error == "indeterminate" and blacklist == previous)
 assert(driver.call("unban", { userid = "KU_TIMED" }) == json.null and #blacklist == 1 and blacklist[1] == keep)
 assert(observed.health == 0 and player:HasTag("playerghost"))
@@ -503,12 +491,6 @@ local accepted = pcall(driver.call, "give", {
     count = 65,
 })
 assert(not accepted and observed.spawned == spawned + 64)
-
-local function reply(method, args)
-    return json.decode(require("dst_server.wire").response(function()
-        return driver.call(method, args)
-    end))
-end
 
 local saves = 0
 c_save = function()

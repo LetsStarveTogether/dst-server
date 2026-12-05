@@ -1,6 +1,5 @@
+local telemetry = require("dst_server.telemetry")
 local observer = {}
-
-local function pack(...) return { n = select("#", ...), ... } end
 
 local function text(value)
     return type(value) == "string" and value ~= "" and not value:find("[%z\r\n]")
@@ -34,12 +33,22 @@ function observer.install(emit)
         for key, value in pairs(fields or {}) do output[key] = value end
         pcall(emit, output)
     end
+    local function publish_failure(record, phase, reason, read_succeeded, source_bytes, decoder_unchanged)
+        publish(record, "world_load_failed", {
+            phase = phase,
+            reason = reason,
+            read_succeeded = read_succeeded,
+            callback_entered = record.callback_entered,
+            source_bytes = source_bytes,
+            decoder_unchanged = decoder_unchanged,
+        })
+    end
     local function observed(file, callback, load_success, source, ...)
         local record = pending[callback]
         if record == nil then return native(file, callback, load_success, source, ...) end
         pending[callback] = nil
         local decoder_unchanged = RunInSandbox == sandbox and assert == native_assert and GetTableSize == table_size
-        local values = pack(pcall(native, file, callback, load_success, source, ...))
+        local values = telemetry.pack(pcall(native, file, callback, load_success, source, ...))
         record.finished = true
         if not values[1] then
             local phase, reason = "decode", "native_error"
@@ -55,12 +64,10 @@ function observer.install(emit)
             elseif ends("Corrupt Save file") then reason = "parse_failed"
             elseif ends("ShardIndex:GetSaveData: Savedata is NIL on load") then reason = "decoded_nil"
             elseif ends("ShardIndex:GetSaveData: Savedata is empty on load") then reason = "decoded_empty" end
-            publish(record, "world_load_failed", {
-                phase = phase, reason = reason, read_succeeded = load_success == true,
-                callback_entered = record.callback_entered,
-                source_bytes = type(source) == "string" and #source or 0,
-                decoder_unchanged = decoder_unchanged,
-            })
+            publish_failure(
+                record, phase, reason, load_success == true,
+                type(source) == "string" and #source or 0, decoder_unchanged
+            )
             error(values[2], 0)
         end
         return unpack(values, 2, values.n)
@@ -79,15 +86,11 @@ function observer.install(emit)
         end
         pending[delivered] = record
         publish(record, "world_load_started")
-        local values = pack(pcall(original, self, file, delivered, ...))
+        local values = telemetry.pack(pcall(original, self, file, delivered, ...))
         if not values[1] then
             pending[delivered] = nil
             if not record.finished then
-                publish(record, "world_load_failed", {
-                    phase = "read", reason = "native_error", read_succeeded = false,
-                    callback_entered = false, source_bytes = 0,
-                    decoder_unchanged = false,
-                })
+                publish_failure(record, "read", "native_error", false, 0, false)
             end
             error(values[2], 0)
         end

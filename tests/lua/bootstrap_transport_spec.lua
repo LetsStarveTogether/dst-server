@@ -1,5 +1,6 @@
 local root, scripts = assert(arg[1]), assert(arg[2])
 dofile(root .. "/tests/lua/setup.lua")(root, scripts)
+local capture = dofile(root .. "/tests/lua/capture_remote.lua")
 local wire = require("dst_server.wire")
 local output, replies = {}, {}
 local nonce = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
@@ -34,7 +35,7 @@ for _, size in ipairs({ 4095, 4096, 4097, 8192, 32768, 65535, 65536, 65537 }) do
     local extra = size - #output[#output] - 1
     health.faults.r2 = health.faults.r2 .. string.rep("x", extra)
     bootstrap.ready()
-    local last = wire.decode(output[#output]:sub(12))
+    local last = capture.decode(output[#output], "DST_DRIVER|")
     if size <= 65536 then
         assert(#output[#output] + 1 == size and last.nonce == nonce and last.health.faults.r2 == health.faults.r2)
     else
@@ -48,7 +49,7 @@ for _, size in ipairs({ 4095, 4096, 4097, 8192, 32768, 65535, 65536, 65537 }) do
     assert(sent == (size <= 65536))
     if sent then
         assert(#replies[#replies] == size)
-        assert(wire.decode(replies[#replies]:sub(13, -2)).error == record.error)
+        assert(capture.decode(replies[#replies]:sub(1, -2), "DST_CONTROL|").error == record.error)
     else
         assert(#replies == before)
     end

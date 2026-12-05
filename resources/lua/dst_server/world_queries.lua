@@ -27,15 +27,9 @@ function queries.list_snapshots(args)
         error("world metadata unavailable")
     end
     local session_id = values.required_string(TheWorld.meta, "session_identifier")
-    local limit = values.required_integer(args, "limit", 1)
-    if limit > 100 then
-        error("snapshot limit must not exceed 100")
-    end
+    local limit = values.required_integer(args, "limit", 1, 100)
     local before = args.before ~= nil and values.required_integer(args, "before", 0) or nil
-    local fetch = limit + 1
-    -- ponytail: native enumeration has no cursor; older pages reread a growing prefix.
-    while true do
-        local snapshots, has_more = TheNet:ListSnapshots(session_id, TheNet:IsOnlineMode(), fetch)
+    return values.scan_snapshots(session_id, limit + 1, function(snapshots, has_more)
         local result = {}
         for _, snapshot in ipairs(snapshots) do
             local snapshot_id = values.required_integer(snapshot, "snapshot_id", 0)
@@ -50,11 +44,9 @@ function queries.list_snapshots(args)
         if before == nil or #result > limit or not has_more then
             has_more = has_more == true or #result > limit
             while #result > limit do table.remove(result) end
-            return { session_id = session_id, snapshots = result, has_more = has_more }
+            return true, { session_id = session_id, snapshots = result, has_more = has_more }
         end
-        if fetch >= 6400 then error("snapshot catalog exceeds 6400 entries") end
-        fetch = math.min(6400, fetch * 2)
-    end
+    end)
 end
 
 function queries.mods()
@@ -103,26 +95,22 @@ function queries.world()
     end
     local state = TheWorld.state
     local cave = TheWorld:HasTag("cave")
+    local scope = cave and "cave" or ""
+    local flag = cave and "iscave" or "is"
     return {
         age = TheWorld.components.worldstate:GetWorldAge(),
         cycles = state.cycles,
         day = state.cycles + 1,
         time = state.time,
         time_in_phase = state.timeinphase,
-        phase = cave and state.cavephase or state.phase,
-        is_day = (cave and state.iscaveday or not cave and state.isday) == true,
-        is_dusk = (cave and state.iscavedusk or not cave and state.isdusk) == true,
-        is_night = (cave and state.iscavenight or not cave and state.isnight) == true,
-        moon_phase = cave and state.cavemoonphase or state.moonphase,
-        is_waxing_moon = (
-            cave and state.iscavewaxingmoon or not cave and state.iswaxingmoon
-        ) == true,
-        is_full_moon = (
-            cave and state.iscavefullmoon or not cave and state.isfullmoon
-        ) == true,
-        is_new_moon = (
-            cave and state.iscavenewmoon or not cave and state.isnewmoon
-        ) == true,
+        phase = state[scope .. "phase"],
+        is_day = state[flag .. "day"] == true,
+        is_dusk = state[flag .. "dusk"] == true,
+        is_night = state[flag .. "night"] == true,
+        moon_phase = state[scope .. "moonphase"],
+        is_waxing_moon = state[flag .. "waxingmoon"] == true,
+        is_full_moon = state[flag .. "fullmoon"] == true,
+        is_new_moon = state[flag .. "newmoon"] == true,
         season = state.season,
         is_spring = state.isspring,
         is_summer = state.issummer,

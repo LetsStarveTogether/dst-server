@@ -10,8 +10,9 @@ TheWorld = { state = { cycles = 2 }, meta = { session_identifier = "SESSION" } }
 GetTick = function() return 1 end
 GetTimeReal = function() return 100 end
 
+local capture = dofile(root .. "/tests/lua/capture_remote.lua")
 local line, writes = nil, 0
-dofile(root .. "/tests/lua/capture_remote.lua")(function(frame)
+capture(function(frame)
     line, writes = frame, writes + 1
 end)
 local name, data = "dst.world.state_changed", { name = "phase", value = "边界😀" }
@@ -19,7 +20,7 @@ telemetry.emit(name, data)
 local overhead = #line + 1
 data.value = data.value .. string.rep("x", 65536 - overhead)
 telemetry.emit(name, data)
-assert(#line + 1 == 65536 and wire.decode(line:sub(10)).data.value == data.value)
+assert(#line + 1 == 65536 and capture.decode(line, "DST_OTEL|").data.value == data.value)
 data.value = data.value .. "x"
 telemetry.emit(name, data)
 assert(writes == 2 and state.sequence == 2 and state.last_error.message == "event_too_large")
@@ -36,7 +37,7 @@ telemetry.emit(name, data)
 assert(attempts == 1 and state.sequence == 3 and state.last_error.message == "write_failed")
 TheSim.LuaPrintRemote = remote
 telemetry.emit(name, data)
-assert(writes == 3 and wire.decode(line:sub(10)).seq == 4)
+assert(writes == 3 and capture.decode(line, "DST_OTEL|").seq == 4)
 
 local tick = GetTick
 GetTick = function() return nil end
