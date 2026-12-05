@@ -1,8 +1,5 @@
 """Run with the isolated wheel interpreter to verify native log ownership."""
 
-# These stdlib checks run in the dependency-free wheel environment.
-# ruff: file-ignore[pytest-assert-in-except]
-
 import asyncio
 import gc
 import json
@@ -14,6 +11,11 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _check_helpers import (
+    assert_raises,
+    write_executable,
+)
 from dst_server import _native
 from dst_server.logs import (
     JournalLogs,
@@ -25,18 +27,14 @@ from dst_server.logs import (
 
 
 def executable(directory: Path, name: str, body: str) -> Path:
-    path = directory / name
-    path.write_text(
-        f"#!{sys.executable}\n"
+    preamble = (
         "import json, os, pathlib, sys, time\n"
         "path = pathlib.Path(sys.argv[0])\n"
         "path.with_suffix('.args').write_text(json.dumps(sys.argv[1:]))\n"
         "path.with_suffix('.pid.tmp').write_text(str(os.getpid()))\n"
-        "path.with_suffix('.pid.tmp').replace(path.with_suffix('.pid'))\n" + body,
-        encoding="utf-8",
+        "path.with_suffix('.pid.tmp').replace(path.with_suffix('.pid'))\n"
     )
-    path.chmod(0o755)
-    return path
+    return write_executable(directory, name, preamble + body)
 
 
 async def reaped(pid: int) -> None:
@@ -120,23 +118,20 @@ async def check_journal(directory: Path) -> None:
     )
     assert [record.cursor for record in resumed.records] == ["2", "3"]
     await reaped(int(journal.with_suffix(".pid").read_text()))
-    try:
+    with assert_raises(
+        ValueError,
+        message="a zero-sized journal page cannot advance its cursor",
+    ) as raised:
         await logs.query(None, JournalQuery(limit=0))
-    except ValueError as error:
-        assert str(error) == "journal query limit must be positive"
-    else:
-        msg = "a zero-sized journal page cannot advance its cursor"
-        raise AssertionError(msg)
-    try:
+    assert str(raised.value) == "journal query limit must be positive"
+    with assert_raises(
+        LogProcessError, message="reader error lost its status"
+    ) as raised:
         await logs.query(None, JournalQuery(grep="failure"))
-    except LogProcessError as error:
-        assert error.returncode == 7
-        assert error.diagnostics == "permission denied"
-        assert not error.diagnostics_truncated
-        assert error.command[0] == str(journal)
-    else:
-        msg = "reader error lost its status"
-        raise AssertionError(msg)
+    assert raised.value.returncode == 7
+    assert raised.value.diagnostics == "permission denied"
+    assert not raised.value.diagnostics_truncated
+    assert raised.value.command[0] == str(journal)
 
 
 async def check_streams(directory: Path) -> None:
@@ -197,14 +192,10 @@ async def check_streams(directory: Path) -> None:
     await reaped(int(pid_file.read_text()))
 
     hanging = executable(directory, "hanging", "time.sleep(60)\n")
-    try:
+    with assert_raises(TimeoutError, message="native query timeout was not exposed"):
         await JournalLogs(hanging).query(None, completion_timeout=0.2)
-    except TimeoutError:
-        if hanging.with_suffix(".pid").exists():
-            await reaped(int(hanging.with_suffix(".pid").read_text()))
-    else:
-        msg = "native query timeout was not exposed"
-        raise AssertionError(msg)
+    if hanging.with_suffix(".pid").exists():
+        await reaped(int(hanging.with_suffix(".pid").read_text()))
 
 
 async def check_netdata(directory: Path) -> None:
@@ -255,44 +246,24 @@ async def check_netdata(directory: Path) -> None:
     assert short.since == result.since
     assert short.until == result.since + timedelta(seconds=1)
     for end in (since, since - timedelta(microseconds=1)):
-        try:
+        with assert_raises(ValueError, message="nonpositive subsecond window accepted"):
             NetdataLogQuery(since=since, until=end).to_native()
-        except ValueError:
-            pass
-        else:
-            msg = "nonpositive subsecond window accepted"
-            raise AssertionError(msg)
 
 
 async def check_validation() -> None:
     reader = NetdataLogs()
     for invalid in (True, 0, -1, 1.5, "1"):
-        try:
+        with assert_raises(ValueError, message="invalid byte limit accepted"):
             JournalLogs(max_record_bytes=invalid)
-        except ValueError:
-            pass
-        else:
-            msg = "invalid byte limit accepted"
-            raise AssertionError(msg)
     for invalid in (True, 0, -1, float("inf"), float("nan"), "1"):
-        try:
+        with assert_raises(ValueError, message="invalid query deadline accepted"):
             await reader.query(
                 NetdataLogQuery(since=1, until=2), completion_timeout=invalid
             )
-        except ValueError:
-            pass
-        else:
-            msg = "invalid query deadline accepted"
-            raise AssertionError(msg)
-    try:
+    with assert_raises(ValueError, message="naive datetime accepted"):
         await reader.query(
             NetdataLogQuery(since=datetime(2026, 9, 1, tzinfo=UTC).replace(tzinfo=None))
         )
-    except ValueError:
-        pass
-    else:
-        msg = "naive datetime accepted"
-        raise AssertionError(msg)
 
 
 def main() -> None:

@@ -6,7 +6,8 @@ import json
 import struct
 import sys
 from pathlib import Path
-from zipfile import ZipFile
+
+from probe_common import read_script, replace_once, tagged_lines
 
 PROBE = """
 local function report_road(index, weight, xs, ys)
@@ -39,29 +40,24 @@ print("WG_ROAD_END")
 
 
 def patch(bundle: Path, saved: bool) -> str:
-    with ZipFile(bundle) as archive:
-        source = archive.read("scripts/map/forest_map.lua").decode()
+    source = read_script(bundle, "scripts/map/forest_map.lua")
     if saved:
         threshold = "local min_road_length = math.random(3,5)"
-        assert source.count(threshold) == 1
-        source = source.replace(
+        source = replace_once(
+            source,
             threshold,
             threshold + '\nprint("WG_ROAD_SIZE", map_width, min_road_length)',
         )
         anchor, observe = 'print("Done "..prefab.." map gen!")', SAVED
     else:
         anchor, observe = "WorldSim:DrawRoads(join_islands, WORLD_TILES.DIRT)", RAW
-    assert source.count(anchor) == 1
-    return PROBE + source.replace(anchor, anchor + "\n" + observe)
+    return PROBE + replace_once(source, anchor, anchor + "\n" + observe)
 
 
 def summary(log: Path, saved: bool) -> dict[str, int | str]:
     paths = {}
     side, extra = 0, 0
-    for line in log.read_text(encoding="utf-8").splitlines():
-        _, found, row = line.partition("]: WG_ROAD")
-        if not found:
-            continue
+    for row in tagged_lines(log, "]: WG_ROAD"):
         tag, *data = row.rstrip().split("\t")
         if tag == "_SIZE":
             side, extra = map(int, data)

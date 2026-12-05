@@ -6,7 +6,8 @@ import json
 import struct
 import sys
 from pathlib import Path
-from zipfile import ZipFile
+
+from probe_common import read_script, replace_once, tagged_lines
 
 NODE_POINTS = "local area = #points_x"
 SAVE_ENTITY = "\n\ttable.insert(entitiesOut[prefab], save_data)"
@@ -58,19 +59,9 @@ end
 """
 
 
-def replace_once(text: str, anchor: str, replacement: str) -> str:
-    if text.count(anchor) != 1:
-        message = f"Verify the stock game observation point at {anchor!r}"
-        raise ValueError(message)
-    return text.replace(anchor, replacement)
-
-
 def observe(bundle: Path, stage: str) -> str:
     script = "graphnode" if stage == "rooms" else "forest_map"
-    with ZipFile(bundle) as archive:
-        source = (
-            archive.read(f"scripts/map/{script}.lua").decode().replace("\r\n", "\n")
-        )
+    source = read_script(bundle, f"scripts/map/{script}.lua", normalize_newlines=True)
     if stage == "densities":
         return replace_once(source, FINISH, FINISH + DENSITIES)
     if stage == "finish":
@@ -104,10 +95,7 @@ def observe(bundle: Path, stage: str) -> str:
 def summary(log: Path) -> dict[str, str | int]:
     digest = hashlib.sha256()
     rooms = entities = 0
-    for line in log.read_text(encoding="utf-8").splitlines():
-        _, _, row = line.partition("]: POPULATION_")
-        if not row:
-            continue
+    for row in tagged_lines(log, "]: POPULATION_"):
         kind, *fields = row.rstrip().split("\t")
         if kind == "END":
             return {
@@ -129,10 +117,7 @@ def summary(log: Path) -> dict[str, str | int]:
 
 def density_summary(log: Path) -> dict[str, str | int]:
     rooms: dict[str, dict[str, float]] = {}
-    for line in log.read_text(encoding="utf-8").splitlines():
-        _, marker, raw = line.partition("]: POP_")
-        if not marker:
-            continue
+    for raw in tagged_lines(log, "]: POP_"):
         kind, *fields = raw.rstrip().split("\t")
         if kind == "DENSITY_ROOM":
             rooms[fields[0]] = {}

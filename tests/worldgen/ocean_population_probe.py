@@ -5,7 +5,8 @@ import hashlib
 import json
 import sys
 from pathlib import Path
-from zipfile import ZipFile
+
+from probe_common import lua_rle_loop, read_script, replace_once, tagged_lines
 
 BEGIN = """
     local saved_random = math.random
@@ -29,25 +30,11 @@ BEGIN = """
     end
 """
 
-INPUT = """
-    for y = 0, height - 1 do
-        local runs, last, size = {}, -1, 0
-        for x = 0, width - 1 do
-            local v = 0
-            if world:GetTile(x, y) == populating_tile then
-                v = world:IsTileReserved(x, y) and 2 or 1
-            end
-            if last == v then
-                size = size + 1
-            else
-                if size > 0 then runs[#runs+1] = last..":"..size end
-                last, size = v, 1
-            end
-        end
-        runs[#runs+1] = last..":"..size
-        print("OCEAN_POP_GRID", y, table.concat(runs, ","))
-    end
-"""
+INPUT = "\n" + lua_rle_loop(
+    "(world:GetTile(x, y) == populating_tile "
+    "and (world:IsTileReserved(x, y) and 2 or 1) or 0)",
+    '"OCEAN_POP_GRID"',
+)
 
 END = """
     math.random = saved_random
@@ -57,10 +44,7 @@ END = """
 
 
 def patch(bundle: Path, *, grids: bool) -> str:
-    with ZipFile(bundle) as archive:
-        source = (
-            archive.read("scripts/map/ocean_gen.lua").decode().replace("\r\n", "\n")
-        )
+    source = read_script(bundle, "scripts/map/ocean_gen.lua", normalize_newlines=True)
     start = "\tif water_contents.countprefabs ~= nil then"
     end = "\tfor prefab, num in pairs(setpiece_prefab_list) do"
     terminal = "\n\t    end\n    end\nend"
@@ -68,10 +52,12 @@ def patch(bundle: Path, *, grids: bool) -> str:
         message = "Verify the stock PopulateOcean exit"
         raise ValueError(message)
     for anchor, before in [(start, BEGIN + (INPUT if grids else "")), (end, END)]:
-        if source.count(anchor) != 1:
-            message = f"Verify the stock ocean observation point at {anchor!r}"
-            raise ValueError(message)
-        source = source.replace(anchor, before + anchor)
+        source = replace_once(
+            source,
+            anchor,
+            before + anchor,
+            message=f"Verify the stock ocean observation point at {anchor!r}",
+        )
     # The next draw is sampled once, after the complete natural ocean population.
     last = 'print("OCEAN_POP_END", string.format("%.0f", math.random()*4294967295))'
     return source.rstrip().removesuffix("end") + last + "\nend\n"
@@ -80,10 +66,7 @@ def patch(bundle: Path, *, grids: bool) -> str:
 def summary(log: Path) -> dict[str, str | int | list[int]]:
     counts: list[int] = []
     digest = hashlib.sha256()
-    for line in log.read_text(encoding="utf-8").splitlines():
-        _, marker, raw = line.partition("]: OCEAN_POP_")
-        if not marker:
-            continue
+    for raw in tagged_lines(log, "]: OCEAN_POP_"):
         kind, *fields = raw.rstrip().split("\t")
         if kind == "ROOM":
             counts.append(0)

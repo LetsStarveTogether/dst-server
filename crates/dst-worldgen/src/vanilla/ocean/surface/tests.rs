@@ -1,10 +1,10 @@
-use std::{collections::BTreeMap, fmt::Write};
+use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::vanilla::tests::{hex, tile_digest};
+use crate::vanilla::tests::{entity_rows_digest, hex, native_fixture, tile_digest};
 
 #[derive(Deserialize)]
 struct Reference {
@@ -33,35 +33,17 @@ fn entity_digest(surface: &OceanSurface) -> EntitySample {
     for entity in surface.entities() {
         groups.entry(entity.prefab).or_default().push(entity);
     }
-    let mut rows = String::new();
-    let mut count = 0;
-    for (&name, entities) in &groups {
-        for e in entities {
-            let mut properties = serde_json::Value::Object(e.properties.clone());
-            properties.sort_all_objects();
-            writeln!(
-                rows,
-                "{name}\t{:016x}\t{:016x}\t{properties}",
-                e.x.to_bits(),
-                e.z.to_bits()
-            )
-            .unwrap();
-            count += 1;
-        }
-    }
+    let (groups, count, sha256) = entity_rows_digest(groups);
     EntitySample {
-        groups: groups.len(),
+        groups,
         count,
-        sha256: hex(&Sha256::digest(rows)),
+        sha256,
     }
 }
 
 #[test]
 fn stock_seeds_reach_the_native_ocean_and_docks() {
-    let reference: Reference = serde_json::from_str(include_str!(
-        "../../../../tests/fixtures/native-763928.json"
-    ))
-    .unwrap();
+    let reference: Reference = native_fixture();
     for (seed, sample) in reference.ocean_surface {
         with_population(seed, usize::MAX, true, |mut map, rooms, swaps, rng| {
             let (prefill, water) = populate_water(&mut map, swaps, rng)?;

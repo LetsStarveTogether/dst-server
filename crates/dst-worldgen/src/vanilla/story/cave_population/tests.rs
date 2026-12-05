@@ -36,8 +36,7 @@ struct Population {
 
 #[test]
 fn cave_room_tiles_and_ordinary_population_match_native_from_seed() -> Result<()> {
-    let cases: BTreeMap<u32, Reference> =
-        serde_json::from_str(include_str!("../../../../tests/fixtures/cave-763928.json"))?;
+    let cases: BTreeMap<u32, Reference> = crate::vanilla::tests::cave_fixture();
     for seed in [12346, 318735] {
         let custom = cases[&seed].custom_tiles.as_ref().unwrap();
         let ordinary = cases[&seed].population.as_ref().unwrap();

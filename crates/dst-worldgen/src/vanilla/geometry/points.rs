@@ -170,11 +170,7 @@ mod tests {
             for p in points {
                 writeln!(rows, "{}\t{}\t{}", p.x, p.y, p.tile).unwrap();
             }
-            let mut digest = String::new();
-            for byte in Sha256::digest(rows) {
-                write!(digest, "{byte:02x}").unwrap();
-            }
-            assert_eq!(digest, expected);
+            assert_eq!(crate::vanilla::tests::hex(&Sha256::digest(rows)), expected);
             assert_eq!(rng.next_word(), 0x6c43_4e2f);
         }
     }

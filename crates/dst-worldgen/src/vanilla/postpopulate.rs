@@ -98,10 +98,7 @@ pub fn resolve_entities(
 #[cfg(test)]
 pub(in crate::vanilla) mod tests {
     use super::*;
-    use crate::vanilla::{PopulatedRoom, SurfaceTerrain, tests::hex};
-    use serde_json::Value;
-    use sha2::{Digest, Sha256};
-    use std::fmt::Write;
+    use crate::vanilla::{PopulatedRoom, SurfaceTerrain, tests::entity_rows_digest};
 
     /// Only these four source groups are exclusive to land. Use the original order
     /// already present in the population test, then compare the entries appended by the server.
@@ -129,25 +126,8 @@ pub(in crate::vanilla) mod tests {
             panic!("default forest spent RNG on entity resolution")
         })
         .unwrap();
-        let mut rows = String::new();
-        for (name, entities) in groups {
-            for entity in entities {
-                let mut props = Value::Object(entity.properties);
-                props.sort_all_objects();
-                writeln!(
-                    rows,
-                    "{name}\t{:016x}\t{:016x}\t{props}",
-                    entity.x.to_bits(),
-                    entity.z.to_bits()
-                )
-                .unwrap();
-            }
-        }
-        assert_eq!(
-            hex(&Sha256::digest(rows)),
-            expected,
-            "global post-population seed {}",
-            map.seed
-        );
+        let (_, _, digest) =
+            entity_rows_digest(groups.iter().map(|(&name, entities)| (name, entities)));
+        assert_eq!(digest, expected, "global post-population seed {}", map.seed);
     }
 }

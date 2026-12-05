@@ -61,8 +61,40 @@ pub(super) fn tile_digest(tiles: &[u16]) -> String {
     hex(&hash.finalize())
 }
 
-fn reference() -> Reference {
+pub(super) fn native_fixture<T: serde::de::DeserializeOwned>() -> T {
     serde_json::from_str(include_str!("../../tests/fixtures/native-763928.json")).unwrap()
+}
+
+pub(super) fn cave_fixture<T: serde::de::DeserializeOwned>() -> T {
+    serde_json::from_str(include_str!("../../tests/fixtures/cave-763928.json")).unwrap()
+}
+
+pub(super) fn entity_rows_digest<'a>(
+    groups: impl IntoIterator<Item = (&'a str, impl IntoIterator<Item = &'a GroundEntity>)>,
+) -> (usize, usize, String) {
+    let mut rows = String::new();
+    let mut group_count = 0;
+    let mut count = 0;
+    for (name, entities) in groups {
+        group_count += 1;
+        for entity in entities {
+            let mut properties = serde_json::Value::Object(entity.properties.clone());
+            properties.sort_all_objects();
+            writeln!(
+                rows,
+                "{name}\t{:016x}\t{:016x}\t{properties}",
+                entity.x.to_bits(),
+                entity.z.to_bits()
+            )
+            .unwrap();
+            count += 1;
+        }
+    }
+    (group_count, count, hex(&Sha256::digest(rows)))
+}
+
+fn reference() -> Reference {
+    native_fixture()
 }
 
 #[test]

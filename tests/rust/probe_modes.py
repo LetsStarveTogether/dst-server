@@ -9,7 +9,6 @@ Network access is used only by the explicitly requested native Mod downloader.
 
 import argparse
 import asyncio
-import hashlib
 import json
 import socket
 import subprocess
@@ -20,46 +19,33 @@ from typing import Any
 
 from dst_server import Client, DstError
 from dst_server.settings import ClusterSettings, build_template, template_names
-
-
-def digest(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+from native_common import (
+    IDMAP,
+    assert_clean_stop,
+    digest,
+    podman_run_command,
+    shards_ready,
+    write_report,
+)
 
 
 def save_report(root: Path, report: dict) -> None:
-    temporary = root / "report.tmp"
-    temporary.write_text(
-        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    temporary.replace(root / "report.json")
+    write_report(root, report, atomic=True)
 
 
 def container(arguments: argparse.Namespace, root: Path, suffix: str) -> list[str]:
-    mapping = "idmap=uids=0-1000-1;gids=0-1000-1"
     (root / "steam-logs").mkdir(exist_ok=True)
-    return [
-        "podman",
-        "run",
-        "--rm",
-        "--init",
-        "--pull=never",
-        "--http-proxy=false",
-        "--name",
-        f"dst-rust-mode-{arguments.template}-{suffix}",
-        "-e",
-        "OTEL_SDK_DISABLED=true",
-        "-v",
-        f"{root}/cluster:/cluster:{mapping}",
-        "-v",
-        f"{root}/cluster/mods:/install/mods:{mapping}",
-        "-v",
-        f"{root}/steam-logs:/home/steam/Steam/logs:{mapping}",
-        "-v",
-        f"{arguments.scripts.resolve()}:/install/data/databundles/scripts.zip:ro",
-        "-v",
-        f"{arguments.binary.resolve()}:/probe/dst-server:ro",
-    ]
+    return podman_run_command(
+        name=f"dst-rust-mode-{arguments.template}-{suffix}",
+        cluster=root / "cluster",
+        cluster_target="/cluster",
+        scripts=arguments.scripts.resolve(),
+        binary=arguments.binary.resolve(),
+        binary_target="/probe/dst-server",
+        env={"OTEL_SDK_DISABLED": "true"},
+        extra_flags=("--http-proxy=false",),
+        extra_volumes=(f"{root}/steam-logs:/home/steam/Steam/logs:{IDMAP}",),
+    )
 
 
 def stop(name: str) -> None:
@@ -172,15 +158,8 @@ def verify_world(template: str, name: str, observed: dict) -> None:
 def verify_lifecycle(method: str, value: Any, expected: set[str]) -> None:
     if method == "save":
         assert value is True, value
-    if method != "stop":
-        return
-    assert {shard["shard"] for shard in value["shards"]} == expected, value
-    for shard in value["shards"]:
-        result = shard["result"]
-        assert result["status"] == "success", shard
-        assert result["value"]["forced"] is False, shard
-        assert result["value"]["output_drained"] is True, shard
-        assert result["value"]["returncode"] == 0, shard
+    if method == "stop":
+        assert_clean_stop(value, expected)
 
 
 async def connect_ready(
@@ -199,12 +178,7 @@ async def connect_ready(
             if state["phase"] == "failed":
                 message = "room failed before readiness"
                 raise RuntimeError(message)
-            if state["phase"] == "running" and all(
-                shard["readiness"]["world_loaded"]
-                and shard["readiness"]["control_ready"]
-                and not shard["readiness"]["missing_shards"]
-                for shard in state["shards"]
-            ):
+            if state["phase"] == "running" and shards_ready(state):
                 break
             await asyncio.sleep(0.2)
     return client, state

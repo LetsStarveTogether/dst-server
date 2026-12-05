@@ -3,7 +3,8 @@
 import argparse
 import sys
 from pathlib import Path
-from zipfile import ZipFile
+
+from probe_common import read_script, replace_once
 
 TASKS = """
     for i, task in ipairs(level.chosen_tasks) do
@@ -37,8 +38,7 @@ def main() -> None:
     args = parser.parse_args()
     if not 0 <= args.seed <= 0xFFFF_FFFF:
         parser.error("seed must fit an unsigned 32-bit integer")
-    with ZipFile(args.bundle) as archive:
-        source = archive.read("scripts/worldgen_main.lua").decode()
+    source = read_script(args.bundle, "scripts/worldgen_main.lua")
     if args.mode != "seed":
         if args.mode == "rng":
             anchor = r'print ("running worldgen_main.lua\n")'
@@ -46,9 +46,15 @@ def main() -> None:
         else:
             anchor = "    level:ChooseSetPieces()"
             extra = TASKS + (NEXT if args.mode == "after-selection" else "")
-        if source.count(anchor) != 1:
-            parser.error("game scripts changed; verify the observation point")
-        source = source.replace(anchor, anchor + "\n" + extra)
+        try:
+            source = replace_once(
+                source,
+                anchor,
+                anchor + "\n" + extra,
+                message="game scripts changed; verify the observation point",
+            )
+        except ValueError as error:
+            parser.error(str(error))
     sys.stdout.write(f"SEED = {args.seed}\n" + source)
 
 

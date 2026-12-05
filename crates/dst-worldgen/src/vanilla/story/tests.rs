@@ -291,8 +291,7 @@ fn verify_tiles(
 
 #[test]
 fn native_room_graphs_and_rng_continuation() {
-    let reference: Reference =
-        serde_json::from_str(include_str!("../../../tests/fixtures/native-763928.json")).unwrap();
+    let reference: Reference = crate::vanilla::tests::native_fixture();
     for (&seed, sample) in &reference.story {
         let mut rng = WorldRng::for_world(seed);
         let story = story_with_rng(seed, &mut rng).unwrap();
@@ -386,8 +385,7 @@ fn native_cave_graphs_and_terrain() {
         terrain: Option<TileHashes>,
         force_next_word: Option<u32>,
     }
-    let samples: BTreeMap<u32, CaveSample> =
-        serde_json::from_str(include_str!("../../../tests/fixtures/cave-763928.json")).unwrap();
+    let samples: BTreeMap<u32, CaveSample> = crate::vanilla::tests::cave_fixture();
     for (seed, sample) in samples {
         let mut rng = WorldRng::for_world(seed);
         let story = super::cave::with_rng(seed, &mut rng).unwrap();
@@ -468,8 +466,7 @@ fn cave_maze_and_ground_from_seed() -> anyhow::Result<()> {
         entities_sha256: String,
         next_word: u32,
     }
-    let samples: BTreeMap<u32, CaveStages> =
-        serde_json::from_str(include_str!("../../../tests/fixtures/cave-763928.json"))?;
+    let samples: BTreeMap<u32, CaveStages> = crate::vanilla::tests::cave_fixture();
     for (seed, stages) in samples {
         let Some(maze) = stages.maze else { continue };
         super::cave::with_terrain(seed, |story, frame, terrain, rng| {

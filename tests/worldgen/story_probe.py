@@ -5,21 +5,23 @@ import hashlib
 import json
 import sys
 from pathlib import Path
-from zipfile import ZipFile
+
+from probe_common import read_script, replace_once, tagged_lines
 
 
 def patch(bundle: Path, checkpoint: str) -> str:
-    with ZipFile(bundle) as archive:
-        source = archive.read("scripts/map/storygen.lua").decode()
+    source = read_script(bundle, "scripts/map/storygen.lua")
     for name in ("setpiece_data.name", "setpiece_name"):
         anchor = (
             f"task.nodes[choice].data.terrain_contents.countstaticlayouts[{name}] = 1"
         )
-        if source.count(anchor) != 1:
-            message = f"Verify the graph layout observation point for {name}"
-            raise ValueError(message)
         probe = f"self:ProbeLayout(task.id, task.nodes[choice].id, {name})"
-        source = source.replace(anchor, f"{anchor}\n                {probe}")
+        source = replace_once(
+            source,
+            anchor,
+            f"{anchor}\n                {probe}",
+            message=f"Verify the graph layout observation point for {name}",
+        )
     anchor = "return Story"
     observer = (
         Path(__file__)
@@ -37,11 +39,8 @@ def summary(log: Path) -> dict[str, str | float]:
     digests = {region: hashlib.sha256() for region in ("mainland", "lunar")}
     result = {}
     vertices = {}
-    for line in log.read_text(encoding="utf-8").splitlines():
-        _, marker, payload = line.partition("]: WORLDGEN_STORY")
-        if not marker:
-            continue
-        fields = payload.removesuffix("\t").split("\t")
+    for payload in tagged_lines(log, "]: WORLDGEN_STORY"):
+        fields = payload.rstrip("\r\n").removesuffix("\t").split("\t")
         kind, region, *row = fields
         if kind == "_EDGE" and "mainland_sha256" not in result:
             vertices.update(dict.fromkeys(row))

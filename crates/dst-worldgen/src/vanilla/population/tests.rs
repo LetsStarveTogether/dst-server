@@ -26,8 +26,7 @@ struct Sample {
 
 #[test]
 fn whole_population_matches_native_order_counts_positions_and_next_word() -> Result<()> {
-    let reference: Reference =
-        serde_json::from_str(include_str!("../../../tests/fixtures/native-763928.json"))?;
+    let reference: Reference = crate::vanilla::tests::native_fixture();
     for sample in reference.population {
         with_population(sample.seed, usize::MAX, false, |map, rooms, _, rng| {
             crate::vanilla::postpopulate::tests::check_land_proxies(&map, &rooms);

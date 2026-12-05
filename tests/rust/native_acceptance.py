@@ -17,12 +17,9 @@ from pathlib import Path
 from typing import Any
 
 from native_agent import call, check_profile_log, exercise_profile, ready, stop
+from native_common import digest, podman_run_command
 from native_portals import check_portals
 from prepare_probe import prepare
-
-
-def digest(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def save_hashes(cluster: Path) -> dict[str, str]:
@@ -187,36 +184,23 @@ def main() -> None:  # ruff: ignore[too-many-locals, too-many-statements]
     # These native tests use rootful Podman with idmapped mounts for image UID 1000.
     if os.getuid() != 0:
         parser.error("run as root with rootful Podman (for example: sudo -E python3)")
-    mapping = "idmap=uids=0-1000-1;gids=0-1000-1"
 
     def container(room: str, profile: str = "play") -> list[str]:
-        cluster = root / room / "cluster"
-        return [
-            "podman",
-            "run",
-            "--rm",
-            "--init",
-            "--pull=never",
-            "--network",
-            "none",
-            "--name",
-            container_name(room),
-            "-e",
-            "OTEL_SDK_DISABLED=true",
-            "-e",
-            f"DST_SERVER_TELEMETRY_PROFILE={profile}",
-            "-v",
-            f"{cluster}:/p0/cluster:{mapping}",
-            "-v",
-            f"{cluster}/mods:/install/mods:{mapping}",
-            "-v",
-            f"{bundle}:/install/data/databundles/scripts.zip:ro",
-            "-v",
-            f"{binary}:/p0/dst-server:ro",
-            "--entrypoint",
-            "/p0/dst-server",
-            args.image,
-        ]
+        return podman_run_command(
+            name=container_name(room),
+            cluster=root / room / "cluster",
+            cluster_target="/p0/cluster",
+            scripts=bundle,
+            binary=binary,
+            binary_target="/p0/dst-server",
+            env={
+                "OTEL_SDK_DISABLED": "true",
+                "DST_SERVER_TELEMETRY_PROFILE": profile,
+            },
+            extra_flags=("--network", "none"),
+            entrypoint="/p0/dst-server",
+            image=args.image,
+        )
 
     def remove(room: str) -> None:
         subprocess.run(

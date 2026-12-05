@@ -56,3 +56,53 @@ pub(crate) async fn wait_for(condition: impl Fn() -> bool) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+
+pub(crate) struct HttpRequest {
+    pub(crate) headers: String,
+    pub(crate) body: Vec<u8>,
+}
+
+/// Read one HTTP/1.1 request (headers + Content-Length body) from a test socket.
+pub(crate) async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<HttpRequest> {
+    use tokio::io::AsyncReadExt;
+
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    let split = loop {
+        let read = stream.read(&mut buffer).await.unwrap();
+        if read == 0 {
+            return None;
+        }
+        bytes.extend_from_slice(&buffer[..read]);
+        assert!(bytes.len() < 256 * 1024);
+        if let Some(offset) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+            break offset + 4;
+        }
+    };
+    let headers = String::from_utf8(bytes[..split].to_vec()).unwrap();
+    let length: usize = headers
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| value.trim().parse().unwrap())
+        .unwrap_or(0);
+    while bytes.len() < split + length {
+        let read = stream.read(&mut buffer).await.unwrap();
+        assert!(read > 0, "unexpected EOF while reading HTTP request body");
+        bytes.extend_from_slice(&buffer[..read]);
+    }
+    Some(HttpRequest {
+        headers,
+        body: bytes[split..split + length].to_vec(),
+    })
+}
+
+pub(crate) fn http_response(status: u16, headers: &str, body: &[u8]) -> Vec<u8> {
+    let mut bytes = format!(
+        "HTTP/1.1 {status} Response\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n",
+        body.len()
+    )
+    .into_bytes();
+    bytes.extend_from_slice(body);
+    bytes
+}

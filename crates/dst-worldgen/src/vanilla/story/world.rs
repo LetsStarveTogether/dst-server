@@ -870,8 +870,7 @@ mod tests {
 
     #[test]
     fn complete_worlds_match_original_generation_records() -> Result<()> {
-        let reference: Reference =
-            serde_json::from_str(include_str!("../../../tests/fixtures/native-763928.json"))?;
+        let reference: Reference = crate::vanilla::tests::native_fixture();
         for sample in reference.complete_worlds {
             let session = "0000000000000000";
             let world = match (sample.preset.as_deref(), &sample.overrides) {

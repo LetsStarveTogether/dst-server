@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fs, time::Duration};
+use std::{collections::BTreeMap, fs, path::Path, time::Duration};
 
 use dst_server::{
     files::RoomReader,
@@ -15,26 +15,46 @@ end
 savedata["map"] = tablefunctions["map_fn"]()
 return savedata"#;
 
+fn write_shard_snapshots(
+    root: &Path,
+    shard: &str,
+    session: &str,
+    snapshots: &[(&str, &str)],
+) -> anyhow::Result<std::path::PathBuf> {
+    let save = root.join(shard).join("save");
+    let directory = save.join("session").join(session);
+    fs::create_dir_all(&directory)?;
+    fs::write(
+        save.join("shardindex"),
+        format!(r#"return {{server={{}},session_id="{session}"}}"#),
+    )?;
+    for &(name, contents) in snapshots {
+        fs::write(directory.join(name), contents)?;
+    }
+    Ok(directory)
+}
+
 #[test]
 fn latest_uses_the_last_complete_snapshot_in_the_indexed_session() -> anyhow::Result<()> {
     let room = tempfile::tempdir()?;
     let shard = room.path().join("Master");
-    let current = shard.join("save/session/current");
     let old = shard.join("save/session/old");
-    fs::create_dir_all(&current)?;
     fs::create_dir_all(&old)?;
     fs::write(shard.join("server.ini"), "")?;
-    fs::write(
-        shard.join("save/shardindex"),
-        r#"return {server={},session_id="current"}"#,
-    )?;
     fs::write(old.join("0000000099"), WORLD)?;
-    fs::write(current.join("0000000001"), WORLD)?;
     let literal = r#"return {map={width=1,height=1,tiles="VlJTTgABAAAAAQA="}}"#;
-    fs::write(current.join("0000000002"), literal)?;
-    fs::write(current.join("0000000003"), &literal[..literal.len() - 1])?;
+    let current = write_shard_snapshots(
+        room.path(),
+        "Master",
+        "current",
+        &[
+            ("0000000001", WORLD),
+            ("0000000002", literal),
+            ("0000000003", &literal[..literal.len() - 1]),
+            ("0000000004", WORLD.trim_end_matches("return savedata")),
+        ],
+    )?;
     let head = current.join("0000000004");
-    fs::write(&head, WORLD.trim_end_matches("return savedata"))?;
     let reader = RoomReader::open(room.path())?;
     let read = |id| read_room(&reader, "Master", id, &MapFields::default());
     assert_eq!(read(None)?.source.snapshot, 2);
@@ -89,23 +109,15 @@ async fn a_partial_selected_world_cannot_be_replaced_by_a_later_autosave() -> an
             ("Master".into(), "up".into()),
         ]),
     };
+    let partial = WORLD.trim_end_matches("return savedata");
     for (shard, session) in &receipt.sessions_by_shard {
-        let save = temp.path().join(shard).join("save");
-        let directory = save.join("session").join(session);
-        fs::create_dir_all(&directory)?;
-        fs::write(
-            save.join("shardindex"),
-            format!(r#"return {{server={{}},session_id="{session}"}}"#),
+        let seven = if shard == "Caves" { partial } else { WORLD };
+        write_shard_snapshots(
+            temp.path(),
+            shard,
+            session,
+            &[("0000000007", seven), ("0000000008", WORLD)],
         )?;
-        fs::write(
-            directory.join("0000000007"),
-            if shard == "Caves" {
-                WORLD.trim_end_matches("return savedata")
-            } else {
-                WORLD
-            },
-        )?;
-        fs::write(directory.join("0000000008"), WORLD)?;
     }
     let room = RoomReader::open(temp.path())?;
     let fields = MapFields::default();

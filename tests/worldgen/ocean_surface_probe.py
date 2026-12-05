@@ -7,8 +7,8 @@ import struct
 import sys
 from collections import defaultdict
 from pathlib import Path
-from zipfile import ZipFile
 
+from probe_common import read_script, replace_once
 from terrain_probe import SAMPLER, grid_hashes
 
 CALL = "MonkeyIsland_GenerateDocks(WorldSim, entities, map_width, map_height)"
@@ -27,10 +27,10 @@ RECORD = """
 
 
 def patch(bundle: Path) -> str:
-    with ZipFile(bundle) as original:
-        source = original.read("scripts/map/forest_map.lua").decode()
-    assert source.count(CALL) == 1, "Verify the dock call in the game scripts"
-    return SAMPLER + source.replace(CALL, CALL + RECORD)
+    source = read_script(bundle, "scripts/map/forest_map.lua")
+    return SAMPLER + replace_once(
+        source, CALL, CALL + RECORD, message="Verify the dock call in the game scripts"
+    )
 
 
 def summary(log: Path) -> dict[str, int | str]:

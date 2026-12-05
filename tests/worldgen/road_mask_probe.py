@@ -7,8 +7,8 @@ import json
 import sys
 from pathlib import Path
 from struct import iter_unpack
-from zipfile import ZipFile
 
+from probe_common import read_script, replace_once
 from terrain_probe import SAMPLER, terrain_grids
 
 DRAW = "WorldSim:DrawRoads(join_islands, WORLD_TILES.DIRT)"
@@ -24,17 +24,16 @@ print("WG_ROAD_MASK_END")
 
 
 def patch(bundle: Path, keep_roads: bool) -> str:
-    with ZipFile(bundle) as archive:
-        source = archive.read("scripts/map/forest_map.lua").decode()
-    for anchor in (FORCE, DRAW, OWNERS):
-        assert source.count(anchor) == 1
-    source = source.replace(FORCE, FORCE + '\n    report_terrain("force")')
+    source = read_script(bundle, "scripts/map/forest_map.lua")
+    source = replace_once(source, FORCE, FORCE + '\n    report_terrain("force")')
     draw = DRAW if keep_roads else ""
-    source = source.replace(
-        DRAW, f'report_terrain("before")\n    {draw}\n    report_terrain("after")'
+    source = replace_once(
+        source,
+        DRAW,
+        f'report_terrain("before")\n    {draw}\n    report_terrain("after")',
     )
     # First finish building the node grid. Native encoding can repair terrain.
-    return SAMPLER + source.replace(OWNERS, OWNERS + "\n" + TERMINAL)
+    return SAMPLER + replace_once(source, OWNERS, OWNERS + "\n" + TERMINAL)
 
 
 def flags(log: Path) -> bytes:

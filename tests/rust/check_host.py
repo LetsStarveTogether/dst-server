@@ -1,27 +1,24 @@
 """Exercise the installed native Host with disposable rooms and service fixtures."""
 
 # All child programs and credentials below are disposable test fixtures.
-# ruff: file-ignore[suspicious-subprocess-import, subprocess-without-shell-equals-true, hardcoded-password-func-arg, hardcoded-password-string, pytest-assert-in-except]
+# ruff: file-ignore[hardcoded-password-func-arg, hardcoded-password-string]
 
 import asyncio
 import json
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _check_helpers import (
+    assert_raises,
+    run_cli,
+    write_executable,
+)
 from dst_server import DstError
 from dst_server.host import Host
 from dst_server.logs import JournalQuery
 from dst_server.settings import Room, build_template
-
-
-def executable(directory: Path, name: str, body: str) -> Path:
-    path = directory / name
-    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
-    path.chmod(0o755)
-    return path
-
 
 SYSTEMCTL = """
 import pathlib, sys
@@ -122,10 +119,64 @@ async def check_journal(host: Host, *, user: bool) -> None:
         assert record.message == "Agent stdout"
 
 
-async def check(directory: Path) -> tuple[Path, Path, Path]:  # ruff: ignore[too-many-statements]
+async def check_permissions(host: Host, root: Path) -> None:
+    assert await host.set_admin(1, "KU_test_user", enabled=True) is None
+    blocklist = root / "001/blocklist.txt"
+    native_ban = b"KU_banned\xba\xba1790989763\xba\xbaRoom \xff\xba\n"
+    blocklist.write_bytes(native_ban)
+    await host.edit_fields(1, [("/cluster/settings/cluster_name", "Updated name")])
+    assert blocklist.read_bytes() == native_ban
+    assert await host.blocklist(1) == ["KU_banned"]
+    assert await host.is_blocked(1, "KU_banned")
+    assert not await host.is_blocked(1, "KU_absent")
+    assert await host.ban(1, "KU_second") is None
+    assert await host.blocklist(1) == ["KU_banned", "KU_second"]
+    assert blocklist.read_bytes() == native_ban + b"KU_second\n"
+    assert await host.ban(1, "KU_banned") is None
+    assert blocklist.read_bytes() == native_ban + b"KU_second\n"
+    assert (await host.read_permissions(1))["adminlist"] == ["KU_test_user"]
+    assert await host.is_admin(1, "KU_test_user")
+    assert await host.set_admin(1, "KU_test_user", enabled=False) is None
+    assert not await host.is_admin(1, "KU_test_user")
+    assert await host.unban(1, "KU_banned") is None
+    assert await host.unban(1, "KU_banned") is None
+    assert not await host.is_blocked(1, "KU_banned")
+
+
+async def check_lifecycle(host: Host, root: Path, systemctl: Path) -> None:
+    statuses = await host.batch([2, 299, 1], {"operation": "status", "game": False})
+    assert [entry["number"] for entry in statuses] == [2, 299, 1]
+    assert [entry["result"]["ok"] for entry in statuses] == [True, False, True]
+    statuses = await host.list()
+    assert [entry["number"] for entry in statuses] == [1, 2]
+    assert all(entry["result"]["ok"] for entry in statuses)
+    assert statuses[0]["result"]["value"]["active"] == "inactive"
+    host.rooms.save(definition(299))
+    assert host.rooms.numbers() == [1, 2, 299]
+    statuses = await host.list()
+    assert [entry["number"] for entry in statuses] == [1, 2]
+    assert (await host.status(1))["active"] == "inactive"
+    await check_offline_failure(host, root)
+
+    trace = systemctl.with_suffix(".trace")
+    before = trace.read_bytes()
+    for numbers in ([1, 1], [300], [True]):
+        with assert_raises(ValueError, message="invalid batch was accepted"):
+            await host.batch(numbers, {"operation": "stop", "wait": False})
+    assert trace.read_bytes() == before
+
+    await host.start(1, wait=False)
+    await host.restart(1, wait=False)
+    assert (await host.stop(1))["active"] == "inactive"
+    commands = trace.read_text(encoding="utf-8")
+    for action in ("start", "restart", "stop"):
+        assert f"--no-block {action} -- dst-001.service" in commands
+
+
+async def check(directory: Path) -> tuple[Path, Path, Path]:
     root, units = directory / "rooms", directory / "units"
-    systemctl = executable(directory, "systemctl", SYSTEMCTL)
-    journalctl = executable(directory, "journalctl", JOURNAL)
+    systemctl = write_executable(directory, "systemctl", SYSTEMCTL)
+    journalctl = write_executable(directory, "journalctl", JOURNAL)
     async with Host(root, units, systemctl=systemctl, journalctl=journalctl) as host:
         created = await host.create(definition(1))
         assert created.number == 1
@@ -144,36 +195,11 @@ async def check(directory: Path) -> tuple[Path, Path, Path]:  # ruff: ignore[too
         )
 
         before = (root / "001/cluster.ini").read_bytes()
-        try:
+        with assert_raises(ValueError, message="invalid configuration was accepted"):
             await host.edit_fields(1, [("/cluster/settings/max_players", 0)])
-        except ValueError:
-            pass
-        else:
-            message = "invalid configuration was accepted"
-            raise AssertionError(message)
         assert (root / "001/cluster.ini").read_bytes() == before
 
-        assert await host.set_admin(1, "KU_test_user", enabled=True) is None
-        blocklist = root / "001/blocklist.txt"
-        native_ban = b"KU_banned\xba\xba1790989763\xba\xbaRoom \xff\xba\n"
-        blocklist.write_bytes(native_ban)
-        await host.edit_fields(1, [("/cluster/settings/cluster_name", "Updated name")])
-        assert blocklist.read_bytes() == native_ban
-        assert await host.blocklist(1) == ["KU_banned"]
-        assert await host.is_blocked(1, "KU_banned")
-        assert not await host.is_blocked(1, "KU_absent")
-        assert await host.ban(1, "KU_second") is None
-        assert await host.blocklist(1) == ["KU_banned", "KU_second"]
-        assert blocklist.read_bytes() == native_ban + b"KU_second\n"
-        assert await host.ban(1, "KU_banned") is None
-        assert blocklist.read_bytes() == native_ban + b"KU_second\n"
-        assert (await host.read_permissions(1))["adminlist"] == ["KU_test_user"]
-        assert await host.is_admin(1, "KU_test_user")
-        assert await host.set_admin(1, "KU_test_user", enabled=False) is None
-        assert not await host.is_admin(1, "KU_test_user")
-        assert await host.unban(1, "KU_banned") is None
-        assert await host.unban(1, "KU_banned") is None
-        assert not await host.is_blocked(1, "KU_banned")
+        await check_permissions(host, root)
 
         outcomes = await host.provision([definition(1), definition(2)])
         assert [entry["number"] for entry in outcomes] == [1, 2]
@@ -181,52 +207,18 @@ async def check(directory: Path) -> tuple[Path, Path, Path]:  # ruff: ignore[too
         assert "host-fixture-token" not in json.dumps(outcomes)
         assert host.rooms.numbers() == [1, 2]
 
-        statuses = await host.batch([2, 299, 1], {"operation": "status", "game": False})
-        assert [entry["number"] for entry in statuses] == [2, 299, 1]
-        assert [entry["result"]["ok"] for entry in statuses] == [True, False, True]
-        statuses = await host.list()
-        assert [entry["number"] for entry in statuses] == [1, 2]
-        assert all(entry["result"]["ok"] for entry in statuses)
-        assert statuses[0]["result"]["value"]["active"] == "inactive"
-        host.rooms.save(definition(299))
-        assert host.rooms.numbers() == [1, 2, 299]
-        statuses = await host.list()
-        assert [entry["number"] for entry in statuses] == [1, 2]
-        assert (await host.status(1))["active"] == "inactive"
-        await check_offline_failure(host, root)
-
-        trace = systemctl.with_suffix(".trace")
-        before = trace.read_bytes()
-        for numbers in ([1, 1], [300], [True]):
-            try:
-                await host.batch(numbers, {"operation": "stop", "wait": False})
-            except ValueError:
-                pass
-            else:
-                message = "invalid batch was accepted"
-                raise AssertionError(message)
-        assert trace.read_bytes() == before
-
-        await host.start(1, wait=False)
-        await host.restart(1, wait=False)
-        assert (await host.stop(1))["active"] == "inactive"
-        commands = trace.read_text(encoding="utf-8")
-        for action in ("start", "restart", "stop"):
-            assert f"--no-block {action} -- dst-001.service" in commands
-
+        await check_lifecycle(host, root, systemctl)
         await check_journal(host, user=False)
         await check_journal(
             Host(root, units, journalctl=journalctl, user=True), user=True
         )
         assert (await host.diagnose(1))["logs"]["records"]
 
-        try:
+        with assert_raises(
+            DstError, message="missing Agent connection succeeded"
+        ) as raised:
             await host.call(1, "status")
-        except DstError as error:
-            assert error.code
-        else:
-            message = "missing Agent connection succeeded"
-            raise AssertionError(message)
+        assert raised.value.code
 
     return root, units, systemctl
 
@@ -248,13 +240,7 @@ def main() -> None:
             "--systemctl",
             str(systemctl),
         ]
-        result = subprocess.run(
-            [*command, "status", "--room", "1,299", "--service-only"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
+        result = run_cli([*command, "status", "--room", "1,299", "--service-only"])
         assert result.returncode == 1, result.stderr
         assert [entry["result"]["ok"] for entry in json.loads(result.stdout)] == [
             True,
@@ -272,13 +258,7 @@ def main() -> None:
         assert host.is_managed(2)
         assert not host.is_managed(298)
         for arguments in (["list"], ["status", "--all", "--service-only"]):
-            result = subprocess.run(
-                [*command, *arguments],
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=30,
-            )
+            result = run_cli([*command, *arguments], check=True)
             listed = json.loads(result.stdout)
             assert [entry["number"] for entry in listed] == [1, 2]
             assert all(entry["result"]["ok"] for entry in listed)
@@ -292,13 +272,7 @@ def main() -> None:
                 == "agent_interrupted"
             )
         assert asyncio.run(host.status(2, game=False)) == damaged_status
-        result = subprocess.run(
-            [*command, "stop", "--all", "--no-wait"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
+        result = run_cli([*command, "stop", "--all", "--no-wait"])
         assert result.returncode == 1
         assert [
             (row["number"], row["result"]["ok"]) for row in json.loads(result.stdout)
@@ -311,33 +285,15 @@ def main() -> None:
         problem = asyncio.run(host.status(2, game=False))["configuration_error"]
         assert str(mod_config) in problem
         assert "PRIVATE_VALUE" not in problem
-        result = subprocess.run(
-            [*command, "stop", "--all", "--no-wait"],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=30,
-        )
+        result = run_cli([*command, "stop", "--all", "--no-wait"], check=True)
         assert [entry["number"] for entry in json.loads(result.stdout)] == [1, 2]
         trace = systemctl.with_suffix(".trace").read_bytes()
         command[command.index(str(root))] = str(root.with_name("other-rooms"))
-        result = subprocess.run(
-            [*command, "stop", "--all", "--no-wait"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
+        result = run_cli([*command, "stop", "--all", "--no-wait"])
         assert result.returncode == 1
         assert systemctl.with_suffix(".trace").read_bytes() == trace
         command[command.index(str(units))] = str(units.with_name("other-units"))
-        result = subprocess.run(
-            [*command, "stop", "--room", "1", "--no-wait"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
+        result = run_cli([*command, "stop", "--room", "1", "--no-wait"])
         assert result.returncode == 1
         assert "no managed Quadlet" in result.stdout
         assert systemctl.with_suffix(".trace").read_bytes() == trace

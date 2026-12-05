@@ -6,7 +6,8 @@ import json
 import struct
 import sys
 from pathlib import Path
-from zipfile import ZipFile
+
+from probe_common import lua_rle_loop, read_script, replace_once, tagged_lines
 
 PHASES = {
     "convert": "WorldSim:ConvertToTileMap(min_size)",
@@ -17,38 +18,27 @@ CLEANUP = {
     "single": "WorldSim:ReplaceSingleNonLandTiles()",
     "clear": "WorldSim:ClearSafeFromDisconnect()",
 }
-SAMPLER = """
-local function report_terrain(stage)
-    local width, height = WorldSim:GetWorldSize()
-    print("WG_TERRAIN", stage, "size", width, height)
-    for y = 0, height - 1 do
-        local runs = {}
-        local tile, count = WorldSim:GetTile(0, y), 1
-        for x = 1, width - 1 do
-            local next_tile = WorldSim:GetTile(x, y)
-            if next_tile == tile then
-                count = count + 1
-            else
-                runs[#runs + 1] = tile .. ":" .. count
-                tile, count = next_tile, 1
-            end
-        end
-        runs[#runs + 1] = tile .. ":" .. count
-        print("WG_TERRAIN", stage, y, table.concat(runs, ","))
-    end
-end
-"""
+SAMPLER = (
+    "\nlocal function report_terrain(stage)\n"
+    "    local width, height = WorldSim:GetWorldSize()\n"
+    '    print("WG_TERRAIN", stage, "size", width, height)\n'
+    + lua_rle_loop("WorldSim:GetTile(x, y)", '"WG_TERRAIN", stage')
+    + "end\n"
+)
 
 
 def patch(bundle: Path, *, cleanup: bool = False) -> str:
-    with ZipFile(bundle) as archive:
-        source = archive.read("scripts/map/forest_map.lua").decode()
+    source = read_script(bundle, "scripts/map/forest_map.lua")
     for stage, call in (CLEANUP if cleanup else PHASES).items():
-        assert source.count(call) == 1, f"Verify {stage} in the original game scripts"
         observed = f'{call}\n    report_terrain("{stage}")'
         if stage == "single":
             observed = f'report_terrain("ground")\n    {observed}'
-        source = source.replace(call, observed)
+        source = replace_once(
+            source,
+            call,
+            observed,
+            message=f"Verify {stage} in the original game scripts",
+        )
     return SAMPLER + source
 
 
@@ -70,15 +60,13 @@ def grid_hashes(log: Path, stages: tuple[str, ...]) -> dict[str, int | str]:
 
 def terrain_grids(log: Path, stages: tuple[str, ...]) -> tuple[int, dict[str, bytes]]:
     phases: dict[str, list[list[str]]] = {stage: [] for stage in stages}
-    for line in log.read_text(encoding="utf-8").splitlines():
-        _, marker, payload = line.partition("]: WG_TERRAIN\t")
-        if marker:
-            stage, *values = payload.strip().split("\t")
-            if stage not in phases:
-                continue
-            if stage == stages[0] and values[0] == "size" and phases[stage]:
-                break
-            phases[stage].append(values)
+    for payload in tagged_lines(log, "]: WG_TERRAIN\t"):
+        stage, *values = payload.strip().split("\t")
+        if stage not in phases:
+            continue
+        if stage == stages[0] and values[0] == "size" and phases[stage]:
+            break
+        phases[stage].append(values)
     grids: dict[str, bytes] = {}
     side = 0
     for stage, rows in phases.items():

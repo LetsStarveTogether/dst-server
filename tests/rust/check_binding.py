@@ -14,10 +14,14 @@ import subprocess
 import sys
 import tempfile
 import termios
-import time
 from itertools import product
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _check_helpers import (
+    assert_raises,
+    wait_until,
+)
 from dst_server import Client, DstError, describe
 
 
@@ -43,13 +47,11 @@ async def check_subscription(client: Client, socket: str) -> None:
 
     stream = await client.subscribe("events")
     await client.close()
-    try:
+    with assert_raises(
+        DstError, message="explicitly closed connection still served a subscription"
+    ) as raised:
         await stream.next()
-    except DstError as error:
-        assert error.code == "transport"
-    else:
-        message = "explicitly closed connection still served a subscription"
-        raise AssertionError(message)
+    assert raised.value.code == "transport"
     await stream.close()
 
 
@@ -99,15 +101,13 @@ async def check(socket: str) -> None:
             await asyncio.sleep(0.01)
         assert state["completed"] == value["completed"] + 1
         assert state["accepted"] == value["accepted"] + 1
-        try:
+        with assert_raises(
+            DstError, message="invalid request reached transport"
+        ) as raised:
             await client.call(
                 "give", {"userid": "KU_test", "item": "goldnugget", "count": 65}
             )
-        except DstError as error:
-            assert error.code == "invalid"
-        else:
-            message = "invalid request reached transport"
-            raise AssertionError(message)
+        assert raised.value.code == "invalid"
         await check_subscription(client, socket)
 
 
@@ -153,13 +153,15 @@ def check_interrupted_input(program: list[str]) -> None:
             assert child.stdin is not None
             child.stdin.write(b"{")
             child.stdin.flush()
-            deadline = time.monotonic() + 5
-            while int.from_bytes(
-                fcntl.ioctl(child.stdin, termios.FIONREAD, b"\0" * 4), sys.byteorder
-            ):
-                assert child.poll() is None
-                assert time.monotonic() < deadline
-                time.sleep(0.01)
+            stdin = child.stdin
+            wait_until(
+                lambda stream=stdin: (
+                    not int.from_bytes(
+                        fcntl.ioctl(stream, termios.FIONREAD, b"\0" * 4), sys.byteorder
+                    )
+                ),
+                on_tick=lambda proc=child: _require_running(proc),
+            )
             child.send_signal(stop)
             assert child.wait(timeout=5) == -stop
         finally:
@@ -168,6 +170,10 @@ def check_interrupted_input(program: list[str]) -> None:
             child.wait()
             if child.stdin is not None:
                 child.stdin.close()
+
+
+def _require_running(process: subprocess.Popen) -> None:
+    assert process.poll() is None
 
 
 def main() -> None:
@@ -181,11 +187,10 @@ def main() -> None:
         socket = str(Path(directory) / "agent.sock")
         process = subprocess.Popen([sys.argv[1], socket], start_new_session=True)
         try:
-            deadline = time.monotonic() + 5
-            while not Path(socket).exists():
-                assert process.poll() is None
-                assert time.monotonic() < deadline
-                time.sleep(0.01)
+            wait_until(
+                lambda: Path(socket).exists(),
+                on_tick=lambda: _require_running(process),
+            )
             asyncio.run(check(socket))
             asyncio.run(
                 check(socket)
@@ -197,10 +202,7 @@ def main() -> None:
                 "asyncio.run(Client.connect(" + repr(socket) + "))"
             )
             subprocess.run([sys.executable, "-c", code], check=True, timeout=5)
-            deadline = time.monotonic() + 5
-            while len(list(descriptors.iterdir())) != baseline:
-                assert time.monotonic() < deadline
-                time.sleep(0.01)
+            wait_until(lambda: len(list(descriptors.iterdir())) == baseline)
             programs = [[sys.executable, "-I", "-m", "dst_server"]]
             if len(sys.argv) > 2:
                 programs.append(sys.argv[2:])
@@ -221,18 +223,14 @@ def main() -> None:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
                 ) as subscriber:
-                    deadline = time.monotonic() + 5
-                    while len(list(descriptors.iterdir())) <= baseline:
-                        assert subscriber.poll() is None
-                        assert time.monotonic() < deadline
-                        time.sleep(0.01)
+                    wait_until(
+                        lambda: len(list(descriptors.iterdir())) > baseline,
+                        on_tick=lambda proc=subscriber: _require_running(proc),
+                    )
                     subscriber.send_signal(shutdown_signal)
                     _, diagnostics = subscriber.communicate(timeout=5)
                     assert subscriber.returncode == 0, diagnostics
-                deadline = time.monotonic() + 5
-                while len(list(descriptors.iterdir())) != baseline:
-                    assert time.monotonic() < deadline
-                    time.sleep(0.01)
+                wait_until(lambda: len(list(descriptors.iterdir())) == baseline)
         finally:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGINT)

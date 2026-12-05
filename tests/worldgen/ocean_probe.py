@@ -9,27 +9,14 @@ first and last actual outline draws. The first follows the six noise offsets.
 import argparse
 import sys
 from pathlib import Path
-from zipfile import ZipFile
 
-OBSERVE = """
-local function trace_ocean_grid(name, width, height)
-    for y = 0, height - 1 do
-        local runs = {}
-        local tile, count = world:GetTile(0, y), 1
-        for x = 1, width - 1 do
-            local next_tile = world:GetTile(x, y)
-            if next_tile == tile then
-                count = count + 1
-            else
-                runs[#runs+1] = tile..":"..count
-                tile, count = next_tile, 1
-            end
-        end
-        runs[#runs+1] = tile..":"..count
-        print(name, y, table.concat(runs, ","))
-    end
-end
-"""
+from probe_common import lua_rle_loop, read_script, replace_once
+
+OBSERVE = (
+    "\nlocal function trace_ocean_grid(name, width, height)\n"
+    + lua_rle_loop("world:GetTile(x, y)", "name")
+    + "end\n"
+)
 
 DRAW = """
             ocean_draws = ocean_draws + 1
@@ -43,8 +30,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", type=Path)
     args = parser.parse_args()
-    with ZipFile(args.bundle) as archive:
-        lua = archive.read("scripts/map/ocean_gen.lua").decode().replace("\r\n", "\n")
+    lua = read_script(args.bundle, "scripts/map/ocean_gen.lua", normalize_newlines=True)
     definition = "function Ocean_ConvertImpassibleToWater(width, height, data)"
     entry = "\tdo_squarefill(data.shallowRadius)"
     finish = "\tdo_void_outline()"
@@ -55,9 +41,15 @@ def main() -> None:
         finish: f'{finish}\n\ttrace_ocean_grid("OCEAN_EXIT", width, height)',
     }
     for marker, replacement in edits.items():
-        if lua.count(marker) != 1:
-            parser.error(f"game scripts changed at {marker!r}")
-        lua = lua.replace(marker, replacement)
+        try:
+            lua = replace_once(
+                lua,
+                marker,
+                replacement,
+                message=f"game scripts changed at {marker!r}",
+            )
+        except ValueError as error:
+            parser.error(str(error))
     sys.stdout.write(lua)
 
 

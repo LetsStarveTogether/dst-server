@@ -10,6 +10,8 @@ from functools import partial
 from pathlib import Path
 from zipfile import ZipFile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _check_helpers import assert_raises
 from dst_server.settings import (
     ClusterConfig,
     ClusterSettings,
@@ -54,23 +56,15 @@ def mappings() -> None:
         assert parse_lua_literal(render_lua_literal(literal)) == {
             "nested": [{"value": "世界"}]
         }
-        try:
+        with assert_raises(TypeError):
             render_lua_literal(mapping({1: "invalid key"}))
-        except TypeError:
-            pass
-        else:
-            raise AssertionError
 
     nested = frozendict(value=1)
     for _ in range(65):
         nested = frozendict(nested=nested)
     for invalid in (nested, frozendict((str(i), i) for i in range(65_537))):
-        try:
+        with assert_raises(ValueError, match="limit"):
             render_lua_literal(invalid)
-        except ValueError as error:
-            assert "limit" in str(error)  # ruff: ignore[pytest-assert-in-except]
-        else:
-            raise AssertionError
 
 
 def configuration() -> Configuration:
@@ -100,12 +94,8 @@ def configuration() -> Configuration:
     cave = WorldgenOverride(overrides={"kind": "cave", "values": {"has_ocean": None}})
     assert cave.dump(defaults=True)["overrides"]["values"] == {"has_ocean": None}
     for invalid in [False, 1.0, 2**80]:
-        try:
+        with assert_raises(ValueError):
             ClusterSettings(max_players=invalid)
-        except ValueError:
-            pass
-        else:
-            raise AssertionError
     huge = 2**64 - 1
     assert ClusterSettings(steam_group_id=huge).dump()["steam_group_id"] == huge
     assert parse_configuration("WorkshopDownloads", f'ServerModSetup("{huge}")').dump()[
@@ -115,12 +105,8 @@ def configuration() -> Configuration:
     parsed = parse_lua_literal(render_lua_literal(literal))
     assert parsed == literal
     assert isinstance(parsed["float"], float)
-    try:
+    with assert_raises(ValueError):
         ModOverrides(entries={"local": {"configuration_options": {"number": 2**53}}})
-    except ValueError:
-        pass
-    else:
-        raise AssertionError
     return cluster
 
 
@@ -156,12 +142,8 @@ def rooms(cluster: Configuration, root: Path) -> None:
         == "fixture-header"
     )
     store = RoomStore(root)
-    try:
+    with assert_raises(ValueError, match="deployment options"):
         store.save(room)
-    except ValueError as error:
-        assert "deployment options" in str(error)  # ruff: ignore[pytest-assert-in-except]
-    else:
-        raise AssertionError
     room = Room(number=250, cluster=cluster)
     assert store.save(room)
     assert store.numbers() == [250]
@@ -175,12 +157,9 @@ def rooms(cluster: Configuration, root: Path) -> None:
             partial(store.save_policy, room),
             partial(cluster.save, store.path(250)),
         ):
-            try:
+            with assert_raises(BlockingIOError) as raised:
                 operation()
-            except BlockingIOError as error:
-                assert error.errno == errno.EWOULDBLOCK  # ruff: ignore[pytest-assert-in-except]
-            else:
-                raise AssertionError
+            assert raised.value.errno == errno.EWOULDBLOCK
     permissions = store.path(250) / "blocklist.txt"
     permissions.write_bytes(b"KU_NEW\r\n")
     edited = store.load(250).edit("/cluster/settings/max_players", 10)
@@ -192,12 +171,8 @@ def rooms(cluster: Configuration, root: Path) -> None:
         store.save(instance)
         assert store.load(number).dump()["template"] == name
     assert fleet_room(219).number == 219
-    try:
+    with assert_raises(ValueError):
         fleet_room(True)
-    except ValueError:
-        pass
-    else:
-        raise AssertionError
     control = json.loads((store.path(250) / ".dst-server.json").read_text())
     assert "policy" in control
     assert "cluster" not in control
@@ -230,12 +205,8 @@ def tools(root: Path) -> None:
         ("f{", "}", 44),
     ]:
         nested = "local value = " + opening * depth + "1" + closing * depth
-        try:
+        with assert_raises(ValueError):
             parse_component(nested, "widget", "Widget", "components")
-        except ValueError:
-            pass
-        else:
-            raise AssertionError
 
 
 def main() -> None:

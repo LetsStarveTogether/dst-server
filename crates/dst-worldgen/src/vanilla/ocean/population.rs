@@ -259,8 +259,7 @@ pub(in crate::vanilla) fn assert_native_ordinary(
         next_word: u32,
     }
 
-    let samples: Fixture =
-        serde_json::from_str(include_str!("../../../tests/fixtures/native-763928.json")).unwrap();
+    let samples: Fixture = crate::vanilla::tests::native_fixture();
     let Some(reference) = samples.ocean_population.get(&seed) else {
         return;
     };

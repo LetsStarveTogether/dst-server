@@ -5,8 +5,8 @@ import hashlib
 import json
 import sys
 from pathlib import Path
-from zipfile import ZipFile
 
+from probe_common import read_script, replace_once, tagged_lines
 from terrain_probe import SAMPLER, terrain_grids
 
 ADD_ENTITY = """
@@ -30,10 +30,7 @@ RNG = 'print("CAVE_STAGE_WORD", string.format("%.0f", math.random()*4294967295))
 
 def patch(bundle: Path, mode: str) -> str:
     script = "room_functions" if mode == "entities" else "forest_map"
-    with ZipFile(bundle) as archive:
-        source = (
-            archive.read(f"scripts/map/{script}.lua").decode().replace("\r\n", "\n")
-        )
+    source = read_script(bundle, f"scripts/map/{script}.lua", normalize_newlines=True)
     if mode == "entities":
         if source.count("data.node:AddEntity(") != 2:
             message = "Verify the stock custom room entity writes"
@@ -43,19 +40,20 @@ def patch(bundle: Path, mode: str) -> str:
         )
     code = OCCUPANCY + SAMPLER.replace("WorldSim:GetTile", "read_cell")
     anchor = 'print("Encoding...")'
-    if source.count(anchor) != 1:
-        message = f"Verify the stock cave observation at {anchor!r}"
-        raise ValueError(message)
-    return code + source.replace(anchor, f'{anchor}\nreport_terrain("custom")\n{RNG}')
+    return code + replace_once(
+        source,
+        anchor,
+        f'{anchor}\nreport_terrain("custom")\n{RNG}',
+        message=f"Verify the stock cave observation at {anchor!r}",
+    )
 
 
 def summary(log: Path) -> dict[str, str | int]:
     _, stages = terrain_grids(log, ("custom",))
     digest = hashlib.sha256()
     count = 0
-    for line in log.read_text(encoding="utf-8").splitlines():
-        msg = line.partition("]: ")[2].rstrip()
-        tag, _, fields = msg.partition("\t")
+    for msg in tagged_lines(log, "]: "):
+        tag, _, fields = msg.rstrip().partition("\t")
         if tag == "CAVE_CUSTOM_ENTITY":
             digest.update((fields + "\n").encode())
             count += 1

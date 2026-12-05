@@ -335,15 +335,7 @@ fn missing_extra_unexpected_and_duplicate_results_fail_the_batch() {
     }
 }
 
-pub(crate) fn response(status: u16, headers: &str, body: &[u8]) -> Vec<u8> {
-    let mut bytes = format!(
-        "HTTP/1.1 {status} Response\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n",
-        body.len()
-    )
-    .into_bytes();
-    bytes.extend_from_slice(body);
-    bytes
-}
+pub(crate) use crate::test_support::http_response as response;
 
 pub(crate) struct Server {
     endpoint: String,
@@ -380,25 +372,17 @@ impl Server {
                         let replies = replies.clone();
                         let send = send.clone();
                         workers.spawn(async move {
-                            let mut bytes = Vec::new();
-                            let mut buffer = [0_u8; 2048];
-                            loop {
-                                let read = socket.read(&mut buffer).await.unwrap();
-                                if read == 0 { return; }
-                                bytes.extend_from_slice(&buffer[..read]);
-                                assert!(bytes.len() < 64 * 1024);
-                                let Some(split) = bytes.windows(4).position(|part| part == b"\r\n\r\n") else { continue; };
-                                let header = std::str::from_utf8(&bytes[..split]).unwrap();
-                                let length: usize = header.lines().filter_map(|line| line.split_once(':'))
-                                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                                    .map(|(_, value)| value.trim().parse().unwrap()).unwrap_or(0);
-                                if bytes.len() < split + 4 + length { continue; }
-                                let index = count.fetch_add(1, Ordering::SeqCst);
-                                send.send(String::from_utf8(bytes).unwrap()).unwrap();
-                                let reply = &replies[index.min(replies.len() - 1)];
-                                let _ = socket.write_all(reply).await;
-                                if reply.is_empty() { std::future::pending::<()>().await; }
+                            let Some(request) = crate::test_support::read_http_request(&mut socket).await else {
                                 return;
+                            };
+                            let index = count.fetch_add(1, Ordering::SeqCst);
+                            let mut raw = request.headers;
+                            raw.push_str(&String::from_utf8(request.body).unwrap());
+                            send.send(raw).unwrap();
+                            let reply = &replies[index.min(replies.len() - 1)];
+                            let _ = socket.write_all(reply).await;
+                            if reply.is_empty() {
+                                std::future::pending::<()>().await;
                             }
                         });
                     }

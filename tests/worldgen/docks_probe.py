@@ -10,14 +10,14 @@ from collections import defaultdict
 from collections.abc import Iterator
 from itertools import islice
 from pathlib import Path
-from zipfile import ZipFile
+
+from probe_common import read_script, replace_once, tagged_lines
 
 U32_MAX = (1 << 32) - 1
 
 
 def patch(bundle: Path) -> str:
-    with ZipFile(bundle) as archive:
-        source = archive.read("scripts/map/monkeyisland_worldgen.lua").decode()
+    source = read_script(bundle, "scripts/map/monkeyisland_worldgen.lua")
     source, edits = re.subn(
         r"table\.insert\(ENTITIES\[([^\]]+)\],",
         r"dock_insert(\1, ENTITIES[\1],",
@@ -25,27 +25,27 @@ def patch(bundle: Path) -> str:
     )
     args = "(world, entities, map_width, map_height, MONKEYISLAND_PREFABSDATA)"
     assert edits == 5, "Verify the entity writes in the dock generator"
-    assert source.count("GenerateDocks" + args) == 1, "Verify the dock entry point"
     observer = Path(__file__).with_suffix(".lua").read_text(encoding="utf-8")
     return (
-        observer + "\n" + source.replace("GenerateDocks" + args, "observe_docks" + args)
+        observer
+        + "\n"
+        + replace_once(
+            source,
+            "GenerateDocks" + args,
+            "observe_docks" + args,
+            message="Verify the dock entry point",
+        )
     )
 
 
 def records(log: Path) -> dict[str, list[list[str]]]:
     groups = defaultdict(list)
-    sequence = 0
-    with log.open(encoding="utf-8") as stream:
-        for line in stream:
-            _, marker, payload = line.partition("WG_DOCK\t")
-            if not marker:
-                continue
-            index, tag, *fields = payload.rstrip("\t\r\n").split("\t")
-            sequence += 1
-            assert int(index) == sequence, "Missing dock observations"
-            if tag == "END":
-                return groups
-            groups[tag].append(fields)
+    for sequence, payload in enumerate(tagged_lines(log, "WG_DOCK\t"), start=1):
+        index, tag, *fields = payload.rstrip("\t\r\n").split("\t")
+        assert int(index) == sequence, "Missing dock observations"
+        if tag == "END":
+            return groups
+        groups[tag].append(fields)
     message = "No complete dock generation in log"
     raise ValueError(message)
 

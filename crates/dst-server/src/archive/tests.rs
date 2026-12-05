@@ -17,6 +17,20 @@ async fn import_to(source: ImportSource, destination: PathBuf) -> Result<Cluster
     Ok(imported.configuration().clone())
 }
 
+async fn compress_room(
+    root: &Path,
+    number: u16,
+    options: &ExportOptions,
+    level: u32,
+) -> ClusterArchive {
+    let reader = RoomReader::open(root).unwrap();
+    prepare(&reader, number, options)
+        .unwrap()
+        .compress(level)
+        .await
+        .unwrap()
+}
+
 #[test]
 fn successive_exports_have_unique_names() {
     let source = cluster();
@@ -319,12 +333,7 @@ async fn templates_round_trip_to_new_rooms_and_cannot_replace_existing_worlds() 
         if let Some(fields) = index {
             fs::write(save.join("shardindex"), format!("return {{{fields}}}")).unwrap();
         }
-        let reader = RoomReader::open(source.path()).unwrap();
-        let archive = prepare(&reader, 1, &options())
-            .unwrap()
-            .compress(1)
-            .await
-            .unwrap();
+        let archive = compress_room(source.path(), 1, &options(), 1).await;
         let template = import_cluster(ImportSource::Archive(archive.file))
             .await
             .unwrap();
@@ -603,11 +612,7 @@ async fn configured_shards_keep_names_used_by_archive_metadata() {
         let source = cluster();
         add_secondary(source.path());
         fs::rename(source.path().join("underground"), source.path().join(name)).unwrap();
-        let archive = prepare(&RoomReader::open(source.path()).unwrap(), 1, &options())
-            .unwrap()
-            .compress(1)
-            .await
-            .unwrap();
+        let archive = compress_room(source.path(), 1, &options(), 1).await;
         for input in [
             ImportSource::Path(source.path().into()),
             ImportSource::Archive(zip_archive(&tree(source.path()))),
@@ -862,12 +867,7 @@ async fn event_rooms_restore_running_worlds_and_keep_independent_progress_after_
         fs::remove_dir_all(save.join("session")).unwrap();
         fs::write(save.join("shardindex"), b"return {server={}}").unwrap();
         fs::write(save.join(progress), b"persistent event progress").unwrap();
-        let reader = RoomReader::open(source.path()).unwrap();
-        let archive = prepare(&reader, 1, &options())
-            .unwrap()
-            .compress(1)
-            .await
-            .unwrap();
+        let archive = compress_room(source.path(), 1, &options(), 1).await;
         let directory = tempfile::tempdir().unwrap();
         let restored = directory.path().join("new");
         import_to(ImportSource::Archive(archive.file), restored.clone())
@@ -1200,18 +1200,16 @@ async fn exported_wrappers_preserve_the_full_save_path_depth() {
     fs::create_dir_all(source.path().join(&path).parent().unwrap()).unwrap();
     fs::write(source.path().join(&path), b"deep snapshot").unwrap();
     for name in ["Room", "mods", "console"] {
-        let archive = prepare(
-            &RoomReader::open(source.path()).unwrap(),
+        let archive = compress_room(
+            source.path(),
             7,
             &ExportOptions {
                 room_id: Some(name.into()),
                 ..Default::default()
             },
+            DEFAULT_COMPRESSION_LEVEL,
         )
-        .unwrap()
-        .compress(DEFAULT_COMPRESSION_LEVEL)
-        .await
-        .unwrap();
+        .await;
         let imported = import_cluster(ImportSource::Archive(archive.into_file()))
             .await
             .unwrap();
@@ -1536,11 +1534,8 @@ async fn imports_native_directories_zip_and_exported_sevenz_with_the_same_rules(
                     options()
                 };
                 ImportSource::Archive(
-                    prepare(&RoomReader::open(source.path()).unwrap(), 7, &options)
-                        .unwrap()
-                        .compress(DEFAULT_COMPRESSION_LEVEL)
+                    compress_room(source.path(), 7, &options, DEFAULT_COMPRESSION_LEVEL)
                         .await
-                        .unwrap()
                         .into_file(),
                 )
             }
@@ -1727,18 +1722,16 @@ async fn import_detects_client_configuration_and_restores_player_paths() {
         }
         if caves {
             let exported = contents(
-                prepare(
-                    &RoomReader::open(&output).unwrap(),
+                compress_room(
+                    &output,
                     7,
                     &ExportOptions {
                         client_compatible: true,
                         ..Default::default()
                     },
+                    DEFAULT_COMPRESSION_LEVEL,
                 )
-                .unwrap()
-                .compress(DEFAULT_COMPRESSION_LEVEL)
-                .await
-                .unwrap(),
+                .await,
             );
             for shard in ["Master", "Caves"] {
                 for (raw, encoded) in players {
@@ -1764,18 +1757,16 @@ async fn client_import_rejects_invalid_and_colliding_player_paths_before_writing
     let input = cluster();
     add_secondary(input.path());
     let entries = contents(
-        prepare(
-            &RoomReader::open(input.path()).unwrap(),
+        compress_room(
+            input.path(),
             7,
             &ExportOptions {
                 client_compatible: true,
                 ..Default::default()
             },
+            DEFAULT_COMPRESSION_LEVEL,
         )
-        .unwrap()
-        .compress(DEFAULT_COMPRESSION_LEVEL)
-        .await
-        .unwrap(),
+        .await,
     );
     for (player, expected) in [
         ("KU_ABCDEFG__", "collide"),
@@ -1869,11 +1860,8 @@ async fn import_rejects_ambiguous_unsafe_and_corrupt_inputs_without_publishing()
     }
     let root = tempfile::tempdir().unwrap();
     let output = root.path().join("result");
-    let mut archive = prepare(&RoomReader::open(fixture.path()).unwrap(), 7, &options())
-        .unwrap()
-        .compress(DEFAULT_COMPRESSION_LEVEL)
+    let mut archive = compress_room(fixture.path(), 7, &options(), DEFAULT_COMPRESSION_LEVEL)
         .await
-        .unwrap()
         .into_file();
     archive
         .set_len(archive.metadata().unwrap().len() - 10)
@@ -2478,166 +2466,144 @@ enum Scenario {
     AbortFailure,
 }
 
-#[tokio::test]
-async fn multipart_upload_sets_attributes_and_aborts_after_errors_or_cancellation() {
-    for scenario in [
-        Scenario::Success,
-        Scenario::PartFailure,
-        Scenario::Cancel,
-        Scenario::AbortFailure,
-    ] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let (part_started, part_seen) = oneshot::channel();
-        let (release, released) = oneshot::channel();
-        let server = tokio::spawn(async move {
-            let mut requests = Vec::new();
-            let mut part_started = Some(part_started);
-            let mut released = Some(released);
-            for _ in 0..3 {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut buffer = Vec::new();
-                let split = loop {
-                    let mut chunk = [0; 4096];
-                    let read = stream.read(&mut chunk).await.unwrap();
-                    assert!(read > 0);
-                    buffer.extend_from_slice(&chunk[..read]);
-                    if let Some(offset) = buffer.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
-                        break offset + 4;
-                    }
-                };
-                let headers = String::from_utf8(buffer[..split].to_vec()).unwrap();
-                let length = headers
-                    .lines()
-                    .find_map(|line| {
-                        line.to_lowercase()
-                            .strip_prefix("content-length: ")
-                            .map(|length| length.parse::<usize>().unwrap())
-                    })
-                    .unwrap_or(0);
-                while buffer.len() < split + length {
-                    let mut chunk = [0; 4096];
-                    let read = stream.read(&mut chunk).await.unwrap();
-                    assert!(read > 0);
-                    buffer.extend_from_slice(&chunk[..read]);
+async fn run_multipart_scenario(scenario: Scenario) -> (Vec<String>, Option<Result<UploadResult>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (part_started, part_seen) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        let mut part_started = Some(part_started);
+        let mut released = Some(released);
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = crate::test_support::read_http_request(&mut stream)
+                .await
+                .unwrap();
+            let first = request.headers.lines().next().unwrap();
+            let (status, body) = if first.starts_with("POST ") && first.contains("uploads") {
+                assert!(
+                    request
+                        .headers
+                        .to_lowercase()
+                        .contains("content-type: application/x-7z-compressed")
+                );
+                (
+                    200,
+                    "<InitiateMultipartUploadResult><Bucket>test</Bucket><Key>room.7z</Key><UploadId>upload-1</UploadId></InitiateMultipartUploadResult>",
+                )
+            } else if first.starts_with("PUT ") {
+                assert_eq!(request.body, b"archive payload");
+                part_started.take().unwrap().send(()).unwrap();
+                if matches!(scenario, Scenario::Cancel) {
+                    released.take().unwrap().await.unwrap();
                 }
-                let first = headers.lines().next().unwrap();
-                let (status, body) = if first.starts_with("POST ") && first.contains("uploads") {
-                    assert!(
-                        headers
-                            .to_lowercase()
-                            .contains("content-type: application/x-7z-compressed")
-                    );
+                if matches!(scenario, Scenario::PartFailure | Scenario::AbortFailure) {
                     (
-                        200,
-                        "<InitiateMultipartUploadResult><Bucket>test</Bucket><Key>room.7z</Key><UploadId>upload-1</UploadId></InitiateMultipartUploadResult>",
+                        403,
+                        "<Error><Code>AccessDenied</Code><Message>test denial</Message></Error>",
                     )
-                } else if first.starts_with("PUT ") {
-                    assert_eq!(&buffer[split..split + length], b"archive payload");
-                    part_started.take().unwrap().send(()).unwrap();
-                    if matches!(scenario, Scenario::Cancel) {
-                        released.take().unwrap().await.unwrap();
-                    }
-                    if matches!(scenario, Scenario::PartFailure | Scenario::AbortFailure) {
-                        (
-                            403,
-                            "<Error><Code>AccessDenied</Code><Message>test denial</Message></Error>",
-                        )
-                    } else {
-                        (200, "")
-                    }
-                } else if first.starts_with("DELETE ") {
-                    if matches!(scenario, Scenario::AbortFailure) {
-                        (
-                            403,
-                            "<Error><Code>AccessDenied</Code><Message>cannot abort</Message></Error>",
-                        )
-                    } else {
-                        (204, "")
-                    }
                 } else {
-                    assert!(matches!(scenario, Scenario::Success));
+                    (200, "")
+                }
+            } else if first.starts_with("DELETE ") {
+                if matches!(scenario, Scenario::AbortFailure) {
                     (
-                        200,
-                        "<CompleteMultipartUploadResult><Bucket>test</Bucket><Key>room.7z</Key><ETag>etag</ETag></CompleteMultipartUploadResult>",
+                        403,
+                        "<Error><Code>AccessDenied</Code><Message>cannot abort</Message></Error>",
                     )
-                };
-                requests.push(headers);
-                let response = format!(
-                    "HTTP/1.1 {status} result\r\nContent-Length: {}\r\nETag: \"etag\"\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(response.as_bytes()).await.unwrap();
-                stream.shutdown().await.unwrap();
-            }
-            requests
-        });
-        let store = AmazonS3Builder::new()
-            .with_bucket_name("test")
-            .with_endpoint(endpoint)
-            .with_region("auto")
-            .with_access_key_id("test-key")
-            .with_secret_access_key("test-secret")
-            .with_token("test-token")
-            .with_allow_http(true)
-            .with_retry(object_store::RetryConfig {
-                max_retries: 0,
-                ..Default::default()
-            })
-            .build()
-            .unwrap();
-        let mut file = memory_file().unwrap();
-        file.write_all(b"archive payload").unwrap();
-        let archive = ClusterArchive {
-            filename: "room.7z".into(),
-            file,
-        };
-        let task = archive
-            .start_upload(Arc::new(store), "prefix/pre-", Some("https://public/"))
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), part_seen)
-            .await
-            .unwrap()
-            .unwrap();
-        let outcome = if matches!(scenario, Scenario::Cancel) {
-            drop(task);
-            release.send(()).unwrap();
-            None
-        } else {
-            Some(task.wait().await)
-        };
-        let requests = tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(requests.len(), 3);
-        assert!(requests[0].contains("/test/prefix/pre-room.7z?uploads"));
-        assert!(
-            requests[0]
-                .to_lowercase()
-                .contains("x-amz-security-token: test-token")
-        );
-        match scenario {
-            Scenario::Success => {
-                let result = outcome.unwrap().unwrap();
-                assert_eq!(result.key, "prefix/pre-room.7z");
-                assert_eq!(result.url.as_deref(), Some("https://public/pre-room.7z"));
-                assert!(requests[2].starts_with("POST "));
-            }
-            Scenario::PartFailure => {
-                assert!(
-                    format!("{:#}", outcome.unwrap().unwrap_err()).contains("upload archive part")
-                );
-                assert!(requests[2].starts_with("DELETE "));
-            }
-            Scenario::Cancel => assert!(requests[2].starts_with("DELETE ")),
-            Scenario::AbortFailure => {
-                assert!(
-                    format!("{:#}", outcome.unwrap().unwrap_err())
-                        .contains("multipart abort failed")
-                );
-                assert!(requests[2].starts_with("DELETE "));
-            }
+                } else {
+                    (204, "")
+                }
+            } else {
+                assert!(matches!(scenario, Scenario::Success));
+                (
+                    200,
+                    "<CompleteMultipartUploadResult><Bucket>test</Bucket><Key>room.7z</Key><ETag>etag</ETag></CompleteMultipartUploadResult>",
+                )
+            };
+            requests.push(request.headers);
+            let reply =
+                crate::test_support::http_response(status, "ETag: \"etag\"\r\n", body.as_bytes());
+            stream.write_all(&reply).await.unwrap();
+            stream.shutdown().await.unwrap();
         }
-    }
+        requests
+    });
+    let store = AmazonS3Builder::new()
+        .with_bucket_name("test")
+        .with_endpoint(endpoint)
+        .with_region("auto")
+        .with_access_key_id("test-key")
+        .with_secret_access_key("test-secret")
+        .with_token("test-token")
+        .with_allow_http(true)
+        .with_retry(object_store::RetryConfig {
+            max_retries: 0,
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    let mut file = memory_file().unwrap();
+    file.write_all(b"archive payload").unwrap();
+    let archive = ClusterArchive {
+        filename: "room.7z".into(),
+        file,
+    };
+    let task = archive
+        .start_upload(Arc::new(store), "prefix/pre-", Some("https://public/"))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), part_seen)
+        .await
+        .unwrap()
+        .unwrap();
+    let outcome = if matches!(scenario, Scenario::Cancel) {
+        drop(task);
+        release.send(()).unwrap();
+        None
+    } else {
+        Some(task.wait().await)
+    };
+    let requests = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].contains("/test/prefix/pre-room.7z?uploads"));
+    assert!(
+        requests[0]
+            .to_lowercase()
+            .contains("x-amz-security-token: test-token")
+    );
+    (requests, outcome)
+}
+
+#[tokio::test]
+async fn multipart_upload_sets_attributes_and_returns_public_url() {
+    let (requests, outcome) = run_multipart_scenario(Scenario::Success).await;
+    let result = outcome.unwrap().unwrap();
+    assert_eq!(result.key, "prefix/pre-room.7z");
+    assert_eq!(result.url.as_deref(), Some("https://public/pre-room.7z"));
+    assert!(requests[2].starts_with("POST "));
+}
+
+#[tokio::test]
+async fn multipart_upload_aborts_after_part_failure() {
+    let (requests, outcome) = run_multipart_scenario(Scenario::PartFailure).await;
+    assert!(format!("{:#}", outcome.unwrap().unwrap_err()).contains("upload archive part"));
+    assert!(requests[2].starts_with("DELETE "));
+}
+
+#[tokio::test]
+async fn multipart_upload_aborts_when_cancelled() {
+    let (requests, outcome) = run_multipart_scenario(Scenario::Cancel).await;
+    assert!(outcome.is_none());
+    assert!(requests[2].starts_with("DELETE "));
+}
+
+#[tokio::test]
+async fn multipart_upload_reports_abort_failure() {
+    let (requests, outcome) = run_multipart_scenario(Scenario::AbortFailure).await;
+    assert!(format!("{:#}", outcome.unwrap().unwrap_err()).contains("multipart abort failed"));
+    assert!(requests[2].starts_with("DELETE "));
 }

@@ -1,7 +1,6 @@
 //! Exercise the actual binary, Unix socket, durable policy and child cleanup.
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Duration,
@@ -16,6 +15,20 @@ use dst_server::{
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 
+#[path = "fixtures/cluster.rs"]
+mod cluster_fixture;
+
+fn utc_window(start_offset_min: u32, end_offset_min: u32) -> Value {
+    let now = Utc::now();
+    let minute = now.hour() * 60 + now.minute();
+    let start = (minute + start_offset_min) % 1440;
+    let end = (minute + end_offset_min) % 1440;
+    json!([{
+        "start": format!("{:02}:{:02}", start / 60, start % 60),
+        "end": format!("{:02}:{:02}", end / 60, end % 60),
+    }])
+}
+
 struct Agent {
     directory: tempfile::TempDir,
     root: PathBuf,
@@ -26,11 +39,7 @@ impl Agent {
     fn spawn(closed: bool, mods: bool) -> Self {
         let mut control = json!({"policy":{"mod_auto_update":mods,"timezone":"UTC"}});
         if closed {
-            let now = Utc::now();
-            let minute = now.hour() * 60 + now.minute();
-            let start = (minute + 180) % 1440;
-            let end = (start + 60) % 1440;
-            control["policy"]["schedule"] = json!([{"start":format!("{:02}:{:02}", start / 60, start % 60),"end":format!("{:02}:{:02}", end / 60, end % 60)}]);
+            control["policy"]["schedule"] = utc_window(180, 240);
         }
         Self::with_control(control)
     }
@@ -43,12 +52,12 @@ impl Agent {
         let mods = control["policy"]["mod_auto_update"] == true;
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("001");
-        fs::create_dir(&root).unwrap();
-        fs::write(root.join("cluster.ini"), "[SHARD]\nshard_enabled=true\ncluster_key=agent-fixture\nmaster_port=19000\nmaster_ip=127.0.0.1\n").unwrap();
-        for (name, id, port) in [("Master", 1, 19100), ("Caves", 2, 19200)] {
-            fs::create_dir(root.join(name)).unwrap();
-            fs::write(root.join(name).join("server.ini"), format!("[NETWORK]\nserver_port={port}\n[SHARD]\nis_master={}\nid={id}\nname={name}\n[STEAM]\nmaster_server_port={}\n", id == 1, port + 1)).unwrap();
-        }
+        cluster_fixture::create_cluster(
+            &root,
+            "agent-fixture",
+            &[("Master", 1, 19100), ("Caves", 2, 19200)],
+            false,
+        );
         fs::write(
             root.join(".dst-server.json"),
             serde_json::to_vec(&control).unwrap(),
@@ -80,9 +89,8 @@ if not prepared.exists():
 "#,
             );
         }
-        source.push_str(include_str!("fixtures/game.py"));
-        fs::write(&game, source).unwrap();
-        fs::set_permissions(&game, fs::Permissions::from_mode(0o700)).unwrap();
+        source.push_str(cluster_fixture::GAME);
+        cluster_fixture::write_executable(&game, source);
         let child = Self::launch(directory.path(), &root, environment);
         Self {
             directory,
@@ -189,6 +197,12 @@ if not prepared.exists():
     }
     async fn wait(&mut self, code: i32) {
         self.wait_for(code, Duration::from_secs(8)).await;
+    }
+
+    async fn stop_cleanly(&mut self, client: Client) {
+        call(&client, Request::Stop { notice: None }).await;
+        self.wait(0).await;
+        client.close().await.unwrap();
     }
 
     async fn wait_for(&mut self, code: i32, duration: Duration) {
@@ -374,8 +388,7 @@ async fn online_host() -> (Agent, Client, dst_server::host::Host) {
     fs::write(agent.directory.path().join("service-state"), "active").unwrap();
     let mut host = Host::new(agent.directory.path(), &units);
     let systemctl = agent.directory.path().join("systemctl");
-    fs::write(&systemctl, include_str!("fixtures/edit_systemctl.py")).unwrap();
-    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o700)).unwrap();
+    cluster_fixture::write_executable(&systemctl, include_str!("fixtures/edit_systemctl.py"));
     host.systemd.executable = systemctl;
     (agent, client, host)
 }
@@ -408,9 +421,7 @@ async fn online_host_field_edits_preserve_concurrent_changes() {
     );
     assert_eq!(saved.get("/cluster/settings/max_players").unwrap(), 12);
     agent.assert_no_games();
-    call(&client, Request::Stop { notice: None }).await;
-    agent.wait(0).await;
-    client.close().await.unwrap();
+    agent.stop_cleanly(client).await;
 }
 
 #[tokio::test]
@@ -465,9 +476,7 @@ async fn online_edit_distinguishes_preflight_from_failed_readback() {
     assert!(!error.message.contains("private"));
     fs::write(ini, contents).unwrap();
     assert_eq!(host.load(1).await.unwrap().policy.schedule.len(), 2);
-    call(&client, Request::Stop { notice: None }).await;
-    agent.wait(0).await;
-    client.close().await.unwrap();
+    agent.stop_cleanly(client).await;
 }
 
 #[tokio::test]
@@ -515,9 +524,7 @@ async fn large_command_replies_stay_out_of_status_and_lifecycle_records() {
     })
     .await
     .unwrap();
-    call(&client, Request::Stop { notice: None }).await;
-    agent.wait(0).await;
-    client.close().await.unwrap();
+    agent.stop_cleanly(client).await;
 }
 
 #[tokio::test]
@@ -678,9 +685,7 @@ async fn initial_mod_download_finishes_before_automatic_game_start() {
     let client = agent.client().await;
     let prepared = agent.root.join("mods/prepared");
     assert_eq!(fs::read_to_string(&prepared).unwrap(), "download\n");
-    call(&client, Request::Stop { notice: None }).await;
-    agent.wait(0).await;
-    client.close().await.unwrap();
+    agent.stop_cleanly(client).await;
     agent.assert_native_lifecycle("start\nshutdown\nshutdown_save\n");
 }
 
@@ -691,9 +696,7 @@ async fn closed_room_with_pending_automatic_mods_accepts_stop_and_manual_update(
     let automatic = agent.control()["policy_state"]["mods"].clone();
     assert_eq!(automatic["phase"]["state"], "pending");
     assert_eq!(automatic["origin"]["source"], "mod_auto");
-    call(&client, Request::Stop { notice: None }).await;
-    agent.wait(0).await;
-    client.close().await.unwrap();
+    agent.stop_cleanly(client).await;
     assert_eq!(agent.control()["policy_state"]["mods"], automatic);
     assert!(!agent.root.join("mods/prepared").exists());
 
@@ -724,9 +727,7 @@ async fn closed_start_clears_finished_legacy_recovery_without_starting_games() {
     agent.assert_no_games();
     assert!(agent.root.join(".dst-agent.sock").exists());
     assert!(RoomLock::try_acquire(&agent.root).is_err());
-    call(&client, Request::Stop { notice: None }).await;
-    agent.wait(0).await;
-    client.close().await.unwrap();
+    agent.stop_cleanly(client).await;
 
     let mut control = agent.control();
     control["agent_run"] = json!({"active":true,"attempt_id":"interrupted","failure":null});
@@ -746,9 +747,7 @@ async fn closed_start_clears_finished_legacy_recovery_without_starting_games() {
     let recovery = &call(&client, Request::Status {}).await["agent"]["recovery"];
     assert_eq!(recovery["phase"], "clear");
     assert!(recovery.get("last_failure").is_none());
-    call(&client, Request::Stop { notice: None }).await;
-    agent.wait(0).await;
-    client.close().await.unwrap();
+    agent.stop_cleanly(client).await;
 }
 
 #[tokio::test]
@@ -811,20 +810,14 @@ async fn policy_changes_open_and_close_games_repeatedly_in_the_same_agent() {
     agent.assert_native_lifecycle(
         "start\nshutdown\nshutdown_save\nstart\nshutdown\nshutdown_save\n",
     );
-    call(&client, Request::Stop { notice: None }).await;
-    agent.wait(0).await;
-    client.close().await.unwrap();
+    agent.stop_cleanly(client).await;
 }
 
 #[tokio::test]
 async fn wall_clock_opens_and_closes_games_without_an_external_trigger() {
-    let now = Utc::now();
-    let minute = now.hour() * 60 + now.minute();
-    let start = (minute + if now.second() < 55 { 1 } else { 2 }) % 1440;
-    let end = (start + 1) % 1440;
+    let offset = if Utc::now().second() < 55 { 1 } else { 2 };
     let mut agent = Agent::with_control(json!({
-        "policy": {"timezone":"UTC", "mod_auto_update":false,
-            "schedule":[{"start":format!("{:02}:{:02}",start/60,start%60), "end":format!("{:02}:{:02}",end/60,end%60)}]}
+        "policy": {"timezone":"UTC", "mod_auto_update":false, "schedule": utc_window(offset, offset + 1)}
     }));
     let client = agent.client_in_phase("stopped").await;
     agent.assert_no_games();
@@ -844,9 +837,7 @@ async fn wall_clock_opens_and_closes_games_without_an_external_trigger() {
     }
     assert!(agent.child.try_wait().unwrap().is_none());
     agent.assert_native_lifecycle("start\nshutdown\nshutdown_save\n");
-    call(&client, Request::Stop { notice: None }).await;
-    agent.wait(0).await;
-    client.close().await.unwrap();
+    agent.stop_cleanly(client).await;
 }
 
 #[tokio::test]
@@ -855,9 +846,7 @@ async fn closed_agent_reports_invalid_mod_setup_and_accepts_its_repair() {
     let client = agent.client_in_phase("stopped").await;
     let mut configuration = call(&client, Request::ReadConfiguration {}).await["cluster"].take();
     configuration["downloads"] = json!({});
-    call(&client, Request::Stop { notice: None }).await;
-    agent.wait(0).await;
-    client.close().await.unwrap();
+    agent.stop_cleanly(client).await;
 
     let mut control = agent.control();
     control["policy"]["mod_auto_update"] = true.into();
@@ -1204,12 +1193,8 @@ async fn restart_replaces_games_in_the_same_agent() {
 
 #[tokio::test]
 async fn termination_announces_for_sixty_seconds_before_native_shutdown() {
-    let now = Utc::now();
-    let minute = now.hour() * 60 + now.minute();
-    let start = (minute + 1439) % 1440;
-    let end = (minute + 480) % 1440;
     let mut agent = Agent::with_control(
-        json!({"policy":{"mod_auto_update":false,"timezone":"UTC","schedule":[{"start":format!("{:02}:{:02}",start/60,start%60),"end":format!("{:02}:{:02}",end/60,end%60)}]}}),
+        json!({"policy":{"mod_auto_update":false,"timezone":"UTC","schedule":utc_window(1439, 480)}}),
     );
     let client = agent.client().await;
     assert_eq!(

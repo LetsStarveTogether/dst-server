@@ -10,7 +10,6 @@ The output directory must not already exist; no deployed room is inspected.
 
 import argparse
 import asyncio
-import hashlib
 import json
 import os
 import shutil
@@ -21,6 +20,13 @@ from pathlib import Path
 
 import psutil
 from dst_server import Client, DstError
+from native_common import (
+    assert_clean_stop,
+    digest,
+    podman_run_command,
+    shards_ready,
+    write_report,
+)
 
 
 def run(*arguments):
@@ -74,7 +80,6 @@ class Fixture:
 
     def launch(self):
         self.boot += 1
-        mapping = "idmap=uids=0-1000-1;gids=0-1000-1"
         # Keep PID 1 alive after killing the Agent so OCI container teardown
         # cannot hide a missing native parent monitor or unreaped descendants.
         command = (
@@ -84,33 +89,22 @@ class Fixture:
             "exec sleep infinity"
         )
         run(
-            "podman",
-            "run",
-            "-d",
-            "--rm",
-            "--init",
-            "--pull=never",
-            "--network",
-            "none",
-            "--name",
-            self.name,
-            "-e",
-            "OTEL_LOGS_EXPORTER=none",
-            "-e",
-            "OTEL_METRICS_EXPORTER=none",
-            "-e",
-            "OTEL_TRACES_EXPORTER=none",
-            "-v",
-            f"{self.cluster}:/cluster:{mapping}",
-            "-v",
-            f"{self.cluster}/mods:/install/mods:{mapping}",
-            "-v",
-            f"{self.arguments.directory}/scripts.zip:/install/data/databundles/scripts.zip:ro",
-            "-v",
-            f"{self.arguments.directory}/dst-server:/test/dst-server:ro",
-            "--entrypoint",
-            "/bin/sh",
-            self.arguments.image,
+            *podman_run_command(
+                name=self.name,
+                cluster=self.cluster,
+                cluster_target="/cluster",
+                scripts=self.arguments.directory / "scripts.zip",
+                binary=self.arguments.directory / "dst-server",
+                binary_target="/test/dst-server",
+                env={
+                    "OTEL_LOGS_EXPORTER": "none",
+                    "OTEL_METRICS_EXPORTER": "none",
+                    "OTEL_TRACES_EXPORTER": "none",
+                },
+                extra_flags=("-d", "--network", "none"),
+                entrypoint="/bin/sh",
+                image=self.arguments.image,
+            ),
             "-c",
             command,
         )
@@ -141,12 +135,7 @@ class Fixture:
                         assert len(processes) == 1, processes
                         assert next(iter(processes.values()))[0] == "/test/dst-server"
                         return state
-                    assert all(
-                        shard["readiness"]["world_loaded"]
-                        and shard["readiness"]["control_ready"]
-                        and not shard["readiness"]["missing_shards"]
-                        for shard in state["shards"]
-                    ), state
+                    assert shards_ready(state), state
                     if self.arguments.game_version is not None:
                         for shard in state["shards"]:
                             runtime = await self.client.call(
@@ -340,14 +329,7 @@ class Fixture:
         }
         assert before == after, (before, after)
         stopped = await self.client.call("stop", {"notice": None})
-        assert all(
-            shard["result"]["status"] == "success" for shard in stopped["shards"]
-        ), stopped
-        assert all(
-            not shard["result"]["value"]["forced"]
-            and shard["result"]["value"]["output_drained"]
-            for shard in stopped["shards"]
-        ), stopped
+        assert_clean_stop(stopped)
         control = await self.exited()
         assert not control.get("recovery", {}).get("target"), control
         return {
@@ -560,9 +542,7 @@ async def check(arguments, report):
 
 
 def report_path(arguments, report):
-    (arguments.directory / "report.json").write_text(
-        json.dumps(report, indent=2) + "\n"
-    )
+    write_report(arguments.directory, report)
 
 
 def main():
@@ -584,8 +564,8 @@ def main():
         "passed": False,
         "native_build": arguments.game_version,
         "image": arguments.image,
-        "binary_sha256": hashlib.sha256(arguments.binary.read_bytes()).hexdigest(),
-        "bundle_sha256": hashlib.sha256(arguments.bundle.read_bytes()).hexdigest(),
+        "binary_sha256": digest(arguments.binary),
+        "bundle_sha256": digest(arguments.bundle),
         "actual_connected_players": 0,
         "rooms": {},
     }

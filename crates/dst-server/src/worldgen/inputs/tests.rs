@@ -6,10 +6,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 
 fn options_digest(level: &Value) -> String {
-    Sha256::digest(serde_json::to_vec(level).unwrap())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::hex_lower(&Sha256::digest(serde_json::to_vec(level).unwrap()))
 }
 
 fn write_room(config: Value) -> Result<tempfile::TempDir> {

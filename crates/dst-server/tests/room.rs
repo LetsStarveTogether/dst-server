@@ -7,10 +7,11 @@ use dst_server::{
     rpc::EventHub,
 };
 use serde_json::{Value, json};
-use std::{fs, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
+use std::{fs, sync::Arc, time::Duration};
 use tokio::time::{sleep, timeout};
 
-const GAME: &str = include_str!("fixtures/game.py");
+#[path = "fixtures/cluster.rs"]
+mod cluster_fixture;
 
 fn room() -> (tempfile::TempDir, Arc<Room>) {
     room_with_shards(&[("Master", 1, 19100), ("Caves", 2, 19200)])
@@ -19,50 +20,9 @@ fn room() -> (tempfile::TempDir, Arc<Room>) {
 fn room_with_shards(shards: &[(&str, u16, u16)]) -> (tempfile::TempDir, Arc<Room>) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("cluster");
-    fs::create_dir(&root).unwrap();
-    fs::write(root.join("cluster_token.txt"), "").unwrap();
-    fs::write(
-        root.join("cluster.ini"),
-        "[SHARD]\nshard_enabled=true\nmaster_port=19000\nmaster_ip=127.0.0.1\ncluster_key=test-room-key\n",
-    )
-    .unwrap();
-    for &(name, id, port) in shards {
-        fs::create_dir(root.join(name)).unwrap();
-        let save = root.join(name).join(format!("save/session/S_{name}"));
-        fs::create_dir_all(&save).unwrap();
-        let index = json!({
-            "session_id": format!("S_{name}"),
-            "server": {},
-            "world": {"options": {
-                "id": "CUSTOM", "name": name, "desc": "",
-                "location": if id == 1 { "forest" } else { "cave" },
-                "overrides": {"task_set": if id == 1 { "default" } else { "cave_default" }},
-            }},
-        });
-        fs::write(
-            root.join(name).join("save/shardindex"),
-            format!(
-                "KLEI     1 return {}",
-                dst_server::lua::render_literal(&index).unwrap()
-            ),
-        )
-        .unwrap();
-        for id in 1..=4 {
-            fs::write(save.join(format!("{id:010}")), "native-save").unwrap();
-            fs::write(
-                save.join(format!("{id:010}.meta")),
-                format!(
-                    "KLEI 1 return {{ clock={{ cycles={} }} }}\0",
-                    if id >= 3 { 2 } else { 1 }
-                ),
-            )
-            .unwrap();
-        }
-        fs::write(root.join(name).join("server.ini"),format!("[NETWORK]\nserver_port={port}\n[SHARD]\nis_master={}\nid={id}\nname={name}\n[STEAM]\nmaster_server_port={}\n",id==1,port+1)).unwrap();
-    }
+    cluster_fixture::create_cluster(&root, "test-room-key", shards, true);
     let game = temp.path().join("game.py");
-    fs::write(&game, GAME).unwrap();
-    fs::set_permissions(&game, fs::Permissions::from_mode(0o700)).unwrap();
+    cluster_fixture::write_executable(&game, cluster_fixture::GAME);
     let room = Room::open(
         &root,
         &game,
