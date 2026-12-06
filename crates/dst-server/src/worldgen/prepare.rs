@@ -1,11 +1,16 @@
 use super::{NativeJob, NativeStage};
 use crate::{
-    archive::{sdk_entry, world_presets},
+    Error, ErrorCode,
+    archive::{directory_shards, read_preset, sdk_entry, world_presets},
+    config::{ClusterConfig, ModSettings, WorkshopDownloads},
     configuration,
-    files::{IniDocument, RoomReader, StagedDirectory, read_bounded_file, render_ini},
+    files::{
+        FileChanges, IniDocument, MAX_FILE_BYTES, RoomReader, StagedDirectory, read_bounded_file,
+        render_ini,
+    },
     mods::EXECUTABLE,
+    saves::Save,
     scripts::{BundleSource, MAX_ARCHIVE_BYTES, ScriptBundle},
-    settings::WorldgenOverride,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -13,7 +18,13 @@ use std::{
     fs,
     io::{self, ErrorKind, Read},
     net::UdpSocket,
-    os::unix::fs::{OpenOptionsExt, symlink},
+    os::{
+        linux::net::SocketAddrExt,
+        unix::{
+            fs::{OpenOptionsExt, symlink},
+            net::{SocketAddr, UnixDatagram},
+        },
+    },
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -161,30 +172,33 @@ fn set_empty_pause(room: &Path, value: Option<&str>) -> Result<bool> {
     Ok(true)
 }
 
-// The native server starts binding after the SDK releases its reservation sockets.
-// Keep the LAN port numbers assigned until that job's children have exited.
-static LAN_IN_USE: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
-
 #[derive(Default)]
 pub(super) struct Ports {
     pub(super) sockets: Vec<UdpSocket>,
-    lan: Vec<u16>,
+    claims: Vec<UnixDatagram>,
 }
 
-impl Drop for Ports {
-    fn drop(&mut self) {
-        let mut occupied = LAN_IN_USE.lock().unwrap();
-        for port in &self.lan {
-            occupied.remove(port);
-        }
+// A network-namespace claim survives the gap between releasing UDP and DST binding it.
+fn claim_port(port: u16) -> io::Result<Option<UnixDatagram>> {
+    let addr = SocketAddr::from_abstract_name(format!("dst-server-worldgen-{port}"))?;
+    match UnixDatagram::bind_addr(&addr) {
+        Ok(claim) => Ok(Some(claim)),
+        Err(error) if error.kind() == ErrorKind::AddrInUse => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
 fn port(lease: &mut Ports) -> Result<u16> {
-    let socket = UdpSocket::bind(("0.0.0.0", 0))?;
-    let port = socket.local_addr()?.port();
-    lease.sockets.push(socket);
-    Ok(port)
+    for _ in 0..16 {
+        let socket = UdpSocket::bind(("0.0.0.0", 0))?;
+        let port = socket.local_addr()?.port();
+        if let Some(claim) = claim_port(port)? {
+            lease.sockets.push(socket);
+            lease.claims.push(claim);
+            return Ok(port);
+        }
+    }
+    bail!("could not reserve an ephemeral UDP port for world generation")
 }
 
 fn lan_port(lease: &mut Ports) -> Result<u16> {
@@ -195,16 +209,14 @@ fn lan_port(lease: &mut Ports) -> Result<u16> {
 }
 
 fn reserve_lan(lease: &mut Ports, ports: impl IntoIterator<Item = u16>) -> Result<u16> {
-    let mut occupied = LAN_IN_USE.lock().unwrap();
     for port in ports {
-        if occupied.contains(&port) {
+        let Some(claim) = claim_port(port)? else {
             continue;
-        }
+        };
         match UdpSocket::bind(("0.0.0.0", port)) {
             Ok(socket) => {
                 lease.sockets.push(socket);
-                occupied.insert(port);
-                lease.lan.push(port);
+                lease.claims.push(claim);
                 return Ok(port);
             }
             Err(error) if error.kind() == ErrorKind::AddrInUse => {}
@@ -217,11 +229,21 @@ fn reserve_lan(lease: &mut Ports, ports: impl IntoIterator<Item = u16>) -> Resul
 #[cfg(test)]
 #[test]
 fn released_socket_keeps_its_lan_port_until_the_job_finishes() -> Result<()> {
+    const PORT: &str = "DST_TEST_RESERVED_LAN_PORT";
+    if let Ok(port) = std::env::var(PORT) {
+        assert!(reserve_lan(&mut Ports::default(), [port.parse()?]).is_err());
+        return Ok(());
+    }
     let mut first = Ports::default();
-    // Parallel room starts compete for the game's 21 fixed ports.
-    let chosen = UdpSocket::bind(("0.0.0.0", 0))?.local_addr()?.port();
-    reserve_lan(&mut first, [chosen])?;
+    // Reserve in one step above the game's fixed range. Probing and releasing
+    // an ephemeral port lets parallel workers claim it before the first lease.
+    let chosen = reserve_lan(&mut first, 11019..=u16::MAX)?;
     first.sockets.clear();
+    let worker = std::process::Command::new(std::env::current_exe()?)
+        .arg("released_socket_keeps_its_lan_port_until_the_job_finishes")
+        .env(PORT, chosen.to_string())
+        .status()?;
+    assert!(worker.success());
     let mut next = Ports::default();
     assert!(reserve_lan(&mut next, [chosen]).is_err());
     drop(first);
@@ -365,25 +387,152 @@ fn copy_inputs(
         source.directory(),
         configuration::ClusterKey::GenerateOnSave,
     )?;
+    fs::create_dir_all(room)?;
     let mods = room.join("mods");
-    fs::create_dir_all(&mods)?;
     copy_optional(&source.fd_path().join("mods"), &mods)?;
     IsolatedInis::new(inis).write(room, original.shards.iter().map(|s| s.name.as_str()), ports)?;
     for shard in &original.shards {
         let base = Path::new(&shard.name);
+        let presets = base.join("save/world_presets");
+        copy_optional(&source.fd_path().join(&presets), &room.join(&presets))?;
         for name in [
             "leveldataoverride.lua",
             "worldgenoverride.lua",
             "modoverrides.lua",
         ] {
             let path = base.join(name);
-            if source.has_file(&path)? {
-                let file = source.open_regular(&path)?;
-                copy_contents(&file, file.metadata()?, &path, &room.join(&path))?;
+            if let Some(bytes) = source.read_optional_bytes(&path)? {
+                fs::write(room.join(&path), bytes)?;
             }
         }
     }
     configuration::discover(room)
+}
+
+/// Preserve executable Lua from trusted local inputs. All other settings use the normal reader.
+pub(super) fn read_dynamic(
+    room: &RoomReader,
+    scripts: &mut FileChanges,
+) -> crate::Result<ClusterConfig> {
+    ClusterConfig::read_native(directory_shards(room)?, |path| {
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("wgp" | "wsp") => return read_preset(room, path),
+            Some("lua") => {}
+            _ => return room.read_optional_bytes(path),
+        }
+        let Some(text) = room.read_optional_text(path)? else {
+            return Ok(None);
+        };
+        let literal = match path.to_str() {
+            Some("mods/modsettings.lua") => ModSettings::parse(&text).map(drop),
+            Some(crate::mods::SETUP) => WorkshopDownloads::parse(&text).map(drop),
+            _ => crate::lua::parse_return_table(&text)
+                .map(drop)
+                .map_err(Error::from),
+        };
+        if literal.is_err_and(|error| error.code == ErrorCode::Unsupported) {
+            scripts.insert(path.to_owned(), text);
+            return Ok(None);
+        }
+        Ok(Some(text.into_bytes()))
+    })
+}
+
+pub(super) fn dynamic_world(scripts: &FileChanges, name: &str) -> bool {
+    scripts.keys().any(|path| {
+        path.starts_with(name)
+            && (path.ends_with("worldgenoverride.lua") || path.ends_with("leveldataoverride.lua"))
+    })
+}
+
+/// Copy only the checked game settings, never the source save, access lists or credentials.
+pub(super) fn stage_config(
+    files: &FileChanges,
+    resources: Option<&Save>,
+    config: &ClusterConfig,
+    scripts: &FileChanges,
+) -> Result<TempDir> {
+    let staging = tempfile::Builder::new()
+        .prefix("dst-worldgen-config-")
+        .tempdir()?;
+    let root = staging.path();
+    IsolatedInis::new(super::inputs::file_inis(files)?).write(
+        root,
+        config.shards.keys().map(String::as_str),
+        None,
+    )?;
+    let original = resources.and_then(Save::reader);
+    if let Some(room) = original {
+        copy_optional(&room.fd_path().join("mods"), &root.join("mods"))?;
+    }
+    for (path, contents) in files.iter().chain(scripts) {
+        if path.extension().is_some_and(|ext| ext == "lua")
+            && (path.starts_with("mods") || config.shards.keys().any(|name| path.starts_with(name)))
+        {
+            let destination = root.join(path);
+            fs::create_dir_all(destination.parent().unwrap())?;
+            fs::write(destination, contents)?;
+        }
+    }
+    let forced = scripts.contains_key(Path::new("mods/modsettings.lua"))
+        || config
+            .mod_settings
+            .as_ref()
+            .is_some_and(|mods| !mods.force_enabled().is_empty());
+    for (name, shard) in &config.shards {
+        let modded = forced
+            || scripts.contains_key(&Path::new(name).join("modoverrides.lua"))
+            || shard
+                .mods
+                .as_ref()
+                .and_then(|mods| mods.entries.as_ref())
+                .is_some_and(|mods| mods.values().any(|item| item.enabled() == Some(true)));
+        // Only executable local overrides and Mods can choose another preset at runtime.
+        let paths = if let Some(source) = original
+            && (dynamic_world(scripts, name) || config.settings.mods_enabled() && modded)
+        {
+            let dir = Path::new(name).join("save/world_presets");
+            crate::files::optional(source.list_directory(&dir))?
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(name, _)| {
+                    name.starts_with("CUSTOM_")
+                        && (name.ends_with(".wgp") || name.ends_with(".wsp"))
+                })
+                .map(|(name, _)| dir.join(name))
+                .collect()
+        } else if let Some(Some(world)) = &shard.world {
+            world_presets(name, world)?
+        } else {
+            continue;
+        };
+        for path in paths {
+            let target = root.join(&path);
+            fs::create_dir_all(target.parent().unwrap())?;
+            let missing = || format!("missing world preset {}", path.display());
+            if let Some(source) = original {
+                let bytes = source.read_optional_bytes(&path)?.with_context(missing)?;
+                fs::write(target, bytes)?;
+            } else {
+                let bytes = resources
+                    .and_then(Save::files)
+                    .and_then(|files| files.get(&path))
+                    .with_context(missing)?;
+                ensure!(
+                    bytes.len() <= MAX_FILE_BYTES,
+                    "world preset exceeds the byte limit"
+                );
+                crate::lua::parse_return_table(std::str::from_utf8(bytes)?).map_err(|_| {
+                    Error::new(
+                        ErrorCode::Unsupported,
+                        "an archived world preset must contain literal Lua data",
+                    )
+                })?;
+                fs::write(target, bytes)?;
+            }
+        }
+    }
+    Ok(staging)
 }
 
 #[cfg(test)]
@@ -418,41 +567,6 @@ fn native_inputs_use_the_open_room_after_directory_replacement() -> Result<()> {
     Ok(())
 }
 
-pub(super) fn copy_presets(
-    source: &RoomReader,
-    template: &RoomReader,
-    shard: &str,
-    modded: bool,
-) -> Result<()> {
-    let base = Path::new(shard);
-    let dir = base.join("save/world_presets");
-    let text = template.read_optional_text(base.join("worldgenoverride.lua"))?;
-    let paths = match text.as_deref().map(WorldgenOverride::parse) {
-        None if !modded => return Ok(()),
-        Some(Ok(world)) if !modded => world_presets(shard, world.data())?,
-        // Mods and executable overrides can choose a preset at runtime.
-        _ if source.entry_type(&dir)?.is_some() => source
-            .list_directory(&dir)?
-            .into_iter()
-            .filter(|(name, _)| {
-                name.starts_with("CUSTOM_") && (name.ends_with(".wgp") || name.ends_with(".wsp"))
-            })
-            .map(|(name, _)| dir.join(name))
-            .collect(),
-        _ => return Ok(()),
-    };
-    if !paths.is_empty() {
-        fs::create_dir_all(template.directory().join(dir))?;
-    }
-    for path in paths {
-        let bytes = source
-            .read_optional_bytes(&path)?
-            .with_context(|| format!("missing world preset {}", path.display()))?;
-        fs::write(template.directory().join(path), bytes)?;
-    }
-    Ok(())
-}
-
 pub(super) fn freeze(job: &NativeJob) -> Result<FrozenSource> {
     let install = job
         .install
@@ -469,7 +583,8 @@ pub(super) fn freeze(job: &NativeJob) -> Result<FrozenSource> {
     let template = root.join("template");
     let source = RoomReader::open(&job.source)?;
     let cluster = copy_inputs(&source, &template, None)?;
-    let required_mods = super::mods::stage(&install, &source, &cluster)?;
+    fs::create_dir_all(template.join("mods"))?;
+    let required_mods = super::mods::stage(&install, &cluster)?;
     let native = root.join("native.zip");
     copy_regular(&install.join(SCRIPTS), &native, 0, MAX_ARCHIVE_BYTES)?;
     let scripts = BundleSource::open(&native)?;
@@ -555,19 +670,9 @@ pub(super) fn prepare(source: &FrozenSource, job: &NativeJob) -> Result<(TempDir
     let mut ports = Ports::default();
     let template = RoomReader::open(&source.template)?;
     let cluster = copy_inputs(&template, &room, Some(&mut ports))?;
-    for shard in &cluster.shards {
-        let path = Path::new(&shard.name).join("save/world_presets");
-        copy_optional(&template.fd_path().join(&path), &room.join(&path))?;
-    }
     let restore_pause =
         job.stage == NativeStage::AfterStartup && set_empty_pause(&room, Some("false"))?;
     let mods = room.join("mods");
-    ensure!(
-        job.seeds
-            .keys()
-            .all(|name| cluster.shards.iter().any(|s| &s.name == name)),
-        "seed names a shard outside the source configuration"
-    );
     let variants: BTreeSet<_> = cluster
         .shards
         .iter()

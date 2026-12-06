@@ -1,5 +1,12 @@
 //! Read selected DST world snapshots on the host and keep the projection in memory.
 
+mod generate;
+pub mod seeds;
+mod view;
+
+pub use generate::*;
+pub use view::{MapView, ReadOptions, decode, decode_with, read, read_with};
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{File, Metadata},
@@ -22,12 +29,12 @@ use crate::{
     files::{RoomReader, StagedDirectory},
     model::{Envelope, Error, ErrorCode, Request, Target},
     room::RoomReply,
-    rpc, saves,
+    saves,
 };
 pub use dst_worldgen::{
-    GenerationDifference, GridLayer, ImageFormat, ImageOrigin, Layer, MapDifference, MapFields,
-    MapOrigin, MapStage, MapView, PatchTiles, RenderOptions, TerrainRegion, TilePatch,
-    compare_generated, decode, grid_bytes,
+    CellDifference, FieldDifference, GenerationDifference, GridLayer, ImageFormat, ImageOrigin,
+    Layer, MapDifference, MapEntity, MapFields, MapOrigin, MapStage, MapView as RawMapView,
+    PatchTiles, RenderOptions, Road, TerrainRegion, TilePatch, decode as decode_raw, grid_bytes,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,9 +46,9 @@ pub struct SnapshotRef {
 }
 
 impl TryFrom<&MapOrigin> for SnapshotRef {
-    type Error = anyhow::Error;
+    type Error = Error;
 
-    fn try_from(origin: &MapOrigin) -> Result<Self> {
+    fn try_from(origin: &MapOrigin) -> crate::Result<Self> {
         let selected = Self {
             shard: origin.shard.clone().context("missing map shard")?,
             session: origin.session.clone().context("missing map session")?,
@@ -53,7 +60,7 @@ impl TryFrom<&MapOrigin> for SnapshotRef {
 }
 
 impl SnapshotRef {
-    pub fn world_file(&self) -> Result<PathBuf> {
+    pub fn world_file(&self) -> crate::Result<PathBuf> {
         validate_configured_shard_name(&self.shard)?;
         let file = format!("session/{}/{:010}", self.session, self.snapshot);
         Ok(saves::snapshot_file(&self.shard, &self.session, &file)?.1)
@@ -74,7 +81,7 @@ impl SnapshotRef {
         &self,
         bytes: &[u8],
         fields: &MapFields,
-    ) -> Result<Option<MapView>> {
+    ) -> Result<Option<RawMapView>> {
         let start = bytes.trim_ascii_start();
         if b"local".starts_with(start)
             || b"return".starts_with(start)
@@ -93,7 +100,7 @@ impl SnapshotRef {
         }
     }
 
-    fn project(&self, bytes: &[u8], fields: &MapFields) -> Result<MapView> {
+    fn project(&self, bytes: &[u8], fields: &MapFields) -> Result<RawMapView> {
         let mut map = dst_worldgen::decode_world(bytes, fields).with_context(|| {
             format!(
                 "decode {} session {} snapshot {:010}",
@@ -168,13 +175,19 @@ pub fn read_world_bytes(path: &Path) -> Result<Vec<u8>> {
         .with_context(|| format!("read world file {}", path.display()))
 }
 
-pub fn read_image_origin(path: &Path) -> Result<ImageOrigin> {
-    ImageOrigin::from_reader(BufReader::new(open_map_file(path)?))
-        .with_context(|| format!("read map image {}", path.display()))
+pub fn read_image_origin(path: &Path) -> crate::Result<ImageOrigin> {
+    Ok(
+        ImageOrigin::from_reader(BufReader::new(open_map_file(path)?))
+            .with_context(|| format!("read map image {}", path.display()))?,
+    )
 }
 
-pub fn read_file(path: &Path, fields: &MapFields) -> Result<MapView> {
-    decode(&read_world_bytes(path)?, fields)
+pub fn compare_generated(left: &[u8], right: &[u8]) -> crate::Result<GenerationDifference> {
+    Ok(dst_worldgen::compare_generated(left, right)?)
+}
+
+pub fn read_file(path: &Path, fields: &MapFields) -> Result<RawMapView> {
+    decode_raw(&read_world_bytes(path)?, fields)
         .with_context(|| format!("decode map file {}", path.display()))
 }
 
@@ -182,7 +195,7 @@ pub fn read_snapshot(
     room: &RoomReader,
     selected: &SnapshotRef,
     fields: &MapFields,
-) -> Result<MapView> {
+) -> Result<RawMapView> {
     let path = selected.world_file()?;
     completed_world(room, selected, fields, None)?
         .with_context(|| format!("incomplete world snapshot {}", path.display()))
@@ -193,7 +206,7 @@ pub fn read_room(
     shard: &str,
     snapshot: Option<u64>,
     fields: &MapFields,
-) -> Result<MapView> {
+) -> Result<RawMapView> {
     validate_configured_shard_name(shard)?;
     ensure!(
         room.has_file(&Path::new(shard).join("server.ini"))?,
@@ -221,7 +234,7 @@ pub fn read_imported(
     shard: &str,
     snapshot: Option<u64>,
     fields: &MapFields,
-) -> Result<MapView> {
+) -> Result<RawMapView> {
     validate_configured_shard_name(shard)?;
     let files = room.files();
     ensure!(
@@ -258,8 +271,8 @@ pub(crate) fn select_snapshot(
     session: String,
     snapshot: Option<u64>,
     list: impl FnOnce(&Path) -> Result<Vec<String>>,
-    mut load: impl FnMut(&SnapshotRef) -> Result<Option<MapView>>,
-) -> Result<MapView> {
+    mut load: impl FnMut(&SnapshotRef) -> Result<Option<RawMapView>>,
+) -> Result<RawMapView> {
     validate_configured_shard_name(shard)?;
     let session = saves::checked_session(Some(session))?.context("missing world session")?;
     let directory = Path::new(shard).join("save/session").join(&session);
@@ -307,13 +320,11 @@ pub async fn read_path(
     shard: Option<String>,
     snapshot: Option<u64>,
     fields: MapFields,
-) -> Result<MapView> {
+) -> Result<RawMapView> {
     if let Some(shard) = shard {
         if tokio::fs::symlink_metadata(&source).await?.is_dir() {
-            return tokio::task::spawn_blocking(move || {
-                read_room(&RoomReader::open(source)?, &shard, snapshot, &fields)
-            })
-            .await?;
+            let save = saves::Save::open(source).await?;
+            return Ok(save.read_map_with(&shard, snapshot, fields).await?.into());
         }
         return archive::read_map_archive(source, shard, snapshot, fields).await;
     }
@@ -332,6 +343,17 @@ pub fn export_snapshots(
     destination: &Path,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    export_selected(selected, destination, cancel, |snapshot, output| {
+        completed_world(room, snapshot, &MapFields::default(), Some(output))
+    })
+}
+
+pub(crate) fn export_selected(
+    selected: &[SnapshotRef],
+    destination: &Path,
+    cancel: &CancellationToken,
+    mut capture: impl FnMut(&SnapshotRef, &StagedDirectory) -> Result<Option<RawMapView>>,
+) -> Result<()> {
     ensure!(
         !selected.is_empty(),
         "select at least one snapshot to export"
@@ -347,7 +369,7 @@ pub fn export_snapshots(
         check()?;
         let path = snapshot.world_file()?;
         if written.insert(path.clone()) {
-            completed_world(room, snapshot, &MapFields::default(), Some(&output))?
+            capture(snapshot, &output)?
                 .with_context(|| format!("incomplete world snapshot {}", path.display()))?;
         }
     }
@@ -404,12 +426,12 @@ pub(crate) fn pin_world(
 }
 
 // DST's writer creates the file first. Check the short native footer before reading megabytes.
-fn completed_world(
+pub(crate) fn completed_world(
     room: &RoomReader,
     source: &SnapshotRef,
     fields: &MapFields,
     output: Option<&StagedDirectory>,
-) -> Result<Option<MapView>> {
+) -> Result<Option<RawMapView>> {
     let path = source.world_file()?;
     let mut file = match room.open_regular(&path) {
         Err(error) if has_io_kind(&error, ErrorKind::NotFound) => return Ok(None),
@@ -447,7 +469,7 @@ pub async fn wait_for_snapshots(
     timeout: Duration,
     fields: &MapFields,
     snapshots: Option<&Path>,
-) -> Result<BTreeMap<String, MapView>> {
+) -> Result<BTreeMap<String, RawMapView>> {
     let output = snapshots
         .map(StagedDirectory::new)
         .transpose()?
@@ -474,7 +496,7 @@ pub(crate) async fn collect_snapshots(
     fields: &MapFields,
     output: Option<Arc<StagedDirectory>>,
     tracker: &TaskTracker,
-) -> Result<BTreeMap<String, MapView>> {
+) -> Result<BTreeMap<String, RawMapView>> {
     ensure!(
         !receipt.sessions_by_shard.is_empty(),
         "save receipt has no shards"
@@ -553,13 +575,13 @@ pub async fn refresh_room(
     fields: MapFields,
     timeout: Duration,
     snapshots: Option<&Path>,
-) -> Result<BTreeMap<String, MapView>> {
+) -> Result<BTreeMap<String, RawMapView>> {
     ensure!(!timeout.is_zero(), "save timeout must be positive");
     let deadline = Instant::now()
         .checked_add(timeout)
         .context("save timeout is too large")?;
     let room = RoomReader::open(directory)?;
-    let client = rpc::Client::connect_room(&room).await?;
+    let client = crate::AgentClient::connect_room(&room).await?;
     let mut request = Envelope::new(Target::Room, Request::SaveMapSnapshot {})?;
     request.timeout = Some(timeout.as_secs_f64());
     let reply = client.call(request).await;

@@ -1,10 +1,13 @@
 //! Resolve the effective level using the build's shardindex preset precedence.
 use anyhow::{Context, Result, bail, ensure};
-use dst_worldgen::vanilla::{CaveOptions, SurfaceOptions, small_cave_level, small_surface_level};
+use dst_worldgen::vanilla::{CaveOptions, SurfaceOptions, stock_cave_level, stock_surface_level};
 use serde_json::{Map, Value};
 
 use super::VanillaOptions;
-use crate::settings::{level_integer, native_worldgen_table};
+use crate::{
+    maps::Location,
+    settings::{level_integer, native_worldgen_table},
+};
 
 pub(super) fn active_override(source: &str) -> Result<Option<Map<String, Value>>> {
     let table = native_worldgen_table(source)?;
@@ -15,32 +18,29 @@ pub(super) fn active_override(source: &str) -> Result<Option<Map<String, Value>>
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Preset {
-    Forest,
-    Cave,
-}
-
-impl Preset {
-    fn named(id: &Value, key: &str) -> Result<Self> {
-        match id.as_str() {
-            Some(id) if id.eq_ignore_ascii_case("SURVIVAL_TOGETHER") => Ok(Self::Forest),
-            Some(id) if id.eq_ignore_ascii_case("DST_CAVE") => Ok(Self::Cave),
-            _ => bail!("unsupported {key} {id}"),
+impl Location {
+    pub(crate) fn preset(self) -> &'static str {
+        match self {
+            Self::Surface => "SURVIVAL_TOGETHER",
+            Self::Cave => "DST_CAVE",
         }
     }
 
-    /// Both presets include their location defaults. World size and forest roads start at normal.
+    fn named(id: &Value, key: &str) -> Result<Self> {
+        [Self::Surface, Self::Cave]
+            .into_iter()
+            .find(|location| {
+                id.as_str()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(location.preset()))
+            })
+            .with_context(|| format!("unsupported {key} {id}"))
+    }
+
     fn stock(self) -> Value {
-        let mut stock = match self {
-            Self::Forest => small_surface_level(),
-            Self::Cave => small_cave_level(),
-        };
-        stock["overrides"]["world_size"] = "default".into();
-        if self == Self::Forest {
-            stock["overrides"]["roads"] = "default".into();
+        match self {
+            Self::Surface => stock_surface_level(),
+            Self::Cave => stock_cave_level(),
         }
-        stock
     }
 
     fn generation(self) -> Value {
@@ -78,12 +78,13 @@ pub(super) fn resolve(
         }
     }
     // GetDefaultLevelData uses the game's default survival forest for every shard.
-    let mut level = level.unwrap_or_else(|| Preset::Forest.generation());
+    let mut level = level.unwrap_or_else(|| Location::Surface.generation());
     if let Some(mut world) = world {
         let read = |name| {
             world
                 .get(name)
-                .map(|id| Preset::named(id, name))
+                .filter(|id| !id.is_null())
+                .map(|id| Location::named(id, name))
                 .transpose()
         };
         match (read("worldgen_preset")?, read("settings_preset")?) {
@@ -107,12 +108,11 @@ pub(super) fn resolve(
     }
     let options = match level["location"].as_str() {
         Some("forest") => {
-            validate_level(&level, &small_surface_level())?;
+            validate_level(&level, &stock_surface_level())?;
             VanillaOptions::Surface(SurfaceOptions::from_overrides(&level["overrides"])?)
         }
         Some("cave") => {
-            let stock = small_cave_level();
-            validate_level(&level, &stock).context("unsupported DST_CAVE level")?;
+            validate_level(&level, &stock_cave_level()).context("unsupported DST_CAVE level")?;
             VanillaOptions::Cave(CaveOptions::from_overrides(&level["overrides"])?)
         }
         _ => bail!("unsupported level.location = {}", level["location"]),

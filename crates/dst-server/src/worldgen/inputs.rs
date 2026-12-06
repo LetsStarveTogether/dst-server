@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::{
     configuration::{self, ClusterKey},
-    files::RoomReader,
+    files::{FileChanges, RoomReader},
     lua,
     settings::{ModOverrides, ModSettings, WorkshopDownloads},
 };
@@ -73,8 +73,12 @@ pub(super) struct PlayableConfig {
 
 impl PlayableConfig {
     // Validation and eventual publication consume the same source text.
-    fn read_rule(&mut self, room: &RoomReader, path: PathBuf) -> Result<Option<&str>> {
-        let Some(text) = room.read_optional_text(&path)? else {
+    fn read_rule(
+        &mut self,
+        read: &impl Fn(&Path) -> Result<Option<String>>,
+        path: PathBuf,
+    ) -> Result<Option<&str>> {
+        let Some(text) = read(&path)? else {
             return Ok(None);
         };
         Ok(Some(self.rules.entry(path).or_insert(text)))
@@ -85,6 +89,42 @@ pub fn read_vanilla_room(source: &Path) -> Result<VanillaRoom> {
     let directory = std::path::absolute(source)?;
     let room = RoomReader::open(&directory)?;
     let inis = configuration::RoomInis::read(&room)?;
+    load(directory, inis, |path| room.read_optional_text(path))
+}
+
+pub(super) fn from_files(files: &FileChanges) -> Result<VanillaRoom> {
+    load(PathBuf::new(), file_inis(files)?, |path| {
+        Ok(files.get(path).cloned())
+    })
+}
+
+pub(super) fn file_inis(files: &FileChanges) -> Result<configuration::RoomInis> {
+    let ini = |path: &Path, shard| -> Result<_> {
+        let text = files
+            .get(path)
+            .with_context(|| format!("missing {}", path.display()))?;
+        Ok(configuration::Ini::parse(path, text, Some(shard))?.into_sections())
+    };
+    let cluster = ini(Path::new("cluster.ini"), false)?;
+    let mut shards = BTreeMap::new();
+    for path in files
+        .keys()
+        .filter(|path| path.ends_with("server.ini") && path.components().count() == 2)
+    {
+        let name = path
+            .parent()
+            .and_then(Path::to_str)
+            .context("invalid shard name")?;
+        shards.insert(name.to_owned(), ini(path, true)?);
+    }
+    Ok(configuration::RoomInis { cluster, shards })
+}
+
+fn load(
+    directory: PathBuf,
+    inis: configuration::RoomInis,
+    read: impl Fn(&Path) -> Result<Option<String>>,
+) -> Result<VanillaRoom> {
     let topology = inis.topology(&directory, ClusterKey::GenerateOnSave)?;
     ensure!(
         topology.shards.len() <= 2,
@@ -103,7 +143,7 @@ pub fn read_vanilla_room(source: &Path) -> Result<VanillaRoom> {
     );
     let enabled = super::mods::enabled(&inis.cluster);
     if enabled {
-        check_cluster_mods(&room)?;
+        check_cluster_mods(&read)?;
     }
     let mut playable = PlayableConfig {
         inis: IsolatedInis::new(inis),
@@ -112,9 +152,9 @@ pub fn read_vanilla_room(source: &Path) -> Result<VanillaRoom> {
     let mut shards = Vec::with_capacity(topology.shards.len());
     for shard in topology.shards {
         if enabled {
-            check_shard_mods(&room, &shard.name, &mut playable)?;
+            check_shard_mods(&read, &shard.name, &mut playable)?;
         }
-        shards.push(read_shard(&room, shard, &mut playable)?);
+        shards.push(read_shard(&read, shard, &mut playable)?);
     }
     if let [master, secondary] = shards.as_slice() {
         ensure!(
@@ -137,13 +177,13 @@ pub fn read_vanilla_room(source: &Path) -> Result<VanillaRoom> {
 }
 
 fn read_shard(
-    room: &RoomReader,
+    read: &impl Fn(&Path) -> Result<Option<String>>,
     shard: configuration::Shard,
     playable: &mut PlayableConfig,
 ) -> Result<VanillaShard> {
     let base = Path::new(&shard.name);
     let level = playable
-        .read_rule(room, base.join("leveldataoverride.lua"))?
+        .read_rule(read, base.join("leveldataoverride.lua"))?
         .map(lua::parse_return_table)
         .transpose()
         .with_context(|| {
@@ -153,7 +193,7 @@ fn read_shard(
             )
         })?;
     let world = playable
-        .read_rule(room, base.join("worldgenoverride.lua"))?
+        .read_rule(read, base.join("worldgenoverride.lua"))?
         .map(active_override)
         .transpose()
         .with_context(|| {
@@ -179,9 +219,13 @@ fn read_shard(
     })
 }
 
-fn check_shard_mods(room: &RoomReader, shard: &str, playable: &mut PlayableConfig) -> Result<()> {
+fn check_shard_mods(
+    read: &impl Fn(&Path) -> Result<Option<String>>,
+    shard: &str,
+    playable: &mut PlayableConfig,
+) -> Result<()> {
     let path = Path::new(shard).join("modoverrides.lua");
-    if let Some(source) = playable.read_rule(room, path.clone())? {
+    if let Some(source) = playable.read_rule(read, path.clone())? {
         let mods = ModOverrides::parse(source)
             .with_context(|| format!("{} requires literal Mod settings", path.display()))?;
         for (name, settings) in mods.data().entries() {
@@ -195,15 +239,15 @@ fn check_shard_mods(room: &RoomReader, shard: &str, playable: &mut PlayableConfi
     Ok(())
 }
 
-fn check_cluster_mods(room: &RoomReader) -> Result<()> {
-    if let Some(source) = room.read_optional_text("mods/modsettings.lua")? {
+fn check_cluster_mods(read: &impl Fn(&Path) -> Result<Option<String>>) -> Result<()> {
+    if let Some(source) = read(Path::new("mods/modsettings.lua"))? {
         let mods = ModSettings::parse(&source)
             .context("mods/modsettings.lua requires literal Mod settings")?;
         if let Some(name) = mods.data().force_enabled().first() {
             bail!("mods/modsettings.lua force-enables unsupported Mod {name:?}");
         }
     }
-    if let Some(source) = room.read_optional_text(crate::mods::SETUP)? {
+    if let Some(source) = read(Path::new(crate::mods::SETUP))? {
         WorkshopDownloads::parse(&source).with_context(|| {
             format!("{} requires literal Workshop downloads", crate::mods::SETUP)
         })?;

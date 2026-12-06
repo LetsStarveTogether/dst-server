@@ -1,22 +1,17 @@
 //! Bounded, completion-ordered world generation.
 
-use std::{
-    collections::BTreeMap,
-    num::NonZeroUsize,
-    panic::{RefUnwindSafe, UnwindSafe},
-    path::PathBuf,
-    sync::{Arc, LazyLock},
-};
+use std::{num::NonZeroUsize, sync::Arc};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use dst_worldgen::vanilla::{SurfaceStory, TerrainStage, surface_map_checked, surface_story};
 use dst_worldgen::{MapFields, MapView};
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 pub use tokio_util::sync::CancellationToken;
 
 use crate::{
+    maps::{GenerateOptions, Generation, seeds::SearchOptions},
     model,
-    worldgen::{self, NativeGeneration, NativeJob, SharedSource},
+    worldgen::WorldSource,
 };
 
 type Job<T> = BoxFuture<'static, (usize, Result<T>)>;
@@ -29,56 +24,41 @@ pub struct GenerationBatch<T> {
     cancellation: CancellationToken,
 }
 
-pub fn generate_many(
+/// Bindings can decode input items lazily without losing an invalid item's index.
+pub fn try_generate_worlds(
     jobs: NonZeroUsize,
-    inputs: impl IntoIterator<Item = NativeJob, IntoIter: Send + 'static>,
-    fields: MapFields,
-) -> GenerationBatch<NativeGeneration> {
-    try_generate_many(jobs, inputs.into_iter().map(Ok), fields)
-}
-
-/// Accept lazily decoded inputs and report invalid entries with their input index.
-pub fn try_generate_many(
-    jobs: NonZeroUsize,
-    inputs: impl IntoIterator<Item = Result<NativeJob>, IntoIter: Send + 'static>,
-    fields: MapFields,
-) -> GenerationBatch<NativeGeneration> {
-    let mut group: Option<InputGroup> = None;
-    let inputs = inputs.into_iter().map(move |item| -> Result<_> {
-        let job = item?;
-        let current = match &mut group {
-            Some(g) if g.source == job.source && g.install == job.install => g,
-            _ => group.insert(InputGroup {
-                source: job.source.clone(),
-                install: job.install.clone(),
-                frozen: Arc::default(),
-            }),
+    inputs: impl IntoIterator<Item = Result<GenerateOptions>, IntoIter: Send + 'static>,
+) -> GenerationBatch<Generation> {
+    // Adjacent jobs can share a source. Older groups live only while their workers need them.
+    let mut group: Option<Arc<WorldSource>> = None;
+    let inputs = inputs.into_iter().map(move |input| -> Result<_> {
+        let options = input?;
+        let source = match &mut group {
+            Some(source) if source.matches(&options) => source,
+            _ => group.insert(Arc::new(WorldSource::new(&options))),
         };
-        Ok((job, current.frozen.clone()))
+        Ok((source.clone(), options))
     });
-    GenerationBatch::new(jobs, inputs, move |item, cancel| {
-        let fields = fields.clone();
-        async move {
-            let (job, frozen) = item?;
-            worldgen::run(job, fields, cancel, frozen).await
-        }
+    GenerationBatch::new(jobs, inputs, |input, cancel| async move {
+        let (source, options) = input?;
+        source.generate(options, cancel).await
     })
 }
 
-// Adjacent inputs normally vary only in seed. Older groups live only while their workers need them.
-struct InputGroup {
-    source: PathBuf,
-    install: PathBuf,
-    frozen: Arc<SharedSource>,
+pub fn try_search_seeds(
+    seeds: impl IntoIterator<Item = Result<u32>, IntoIter: Send + 'static>,
+    options: SearchOptions,
+) -> GenerationBatch<Option<u32>> {
+    blocking_batch(options.concurrency, seeds, move |seed, _| {
+        Ok(options.matches(seed)?.then_some(seed))
+    })
 }
 
 pub fn try_surface_stories(
     jobs: NonZeroUsize,
     seeds: impl IntoIterator<Item = Result<u32>, IntoIter: Send + 'static>,
 ) -> GenerationBatch<SurfaceStory> {
-    cpu_batch(jobs, seeds, || {
-        Ok(|seed, _: &CancellationToken| surface_story(seed))
-    })
+    blocking_batch(jobs, seeds, |seed, _| surface_story(seed))
 }
 
 pub fn try_surface_terrains(
@@ -87,60 +67,8 @@ pub fn try_surface_terrains(
     stage: TerrainStage,
     fields: MapFields,
 ) -> GenerationBatch<MapView> {
-    cpu_batch(jobs, seeds, move || {
-        Ok(move |seed, cancel: &CancellationToken| {
-            surface_map_checked(seed, stage, &fields, || check(cancel))
-        })
-    })
-}
-
-/// Resolve a batch's gameplay configuration on its first CPU worker.
-pub fn try_surface_worlds(
-    jobs: NonZeroUsize,
-    seeds: impl IntoIterator<Item = Result<u32>, IntoIter: Send + 'static>,
-    source: Option<PathBuf>,
-    fields: MapFields,
-) -> GenerationBatch<worldgen::VanillaShardMap> {
-    cpu_batch(jobs, seeds, move || {
-        let source = source
-            .as_deref()
-            .map(worldgen::read_vanilla_room)
-            .transpose()?;
-        Ok(move |seed, cancel: &CancellationToken| {
-            worldgen::generate_surface(
-                seed,
-                source.as_ref(),
-                &fields,
-                None,
-                worldgen::GenerationOutput {
-                    cancel: Some(cancel),
-                    ..Default::default()
-                },
-            )
-        })
-    })
-}
-
-/// Generate rooms and their shards on the same CPU pool, reading settings once per batch.
-pub fn try_vanilla_rooms(
-    jobs: NonZeroUsize,
-    seeds: impl IntoIterator<Item = Result<BTreeMap<String, u32>>, IntoIter: Send + 'static>,
-    prepare: impl FnOnce() -> Result<worldgen::VanillaRoom> + Send + UnwindSafe + 'static,
-    fields: MapFields,
-) -> GenerationBatch<worldgen::VanillaGeneration> {
-    cpu_batch(jobs, seeds, move || {
-        let source = prepare()?;
-        Ok(move |seeds, cancel: &CancellationToken| {
-            worldgen::generate_vanilla(
-                &source,
-                &seeds,
-                &fields,
-                worldgen::GenerationOutput {
-                    cancel: Some(cancel),
-                    ..Default::default()
-                },
-            )
-        })
+    blocking_batch(jobs, seeds, move |seed, cancel| {
+        surface_map_checked(seed, stage, &fields, || check(&cancel))
     })
 }
 
@@ -149,46 +77,22 @@ fn check(cancel: &CancellationToken) -> Result<()> {
     Ok(())
 }
 
-fn cpu_batch<S, T, F>(
+fn blocking_batch<S: Send + 'static, T: Send + 'static>(
     jobs: NonZeroUsize,
     inputs: impl IntoIterator<Item = Result<S>, IntoIter: Send + 'static>,
-    initialize: impl FnOnce() -> Result<F> + Send + UnwindSafe + 'static,
-) -> GenerationBatch<T>
-where
-    S: Send + UnwindSafe + 'static,
-    T: Send + 'static,
-    F: Fn(S, &CancellationToken) -> Result<T> + Send + Sync + RefUnwindSafe + UnwindSafe + 'static,
-{
-    // Empty batches and input errors need no CPU workers.
-    let pool = Arc::new(LazyLock::new(move || {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(jobs.get())
-            .build()
-            .map_err(Arc::new)
-    }));
-    let generator = Arc::new(LazyLock::new(move || initialize().map_err(Arc::new)));
+    work: impl Fn(S, CancellationToken) -> Result<T> + Send + Sync + 'static,
+) -> GenerationBatch<T> {
+    let work = Arc::new(work);
     GenerationBatch::new(jobs, inputs.into_iter(), move |input, cancel| {
-        let pool = pool.clone();
-        let generator = generator.clone();
+        let work = work.clone();
         async move {
             let input = input?;
-            check(&cancel)?;
-            let pool = pool.as_ref().as_ref().map_err(Arc::clone)?;
-            let (send, receive) = tokio::sync::oneshot::channel();
-            pool.spawn(move || {
-                let result = std::panic::catch_unwind(|| {
-                    check(&cancel)?;
-                    let generate = generator
-                        .as_ref()
-                        .as_ref()
-                        .map_err(|error| anyhow!(error.clone()))?;
-                    generate(input, &cancel)
-                })
-                .map_err(|_| anyhow!("world generator panicked"))
-                .flatten();
-                let _ = send.send(result);
-            });
-            receive.await.context("seed generation worker stopped")?
+            tokio::task::spawn_blocking(move || {
+                check(&cancel)?;
+                work(input, cancel)
+            })
+            .await
+            .context("join world generator")?
         }
     })
 }
@@ -237,18 +141,7 @@ impl<T> GenerationBatch<T> {
     where
         T: Send + 'static,
     {
-        Self::new(
-            NonZeroUsize::MIN,
-            std::iter::once(work),
-            |work, cancel| async move {
-                tokio::task::spawn_blocking(move || {
-                    check(&cancel)?;
-                    work(cancel)
-                })
-                .await
-                .context("join world generator")?
-            },
-        )
+        blocking_batch(NonZeroUsize::MIN, [Ok(work)], |work, cancel| work(cancel))
     }
 
     /// Run a first-attempt preview, checking cancellation during layout and between stages.
@@ -317,23 +210,41 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn invalid_inputs_keep_their_errors_even_when_batch_setup_fails() {
-        let room = || Ok(BTreeMap::from([("forest".into(), 12_346)]));
-        let mut batch = try_vanilla_rooms(
+    async fn invalid_inputs_keep_their_index_and_failed_source_setup_can_retry() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("world.json");
+        let options = GenerateOptions {
+            seeds: Some([("unknown".into(), 42)].into()),
+            ..GenerateOptions::from_source(&path)
+        };
+        let mut batch = try_generate_worlds(
             NonZeroUsize::MIN,
-            [Err(anyhow!("bad seed")), room(), room()],
-            || anyhow::bail!("missing settings"),
-            MapFields::default(),
+            [
+                Err(anyhow::anyhow!("bad seed")),
+                Ok(options.clone()),
+                Ok(options),
+            ],
         );
-        for (index, error) in ["bad seed", "missing settings", "missing settings"]
-            .into_iter()
-            .enumerate()
-        {
-            let (i, item) = batch.next().await.unwrap();
-            assert_eq!(i, index);
-            assert_eq!(item.err().unwrap().to_string(), error);
-        }
+        let (index, result) = batch.next().await.unwrap();
+        assert_eq!(index, 0);
+        assert_eq!(result.unwrap_err().to_string(), "bad seed");
+        let (index, result) = batch.next().await.unwrap();
+        assert_eq!(index, 1);
+        assert_eq!(
+            model::Error::from(result.unwrap_err()).code,
+            model::ErrorCode::NotFound
+        );
+        std::fs::write(path, crate::ClusterConfig::default().render()?)?;
+        let (index, result) = batch.next().await.unwrap();
+        assert_eq!(index, 2);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("unknown seed shard")
+        );
         assert!(batch.next().await.is_none());
+        Ok(())
     }
 
     #[tokio::test]

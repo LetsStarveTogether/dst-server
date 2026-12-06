@@ -1,5 +1,9 @@
 use super::*;
-use crate::{files::RoomReader, maps};
+use crate::{
+    files::RoomReader,
+    maps::{self, Engine, GameEngine, GenerateOptions},
+    worldgen_batch::try_generate_worlds,
+};
 use std::{fs, num::NonZeroUsize};
 
 pub(super) fn sleeping_game(tmp: &tempfile::TempDir) -> Result<(NativeJob, PathBuf)> {
@@ -38,7 +42,17 @@ pub(super) fn sleeping_game(tmp: &tempfile::TempDir) -> Result<(NativeJob, PathB
         source.join("Master/server.ini"),
         "[SHARD]\nis_master=true\n",
     )?;
-    Ok((NativeJob::new(source, install), witness))
+    let game = GameEngine::new(install);
+    let job = NativeJob {
+        source,
+        install: game.install,
+        seeds: BTreeMap::new(),
+        stage: game.stage,
+        timeout: game.timeout,
+        snapshots: None,
+        playable: None,
+    };
+    Ok((job, witness))
 }
 
 #[test]
@@ -184,121 +198,6 @@ fn native_source_rejects_forced_mod_paths_outside_the_mod_directory() -> Result<
 }
 
 #[test]
-fn native_world_presets_follow_dynamic_installation_mods() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let (job, _) = sleeping_game(&tmp)?;
-    fs::create_dir(job.install.join("mods"))?;
-    let settings = job.install.join("mods/modsettings.lua");
-    fs::write(&settings, "local x = 'localmap'; ForceEnableMod(x)")?;
-    let dir = Path::new("Master/save/world_presets");
-    let presets = job.source.join(dir);
-    fs::create_dir_all(presets.join("nested"))?;
-    for name in [
-        "CUSTOM_A.wgp",
-        "CUSTOM_B.wsp",
-        "nested/CUSTOM_C.wsp",
-        "private.wgp",
-        "CUSTOM_D.txt",
-    ] {
-        fs::write(presets.join(name), name)?;
-    }
-    let frozen = prepare::freeze(&job)?;
-    let copied = frozen.template.join(dir);
-    assert!(copied.join("CUSTOM_A.wgp").is_file());
-    assert!(copied.join("CUSTOM_B.wsp").is_file());
-    assert_eq!(copied.read_dir()?.count(), 2);
-    std::os::unix::fs::symlink(
-        job.install.join("version.txt"),
-        presets.join("CUSTOM_LINK.wgp"),
-    )?;
-    assert!(prepare::freeze(&job).is_err());
-    fs::write(settings, "EnableModDebugPrint()")?;
-    assert!(!prepare::freeze(&job)?.template.join(dir).exists());
-    Ok(())
-}
-
-#[test]
-fn native_world_presets_follow_mod_overrides_per_shard() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let (job, _) = sleeping_game(&tmp)?;
-    fs::write(
-        job.source.join("cluster.ini"),
-        "[SHARD]\nshard_enabled=true\nmaster_ip=127.0.0.1\n",
-    )?;
-    let preset = Path::new("save/world_presets/CUSTOM_A.wgp");
-    for shard in ["Master", "Caves"] {
-        let path = job.source.join(shard).join(preset);
-        fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(path, shard)?;
-    }
-    fs::write(
-        job.source.join("Caves/server.ini"),
-        "[SHARD]\nis_master=false\nname=Caves\nid=2\n[NETWORK]\nserver_port=12002\n[STEAM]\nmaster_server_port=27018\n",
-    )?;
-    for (script, modded) in [
-        ("local on = true; return {localmap={enabled=on}}", true),
-        ("return {localmap={enabled=true}}", true),
-        ("return {localmap={enabled=false}}", false),
-    ] {
-        fs::write(job.source.join("Master/modoverrides.lua"), script)?;
-        let frozen = prepare::freeze(&job)?;
-        assert_eq!(
-            frozen.template.join("Master").join(preset).is_file(),
-            modded
-        );
-        assert!(!frozen.template.join("Caves").join(preset).exists());
-    }
-    Ok(())
-}
-
-#[test]
-fn native_world_presets_follow_active_references_without_following_save_links() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let (job, _) = sleeping_game(&tmp)?;
-    fs::write(
-        job.source.join("cluster.ini"),
-        "[MISC]\nmods_enabled=false\n",
-    )?;
-    let shard = job.source.join("Master");
-    let world = shard.join("worldgenoverride.lua");
-    fs::write(
-        &world,
-        "return {override_enabled=true,worldgen_preset='CUSTOM_FROST'}",
-    )?;
-    assert!(prepare::freeze(&job).is_err());
-    let save = tmp.path().join("private");
-    let presets = save.join("world_presets");
-    fs::create_dir_all(&presets)?;
-    let used = "CUSTOM_FROST.wgp";
-    let unused = "CUSTOM_FROST.wsp";
-    fs::write(
-        presets.join(used),
-        "return {baseid='SURVIVAL_TOGETHER',name='Frost',desc='',overrides={}}",
-    )?;
-    fs::write(presets.join(unused), "private")?;
-    std::os::unix::fs::symlink(&save, shard.join("save"))?;
-    assert!(prepare::freeze(&job).is_err());
-    fs::remove_file(shard.join("save"))?;
-    fs::rename(save, shard.join("save"))?;
-    for dynamic in [false, true] {
-        if dynamic {
-            fs::write(
-                &world,
-                "local p = 'CUSTOM_FROST' return {override_enabled=true,preset=p}",
-            )?;
-        }
-        let frozen = prepare::freeze(&job)?;
-        let (_work, prepared) = prepare::prepare(&frozen, &job)?;
-        let output = tmp.path().join(format!("published-{dynamic}"));
-        prepare::stage_room(&prepared, &frozen, &output, || Ok(()))?.publish()?;
-        let dir = output.join("Master/save/world_presets");
-        assert!(dir.join(used).is_file());
-        assert_eq!(dir.join(unused).exists(), dynamic);
-    }
-    Ok(())
-}
-
-#[test]
 fn playable_room_requires_a_complete_latest_snapshot_in_the_sampled_session() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let (mut job, _) = sleeping_game(&tmp)?;
@@ -319,15 +218,14 @@ fn playable_room_requires_a_complete_latest_snapshot_in_the_sampled_session() ->
     let map = maps::read_room(&room, "Master", None, &MapFields::default())?;
     let preview = SnapshotRef::try_from(&map.origin)?;
     maps::pin_world(&room, &preview, prepared.selected.as_ref().unwrap())?;
-    let shard = NativeShard {
-        map,
-        capture: NativeCapture {
-            attempts: None,
-            playable_snapshot: None,
-        },
+    let shard = GeneratedShard {
+        map: map.into(),
+        requested_seed: None,
+        attempts: None,
+        playable_snapshot: None,
     };
     let publish_room = || {
-        let result = NativeGeneration {
+        let result = Generation {
             shards: [("Master".into(), shard.clone())].into(),
         };
         publish(&job, &prepared, &frozen, result, || Ok(()))
@@ -368,7 +266,7 @@ fn playable_room_requires_a_complete_latest_snapshot_in_the_sampled_session() ->
     let shard = &result.shards["Master"];
     assert_eq!(SnapshotRef::try_from(&shard.map.origin)?, preview);
     assert!(selected.join(preview.world_file()?).is_file());
-    let stopped = shard.capture.playable_snapshot.as_ref().unwrap();
+    let stopped = shard.playable_snapshot.as_ref().unwrap();
     assert_eq!(stopped.snapshot, 2);
     assert!(playable.join(stopped.world_file()?).is_file());
     Ok(())
@@ -413,48 +311,25 @@ fn a_private_save_preserves_the_playable_rooms_empty_pause_setting() -> Result<(
 }
 
 #[tokio::test]
-async fn a_timed_out_input_allows_the_next_seed_to_prepare_again() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let (mut expired, _) = sleeping_game(&temp)?;
-    let mut next = expired.clone();
-    expired.timeout = Duration::ZERO;
-    next.seeds.insert("not-in-the-config".into(), 12346);
-    let mut batch = crate::worldgen_batch::generate_many(
-        NonZeroUsize::MIN,
-        [expired, next],
-        MapFields::default(),
-    );
-    let (first, result) = batch.next().await.unwrap();
-    assert_eq!(first, 0);
-    assert!(result.is_err());
-    let (second, result) = batch.next().await.unwrap();
-    assert_eq!(second, 1);
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("seed names a shard outside")
-    );
-    assert!(batch.next().await.is_none());
-    Ok(())
-}
-
-#[tokio::test]
 async fn waiting_for_shared_mods_uses_the_waiters_own_timeout() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let (first, witness) = sleeping_game(&tmp)?;
-    fs::create_dir(first.source.join("mods"))?;
-    fs::write(
-        first.source.join(crate::mods::SETUP),
-        "ServerModSetup('42')",
-    )?;
-    let mut short = first.clone();
-    short.timeout = Duration::from_millis(50);
+    let (job, witness) = sleeping_game(&tmp)?;
+    fs::create_dir(job.source.join("mods"))?;
+    fs::write(job.source.join(crate::mods::SETUP), "ServerModSetup('42')")?;
+    let mut game = GameEngine::new(job.install);
+    let first = GenerateOptions {
+        engine: Some(Engine::Game(game.clone())),
+        ..GenerateOptions::from_source(job.source)
+    };
+    game.timeout = Duration::from_millis(50);
+    let short = GenerateOptions {
+        engine: Some(Engine::Game(game)),
+        ..first.clone()
+    };
     // Let the updater start before admitting the short job into the second slot.
-    let mut batch = crate::worldgen_batch::try_generate_many(
+    let mut batch = try_generate_worlds(
         NonZeroUsize::new(2).unwrap(),
         [Ok(first), Err(anyhow!("bad input")), Ok(short)],
-        MapFields::default(),
     );
     assert_eq!(batch.next().await.unwrap().0, 1);
     let updater = tokio::time::timeout(Duration::from_secs(10), async {
@@ -483,21 +358,18 @@ async fn waiting_for_shared_mods_uses_the_waiters_own_timeout() -> Result<()> {
 async fn cancelling_or_dropping_a_running_generation_reaps_its_process_and_removes_its_room()
 -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let (mut job, witness) = sleeping_game(&tmp)?;
+    let (job, witness) = sleeping_game(&tmp)?;
     let destination = tmp.path().join("output");
-    job.playable = Some(destination.clone());
+    let options = GenerateOptions {
+        engine: Some(Engine::Game(GameEngine::new(job.install))),
+        playable: Some(destination.clone()),
+        ..GenerateOptions::from_source(job.source)
+    };
     for drop_future in [false, true] {
         fs::write(&witness, [])?;
-        let cancel = CancellationToken::new();
-        let task_cancel = cancel.clone();
-        let job = job.clone();
-        let running = tokio::spawn(async move {
-            if drop_future {
-                generate(&job, MapFields::default()).await
-            } else {
-                run(job, MapFields::default(), task_cancel, Arc::default()).await
-            }
-        });
+        let mut batch = try_generate_worlds(NonZeroUsize::MIN, [Ok(options.clone())]);
+        let cancel = batch.cancellation_token();
+        let running = tokio::spawn(async move { batch.next().await.unwrap().1 });
         let (pid, directory) = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let witness = fs::read_to_string(&witness).unwrap();
@@ -531,17 +403,30 @@ async fn cancelling_or_dropping_a_running_generation_reaps_its_process_and_remov
 }
 
 #[tokio::test]
-async fn native_rejection_keeps_attempts_without_a_cleanup_failure() -> Result<()> {
+async fn native_rejection_after_a_timeout_keeps_attempts_without_a_cleanup_failure() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let (job, _) = sleeping_game(&tmp)?;
     crate::test_support::write_executable(
         &job.install.join(crate::mods::EXECUTABLE),
         b"#!/bin/sh\necho '[00:00:05]: Generating world with these parameters:' > \"$2/Master/server_log.txt\"\nexit 1\n",
     );
-    let error = generate(&job, MapFields::default())
-        .await
-        .unwrap_err()
-        .downcast::<Error>()?;
+    let mut game = GameEngine::new(job.install);
+    let next = GenerateOptions {
+        engine: Some(Engine::Game(game.clone())),
+        ..GenerateOptions::from_source(job.source)
+    };
+    game.timeout = Duration::from_nanos(1);
+    let expired = GenerateOptions {
+        engine: Some(Engine::Game(game)),
+        ..next.clone()
+    };
+    let mut batch = maps::generate_many([expired, next]);
+    let (first, result) = batch.next().await.unwrap();
+    assert_eq!(first, 0);
+    assert_eq!(result.unwrap_err().code, ErrorCode::Timeout);
+    let (second, result) = batch.next().await.unwrap();
+    assert_eq!(second, 1);
+    let error = result.unwrap_err();
     assert!(!error.cleanup_failed());
     assert_eq!(
         error.details()["attempts_by_shard"]["Master"]["generate_new_calls"],
@@ -627,17 +512,25 @@ async fn generate_and_reopen() -> Result<()> {
         }
         source
     };
-    let mut job = NativeJob::new(&source, &install);
-    job.seeds = [("surface".into(), 12346), ("world-2".into(), 12347)].into();
+    let mut game = GameEngine::new(&install);
+    let seeds = BTreeMap::from([("surface".into(), 12346), ("world-2".into(), 12347)]);
     let playable = root.join("playable");
     let selected = root.join("selected");
-    job.stage = NativeStage::AtGeneration;
-    job.snapshots = Some(selected.clone());
-    job.playable = Some(playable.clone());
-    let initial = generate(&job, MapFields::default()).await?;
+    let early_job = GenerateOptions {
+        engine: Some(Engine::Game(game.clone())),
+        ..GenerateOptions::from_source(&source)
+    };
+    let initial = maps::generate_with(GenerateOptions {
+        seeds: Some(seeds.clone()),
+        snapshots: Some(selected.clone()),
+        playable: Some(playable.clone()),
+        ..early_job.clone()
+    })
+    .await?;
     let files = RoomReader::open(&selected)?;
     for (name, shard) in &initial.shards {
-        let expected = job.seeds[name];
+        let expected = seeds[name];
+        assert_eq!(shard.requested_seed, Some(expected));
         assert_eq!(
             shard.map.origin.seed.as_ref().map(|v| v.to_string()),
             Some(expected.to_string())
@@ -650,7 +543,7 @@ async fn generate_and_reopen() -> Result<()> {
             shard.map.tiles
         );
         assert_eq!(
-            shard.capture.playable_snapshot.as_ref().unwrap().session,
+            shard.playable_snapshot.as_ref().unwrap().session,
             exact.session
         );
         assert!(!playable.join(name).join("dst_server_driver.json").exists());
@@ -661,37 +554,35 @@ async fn generate_and_reopen() -> Result<()> {
         .join("data/databundles/scripts.zip")
         .canonicalize()?;
     let bundle = crate::scripts::build_bundle(native, root.join("cold.zip"))?.path;
-    cold_boot(&install, &playable, &bundle, job.timeout, |name| {
+    cold_boot(&install, &playable, &bundle, game.timeout, |name| {
         initial.shards[name].map.origin.session.as_deref().unwrap()
     })
     .await?;
     if custom.is_none() {
         let rust = root.join("rust");
-        let generated = generate_vanilla(
-            &read_vanilla_room(&source)?,
-            &job.seeds,
-            &MapFields::default(),
-            GenerationOutput {
-                playable: Some(&rust),
-                ..Default::default()
-            },
-        )?;
-        cold_boot(&install, &rust, &bundle, job.timeout, |name| {
-            generated[name].map.origin.session.as_deref().unwrap()
+        let generated = maps::generate_with(GenerateOptions {
+            seeds: Some(seeds),
+            playable: Some(rust.clone()),
+            ..GenerateOptions::from_source(&source)
+        })
+        .await?;
+        cold_boot(&install, &rust, &bundle, game.timeout, |name| {
+            generated.shards[name]
+                .map
+                .origin
+                .session
+                .as_deref()
+                .unwrap()
         })
         .await?;
     }
-    job.stage = NativeStage::AfterStartup;
-    job.seeds.clear();
-    job.playable = None;
-    job.snapshots = None;
-    let mut early_job = job.clone();
-    early_job.stage = NativeStage::AtGeneration;
-    let mut batch = crate::worldgen_batch::generate_many(
-        NonZeroUsize::new(2).unwrap(),
-        [job.clone(), early_job],
-        MapFields::default(),
-    );
+    game.stage = NativeStage::AfterStartup;
+    let job = GenerateOptions {
+        engine: Some(Engine::Game(game)),
+        ..GenerateOptions::from_source(&source)
+    };
+    let mut batch =
+        maps::generate_many_with([job.clone(), early_job], NonZeroUsize::new(2).unwrap());
     let mut results = BTreeMap::new();
     while let Some((i, result)) = batch.next().await {
         results.insert(i, result?);
@@ -709,8 +600,8 @@ async fn generate_and_reopen() -> Result<()> {
         early.shards["surface"].map.origin.stage,
         MapStage::AtGeneration
     );
-    assert!(early.shards["surface"].capture.playable_snapshot.is_none());
-    close_during_native_generation(&job).await?;
+    assert!(early.shards["surface"].playable_snapshot.is_none());
+    close_during_native_generation(job).await?;
     Ok(())
 }
 
@@ -723,6 +614,15 @@ async fn cold_boot<'a>(
 ) -> Result<()> {
     let cold = tempfile::tempdir()?;
     let executable = prepare::install_view(install, cold.path(), &playable.join("mods"), bundle)?;
+    // A second offline room can already be using the exported LAN ports.
+    let cluster = crate::configuration::discover(playable)?;
+    let inis = crate::configuration::RoomInis::read(&RoomReader::open(playable)?)?;
+    let mut ports = prepare::Ports::default();
+    prepare::IsolatedInis::new(inis).write(
+        playable,
+        cluster.shards.iter().map(|shard| shard.name.as_str()),
+        Some(&mut ports),
+    )?;
     let mut room = Room::open(
         playable,
         executable,
@@ -736,6 +636,7 @@ async fn cold_boot<'a>(
     Arc::get_mut(&mut room)
         .unwrap()
         .set_generation_installations(BTreeMap::new(), false);
+    ports.sockets.clear();
     room.start_for(timeout, None).await?;
     let states = room.driver_states();
     room.shutdown_priority().await?;
@@ -747,13 +648,9 @@ async fn cold_boot<'a>(
 }
 
 /// Observe only children owned by this test process in its private Linux worker.
-async fn close_during_native_generation(job: &NativeJob) -> Result<()> {
+async fn close_during_native_generation(job: GenerateOptions) -> Result<()> {
     use std::{collections::BTreeSet, net::UdpSocket};
-    let mut batch = crate::worldgen_batch::generate_many(
-        NonZeroUsize::MIN,
-        [job.clone()],
-        MapFields::default(),
-    );
+    let mut batch = maps::generate_many([job]);
     let parent = std::process::id().to_string();
     let observe = async {
         loop {

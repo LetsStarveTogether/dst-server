@@ -5,7 +5,7 @@ use crate::{
     process::{self, MAX_LOG_LINE_BYTES},
 };
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, Read},
@@ -22,16 +22,35 @@ pub struct NativeAttempts {
     pub outer_restarts: u32,
 }
 
-pub(super) type ByShard = BTreeMap<String, Option<NativeAttempts>>;
+impl NativeAttempts {
+    pub(super) fn rust(attempt: u8, exhausted: bool) -> Self {
+        Self {
+            generate_new_calls: 1,
+            finished_attempts: u32::from(attempt),
+            retries: u32::from(attempt) - 1,
+            exhausted_calls: u32::from(exhausted),
+            outer_restarts: 0,
+        }
+    }
+}
+
+pub(super) struct Observed {
+    pub counts: NativeAttempts,
+    pub exhaustion: Option<Value>,
+}
+
+pub(super) type ByShard = BTreeMap<String, Option<Observed>>;
 
 pub(super) struct Logs {
     room: Option<RoomReader>,
     shards: Vec<String>,
+    build: String,
 }
 
-pub(super) fn logs(cluster: &Cluster) -> Logs {
+pub(super) fn logs(cluster: &Cluster, build: &str) -> Logs {
     Logs {
         room: RoomReader::open(&cluster.directory).ok(),
+        build: build.to_owned(),
         shards: cluster
             .shards
             .iter()
@@ -49,7 +68,11 @@ pub(super) async fn read(logs: Logs) -> ByShard {
                     .open_regular(Path::new(&shard).join("server_log.txt"))
                     .ok()?;
                 let size = file.metadata().ok()?.len();
-                count(BufReader::new(file), size)
+                let mut observed = count(BufReader::new(file), size)?;
+                if let Some(record) = &mut observed.exhaustion {
+                    record["build_version"] = json!(logs.build);
+                }
+                Some(observed)
             });
             observed.insert(shard, attempts);
         }
@@ -59,9 +82,10 @@ pub(super) async fn read(logs: Logs) -> ByShard {
     .unwrap_or_default()
 }
 
-fn count(log: impl BufRead, size: u64) -> Option<NativeAttempts> {
+fn count(log: impl BufRead, size: u64) -> Option<Observed> {
     let mut log = log.take(size);
     let mut counts = NativeAttempts::default();
+    let mut record = Value::Null;
     let mut line = Vec::new();
     while log.limit() != 0 {
         let read = log
@@ -76,24 +100,65 @@ fn count(log: impl BufRead, size: u64) -> Option<NativeAttempts> {
         if message.len() < line.len()
             && let Ok(message) = std::str::from_utf8(message)
         {
-            match message.trim_end() {
+            let message = message.trim_end();
+            if counts.exhausted_calls == 0 {
+                // Keep only the stock generation inputs and final rejection, never the full log.
+                if let Some(seed) = message.strip_prefix("SEED = ") {
+                    record["seed"] = seed.trim().parse::<u32>().ok()?.into();
+                } else if let Some(reason) = message.strip_prefix("PANIC: missing required prefab ")
+                {
+                    record["reason"] = format!("missing required prefab {reason}").into();
+                } else if let Some((key, value)) = message
+                    .trim_start()
+                    .strip_prefix("K: ")
+                    .and_then(|s| s.split_once(" V: "))
+                {
+                    match key.trim() {
+                        "id" | "world_size" | "roads" | "task_set" | "season_start"
+                        | "prefabswaps_start" => {
+                            record[key.trim()] = value.trim().into();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            match message {
                 "Generating world with these parameters:" => counts.generate_new_calls += 1,
                 "Generation complete, injecting world entities." => counts.finished_attempts += 1,
                 "RESTARTING GENERATION" => counts.outer_restarts += 1,
-                s if s.starts_with("An error occured during world gen we will retry! [was ") => {
+                s if s.starts_with("An error occured during world ") => {
+                    let (outcome, numbers) = s.strip_suffix(']')?.split_once("[was ")?;
+                    let (attempt, total) = numbers.split_once(" of ")?;
+                    let attempt = attempt.trim().parse::<u32>().ok()?;
+                    if total.trim() != "5"
+                        || attempt != counts.finished_attempts % 5 + 1
+                        || counts.generate_new_calls != counts.exhausted_calls + 1
+                    {
+                        return None;
+                    }
+                    match (outcome, attempt) {
+                        ("An error occured during world gen we will retry! ", 1..=4) => {
+                            counts.retries += 1;
+                            if counts.exhausted_calls == 0 {
+                                record["reason"] = Value::Null;
+                            }
+                        }
+                        ("An error occured during world and we give up! ", 5) => {
+                            counts.exhausted_calls += 1
+                        }
+                        _ => return None,
+                    }
                     counts.finished_attempts += 1;
-                    counts.retries += 1;
-                }
-                s if s.starts_with("An error occured during world and we give up! [was ") => {
-                    counts.finished_attempts += 1;
-                    counts.exhausted_calls += 1;
                 }
                 _ => {}
             }
         }
         line.clear();
     }
-    (counts != NativeAttempts::default()).then_some(counts)
+    (counts != NativeAttempts::default()).then_some(Observed {
+        counts,
+        exhaustion: (counts.exhausted_calls > 0).then_some(record),
+    })
 }
 
 pub(super) fn report(error: anyhow::Error) -> model::Error {
@@ -107,13 +172,20 @@ pub(super) fn report(error: anyhow::Error) -> model::Error {
 
 pub(super) fn failure(error: anyhow::Error, attempts: &ByShard) -> anyhow::Error {
     let mut failure = report(error);
-    let observed = json!(attempts);
-    failure.message.push_str(&format!(
-        "; observed generation attempts by shard: {observed}"
-    ));
+    let mut counts = BTreeMap::new();
+    let mut exhausted = BTreeMap::new();
+    for (name, observed) in attempts {
+        counts.insert(name.clone(), observed.as_ref().map(|a| a.counts));
+        if let Some(record) = observed.as_ref().and_then(|a| a.exhaustion.as_ref()) {
+            exhausted.insert(name, record);
+        }
+    }
+    if !exhausted.is_empty() && failure.context.is_empty() {
+        failure = failure.with_details(json!({"exhaustion_by_shard": exhausted}));
+    }
     failure.context = model::ErrorContext::Local(Box::new(model::LocalDiagnostic::Attempts {
         cause: failure.context,
-        attempts_by_shard: attempts.clone(),
+        attempts_by_shard: counts,
     }));
     failure.into()
 }
@@ -121,7 +193,12 @@ pub(super) fn failure(error: anyhow::Error, attempts: &ByShard) -> anyhow::Error
 #[cfg(test)]
 #[test]
 fn recognizes_only_native_outcomes_and_keeps_an_unfinished_retry_open() {
-    let mut log = vec!["[00:00:05]: Generating world with these parameters:".to_owned()];
+    let mut log = vec![
+        "[00:00:05]: SEED = \t4319701\t".to_owned(),
+        "[00:00:05]: Generating world with these parameters:".to_owned(),
+        "[00:00:05]: \tK: \tid\t V: \tSURVIVAL_TOGETHER\t".to_owned(),
+        "[00:00:05]: \t\tK: \tworld_size\t V: \tsmall\t".to_owned(),
+    ];
     for n in 1..5 {
         log.push(format!(
             "[00:00:05]: An error occured during world gen we will retry! [was \t{n}\t of \t5\t]\t"
@@ -129,6 +206,7 @@ fn recognizes_only_native_outcomes_and_keeps_an_unfinished_retry_open() {
     }
     log.extend(
         [
+            "[00:00:05]: PANIC: missing required prefab [charlie_stage_post]! Expected 1, got 0",
             "[00:00:05]: An error occured during world and we give up! [was \t5\t of \t5\t]",
             "[00:00:05]: RESTARTING GENERATION\t",
             "[00:00:06]: Generating world with these parameters:",
@@ -139,7 +217,17 @@ fn recognizes_only_native_outcomes_and_keeps_an_unfinished_retry_open() {
         .map(str::to_string),
     );
     let input = log.join("\n");
-    let mut counts = count(input.as_bytes(), input.len() as u64).unwrap();
+    let observed = count(input.as_bytes(), input.len() as u64).unwrap();
+    assert_eq!(
+        observed.exhaustion.unwrap(),
+        json!({
+            "seed": 4319701, "id": "SURVIVAL_TOGETHER", "world_size": "small",
+            "reason": "missing required prefab [charlie_stage_post]! Expected 1, got 0"
+        })
+    );
+    let malformed = input.replace("was \t3", "was \t2");
+    assert!(count(malformed.as_bytes(), malformed.len() as u64).is_none());
+    let mut counts = observed.counts;
     assert_eq!(
         counts,
         NativeAttempts {
@@ -153,11 +241,13 @@ fn recognizes_only_native_outcomes_and_keeps_an_unfinished_retry_open() {
     counts.finished_attempts += 1;
     let complete = format!("{input}\n[00:00:08]: Generation complete, injecting world entities.\t");
     assert_eq!(
-        count(complete.as_bytes(), complete.len() as u64),
-        Some(counts)
+        count(complete.as_bytes(), complete.len() as u64)
+            .unwrap()
+            .counts,
+        counts
     );
     let startup = b"[00:00:01]: Starting up\n";
-    assert_eq!(count(startup.as_slice(), startup.len() as u64), None);
+    assert!(count(startup.as_slice(), startup.len() as u64).is_none());
 }
 
 #[cfg(test)]
@@ -168,19 +258,21 @@ fn counts_only_the_opened_length_and_rejects_short_or_oversized_logs() {
     assert_eq!(
         count(log.as_slice(), restart.len() as u64)
             .unwrap()
+            .counts
             .outer_restarts,
         1
     );
-    assert_eq!(count(log.as_slice(), log.len() as u64 + 1), None);
+    assert!(count(log.as_slice(), log.len() as u64 + 1).is_none());
     log.resize(log.len() + MAX_LOG_LINE_BYTES, b'x');
     assert_eq!(
         count(log.as_slice(), log.len() as u64)
             .unwrap()
+            .counts
             .outer_restarts,
         2
     );
     log.push(b'x');
-    assert_eq!(count(log.as_slice(), log.len() as u64), None);
+    assert!(count(log.as_slice(), log.len() as u64).is_none());
 }
 
 #[cfg(test)]
@@ -202,6 +294,7 @@ async fn unusable_logs_leave_other_shards_and_the_generation_error_intact() -> a
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
     let logs = Logs {
         room: Some(RoomReader::open(root)?),
+        build: "765779".into(),
         shards: ["Pipe", "Link", "Alias", "Master"].map(String::from).into(),
     };
     let observed = tokio::time::timeout(Duration::from_secs(5), read(logs)).await;
@@ -210,14 +303,21 @@ async fn unusable_logs_leave_other_shards_and_the_generation_error_intact() -> a
         let _ = fs::OpenOptions::new().read(true).write(true).open(pipe);
     }
     let observed = observed?;
-    assert_eq!(observed["Master"].unwrap().outer_restarts, 1);
+    assert_eq!(
+        observed["Master"].as_ref().unwrap().counts.outer_restarts,
+        1
+    );
     for shard in ["Pipe", "Link", "Alias"] {
-        assert_eq!(observed[shard], None);
+        assert!(observed[shard].is_none());
     }
     let error = model::Error::new(model::ErrorCode::Timeout, "generation timed out");
     let error = failure(error.into(), &observed).downcast::<model::Error>()?;
     assert_eq!(error.code, model::ErrorCode::Timeout);
     assert!(error.message.contains("generation timed out"));
-    assert_eq!(error.details()["attempts_by_shard"], json!(observed));
+    assert_eq!(
+        error.details()["attempts_by_shard"]["Master"]["outer_restarts"],
+        1
+    );
+    assert_eq!(error.details()["attempts_by_shard"]["Pipe"], Value::Null);
     Ok(())
 }

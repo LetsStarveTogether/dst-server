@@ -4,28 +4,28 @@ pub use dst_worldgen::vanilla;
 mod attempts;
 pub use attempts::NativeAttempts;
 mod delivery;
-pub(crate) use delivery::check_destinations;
-pub use delivery::{GenerationOutput, deliver_room, deliver_surface};
+mod generate;
+use delivery::{GenerationOutput, check_destinations};
+pub(crate) use generate::WorldSource;
 mod inputs;
 pub use inputs::{VanillaOptions, VanillaRoom, VanillaShard, read_vanilla_room};
 mod mods;
 mod prepare;
 mod sample;
-mod vanilla_room;
-pub use vanilla_room::{VanillaGeneration, VanillaShardMap, generate_surface, generate_vanilla};
 #[cfg(test)]
 mod tests;
+mod vanilla_room;
 
 use crate::{
     driver::{DriverOptions, TelemetryProfile},
-    maps::SnapshotRef,
+    maps::{GeneratedShard, Generation, SnapshotRef},
     model::{self, Error, ErrorCode, Outcome, StopResult},
     room::Room,
     rpc::EventHub,
     saves,
 };
 use anyhow::{Context, Result, anyhow, ensure};
-use dst_worldgen::{MapFields, MapStage, MapView};
+use dst_worldgen::{MapFields, MapStage};
 use prepare::FrozenSource;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -37,7 +37,7 @@ use std::{
 use tokio::time::{Instant, sleep_until};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-/// Final site positions and the two lunar bridges for a standard small surface without roads.
+/// Final site positions and the two lunar bridges for the default surface.
 pub fn surface_sites(seed: u32, check: impl Fn() -> Result<()>) -> Result<serde_json::Value> {
     let story = vanilla::story::surface_story(seed)?;
     let connected = story.connect_regions_checked(&check)?;
@@ -49,73 +49,24 @@ pub fn surface_sites(seed: u32, check: impl Fn() -> Result<()>) -> Result<serde_
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum NativeStage {
-    AtGeneration,
     #[default]
+    AtGeneration,
     AfterStartup,
 }
 
-#[derive(Clone, Debug)]
-pub struct NativeJob {
-    /// Native room configuration and prepared Mods. Progress and credentials are excluded.
-    pub source: PathBuf,
-    /// Dedicated server installation containing bin64, data/databundles and version.txt.
-    pub install: PathBuf,
-    pub seeds: BTreeMap<String, u32>,
-    pub stage: NativeStage,
-    pub timeout: Duration,
-    /// Publish the selected original world files and available metadata in a new directory.
-    pub snapshots: Option<PathBuf>,
-    /// Publish the stopped, playable room in a new directory.
-    pub playable: Option<PathBuf>,
-}
-
-impl NativeJob {
-    pub fn new(source: impl Into<PathBuf>, install: impl Into<PathBuf>) -> Self {
-        Self {
-            source: source.into(),
-            install: install.into(),
-            seeds: BTreeMap::new(),
-            stage: NativeStage::default(),
-            timeout: Duration::from_secs(15 * 60),
-            snapshots: None,
-            playable: None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct NativeGeneration {
-    pub shards: BTreeMap<String, NativeShard>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct NativeShard {
-    pub map: MapView,
-    #[serde(flatten)]
-    pub capture: NativeCapture,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct NativeCapture {
-    /// Observed native generation messages, when available in the shard log.
-    pub attempts: Option<NativeAttempts>,
-    /// Latest world file in the shard's indexed session after its graceful shutdown.
-    pub playable_snapshot: Option<SnapshotRef>,
-}
-
-pub async fn generate(job: &NativeJob, fields: MapFields) -> Result<NativeGeneration> {
-    // The batch owns accepted jobs through cleanup, even when this future is dropped.
-    let mut batch =
-        crate::worldgen_batch::generate_many(std::num::NonZeroUsize::MIN, [job.clone()], fields);
-    batch
-        .next()
-        .await
-        .context("missing native generation result")?
-        .1
+#[derive(Clone)]
+struct NativeJob {
+    source: PathBuf,
+    install: PathBuf,
+    seeds: BTreeMap<String, u32>,
+    stage: NativeStage,
+    timeout: Duration,
+    snapshots: Option<PathBuf>,
+    playable: Option<PathBuf>,
 }
 
 #[derive(Default)]
-pub(crate) struct SharedSource(tokio::sync::Mutex<Option<Arc<FrozenSource>>>);
+struct SharedSource(tokio::sync::Mutex<Option<Arc<FrozenSource>>>);
 
 impl SharedSource {
     async fn prepare(
@@ -145,16 +96,15 @@ impl SharedSource {
     }
 }
 
-pub(crate) async fn run(
+async fn run(
     job: NativeJob,
     fields: MapFields,
     cancel: CancellationToken,
     shared: Arc<SharedSource>,
-) -> Result<NativeGeneration> {
+) -> Result<Generation> {
     let deadline = Instant::now()
         .checked_add(job.timeout)
         .context("invalid native generation timeout")?;
-    check_destinations(job.snapshots.as_deref(), job.playable.as_deref(), None)?;
     let frozen = shared.prepare(&job, &cancel, deadline).await?;
     check(&cancel, deadline)?;
     let input = job.clone();
@@ -162,13 +112,13 @@ pub(crate) async fn run(
     let (private_room, prepared) =
         tokio::task::spawn_blocking(move || prepare::prepare(&source, &input)).await??;
     check(&cancel, deadline)?;
-    let logs = attempts::logs(&prepared.cluster);
+    let logs = attempts::logs(&prepared.cluster, &frozen.build);
     let result = run_room(job, fields, cancel, frozen, prepared, deadline).await;
     let mut observed = attempts::read(logs).await;
     drop(private_room);
     let mut result = result.map_err(|error| attempts::failure(error, &observed))?;
     for (name, shard) in &mut result.shards {
-        shard.capture.attempts = observed.remove(name).flatten();
+        shard.attempts = observed.remove(name).flatten().map(|a| a.counts);
     }
     Ok(result)
 }
@@ -180,7 +130,7 @@ async fn run_room(
     frozen: Arc<FrozenSource>,
     mut prepared: prepare::Prepared,
     deadline: Instant,
-) -> Result<NativeGeneration> {
+) -> Result<Generation> {
     let name = prepared.cluster.master().name.clone();
     let options = DriverOptions {
         profile: TelemetryProfile::Off,
@@ -242,21 +192,16 @@ async fn run_room(
         } else {
             MapStage::AfterStartup
         };
-        map.origin
-            .build_version
-            .get_or_insert_with(|| frozen.build.clone());
-        shards.insert(
-            name,
-            NativeShard {
-                map,
-                capture: NativeCapture {
-                    attempts: None,
-                    playable_snapshot: None,
-                },
-            },
-        );
+        map.origin.build.get_or_insert_with(|| frozen.build.clone());
+        let shard = GeneratedShard {
+            map: map.into(),
+            requested_seed: job.seeds.get(&name).copied(),
+            attempts: None,
+            playable_snapshot: None,
+        };
+        shards.insert(name, shard);
     }
-    let result = NativeGeneration { shards };
+    let result = Generation { shards };
     check()?;
     if job.snapshots.is_none() && job.playable.is_none() {
         return Ok(result);
@@ -268,9 +213,9 @@ fn publish(
     job: &NativeJob,
     prepared: &prepare::Prepared,
     frozen: &FrozenSource,
-    mut result: NativeGeneration,
+    mut result: Generation,
     check: impl Fn() -> Result<()>,
-) -> Result<NativeGeneration> {
+) -> Result<Generation> {
     let playable = job
         .playable
         .as_deref()
@@ -292,7 +237,7 @@ fn publish(
                 snapshot: saves::latest_world(&output.reader, &directory)?,
             };
             latest.check_generated(&output.reader)?;
-            shard.capture.playable_snapshot = Some(latest);
+            shard.playable_snapshot = Some(latest);
         }
     }
     if job.snapshots.is_some() {

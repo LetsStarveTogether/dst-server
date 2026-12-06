@@ -1,8 +1,5 @@
 //! Freeze the native Mod inputs once, including installations that keep local Mods under install/mods.
-use super::{
-    FrozenSource,
-    prepare::{copy_optional, copy_presets},
-};
+use super::{FrozenSource, prepare::copy_optional};
 use crate::{
     configuration::Cluster,
     files::{IniDocument, RoomLock, RoomReader},
@@ -40,7 +37,7 @@ pub(super) fn enabled(ini: &IniDocument) -> bool {
 }
 
 // Only direct, top-level literals are known before DST runs modsettings.lua.
-fn forced_mods(text: &str) -> Result<(BTreeSet<String>, bool)> {
+fn forced_mods(text: &str) -> Result<BTreeSet<String>> {
     let ast = lua::parse_script(text)?;
     let mut names = BTreeSet::new();
     for (function, name) in lua::top_level_string_calls(&ast, true)? {
@@ -48,26 +45,8 @@ fn forced_mods(text: &str) -> Result<(BTreeSet<String>, bool)> {
             names.insert(workshop_id(&name).map_or(name, |id| format!("workshop-{id}")));
         }
     }
-    if names.is_empty() {
-        return Ok((names, ModSettings::parse(text).is_err()));
-    }
     ModSettings::from_value(serde_json::json!({"force_enabled": names}))?;
-    Ok((names, true))
-}
-
-fn shard_mods(text: &str, names: &mut BTreeSet<String>) -> Result<bool> {
-    let Ok(serde_json::Value::Object(entries)) = lua::parse_return_table(text) else {
-        return Ok(true);
-    };
-    let mut modded = false;
-    for (name, settings) in entries {
-        if settings["enabled"] == true {
-            validate_mod_name(&name)?;
-            names.insert(name);
-            modded = true;
-        }
-    }
-    Ok(modded)
+    Ok(names)
 }
 
 pub(super) struct RequiredMods {
@@ -75,35 +54,27 @@ pub(super) struct RequiredMods {
     setup_cached: bool,
 }
 
-pub(super) fn stage(
-    install: &Path,
-    source: &RoomReader,
-    cluster: &Cluster,
-) -> Result<Option<RequiredMods>> {
+pub(super) fn stage(install: &Path, cluster: &Cluster) -> Result<Option<RequiredMods>> {
     let room = RoomReader::open(&cluster.directory)?;
-    let mods_enabled = enabled(&room.read_ini("cluster.ini")?);
-    if mods_enabled && source.entry_type(Path::new("mods"))?.is_none() {
-        // A native installation can enable additional local Mods from executable Lua.
-        copy_optional(&install.join("mods"), &cluster.directory.join("mods"))?;
-    }
-    let (mut names, global_mods) =
-        if mods_enabled && let Some(text) = room.read_optional_text("mods/modsettings.lua")? {
-            forced_mods(&text)?
-        } else {
-            Default::default()
-        };
-    for shard in &cluster.shards {
-        let mut modded = global_mods;
-        if mods_enabled
-            && let Some(text) =
-                room.read_optional_text(Path::new(&shard.name).join("modoverrides.lua"))?
-        {
-            modded |= shard_mods(&text, &mut names)?;
-        }
-        copy_presets(source, &room, &shard.name, modded)?;
-    }
-    if !mods_enabled {
+    if !enabled(&room.read_ini("cluster.ini")?) {
         return Ok(None);
+    }
+    let mut names = match room.read_optional_text("mods/modsettings.lua")? {
+        Some(text) => forced_mods(&text)?,
+        None => BTreeSet::new(),
+    };
+    for shard in &cluster.shards {
+        let path = Path::new(&shard.name).join("modoverrides.lua");
+        if let Some(text) = room.read_optional_text(path)?
+            && let Ok(serde_json::Value::Object(entries)) = lua::parse_return_table(&text)
+        {
+            for (name, settings) in entries {
+                if settings["enabled"] == true {
+                    validate_mod_name(&name)?;
+                    names.insert(name);
+                }
+            }
+        }
     }
     let input = RoomReader::open(install)?;
     let stage_mod = |name: &str| -> Result<bool> {
