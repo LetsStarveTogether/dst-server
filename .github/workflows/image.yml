@@ -75,7 +75,7 @@ jobs:
 
   test:
     name: Test Python supervisor
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     permissions:
       contents: read
@@ -99,7 +99,7 @@ jobs:
 
   detect:
     name: Resolve image versions
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     outputs:
       matrix: ${{ steps.detect.outputs.matrix }}
@@ -199,7 +199,7 @@ jobs:
   image:
     name: ${{ matrix.build && 'Build' || 'Skip' }} ${{ matrix.image_tag }} ${{ matrix.version }}
     needs: [detect, test]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     permissions:
       contents: read
