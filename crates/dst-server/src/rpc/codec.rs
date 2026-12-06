@@ -8,7 +8,7 @@ use serde_json::{Map, Number, Value};
 use crate::model::{Countdown, CountdownParameter, Envelope, Error, ErrorCode, Request, Target};
 use crate::{room::RoomReply, room_capnp as wire, room_rpc_capnp::outcome};
 
-use super::{Batch, MAX_MESSAGE, MAX_OUTCOME, Result, policy, transport};
+use super::{MAX_MESSAGE, MAX_OUTCOME, Result, SubscriptionBatch, policy, transport};
 
 const MAX_DEPTH: usize = 64;
 
@@ -220,13 +220,15 @@ pub(crate) fn write_dynamic(
     write_value(out, value, &mut Budget::new(limit), 0)
 }
 
-pub(super) fn read_batch(reader: wire::subscription::next_results::Reader<'_>) -> Result<Batch> {
+pub(super) fn read_batch(
+    reader: wire::subscription::next_results::Reader<'_>,
+) -> Result<SubscriptionBatch> {
     if !reader.has_batch() {
         return Err(transport("subscription reply has no batch"));
     }
     let batch = reader.get_batch().map_err(transport)?;
     check_size(batch.total_size().map_err(transport)?, MAX_MESSAGE)?;
-    Ok(Batch {
+    Ok(SubscriptionBatch {
         records: read_values(batch.get_records().map_err(transport)?).map_err(transport)?,
         dropped: batch.get_dropped(),
         closed: batch.get_closed(),
@@ -521,6 +523,14 @@ macro_rules! request_codec {
             })
         }
     };
+    (@write $args:ident, $val:ident, seeds($init:ident, $_get:ident)) => {
+        let mut items = $args.reborrow().$init(Budget::new(MAX_MESSAGE).entries($val.len())?);
+        for (index, (name, seed)) in (0..).zip($val) {
+            let mut item = items.reborrow().get(index);
+            item.set_shard(name.as_str());
+            item.set_seed(*seed);
+        }
+    };
     (@write $args:ident, $val:ident, scalar($set:ident, $_get:ident)) => {
         $args.$set(*$val);
     };
@@ -548,6 +558,20 @@ macro_rules! request_codec {
     (@write $args:ident, $val:ident, cluster($init:ident, $_has:ident, $_get:ident)) => {
         write_dynamic($args.reborrow().$init(), &$val.to_value(), MAX_MESSAGE)?;
     };
+    (@read $args:ident, seeds($_init:ident, $get:ident)) => {{
+        let items = $args.$get().map_err(invalid)?;
+        let mut budget = Budget::new(MAX_MESSAGE);
+        budget.entries(items.len() as usize)?;
+        let mut seeds = BTreeMap::new();
+        for item in items {
+            let name = text(item.get_shard())?;
+            budget.text(&name)?;
+            if seeds.insert(name, item.get_seed()).is_some() {
+                return Err(invalid("duplicate shard seed"));
+            }
+        }
+        seeds
+    }};
     (@read $args:ident, scalar($_set:ident, $get:ident)) => {
         $args.$get()
     };
@@ -716,10 +740,12 @@ request_codec! {
             count: scalar(set_count, get_count),
         },
         Regenerate => init_regenerate, has_regenerate {
+            seeds: seeds(init_seeds, get_seeds),
             expected_session_id: opt_text(set_expected_session_id, has_expected_session_id, get_expected_session_id),
             require_empty: opt_box(init_require_empty, has_require_empty, get_require_empty),
         },
         RegenerateShard => init_regenerate_shard, has_regenerate_shard {
+            seed: opt_box(init_seed, has_seed, get_seed),
             preserve_settings: scalar(set_preserve_settings, get_preserve_settings),
         },
         Snapshots => init_snapshots, has_snapshots {
@@ -1107,6 +1133,7 @@ mod tests {
         assert_eq!(
             request,
             Request::RegenerateShard {
+                seed: None,
                 preserve_settings: true
             }
         );

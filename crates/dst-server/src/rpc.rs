@@ -75,10 +75,17 @@ pub(crate) fn transport(message: impl std::fmt::Display) -> Error {
 }
 
 fn rpc_error(failure: capnp::Error) -> Error {
-    if failure.kind == capnp::ErrorKind::Overloaded {
-        Error::new(ErrorCode::Busy, failure.to_string())
-    } else {
-        transport(failure)
+    match failure.kind {
+        capnp::ErrorKind::Overloaded => Error::new(ErrorCode::Busy, failure.to_string()),
+        capnp::ErrorKind::Unimplemented => Error::new(
+            ErrorCode::Unsupported,
+            "Agent does not support this RPC interface",
+        )
+        .with_public(crate::model::PublicError {
+            submitted: Some(false),
+            ..Default::default()
+        }),
+        _ => transport(failure),
     }
 }
 
@@ -920,14 +927,14 @@ async fn reply_or_cancel<T>(
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub struct Batch {
+pub struct SubscriptionBatch {
     pub records: Vec<Value>,
     pub dropped: u64,
     pub closed: bool,
 }
 
 enum SubscriptionMessage {
-    Next(u16, oneshot::Sender<Result<Batch>>),
+    Next(u16, oneshot::Sender<Result<SubscriptionBatch>>),
     Close(oneshot::Sender<Result<()>>),
 }
 
@@ -937,7 +944,11 @@ pub struct Subscription {
 }
 
 impl Subscription {
-    pub async fn next(&self, max_items: u16) -> Result<Batch> {
+    pub async fn next(&self) -> Result<SubscriptionBatch> {
+        self.next_with(512).await
+    }
+
+    pub async fn next_with(&self, max_items: u16) -> Result<SubscriptionBatch> {
         if !(1..=512).contains(&max_items) {
             return Err(Error::new(
                 ErrorCode::Invalid,
@@ -1082,7 +1093,9 @@ mod tests {
                     .await
                     .err()
                     .expect("different capability must be rejected");
-                assert_eq!(error.kind, capnp::ErrorKind::Unimplemented);
+                let error = rpc_error(error);
+                assert_eq!(error.code, ErrorCode::Unsupported);
+                assert_eq!(error.submitted(), Some(false));
                 assert!(incoming.try_recv().is_err());
             })
             .await;
@@ -1295,7 +1308,7 @@ mod tests {
                 let client = AgentClient::connect(&path).await.unwrap();
                 let stream = client.subscribe(StreamKind::Events).await.unwrap();
                 let reader = stream.clone();
-                let pending = tokio::spawn(async move { reader.next(1).await });
+                let pending = tokio::spawn(async move { reader.next_with(1).await });
                 tokio::time::timeout(Duration::from_secs(1), started.notified())
                     .await
                     .unwrap();

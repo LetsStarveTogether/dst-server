@@ -6,7 +6,7 @@ struct ControlStatus {
   policy @0 :Room.Policy;
   schedule @1 :ScheduleState;
   maintenance @2 :ModMaintenance;
-  recovery @3 :RecoveryStatus;
+  recovery @3 :RecoveryState;
 }
 
 struct Timestamp {
@@ -58,43 +58,20 @@ struct ModMaintenance {
   }
 }
 
-struct RecoveryStatus {
-  closed @0 :Closure;
+struct RecoveryState {
   union {
-    clear @1 :Void;
-    observed @2 :List(RecordedLoad);
+    clear @0 :Void;
+    observed @1 :List(RecordedLoad);
     confirmed :group {
-      files @3 :List(RecordedLoad);
-      rollbackBefore @4 :Room.UInt64Value;
+      files @2 :List(RecordedLoad);
+      rollbackBefore @3 :UInt64;
     }
     pinned :group {
-      snapshotId @5 :UInt64;
-      shards @6 :List(ShardPlan);
+      snapshotId @4 :UInt64;
+      shards @5 :List(ShardPlan);
     }
-    used @7 :List(Text);
-    legacy @8 :Void; # Only the closure reason may leave an older Agent.
+    used @6 :List(Text);
   }
-}
-
-struct Closure {
-  reason @0 :ClosedReason;
-}
-
-enum ClosedReason {
-  disk @0;
-  permission @1;
-  configuration @2;
-  mods @3;
-  unknownFailure @4;
-  unprovenSnapshots @5;
-  sessionChanged @6;
-  snapshotGapExceeded @7;
-  currentSaveChanged @8;
-  unprovenLoadFailure @9;
-  currentRetriesExhausted @10;
-  rollbackAlreadyUsed @11;
-  noPreviousCompleteSnapshot @12;
-  recoveryTargetFailed @13;
 }
 
 struct RecordedLoad {

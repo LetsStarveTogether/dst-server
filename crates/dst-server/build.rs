@@ -1,17 +1,17 @@
-fn main() {
-    pkg_config::Config::new()
-        .atleast_version("3.7.0")
-        .probe("libarchive")
-        .expect("libarchive development files are required");
-    println!("cargo:rerun-if-changed=schema");
-    println!("cargo:rerun-if-changed=../../resources/lua");
-    let mut compiler = capnpc::CompilerCommand::new();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo::rerun-if-changed=schema");
+    println!("cargo::rerun-if-changed=../../resources/lua");
+
+    let mut compiler = capnp_compiler::CompileCommand::new();
     compiler.src_prefix("schema");
-    for entry in std::fs::read_dir("schema").expect("read RPC schemas") {
-        let path = entry.expect("read schema name").path();
+    for entry in std::fs::read_dir("schema")? {
+        let path = entry?.path();
         if path.extension().is_some_and(|ext| ext == "capnp") {
             compiler.file(path);
         }
     }
-    compiler.run().expect("compile RPC schemas with capnp");
+    capnpc::codegen::CodeGenerationCommand::new()
+        .output_directory(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"))
+        .run(compiler.run_bytes()?.as_slice())?;
+    Ok(())
 }

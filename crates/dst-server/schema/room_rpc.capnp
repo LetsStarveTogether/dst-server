@@ -23,7 +23,7 @@ struct Description {
   }
 }
 
-interface Room @0xe0535c9886543ef0 {
+interface Room @0xdde6b5ac33af7145 {
   call @0 (request :Base.Envelope) -> (result :Outcome);
   describe @1 () -> (result :Description);
   subscribe @2 (kind :Base.StreamKind) -> (subscription :Base.Subscription);

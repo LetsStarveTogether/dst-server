@@ -8,7 +8,7 @@ using History = import "host_history.capnp";
 using RoomInfo = import "host_info.capnp".RoomInfo;
 
 # Verify the node and protocol version before submitting a command.
-interface Host @0xdd7f1f25a2586911 {
+interface Host @0x87768f8e9ace0a55 {
   hello @0 () -> (node :Text, version :UInt16);
   execute @1 (request :Command) -> (response :Reply, archive :Archive);
 }
@@ -27,7 +27,15 @@ struct Command {
     deploy @3 :UInt16 = 65535;
     history @4 :History.HistoryQuery;
     export @5 :Export;
+    stats @6 :Data;
+    activity @7 :Activity;
+    backupActivity @8 :UInt16 = 65535;
   }
+}
+
+struct Activity {
+  number @0 :UInt16 = 65535;
+  options @1 :Data;
 }
 
 struct Operate {
@@ -67,6 +75,8 @@ struct Reply {
     deployed @4 :RoomInfo;
     history @5 :History.HistoryPage;
     download @6 :Download;
+    stats @7 :Data;
+    activity @8 :Data;
   }
 }
 

@@ -72,7 +72,7 @@ pub(super) fn write(mut out: wire::reply::Builder<'_>, value: &RoomReply) -> Res
             write_policy(result.reborrow().init_policy(), &config.policy)?;
             write_dynamic(
                 result.init_cluster(),
-                &config.cluster.as_value(),
+                &config.cluster.to_value(),
                 MAX_OUTCOME,
             )?;
         }
@@ -427,10 +427,10 @@ mod tests {
                 snapshot_id,
                 sessions_by_shard: [("Master".into(), "SESSION".into())].into(),
             });
-            let origin = crate::maps::SnapshotRef {
+            let origin = crate::saves::SnapshotRef {
                 shard: "Master".into(),
                 session: "SESSION".into(),
-                snapshot: snapshot_id,
+                snapshot_id,
             };
             assert_eq!(round_trip(&receipt).is_ok(), origin.world_file().is_ok());
         }
@@ -459,7 +459,7 @@ mod tests {
             "**********"
         );
         assert_eq!(public["cluster"]["settings"]["cluster_key"], "**********");
-        assert_eq!(restored.cluster.as_value(), cluster);
+        assert_eq!(restored.cluster.to_value(), cluster);
         assert_eq!(restored.policy, Policy::default());
         assert_eq!(restored.template.as_deref(), Some("pure_survival"));
         Ok(())

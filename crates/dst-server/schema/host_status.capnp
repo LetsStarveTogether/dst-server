@@ -48,6 +48,7 @@ struct LocalGameStatus {
   maintenanceError @5 :Text;
   exporterError @6 :Text;
   unavailable @7 :List(ModCheck.Unavailable);
+  statisticsError @8 :Text;
 
   struct ShardError {
     name @0 :Text;
@@ -66,7 +67,7 @@ struct AgentStatus {
   requiresContainerRestart @2 :Bool;
   hasError @3 :Bool;
   modCheck @4 :ModCheck;
-  telemetry @5 :Room.Value; # TelemetryStats with exporter diagnostics withheld.
+  telemetry @5 :Room.Value; # TelemetryStats with local diagnostics withheld.
 }
 
 struct ModCheck {

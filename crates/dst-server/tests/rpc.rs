@@ -101,7 +101,7 @@ async fn legal_maximum_game_frames_survive_subscription_encoding() {
             expected["attributes"]["dst.shard.name"] = json!(shard);
             harness.hub.publish(StreamKind::Events, &expected);
             largest = largest.max(harness.hub.stats()["events"].pending_bytes);
-            let batch = stream.next(512).await.unwrap();
+            let batch = stream.next().await.unwrap();
             assert_eq!(batch.dropped, 0, "{}", event.event_name);
             assert!(
                 batch.records == vec![expected],
@@ -123,11 +123,11 @@ async fn legal_maximum_game_frames_survive_subscription_encoding() {
         for record in &records {
             harness.hub.publish(StreamKind::Events, record);
         }
-        let first = stream.next(512).await.unwrap();
+        let first = stream.next().await.unwrap();
         assert_eq!((first.records.len(), first.dropped), (2, 0));
         assert!(first.records == records[..2]);
         assert_eq!(harness.hub.stats()["events"].pending_records, 2);
-        let second = stream.next(512).await.unwrap();
+        let second = stream.next().await.unwrap();
         assert!(second.records == records[2..]);
         assert_eq!(second.dropped, 0);
         assert_eq!(harness.hub.stats()["events"].pending_bytes, 0);
@@ -135,7 +135,7 @@ async fn legal_maximum_game_frames_survive_subscription_encoding() {
         for record in &records {
             harness.hub.publish(StreamKind::Events, record);
         }
-        stream.next(512).await.unwrap();
+        stream.next().await.unwrap();
         assert_eq!(harness.hub.stats()["events"].pending_records, 2);
         stream.close().await.unwrap();
         assert_eq!(harness.hub.stats()["events"].pending_bytes, 0);
@@ -269,7 +269,7 @@ async fn native_commands_results_and_events_preserve_fields() {
         assert!(value["numbers"][4].as_f64().unwrap().is_sign_negative());
         let stream = client.subscribe(StreamKind::Events).await.unwrap();
         harness.hub.publish(StreamKind::Events, &dynamic);
-        assert_eq!(stream.next(1).await.unwrap().records, vec![dynamic]);
+        assert_eq!(stream.next_with(1).await.unwrap().records, vec![dynamic]);
         let mut subscribers = Vec::new();
         for _ in 1..128 {
             subscribers.push(client.subscribe(StreamKind::Logs).await.unwrap());
@@ -406,12 +406,12 @@ async fn slow_subscribers_report_record_and_byte_overflow_losses() {
             harness
                 .hub
                 .publish(StreamKind::Events, &json!({"sequence":sequence}));
-            let batch = fast.next(1).await.unwrap();
+            let batch = fast.next_with(1).await.unwrap();
             assert_eq!(batch.records, vec![json!({"sequence": sequence})]);
             assert_eq!(batch.dropped, 0);
         }
         fast.close().await.unwrap();
-        let batch = stream.next(512).await.unwrap();
+        let batch = stream.next().await.unwrap();
         assert_eq!(batch.records.len(), 128);
         assert_eq!(batch.dropped, 1100 - 128);
         assert_eq!(batch.records[0]["sequence"], 1100 - 128);
@@ -423,13 +423,16 @@ async fn slow_subscribers_report_record_and_byte_overflow_losses() {
             harness
                 .hub
                 .publish(StreamKind::Events, &json!({"sequence": sequence}));
-            let batch = stream.next(1).await.unwrap();
+            let batch = stream.next_with(1).await.unwrap();
             assert_eq!(batch.records, vec![json!({"sequence": sequence})]);
         }
-        let (closed, next) = tokio::join!(stream.close(), stream.next(1));
+        let (closed, next) = tokio::join!(stream.close(), stream.next_with(1));
         closed.unwrap();
         assert_eq!(next.unwrap_err().code, ErrorCode::Transport);
-        assert_eq!(stream.next(1).await.unwrap_err().code, ErrorCode::Transport);
+        assert_eq!(
+            stream.next_with(1).await.unwrap_err().code,
+            ErrorCode::Transport
+        );
 
         let stream = client.subscribe(StreamKind::Logs).await.unwrap();
         for sequence in 0..200 {
@@ -438,7 +441,7 @@ async fn slow_subscribers_report_record_and_byte_overflow_losses() {
                 &json!({"sequence":sequence,"line":"x".repeat(64 * 1024 - 128)}),
             );
         }
-        let mut batch = stream.next(512).await.unwrap();
+        let mut batch = stream.next().await.unwrap();
         assert!(batch.dropped > 0 && batch.dropped < 200);
         harness
             .hub
@@ -456,7 +459,7 @@ async fn slow_subscribers_report_record_and_byte_overflow_losses() {
             if received.last() == Some(&200) {
                 break;
             }
-            batch = tokio::time::timeout(Duration::from_secs(1), stream.next(512))
+            batch = tokio::time::timeout(Duration::from_secs(1), stream.next())
                 .await
                 .unwrap()
                 .unwrap();
@@ -477,7 +480,7 @@ async fn oversized_records_and_pending_stream_close_are_reported() {
         let client = harness.connect().await;
 
         let oversized = client.subscribe(StreamKind::Events).await.unwrap();
-        let mut waiting = Box::pin(oversized.next(1));
+        let mut waiting = Box::pin(oversized.next_with(1));
         assert!(futures::poll!(&mut waiting).is_pending());
         harness
             .hub
@@ -492,7 +495,7 @@ async fn oversized_records_and_pending_stream_close_are_reported() {
         oversized.close().await.unwrap();
 
         let pending = client.subscribe(StreamKind::Lifecycle).await.unwrap();
-        let mut reading = Box::pin(pending.next(1));
+        let mut reading = Box::pin(pending.next_with(1));
         assert!(futures::poll!(&mut reading).is_pending());
         drop(reading);
         tokio::time::timeout(Duration::from_secs(1), pending.close())
@@ -501,7 +504,7 @@ async fn oversized_records_and_pending_stream_close_are_reported() {
             .unwrap();
 
         let active = client.subscribe(StreamKind::Events).await.unwrap();
-        let mut waiting = Box::pin(active.next(1));
+        let mut waiting = Box::pin(active.next_with(1));
         assert!(futures::poll!(&mut waiting).is_pending());
         active.close().await.unwrap();
         assert!(
@@ -526,14 +529,14 @@ async fn stopping_server_allows_existing_subscribers_to_read_the_last_batches() 
         for seq in 0..3 {
             harness.hub.publish(StreamKind::Events, &json!(seq));
         }
-        assert_eq!(reader.next(1).await.unwrap().records, [json!(0)]);
+        assert_eq!(reader.next_with(1).await.unwrap().records, [json!(0)]);
         harness.shutdown.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {
             while !harness.hub.stats()["events"].closed {
                 tokio::task::yield_now().await;
             }
             for seq in [1, 2] {
-                let batch = reader.next(1).await.unwrap();
+                let batch = reader.next_with(1).await.unwrap();
                 assert_eq!(batch.records, [json!(seq)]);
                 assert_eq!(batch.dropped, 0);
                 assert_eq!(batch.closed, seq == 2);
@@ -558,10 +561,10 @@ async fn closing_event_hub_drains_buffered_records_and_rejects_new_subscribers()
                 .publish(StreamKind::Lifecycle, &json!({"sequence": sequence}));
         }
         harness.hub.close();
-        let first = draining.next(15).await.unwrap();
+        let first = draining.next_with(15).await.unwrap();
         assert_eq!(first.records.len(), 15);
         assert!(!first.closed);
-        let last = draining.next(5).await.unwrap();
+        let last = draining.next_with(5).await.unwrap();
         assert_eq!(last.records.len(), 5);
         assert!(last.closed);
         assert_eq!(first.dropped + last.dropped, 0);

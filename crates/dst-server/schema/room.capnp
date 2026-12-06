@@ -32,6 +32,7 @@ struct Target {
 
 # Absent pointers represent None; zero, false and empty text remain distinct.
 struct BoolValue { value @0 :Bool; }
+struct UInt32Value { value @0 :UInt32; }
 struct UInt64Value { value @0 :UInt64; }
 struct Float64Value { value @0 :Float64; }
 
@@ -177,9 +178,15 @@ struct Request {
   struct RegenerateArguments {
     expectedSessionId @0 :Text;
     requireEmpty @1 :BoolValue;
+    seeds @2 :List(ShardSeed);
+    struct ShardSeed {
+      shard @0 :Text;
+      seed @1 :UInt32;
+    }
   }
   struct RegenerateShardArguments {
     preserveSettings @0 :Bool = true;
+    seed @1 :UInt32Value;
   }
   struct SnapshotsArguments {
     limit @0 :UInt64 = 100;
