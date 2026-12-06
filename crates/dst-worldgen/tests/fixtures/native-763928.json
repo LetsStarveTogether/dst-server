@@ -14,7 +14,6 @@
         "persistdata": false,
         "width": 431
       },
-      "normalized_native_world_sha256": "8efa6188a179c38cab05846b27c91c69aa675160f7029108e4f965e836658831",
       "overrides": {
         "world_size": "small"
       },
@@ -281,7 +280,6 @@
         "persistdata": false,
         "width": 441
       },
-      "normalized_native_world_sha256": "c2a05d67382d3ab9d507a1fcc1422606733d4b500965516ae1357c37e72d692a",
       "overrides": {
         "roads": "never",
         "world_size": "small"
@@ -479,7 +477,6 @@
         "persistdata": false,
         "width": 366
       },
-      "normalized_native_world_sha256": "0b1700f9ed848ccce2c2e2c9f6cd3001a6ae1facec1199b34ee9a71f657ec954",
       "overrides": {
         "roads": "never",
         "world_size": "small"

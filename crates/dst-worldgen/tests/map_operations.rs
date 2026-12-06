@@ -136,7 +136,7 @@ fn original_images_share_the_origin_including_unicode_and_string_seeds() -> anyh
         height: 1,
         tiles: vec![2],
         origin: MapOrigin {
-            build_version: Some("763928".into()),
+            build: Some("763928".into()),
             shard: Some("森林<&> 🗺".into()),
             seed: Some("007".into()),
             ..Default::default()

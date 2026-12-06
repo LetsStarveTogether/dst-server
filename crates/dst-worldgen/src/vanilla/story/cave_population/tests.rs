@@ -8,7 +8,7 @@ use super::*;
 use crate::vanilla::{
     population::tests::population_digest,
     story::cave,
-    tests::{hex, tile_digest},
+    tests::{SMALL_CAVE, hex, tile_digest},
 };
 
 #[derive(Deserialize)]
@@ -39,7 +39,7 @@ fn cave_room_tiles_and_ordinary_population_match_native_from_seed() -> Result<()
     for seed in [12346, 318735] {
         let custom = cases[&seed].custom_tiles.as_ref().unwrap();
         let ordinary = cases[&seed].population.as_ref().unwrap();
-        cave::with_terrain(seed, &|| Ok(()), |_, _, terrain, rng| {
+        cave::with_terrain(seed, &SMALL_CAVE, &|| Ok(()), |_, _, terrain, rng| {
             let mut map = terrain.bake(seed, rng);
             let entities = set_tiles(terrain, &mut map, rng)?;
             let packed: Vec<_> = map
@@ -64,7 +64,7 @@ fn cave_room_tiles_and_ordinary_population_match_native_from_seed() -> Result<()
         })?;
 
         let mut rng = WorldRng::for_world(seed);
-        let story = cave::with_rng(seed, &mut rng)?;
+        let story = cave::with_rng(seed, &SMALL_CAVE, &mut rng)?;
         cave::with_population(&story, &mut rng, &|| Ok(()), |_, _, _, rooms, _, rng| {
             let (count, digest) = population_digest(&rooms)?;
             assert_eq!(rooms.len(), ordinary.rooms);

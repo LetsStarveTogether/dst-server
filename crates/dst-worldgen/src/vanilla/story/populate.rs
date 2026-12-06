@@ -5,12 +5,12 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 use super::{
-    EncodedTopology, GroundEntity, RegionStory, RoomNode, SurfaceRoads, SurfaceTerrain, WorldRng,
-    ground,
+    DEFAULT_SURFACE, EncodedTopology, GroundEntity, RegionStory, RoomNode, SurfaceOptions,
+    SurfaceRoads, SurfaceTerrain, WorldRng, ground,
     terrain::{self, Terrain},
 };
 use crate::vanilla::{
-    PrefabSwaps, SurfaceRoadSetting,
+    PrefabSwaps,
     geometry::points::{invalid_tile, points_for_site_into},
     ground_cleanup::clean_ground,
     population,
@@ -27,17 +27,25 @@ pub struct PopulatedRoom {
     pub densities: Option<BTreeMap<&'static str, f64>>,
 }
 
-/// First populated rooms of a stock small, roadless surface, in graph visitation order.
+/// First populated rooms of a default forest, in graph visitation order.
 /// The world RNG continues through terrain, layouts, point shuffles and entity placement.
 pub fn surface_population(seed: u32, limit: usize) -> Result<Vec<PopulatedRoom>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
-    with_population(seed, limit, false, &|| Ok(()), |_, rooms, _, _| Ok(rooms))
+    with_population(
+        seed,
+        &DEFAULT_SURFACE,
+        limit,
+        false,
+        &|| Ok(()),
+        |_, rooms, _, _| Ok(rooms),
+    )
 }
 
 pub(in crate::vanilla) fn with_population<R>(
     seed: u32,
+    options: &SurfaceOptions,
     limit: usize,
     want_topology: bool,
     check: &dyn Fn() -> Result<()>,
@@ -45,13 +53,12 @@ pub(in crate::vanilla) fn with_population<R>(
 ) -> Result<R> {
     check()?;
     let mut rng = WorldRng::for_world(seed);
-    let story = super::story_with_rng(seed, &mut rng)?;
+    let story = super::story_with_rng(seed, options, &mut rng)?;
     with_attempt_population(
         &story,
         &mut rng,
         limit,
         want_topology,
-        SurfaceRoadSetting::Never,
         check,
         |_, _, _, map, rooms, rng| finish(map, rooms, &story.prefab_swaps, rng),
     )
@@ -62,7 +69,6 @@ pub(super) fn with_attempt_population<R>(
     rng: &mut WorldRng,
     limit: usize,
     want_topology: bool,
-    roads: SurfaceRoadSetting,
     check: &dyn Fn() -> Result<()>,
     finish: impl FnOnce(
         &EncodedTopology<'_>,
@@ -75,11 +81,7 @@ pub(super) fn with_attempt_population<R>(
 ) -> Result<R> {
     terrain::with_story(story, rng, check, |connected, _, terrain, rng| {
         let mut map = terrain.bake(story.seed, rng);
-        let roads = (roads == SurfaceRoadSetting::Default).then(|| terrain.roads(map.side));
-        if let Some(roads) = &roads {
-            roads.paint(&mut map);
-        }
-        let (placed, topology) =
+        let (placed, topology, roads) =
             ground::place(connected, terrain, &mut map, rng, usize::MAX, want_topology)?;
         map.ground = Some(placed);
         clean_ground(

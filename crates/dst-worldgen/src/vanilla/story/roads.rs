@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, VecDeque};
 use anyhow::{Result, ensure};
 use serde::Serialize;
 
-use super::SurfaceTerrain;
 use super::terrain::{Terrain, with_terrain};
+use super::{DEFAULT_SURFACE, SurfaceTerrain};
 use crate::Road;
 
 mod raster;
@@ -58,14 +58,14 @@ impl SurfaceRoads {
     }
 }
 
-/// Derive the first small forest attempt's road network before layouts and room population.
+/// Derive the first forest attempt's road network before layouts and room population.
 pub fn surface_roads(seed: u32) -> Result<SurfaceRoads> {
     surface_roads_checked(seed, || Ok(()))
 }
 
 /// Check for cancellation while laying out the first forest attempt's road network.
 pub fn surface_roads_checked(seed: u32, check: impl Fn() -> Result<()>) -> Result<SurfaceRoads> {
-    with_terrain(seed, &check, |_, frame, terrain, _| {
+    with_terrain(seed, &DEFAULT_SURFACE, &check, |_, frame, terrain, _| {
         Ok(terrain.roads(frame.side))
     })
 }

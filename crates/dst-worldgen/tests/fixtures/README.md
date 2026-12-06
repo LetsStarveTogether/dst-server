@@ -14,20 +14,29 @@ The cave generator shares those boon definitions.
 `menu-765779.json` records the extra defaults written by the world creation menu.
 Use the private script procedure below with `reference_probe.py` in `menu` mode.
 Each `WORLDGEN_MENU` line reports the location, key and JSON value for a stock master shard.
-Remove the keys already in the stock level's overrides and the separately selectable forest `prefabswaps_start`.
+Remove only the keys already in the stock level's overrides.
 Use a fresh unmodified bundle for actual world comparisons.
 With only `leveldataoverride.lua`, the full menu samples contained 196 forest overrides.
 The master cave had 130 overrides and the secondary cave had 126.
 The secondary cave inherits the master's shared settings and omits the four seasonal lengths.
+`CaveOptions::default()` describes the secondary cave.
+For a cave that is its own master, use `CaveOptions::from_overrides(&default_cave_overrides(true))?`.
 
-`native-765779.json` contains the current ground layout, population, ocean and complete world observations.
-For each `complete_worlds` entry start with a small roadless forest, or a small cave for `DST_CAVE`, and apply its `overrides`.
-Run the dedicated server in a fresh offline room with `map generate --stage at-generation` and save the selected snapshots.
-Compare the seed, build and first successful attempt before comparing the world.
-Decode the original world with `GeneratedWorld::from_bytes`.
-Replace only `meta.session_identifier` with `0000000000000000`.
-Compute the SHA-256 digest of `GeneratedWorld::to_bytes`.
-The tests check that the direct writer and the record writer both reproduce these bytes.
+`native-765779.json` contains ground layout, population and ocean observations for the offline algorithm tests.
+These observations were collected on explicitly small, roadless forests.
+Previews and complete worlds use the client menu defaults.
+The forest has roads and both shards have a minimum side of 425 tiles.
+
+Full-world inputs are in [native_cases.json](../../../../tests/worldgen/native_cases.json).
+Run [native_acceptance.py](../../../../tests/rust/native_acceptance.py) against a matching dedicated server build.
+Each case runs both generators with the same shard role, preset, settings and seed.
+Compare the first successful attempt, the complete `at_generation` records and companion `.meta` tables.
+`compare_generated` preserves entity indices, typed keys and references.
+It ignores independent session identifiers only if no other key or value refers to either identifier.
+A missing or mismatched build leaves the result unverified.
+For exhaustion cases, verify the native rejection and retry counters.
+A timeout alone does not prove exhaustion.
+
 Forest seed 2170552653 and cave seed 1526541233 cover a site and a circle that share a sweep coordinate.
 Their starting edges are two and four steps around the polygon from the site edge.
 For cave seed 3552611852 the circle is lower, so the site edge still comes last in the sweep.
@@ -41,24 +50,16 @@ Each session ID matched its directory and occurred only once in the world file.
 Excluding that ID, all keys and values matched, including indices within each prefab.
 The order in which `pairs` visited different prefabs varied between saves.
 Changing the starting edge can also renumber saved adjacency rows even when tiles and entities are identical.
-When the first `GenerateNew` call exhausts all five attempts, there is no first save to hash.
-Check the retry counts in the native log separately.
-A timeout alone does not prove exhaustion.
 
-The Rust CLI replayed 2,247 inputs against recorded results from build 765779.
-For 1,345 forests and 800 caves, the normalized save digest, map width and successful attempt number matched.
+Earlier checks of build 765779 covered 2,247 inputs, including 1,345 successful forests and 800 successful caves.
 Both engines exhausted the first five attempts on the other 102 inputs, as confirmed by native retry counters.
 These inputs include targeted cases and do not estimate the failure rate for arbitrary seeds.
-
 A separate Lua 5.1 check covered at least one successful save for each of 240 forest and 120 cave configurations.
 It crossed five size values, eight starting season settings and three starting resource settings.
 We tested both `default` and `large` explicitly, and both road settings for forests.
-After checking each session ID, we excluded it and compared all keys and values in the world and companion `.meta` tables.
-For 191 configurations we reused earlier Lua comparisons.
-The final CLI reproduced their recorded digests, widths and attempts.
 The two samples overlap.
 
-The separate `after-selection` probe below consumes an extra draw and cannot supply a full-world digest.
+The separate `after-selection` probe below consumes an extra draw and cannot supply a complete world for comparison.
 Seeds 881267289 and 2626277707 (classic resources) each saved on attempt two.
 The first skips a missing random layout, while the second shuffles a task past the end of the optional list.
 Seeds 915524210 and 1008287247 exercise the first and second area draws in `GetRandomFromLayouts`.
@@ -120,7 +121,6 @@ They do not bound elapsed time on a busy worker.
 ## Build 763928
 
 The following historical measurements describe build 763928 unless otherwise indicated.
-The original 19 complete world digests for that build are in the version of `native-763928.json` at commit `3522b84`.
 
 A separate replay checked 256 inputs on 763928, with 171 forests and 85 caves.
 The pre-update generator disagreed on 18 forests and 7 caves.
@@ -158,31 +158,19 @@ The `after-selection` mode consumes one extra draw. Stop that run at `WORLDGEN_A
 - `attempt` counts the successful attempt plus the native retry messages before it.
 - `map` records dimensions and the presence of `adj` and `persistdata` in the first world file before a gameplay save.
   Layer hashes cover the decoded row-major little-endian `u16` grid after its nine-byte `VRSN` header.
-- `normalized_native_world_sha256` hashes the complete native world file.
-  Replace its only `session_identifier="<session>"` entry with `session_identifier="SESSION"`.
-  All three cases produced identical normalized bytes on an independent repeat.
-- `complete_worlds` hashes every field returned by the native `GenerateNew`, including all prefab groups.
-  Read the original Lua values with `GeneratedWorld::from_bytes`, preserving numeric keys, string keys and numbers.
-  Set `meta.session_identifier` to the string `0000000000000000` and hash the bytes from `GeneratedWorld::to_bytes`.
   For small roadless forests, seed 12346 succeeded on the first attempt and 947801 on the fourth.
-  An independent first world file for seed 12346 produced the same complete hash.
-  For seed 816007, the complete Rust output was saved before the native run.
-  The original server retried after its 348 × 348 forest lacked a monkey queen, then saved a 366 × 366 forest.
-  Both its return value and first save matched all 1,922,626 normalized bytes, including 10,844 entities in 231 groups.
-  Each optional `overrides` object changes the listed settings on a small roadless forest with the usual autumn start.
+  For seed 816007, the 348 × 348 forest lacked a monkey queen.
+  The server retried and saved a 366 × 366 forest.
   Seed 12346 with `season_start="winter"` reproduced the entire native save with snow and 20 days left in winter.
   Build 763928 loaded this Rust-generated playable room's first save on cold start.
   The server reported winter, full snow cover and one multiplayer portal, then shut down normally.
-  A separate native run for 81731 with `winter|summer` also chose winter and matched the Rust output byte for byte.
-  For seed 379143, the Rust file was frozen before running the native server with all four starting seasons enabled.
-  The server retried after lacking a bishop sculpture once and a monkey queen twice.
-  Its fourth attempt started in autumn and matched all 2,083,337 bytes of the prediction.
+  A separate native run for 81731 with `winter|summer` also chose winter.
+  With all four starting seasons enabled, seed 379143 retried after lacking a bishop sculpture once and a monkey queen twice.
+  Its fourth attempt started in autumn.
   Seed 580927 exposed a road between rooms on different landmasses.
   After excluding that road, the complete fourth attempt matched the native forest with roads and four starting seasons.
-  Its SHA-256 is `0d85ad6b6971041b7616d5cc5c3493ffcfc927dd318d02d69d3ccc5a72a29f44`.
   A fresh prediction for 1530791 combined roads with a choice of winter or summer.
   The native server retried once after missing `charlie_stage_post`, then started a 407 × 407 forest in summer.
-  The first native save matched all 2,370,379 bytes of that prediction.
 - `held_out` records a fourth seed and its next `math.random()` after setpiece selection.
   Three swaps, all 20 tasks and their setpieces, and the next draw matched a previously recorded Rust prediction.
 - `selection_settings` repeats that probe for the classic forest and a cave with highly random starting resources.
@@ -479,7 +467,6 @@ Run `population_probe.py summary` on the shard log.
 Rust follows the same seed through room tiles, mazes, ground layouts and cleanup before populating the rooms.
 The reference covers room order, candidate counts, every prefab and position, saved properties and the next random word.
 
-The `DST_CAVE` entries in `complete_worlds` use the same session normalization as the surface saves.
 Seed 12346 succeeded on its second attempt under both size settings.
 Rust matched both complete files, measuring 431 × 431 on small and 425 × 425 on the menu default.
 For seed 4610731, the Rust result was frozen before running the server.
@@ -601,7 +588,8 @@ The native repeats also matched after normalizing the session ID.
 | 947801 | 4 | 15.046–15.112 | 1.196–1.208 |
 
 Time the native stdout pipe with a monotonic clock from `GenerateNew` entry to the log after `AddWorldEntities`.
-Time `vanilla::surface_world(seed, session, &SurfaceOptions::default())` and `world.to_bytes()` separately.
+For this benchmark, use `SurfaceOptions::from_overrides(&small_surface_overrides())?`.
+Time `vanilla::surface_world(seed, session, &options)` and `world.to_bytes()` separately.
 The game packs the rasters during generation and returns formatted records from `DataDumper` after entity injection.
 Rust packs the rasters and assembles the complete file in `to_bytes()`.
 Including these steps, the four first-attempt runs took 15.197 s in the game and 1.286 s in Rust (11.82×).

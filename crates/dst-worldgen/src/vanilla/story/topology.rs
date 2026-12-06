@@ -13,7 +13,7 @@ pub struct EncodedTopology<'a> {
     pub node_id_tiles: Vec<u16>,
 }
 
-/// The site measurements written by the game's Graph:SaveEncode on a small vanilla shard.
+/// The site measurements written by the game's Graph:SaveEncode on a vanilla shard.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TopologyNode<'a> {
     pub id: &'a str,
@@ -138,12 +138,14 @@ impl<'a> Terrain<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::surface_story;
+    use super::super::{WorldRng, story_with_rng};
+    use crate::vanilla::tests::SMALL_SURFACE;
 
     #[test]
     fn ordinary_blank_cove_can_reject_the_first_attempt() {
         // Build 763928 reported this zero-area cove, then retried the small roadless surface.
-        let story = surface_story(678_731_173).unwrap();
+        let seed = 678_731_173;
+        let story = story_with_rng(seed, &SMALL_SURFACE, &mut WorldRng::for_world(seed)).unwrap();
         let connected = story.connect_regions().unwrap();
         let topology = connected.topology().unwrap();
         let (index, node) = topology

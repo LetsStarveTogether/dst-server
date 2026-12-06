@@ -94,8 +94,8 @@ pub enum MapStage {
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MapOrigin {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub build_version: Option<String>,
+    #[serde(rename = "build_version", skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

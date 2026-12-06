@@ -129,7 +129,7 @@ fn reads_sparse_roads_and_file_local_entity_links() {
     assert_eq!(view.tile_names[&258], "MOD TILE");
     assert_eq!(view.origin.seed, Some(Value::String("007".to_owned())));
     assert_eq!(view.origin.session.as_deref(), Some("test-session"));
-    assert_eq!(view.origin.build_version.as_deref(), Some("763928"));
+    assert_eq!(view.origin.build.as_deref(), Some("763928"));
     let Layer::Present(roads) = view.roads else {
         panic!("missing roads")
     };
@@ -279,6 +279,8 @@ fn compares_full_generation_state_and_preserves_content_identity() {
         let stale = |s: &str| s.replace("extra={", &format!("extra={{{link},"));
         let diff = compare_generated(stale(original).as_bytes(), stale(&rerun).as_bytes()).unwrap();
         assert_eq!(diff.sections, ["meta"], "{link}");
+        let diff = compare_generated(original.as_bytes(), stale(&rerun).as_bytes()).unwrap();
+        assert_eq!(diff.sections, ["extra", "meta"], "{link}");
     }
     let numeric = original
         .replace("640F57902C957C7B", "1234567890123456")

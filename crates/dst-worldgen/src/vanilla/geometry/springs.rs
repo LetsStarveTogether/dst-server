@@ -478,7 +478,10 @@ mod tests {
     #[test]
     fn cave_with_a_108_step_cycle_preserves_every_coordinate() {
         let mut hash = Sha256::new();
-        for site in crate::vanilla::cave_story(20_011).unwrap().sites() {
+        for site in crate::vanilla::tests::small_cave_story(20_011)
+            .unwrap()
+            .sites()
+        {
             hash.update(site.x.to_le_bytes());
             hash.update(site.y.to_le_bytes());
         }

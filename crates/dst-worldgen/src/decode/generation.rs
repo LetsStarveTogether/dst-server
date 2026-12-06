@@ -45,7 +45,7 @@ pub(super) fn compare(left: &[u8], right: &[u8], limit: usize) -> Result<Generat
         generation_sections(right, &mut budgets[1]).context("right generated world")?;
     let normalize = match (left_session, right_session) {
         (Some(a), Some(b)) if a != b => {
-            lua::unique_string_containing(left, &a)? && lua::unique_string_containing(right, &b)?
+            lua::unique_session(left, [&a, &b])? && lua::unique_session(right, [&a, &b])?
         }
         _ => false,
     };

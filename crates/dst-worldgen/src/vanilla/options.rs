@@ -6,9 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{StartingVariety, TaskSet, small_cave_overrides};
-
-pub(super) const SMALL_SIDE: u32 = 50;
+use super::{StartingVariety, TaskSet};
 
 // The client also writes unchanged menu options. Even "default" can change
 // generation on other keys (e.g. islands), so match both the key and value.
@@ -16,10 +14,17 @@ static MENU: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("menu-765779.json")).expect("stock menu defaults")
 });
 
+pub(super) static DEFAULT_SURFACE: LazyLock<SurfaceOptions> = LazyLock::new(|| {
+    SurfaceOptions::from_overrides(&default_surface_overrides()).expect("stock forest settings")
+});
+pub(super) static DEFAULT_CAVE: LazyLock<CaveOptions> = LazyLock::new(|| {
+    CaveOptions::from_overrides(&default_cave_overrides(false)).expect("stock cave settings")
+});
+
 // On Linux the Large menu entry writes "default". The engine also accepts "large".
 fn minimum_side(overrides: &Value) -> Result<u32> {
     Ok(match overrides["world_size"].as_str() {
-        Some("small") => SMALL_SIDE,
+        Some("small") => 50,
         Some("medium") => 400,
         Some("default" | "large") => 425,
         Some("huge") => 450,
@@ -35,9 +40,9 @@ fn validate(overrides: &Value, tasks: TaskSet) -> Result<(u32, StartingVariety)>
         .as_object()
         .context("level.overrides must be a table")?;
     let (stock, menu) = if tasks == TaskSet::Cave {
-        (small_cave_overrides(), &MENU["cave"])
+        (cave_overrides("default"), &MENU["cave"])
     } else {
-        (small_surface_overrides(), &MENU["forest"])
+        (surface_overrides("default", "default"), &MENU["forest"])
     };
     let expected = stock.as_object().unwrap();
     let side = minimum_side(overrides)?;
@@ -93,11 +98,7 @@ pub struct CaveOptions {
 
 impl Default for CaveOptions {
     fn default() -> Self {
-        Self {
-            minimum_side: SMALL_SIDE,
-            starting_variety: StartingVariety::default(),
-            overrides: small_cave_overrides(),
-        }
+        DEFAULT_CAVE.clone()
     }
 }
 
@@ -132,12 +133,7 @@ pub struct SurfaceOptions {
 
 impl Default for SurfaceOptions {
     fn default() -> Self {
-        Self {
-            minimum_side: SMALL_SIDE,
-            starting_variety: StartingVariety::Default,
-            roads: SurfaceRoadSetting::Never,
-            overrides: small_surface_overrides(),
-        }
+        DEFAULT_SURFACE.clone()
     }
 }
 
@@ -168,19 +164,60 @@ impl SurfaceOptions {
     }
 }
 
-/// Stock overrides for the small roadless surface used by the seed-only entry point.
-pub fn small_surface_overrides() -> Value {
+pub(super) fn surface_overrides(world_size: &str, roads: &str) -> Value {
     json!({
         "start_location": "default",
         "season_start": "default",
-        "world_size": "small",
+        "world_size": world_size,
         "task_set": "default",
         "layout_mode": "LinkNodesByKeys",
         "wormhole_prefab": "wormhole",
-        "roads": "never",
+        "roads": roads,
         "keep_disconnected_tiles": true,
         "no_wormholes_to_disconnected_tiles": true,
         "no_joining_islands": true,
         "has_ocean": true
     })
+}
+
+pub(super) fn cave_overrides(world_size: &str) -> Value {
+    json!({
+        "task_set": "cave_default", "start_location": "caves", "season_start": "default",
+        "world_size": world_size, "layout_mode": "RestrictNodesByKey",
+        "wormhole_prefab": "tentacle_pillar", "roads": "never"
+    })
+}
+
+fn with_menu(mut overrides: Value, location: &str) -> Value {
+    overrides
+        .as_object_mut()
+        .unwrap()
+        .extend(MENU[location].as_object().unwrap().clone());
+    overrides
+}
+
+/// Complete survival forest settings written by the client when creating a world.
+pub fn default_surface_overrides() -> Value {
+    with_menu(surface_overrides("default", "default"), "forest")
+}
+
+/// A secondary cave inherits season lengths from the master, but has its own starting season.
+pub fn default_cave_overrides(is_master: bool) -> Value {
+    let mut overrides = with_menu(cave_overrides("default"), "cave");
+    if !is_master {
+        for season in ["autumn", "winter", "spring", "summer"] {
+            overrides.as_object_mut().unwrap().remove(season);
+        }
+    }
+    overrides
+}
+
+/// Minimal preset for an explicitly small, roadless forest.
+pub fn small_surface_overrides() -> Value {
+    surface_overrides("small", "never")
+}
+
+/// Minimal preset for an explicitly small cave.
+pub fn small_cave_overrides() -> Value {
+    cave_overrides("small")
 }

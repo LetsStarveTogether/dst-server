@@ -5,7 +5,10 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::vanilla::tests::{hex, tile_digest};
+use crate::vanilla::{
+    StartingVariety,
+    tests::{SMALL_CAVE, SMALL_SURFACE, hex, tile_digest},
+};
 
 #[path = "ground_tests.rs"]
 mod layouts;
@@ -23,7 +26,10 @@ fn terrain_previews_without_tiledata_preserve_other_layers() -> Result<()> {
     };
     let mut selected = all.clone();
     selected.grids.remove(&GridLayer::TileData);
-    for (preview, seed) in [surface_map, cave_map].into_iter().zip([12_346, 318_735]) {
+    for (preview, (seed, draws_roads)) in [surface_map, cave_map]
+        .into_iter()
+        .zip([(12_346, true), (318_735, false)])
+    {
         for stage in [
             TerrainStage::Converted,
             TerrainStage::Separated,
@@ -31,10 +37,17 @@ fn terrain_previews_without_tiledata_preserve_other_layers() -> Result<()> {
             TerrainStage::Ground,
         ] {
             let mut expected = preview(seed, stage, &all)?;
+            assert!(expected.width >= 425);
             let data = expected
                 .grids
                 .insert(GridLayer::TileData, Layer::NotRequested);
-            assert!(matches!(data, Some(Layer::Present(values)) if values.iter().any(|&v| v != 0)));
+            let Some(Layer::Present(values)) = data else {
+                panic!("missing tile data")
+            };
+            assert!(values.iter().any(|&v| v != 0));
+            if stage == TerrainStage::Ground {
+                assert_eq!(values.iter().any(|v| v & 0x2000 != 0), draws_roads);
+            }
             assert_eq!(
                 preview(seed, stage, &selected)?,
                 expected,
@@ -384,7 +397,7 @@ fn native_room_graphs_and_rng_continuation() {
     let Ground { ground_layouts } = crate::vanilla::tests::native_fixture();
     for (&seed, sample) in &reference.story {
         let mut rng = WorldRng::for_world(seed);
-        let story = story_with_rng(seed, &mut rng).unwrap();
+        let story = story_with_rng(seed, &SMALL_SURFACE, &mut rng).unwrap();
         verify_land(
             &story,
             sample,
@@ -432,7 +445,7 @@ fn native_room_graphs_and_rng_continuation() {
     // The prediction for this seed was frozen before the dedicated server ran it.
     let held = reference.terrain_held_out;
     let mut rng = WorldRng::for_world(held.seed);
-    let story = story_with_rng(held.seed, &mut rng).unwrap();
+    let story = story_with_rng(held.seed, &SMALL_SURFACE, &mut rng).unwrap();
     let connected = story.connect_regions().unwrap();
     let frame = connected.terrain_frame().unwrap();
     assert_eq!(frame.side, held.side);
@@ -450,11 +463,16 @@ fn native_room_graphs_and_rng_continuation() {
         if reference.story.contains_key(seed) || *seed == held.seed {
             continue;
         }
-        terrain::with_terrain(*seed, &|| Ok(()), |connected, _, terrain, rng| {
-            let map = terrain.bake(*seed, rng);
-            layouts::verify(connected, terrain, map, rng, expected);
-            Ok(())
-        })
+        terrain::with_terrain(
+            *seed,
+            &SMALL_SURFACE,
+            &|| Ok(()),
+            |connected, _, terrain, rng| {
+                let map = terrain.bake(*seed, rng);
+                layouts::verify(connected, terrain, map, rng, expected);
+                Ok(())
+            },
+        )
         .unwrap();
     }
 }
@@ -477,7 +495,7 @@ fn native_cave_graphs_and_terrain() {
     let samples: BTreeMap<u32, CaveSample> = crate::vanilla::tests::cave_fixture();
     for (seed, sample) in samples {
         let mut rng = WorldRng::for_world(seed);
-        let story = super::cave::with_rng(seed, &mut rng).unwrap();
+        let story = super::cave::with_rng(seed, &SMALL_CAVE, &mut rng).unwrap();
         assert_eq!(
             graph_digest(&story.region),
             sample.graph_sha256,
@@ -552,7 +570,7 @@ fn cave_maze_and_ground_from_seed() -> anyhow::Result<()> {
     let samples: BTreeMap<u32, CaveStages> = crate::vanilla::tests::cave_fixture();
     for (seed, stages) in samples {
         let Some(maze) = stages.maze else { continue };
-        super::cave::with_terrain(seed, &|| Ok(()), |story, _, terrain, rng| {
+        super::cave::with_terrain(seed, &SMALL_CAVE, &|| Ok(()), |story, _, terrain, rng| {
             let mut map = terrain.bake(seed, rng);
             let mut entities = super::cave_population::set_tiles(terrain, &mut map, rng)?;
             let topology = terrain.topology();

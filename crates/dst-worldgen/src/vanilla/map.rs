@@ -121,7 +121,7 @@ impl SurfaceTerrain {
                 .map(|&(id, name)| (id, name.to_owned()))
                 .collect(),
             origin: MapOrigin {
-                build_version: Some(GAME_BUILD.to_string()),
+                build: Some(GAME_BUILD.to_string()),
                 seed: Some(self.seed.into()),
                 stage: match self.stage {
                     TerrainStage::Converted => MapStage::AfterTileConversion,

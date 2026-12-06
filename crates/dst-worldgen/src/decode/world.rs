@@ -100,7 +100,8 @@ impl<'a> WorldValue<'a> {
         self.json()
     }
 
-    pub(crate) fn json(self) -> Result<Value> {
+    /// Convert a scalar or table to JSON. Grids and ambiguous numeric and string keys are rejected.
+    pub fn json(self) -> Result<Value> {
         Ok(match self {
             Self::Nil => Value::Null,
             Self::Bool(b) => b.into(),

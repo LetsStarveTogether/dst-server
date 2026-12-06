@@ -105,9 +105,9 @@ mod tests {
 
     use super::*;
     use crate::vanilla::{
-        WorldRng, cave_story,
+        WorldRng,
         geometry::{raster::SiteTiles, site_cells},
-        tests::hex,
+        tests::{hex, small_cave_story},
     };
 
     #[test]
@@ -141,7 +141,7 @@ mod tests {
                 "07527ae278db359efad8b2db7688323253ad52ebf047377cb2b96909351a071e",
             ),
         ] {
-            let story = cave_story(seed)?;
+            let story = small_cave_story(seed)?;
             let frame = story.terrain_frame()?;
             let cells = site_cells(frame.side, &frame.sites)?;
             let positions = frame.sites.iter().map(|s| [s.x as f32, s.y as f32]);

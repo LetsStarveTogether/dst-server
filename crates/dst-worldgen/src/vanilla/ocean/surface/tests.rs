@@ -4,7 +4,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::vanilla::tests::{entity_rows_digest, hex, native_fixture, tile_digest};
+use crate::vanilla::tests::{SMALL_SURFACE, entity_rows_digest, hex, native_fixture, tile_digest};
 use crate::{GridLayer, Layer, MapFields, MapStage, vanilla::surface_map};
 
 #[derive(Deserialize)]
@@ -83,6 +83,7 @@ fn stock_seeds_reach_the_native_ocean_and_docks() {
     for (seed, sample) in reference.ocean_surface {
         with_population(
             seed,
+            &SMALL_SURFACE,
             usize::MAX,
             true,
             &|| Ok(()),

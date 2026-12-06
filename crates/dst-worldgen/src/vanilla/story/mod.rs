@@ -1,7 +1,7 @@
 //! Room topology before the game's terrain and entity placement stages.
 
 pub(in crate::vanilla) mod attempts;
-pub use attempts::GenerationCheckpoint;
+pub use attempts::{GenerationCheckpoint, GenerationExhausted};
 mod background;
 mod background_rules;
 pub(in crate::vanilla) mod cave;
@@ -34,7 +34,10 @@ pub use super::geometry::frame::TileFrame;
 use super::geometry::{self, SitePosition};
 use super::layouts::select_layouts;
 use super::table::LuaTable;
-use super::{LayoutSelection, PrefabSwaps, StartingVariety, TaskSet, WorldRng};
+use super::{
+    LayoutSelection, PrefabSwaps, SurfaceOptions, SurfaceRoadSetting, TaskSet, WorldRng,
+    options::DEFAULT_SURFACE,
+};
 pub use background::{AddedRoom, Decorations, PlacedLayout, RoomTemplate};
 pub use ground::{GroundEntity, GroundLayout, GroundPlacement, surface_ground_layouts};
 use links::LayoutMode;
@@ -61,6 +64,8 @@ pub struct SurfaceStory {
     pub seed: u32,
     #[serde(skip)]
     minimum_side: u32,
+    #[serde(skip)]
+    roads: SurfaceRoadSetting,
     /// Starting resource varieties used when expanding layout prefabs.
     pub prefab_swaps: PrefabSwaps,
     pub mainland: RegionStory,
@@ -227,21 +232,20 @@ impl RegionStory {
     }
 }
 
-/// Generate the first attempt's room graphs and layout assignments for a standard small,
-/// roadless survival surface. Call [`SurfaceStory::connect_regions`] for its two lunar bridges.
+/// Generate the first attempt's room graphs and layout assignments for a default forest.
+/// Call [`SurfaceStory::connect_regions`] for its two lunar bridges.
 pub fn surface_story(seed: u32) -> Result<SurfaceStory> {
-    let mut rng = WorldRng::for_world(seed);
-    story_with_rng(seed, &mut rng)
+    story_with_rng(seed, &DEFAULT_SURFACE, &mut WorldRng::for_world(seed))
 }
 
-fn story_with_rng(seed: u32, rng: &mut WorldRng) -> Result<SurfaceStory> {
-    let layouts = select_layouts(seed, TaskSet::Forest, StartingVariety::Default, rng)?;
-    story_from_level(&layouts, super::options::SMALL_SIDE, rng)
+fn story_with_rng(seed: u32, options: &SurfaceOptions, rng: &mut WorldRng) -> Result<SurfaceStory> {
+    let layouts = select_layouts(seed, TaskSet::Forest, options.starting_variety, rng)?;
+    story_from_level(&layouts, options, rng)
 }
 
 fn story_from_level(
     layouts: &LayoutSelection,
-    minimum_side: u32,
+    options: &SurfaceOptions,
     rng: &mut WorldRng,
 ) -> Result<SurfaceStory> {
     let (mainland_order, island_order) = partition(layouts);
@@ -252,7 +256,8 @@ fn story_from_level(
     let lunar = make_lunar(layouts, island_order, has_loop(&mainland.links), rng)?;
     Ok(SurfaceStory {
         seed: layouts.seed,
-        minimum_side,
+        minimum_side: options.minimum_side,
+        roads: options.roads,
         prefab_swaps: layouts.prefab_swaps.clone(),
         mainland,
         lunar,

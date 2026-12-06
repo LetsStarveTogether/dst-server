@@ -3,10 +3,11 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::{
-    CaveStory, ConnectedRegions, EncodedTopology, LayoutRule, PrefabSwaps, SurfaceTerrain,
-    WorldRng,
+    CaveStory, ConnectedRegions, DEFAULT_SURFACE, EncodedTopology, LayoutRule, PrefabSwaps,
+    SurfaceRoads, SurfaceTerrain, WorldRng,
     terrain::{self, Terrain},
 };
+use crate::vanilla::SurfaceRoadSetting;
 use crate::vanilla::geometry::reservation::{self, Reservation};
 use crate::vanilla::placement::{LayoutEntity, PreparedLayout, prepare_layout};
 
@@ -83,17 +84,22 @@ impl GroundEntity {
     }
 }
 
-/// Place up to `limit` layouts of the first small, roadless surface attempt.
+/// Place up to `limit` layouts of the first default forest attempt.
 /// An unsupported layout stops the generation at its actual position in the sequence.
 pub fn surface_ground_layouts(seed: u32, limit: usize) -> Result<Vec<GroundLayout>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
-    terrain::with_terrain(seed, &|| Ok(()), |connected, _, terrain, rng| {
-        let mut map = terrain.bake(seed, rng);
-        let (ground, _) = place(connected, terrain, &mut map, rng, limit, false)?;
-        Ok(ground.layouts)
-    })
+    terrain::with_terrain(
+        seed,
+        &DEFAULT_SURFACE,
+        &|| Ok(()),
+        |connected, _, terrain, rng| {
+            let mut map = terrain.bake(seed, rng);
+            let (ground, ..) = place(connected, terrain, &mut map, rng, limit, false)?;
+            Ok(ground.layouts)
+        },
+    )
 }
 
 pub(super) fn place<'a>(
@@ -103,7 +109,12 @@ pub(super) fn place<'a>(
     rng: &mut WorldRng,
     limit: usize,
     want_topology: bool,
-) -> Result<(GroundPlacement, EncodedTopology<'a>)> {
+) -> Result<(GroundPlacement, EncodedTopology<'a>, Option<SurfaceRoads>)> {
+    let roads =
+        (connected.story.roads == SurfaceRoadSetting::Default).then(|| terrain.roads(map.side));
+    if let Some(roads) = &roads {
+        roads.paint(map);
+    }
     let mut topology = terrain.topology();
     topology.validate_areas()?;
     let saved = want_topology
@@ -117,7 +128,7 @@ pub(super) fn place<'a>(
         rng,
         limit,
     )?;
-    Ok((topology.take_ground(layouts, saved), topology))
+    Ok((topology.take_ground(layouts, saved), topology, roads))
 }
 
 /// Runs after the cave's maze layouts. Standard cave tasks have no OneshotWormhole blockers

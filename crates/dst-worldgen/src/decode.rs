@@ -42,7 +42,7 @@ impl MapOrigin {
     ) -> Result<()> {
         match name {
             "build_version" => {
-                self.build_version = Some(match read()? {
+                self.build = Some(match read()? {
                     Value::String(s) => s,
                     Value::Number(n) => n.to_string(),
                     _ => bail!("invalid build_version"),

@@ -8,8 +8,8 @@ use super::{
     rooms, terrain::Terrain,
 };
 use crate::vanilla::{
-    PrefabSwaps, StartingVariety, TaskSet, geometry::SitePosition, ground_cleanup::clean_ground,
-    layouts::select_layouts, options::SMALL_SIDE,
+    CaveOptions, PrefabSwaps, TaskSet, geometry::SitePosition, ground_cleanup::clean_ground,
+    layouts::select_layouts, options::DEFAULT_CAVE,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -37,15 +37,18 @@ impl CaveStory {
     }
 }
 
-/// Generate the first attempt's room graphs for a small cave with the default DST_CAVE settings.
+/// Generate the first attempt's room graphs with the default DST_CAVE settings.
 pub fn cave_story(seed: u32) -> Result<CaveStory> {
-    let mut rng = WorldRng::for_world(seed);
-    with_rng(seed, &mut rng)
+    with_rng(seed, &DEFAULT_CAVE, &mut WorldRng::for_world(seed))
 }
 
-pub(super) fn with_rng(seed: u32, rng: &mut WorldRng) -> Result<CaveStory> {
-    let layouts = select_layouts(seed, TaskSet::Cave, StartingVariety::Default, rng)?;
-    from_level(&layouts, SMALL_SIDE, 1, rng)
+pub(in crate::vanilla) fn with_rng(
+    seed: u32,
+    options: &CaveOptions,
+    rng: &mut WorldRng,
+) -> Result<CaveStory> {
+    let layouts = select_layouts(seed, TaskSet::Cave, options.starting_variety, rng)?;
+    from_level(&layouts, options.minimum_side, 1, rng)
 }
 
 pub(in crate::vanilla) fn from_level(
@@ -119,7 +122,7 @@ pub fn cave_map_checked(
         stage != TerrainStage::Ocean,
         "caves have no ocean population stage"
     );
-    with_terrain(seed, &check, |story, frame, terrain, rng| {
+    with_terrain(seed, &DEFAULT_CAVE, &check, |story, frame, terrain, rng| {
         let (map, initial) = if matches!(stage, TerrainStage::Ground | TerrainStage::Populated) {
             let (mut map, initial, _) = place_ground(story, terrain, rng, fields.topology)?;
             if stage == TerrainStage::Populated {
@@ -137,12 +140,13 @@ pub fn cave_map_checked(
 
 pub(super) fn with_terrain<T>(
     seed: u32,
+    options: &CaveOptions,
     check: &dyn Fn() -> Result<()>,
     apply: impl FnOnce(&CaveStory, &TileFrame<'_>, &Terrain<'_>, &mut WorldRng) -> Result<T>,
 ) -> Result<T> {
     check()?;
     let mut rng = WorldRng::for_world(seed);
-    let story = with_rng(seed, &mut rng)?;
+    let story = with_rng(seed, options, &mut rng)?;
     with_story(&story, &mut rng, check, |frame, terrain, rng| {
         apply(&story, frame, terrain, rng)
     })
