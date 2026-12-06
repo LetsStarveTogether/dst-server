@@ -1,0 +1,139 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" role="img" aria-labelledby="loop-title loop-desc">
+  <title id="loop-title">DST 30 Hz Simulation Tick vs Static Tick vs Wall Frame Execution Timeline</title>
+  <desc id="loop-desc">Ordered execution of WallUpdate, StaticUpdate, Update, PostUpdate, and PostPhysicsWallUpdate in scripts/update.lua, showing server-pause behavior and RPC_Timeline causality.</desc>
+  <defs>
+    <style>
+      .bg { fill: #f8f6f0; }
+      .box { fill: #ffffff; stroke-width: 2; rx: 10; }
+      .step { stroke-width: 1.5; rx: 7; }
+      .h1 { font: 700 21px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; fill: #1e293b; }
+      .sub { font: 400 13px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+      .stitle { font: 700 14px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+      .badge { font: 700 11px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+      .body { font: 400 12px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; fill: #334155; }
+      .mono { font: 600 11.5px "JetBrains Mono", "SFMono-Regular", Consolas, monospace; fill: #0f172a; }
+      .edge { fill: none; stroke-width: 2; stroke-linecap: round; }
+    </style>
+    <marker id="arr-dark" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M1,1 L8,5 L1,9" fill="none" stroke="#334155" stroke-width="1.8"/>
+    </marker>
+    <marker id="arr-purple" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M1,1 L8,5 L1,9" fill="none" stroke="#7c3aed" stroke-width="1.8"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="540" class="bg"/>
+
+  <text x="28" y="36" class="h1">Per-Frame &amp; 30 Hz Tick Execution Order (scripts/update.lua)</text>
+  <text x="28" y="58" class="sub">Green panels continue running while TheNet:IsServerPaused() is true; Coral panels freeze completely during server pause.</text>
+
+  <!-- Phase 1: WallUpdate -->
+  <rect x="28" y="80" width="265" height="340" class="box" stroke="#15803d"/>
+  <rect x="28" y="80" width="265" height="34" rx="8" fill="#dcfce7"/>
+  <text x="40" y="102" class="stitle" fill="#166534">1. WallUpdate(dt)</text>
+  <text x="208" y="101" class="badge" fill="#166534">[RUNS PAUSED]</text>
+
+  <rect x="42" y="126" width="237" height="58" class="step" fill="#f5f3ff" stroke="#a78bfa"/>
+  <text x="52" y="145" class="mono">HandleRPCQueue()</text>
+  <text x="52" y="162" class="body">Drains 1 tick/sender via</text>
+  <text x="52" y="176" class="body">RPC_Timeline[sender] = tick</text>
+
+  <rect x="42" y="194" width="237" height="44" class="step" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="52" y="213" class="mono">HandleUserCmdQueue()</text>
+  <text x="52" y="229" class="body">Slash/wheel cmds (&lt;=10/tick)</text>
+
+  <rect x="42" y="248" width="237" height="62" class="step" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="52" y="267" class="mono">WallUpdatingEnts</text>
+  <text x="52" y="284" class="body">cmp:OnWallUpdate(dt) + focal</text>
+  <text x="52" y="300" class="body">centerpoint (UpdateLooper skips)</text>
+
+  <rect x="42" y="320" width="237" height="84" class="step" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="52" y="339" class="mono">Client Audio, Camera &amp; UI</text>
+  <text x="52" y="357" class="body">TheMixer -&gt; TheCamera -&gt;</text>
+  <text x="52" y="373" class="body">TheInput:OnUpdate() -&gt;</text>
+  <text x="52" y="389" class="body">TheFrontEnd:Update(dt)</text>
+
+  <!-- Phase 2: StaticUpdate -->
+  <rect x="315" y="80" width="255" height="340" class="box" stroke="#0f766e"/>
+  <rect x="315" y="80" width="255" height="34" rx="8" fill="#ccfbf1"/>
+  <text x="327" y="102" class="stitle" fill="#0f766e">2. StaticUpdate(dt)</text>
+  <text x="482" y="101" class="badge" fill="#0f766e">[30 Hz ALWAYS]</text>
+
+  <rect x="329" y="126" width="227" height="64" class="step" fill="#f0fdfa" stroke="#5eead4"/>
+  <text x="339" y="145" class="mono">RunStaticScheduler(i)</text>
+  <text x="339" y="162" class="body">Fires DoStaticTaskInTime /</text>
+  <text x="339" y="178" class="body">UI Widget &amp; dst_server timers</text>
+
+  <rect x="329" y="200" width="227" height="58" class="step" fill="#f5f3ff" stroke="#a78bfa"/>
+  <text x="339" y="219" class="mono">TickRPCQueue()</text>
+  <text x="339" y="236" class="body">Clears RPC_Timeline = {} to</text>
+  <text x="339" y="250" class="body">unlock next tick's RPCs!</text>
+
+  <rect x="329" y="270" width="227" height="134" class="step" fill="#fefce8" stroke="#fde047"/>
+  <text x="339" y="290" class="mono">ONLY IF IsServerPaused():</text>
+  <text x="339" y="310" class="body">1. StaticUpdatingEnts:</text>
+  <text x="339" y="326" class="mono">   cmp:OnStaticUpdate(0)</text>
+  <text x="339" y="348" class="body">2. Drains queued SG events:</text>
+  <text x="339" y="364" class="mono">   SGManager:UpdateEvents()</text>
+  <text x="339" y="386" class="body">(Skipped during normal play)</text>
+
+  <!-- Phase 3: Update(dt) -->
+  <rect x="592" y="80" width="330" height="340" class="box" stroke="#c2410c"/>
+  <rect x="592" y="80" width="330" height="34" rx="8" fill="#ffedd5"/>
+  <text x="604" y="102" class="stitle" fill="#c2410c">3. Update(dt) -- Sim Tick</text>
+  <text x="810" y="101" class="badge" fill="#c2410c">[FROZEN PAUSED]</text>
+
+  <rect x="606" y="126" width="302" height="52" class="step" fill="#fff7ed" stroke="#fdba74"/>
+  <text x="616" y="145" class="mono">3a. RunScheduler(i)</text>
+  <text x="616" y="163" class="body">Coroutines + DoTaskInTime (fires &gt;= i+1)</text>
+
+  <rect x="606" y="188" width="302" height="62" class="step" fill="#fff7ed" stroke="#fdba74"/>
+  <text x="616" y="207" class="mono">3b. StaticComponentUpdates &amp; UpdatingEnts</text>
+  <text x="616" y="225" class="body">cmp:OnUpdate(dt) (LocoMotor, Combat, Health)</text>
+  <text x="616" y="241" class="body">Merges NewUpdatingEnts; deferred stops</text>
+
+  <rect x="606" y="260" width="302" height="70" class="step" fill="#fef2f2" stroke="#fca5a5"/>
+  <text x="616" y="279" class="mono">3c. SGManager:Update(i)  [RUNS FIRST!]</text>
+  <text x="616" y="297" class="body">Timeouts -&gt; Timelines (PerformBufferedAction)</text>
+  <text x="616" y="313" class="body">-&gt; UpdateEvents() drains animover -&gt; idle</text>
+
+  <rect x="606" y="340" width="302" height="64" class="step" fill="#fef2f2" stroke="#fca5a5"/>
+  <text x="616" y="359" class="mono">3d. BrainManager:Update(i) [RUNS SECOND!]</text>
+  <text x="616" y="377" class="body">Sees fresh idle SG &amp; resolved DoAction on</text>
+  <text x="616" y="393" class="body">same tick i -&gt; picks next BT action immediately</text>
+
+  <!-- Phase 4 & 5: PostUpdate & PostPhysicsWallUpdate -->
+  <rect x="944" y="80" width="228" height="162" class="box" stroke="#c2410c"/>
+  <rect x="944" y="80" width="228" height="34" rx="8" fill="#ffedd5"/>
+  <text x="956" y="102" class="stitle" fill="#c2410c">4. PostUpdate(dt)</text>
+
+  <rect x="958" y="126" width="200" height="100" class="step" fill="#fff7ed" stroke="#fdba74"/>
+  <text x="968" y="146" class="mono">EmitterManager</text>
+  <text x="968" y="163" class="body">Particle emitters (guarded</text>
+  <text x="968" y="179" class="body">by IsServerPaused check)</text>
+  <text x="968" y="200" class="mono">UpdateLooper_PostUpdate</text>
+  <text x="968" y="216" class="body">Bone / follower alignment</text>
+
+  <rect x="944" y="258" width="228" height="162" class="box" stroke="#15803d"/>
+  <rect x="944" y="258" width="228" height="34" rx="8" fill="#dcfce7"/>
+  <text x="956" y="280" class="stitle" fill="#166534">5. PostPhysicsWall</text>
+
+  <rect x="958" y="304" width="200" height="100" class="step" fill="#f0fdf4" stroke="#86efac"/>
+  <text x="968" y="324" class="mono">walkableplatformmanager</text>
+  <text x="968" y="344" class="body">:PostUpdate(dt) syncs boat</text>
+  <text x="968" y="360" class="body">passengers &amp; platform</text>
+  <text x="968" y="376" class="body">attachments after physics</text>
+
+  <!-- Arrows between phases -->
+  <path d="M293,250 L313,250" class="edge" stroke="#334155" marker-end="url(#arr-dark)"/>
+  <path d="M570,250 L590,250" class="edge" stroke="#334155" marker-end="url(#arr-dark)"/>
+  <path d="M922,165 L942,165" class="edge" stroke="#334155" marker-end="url(#arr-dark)"/>
+  <path d="M1058,242 L1058,256" class="edge" stroke="#334155" marker-end="url(#arr-dark)"/>
+
+  <!-- Bottom Causality Callout -->
+  <rect x="28" y="442" width="1144" height="74" class="box" stroke="#7c3aed"/>
+  <text x="46" y="467" class="stitle" fill="#6d28d9">RPC Tick-Causality Lock (networkclientrpc.lua)</text>
+  <text x="46" y="489" class="body">If multiple client ticks arrive in one render frame, WallUpdate's HandleRPCQueue() executes only tick T and locks RPC_Timeline[sender] = T.</text>
+  <text x="46" y="506" class="body">Tick T+1 packets remain queued until the next 30 Hz StaticUpdate calls TickRPCQueue(), preserving exact per-tick simulation determinism.</text>
+  <path d="M442,258 L442,434 L160,434 L160,186" class="edge" stroke="#7c3aed" stroke-dasharray="5 4" marker-end="url(#arr-purple)"/>
+</svg>
