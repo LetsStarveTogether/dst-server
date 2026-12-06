@@ -144,7 +144,13 @@ Set `DST_SERVER_MOD_PROXY` to include the configured proxy in that check.
 ## Native Verification
 
 [`tests/rust/native_acceptance.py`](../tests/rust/native_acceptance.py) checks native 1/2/5-world save, stop and restart.
-Its Agent check saves two shards through the CLI, verifies both native catalogs and waits for clean shutdown.
+It checks both seeded shards from each engine and requires a single build per engine.
+On matching builds, generation attempts and companion `.meta` files must match.
+The `map compare-generated` command must report no differences.
+When builds differ, the check warns and records `cross_build` without claiming generation parity.
+`two/map-comparison.json` and `summary.json` record both builds, attempts, metadata comparisons and world differences.
+In both cases the Agent opens the Rust room in the game and checks both sessions and their portal links.
+It saves through the CLI and checks the native catalogs after restart.
 The probes also cover absolute and repeated restores, invalid sessions and synthetic player recovery.
 [`tests/rust/native_lifecycle.py`](../tests/rust/native_lifecycle.py) exercises Agent termination, child cleanup and recovery limits.
 [`tests/rust/probe_modes.py`](../tests/rust/probe_modes.py) checks templates against the real game and their enabled Mods.
@@ -174,6 +180,13 @@ The surface process wrote its snapshot and exited with SIGSEGV during the second
 The SDK returned `partial_failure` and reported that output had drained without a forced kill.
 Both shards reopened their saved sessions and exited normally in the third cycle.
 The cause of the surface crash is unknown.
+
+On build `765779`, we ran the offline probes directly on Linux with a separate home and temporary directory per operation.
+All five shards saved and restarted twice.
+During recovery catalog reads, individual shards then intermittently exited with SIGSEGV or SIGABRT after `Shutting down`.
+The probes opened one shard at a time.
+On a copy of the restored room, repeating the same targets reported no changes and preserved the world files.
+The SDK treats abnormal exits as failures even when a snapshot was written.
 
 The Agent reports abnormal Stop as failure and requires a fresh container.
 It retains exit signals and process cleanup results.
