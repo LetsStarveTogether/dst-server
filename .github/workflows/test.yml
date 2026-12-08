@@ -68,7 +68,7 @@ jobs:
 
       - name: Test native SDK
         run: |
-          cargo nextest run --locked -p dst-server --all-targets --profile ci
+          cargo nextest run --locked -p dst-server -p dst-worldgen --all-targets --profile ci
           cargo build --locked -p dst-server --bin dst-server --example rpc_fixture
 
       - name: Check Python facade and build tools

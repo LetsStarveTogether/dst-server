@@ -1,0 +1,189 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 820" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">DST Lua Scripts Architecture Overview (Build 765779)</title>
+  <desc id="arch-desc">Layered map of Don't Starve Together's C++ engine singletons, dst-server -cloudserver IPC bridge, Main Sim Lua VM subsystems, Isolated Worldgen VM, and 4,113-file distribution.</desc>
+  <defs>
+    <style>
+      .bg { fill: #f8f6f0; }
+      .panel { fill: #ffffff; stroke-width: 2; rx: 12; }
+      .card { fill: #fcfbf7; stroke-width: 1.6; rx: 8; }
+      .h1 { font: 700 24px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; fill: #1e293b; }
+      .sub { font: 400 13.5px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+      .sec { font: 700 15px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+      .ctitle { font: 700 13.5px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+      .cbody { font: 400 12px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; fill: #334155; }
+      .mono { font: 600 11.5px "JetBrains Mono", "SFMono-Regular", Consolas, monospace; fill: #1e293b; }
+      .bar-lbl { font: 700 11px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; fill: #ffffff; }
+      .edge { fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+      .dash { stroke-dasharray: 6 4; }
+    </style>
+    <marker id="arr-blue" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M1,1 L8,5 L1,9" fill="none" stroke="#2563eb" stroke-width="1.8"/>
+    </marker>
+    <marker id="arr-rose" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M1,1 L8,5 L1,9" fill="none" stroke="#be123c" stroke-width="1.8"/>
+    </marker>
+    <marker id="arr-green" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M1,1 L8,5 L1,9" fill="none" stroke="#15803d" stroke-width="1.8"/>
+    </marker>
+  </defs>
+
+  <rect width="1240" height="820" class="bg"/>
+
+  <!-- Header -->
+  <text x="32" y="40" class="h1">Don't Starve Together -- Lua Runtime &amp; Module Architecture</text>
+  <text x="32" y="62" class="sub">Snapshot: Klei Build 765779 (7694d415) | 4,113 Tracked Files (4,098 Lua Modules, ~1.44M Lines + 15 Localization/Config Files)</text>
+
+  <!-- Proportional File Scale Bar (Width = 1176) -->
+  <g transform="translate(32, 78)">
+    <rect x="0" y="0" width="464" height="28" rx="5" fill="#0f766e"/>
+    <text x="12" y="18" class="bar-lbl">prefabs/ 1,624 (39.5%)</text>
+
+    <rect x="467" y="0" width="239" height="28" rx="5" fill="#2563eb"/>
+    <text x="477" y="18" class="bar-lbl">components/ 835 (20.3%)</text>
+
+    <rect x="709" y="0" width="140" height="28" rx="5" fill="#7c3aed"/>
+    <text x="717" y="18" class="bar-lbl">AI/SG 492 (12.0%)</text>
+
+    <rect x="852" y="0" width="128" height="28" rx="5" fill="#15803d"/>
+    <text x="860" y="18" class="bar-lbl">map/ 447 (10.9%)</text>
+
+    <rect x="983" y="0" width="116" height="28" rx="5" fill="#c2410c"/>
+    <text x="991" y="18" class="bar-lbl">UI 410 (10.0%)</text>
+
+    <rect x="1102" y="0" width="74" height="28" rx="5" fill="#475569"/>
+    <text x="1108" y="18" class="bar-lbl">root+ 305</text>
+  </g>
+
+  <!-- Left Column: C++ Engine & dst-server Host Bridge -->
+  <rect x="32" y="126" width="320" height="440" class="panel" stroke="#2563eb"/>
+  <rect x="32" y="126" width="320" height="36" rx="10" fill="#dbeafe"/>
+  <text x="48" y="149" class="sec" fill="#1d4ed8">C++ Engine Binary (Closed-Source)</text>
+
+  <rect x="48" y="176" width="288" height="106" class="card" stroke="#93c5fd"/>
+  <text x="60" y="197" class="ctitle">Global Engine Singletons</text>
+  <text x="60" y="216" class="mono">TheSim | TheNet | TheShard</text>
+  <text x="60" y="234" class="mono">WorldSim | TheInventory | TheInputProxy</text>
+  <text x="60" y="253" class="cbody">Owns OS loop, SimReset, spatial broadphase,</text>
+  <text x="60" y="270" class="cbody">session/snapshot I/O, FMOD, and bitstreams.</text>
+
+  <rect x="48" y="294" width="288" height="126" class="card" stroke="#93c5fd"/>
+  <text x="60" y="315" class="ctitle">42 Native Entity Proxies (entity:Add*)</text>
+  <text x="60" y="334" class="mono">Transform | Physics | AnimState</text>
+  <text x="60" y="352" class="mono">Network | SoundEmitter | LightWatcher</text>
+  <text x="60" y="370" class="mono">Map | Pathfinder | MiniMapEntity</text>
+  <text x="60" y="390" class="cbody">C++ tags &amp; 13 net_* primitives replicate</text>
+  <text x="60" y="407" class="cbody">automatically across relevancy (&lt;= 64u).</text>
+
+  <rect x="48" y="432" width="288" height="118" class="card" stroke="#93c5fd"/>
+  <text x="60" y="453" class="ctitle">5 Per-Frame Engine Callbacks</text>
+  <text x="60" y="472" class="mono">1. WallUpdate(dt)     [Always runs]</text>
+  <text x="60" y="489" class="mono">2. StaticUpdate(dt)   [Always, 30 Hz]</text>
+  <text x="60" y="506" class="mono">3. Update(dt)         [Unpaused, 30 Hz]</text>
+  <text x="60" y="523" class="mono">4. PostUpdate(dt)     [Emitters/Looper]</text>
+  <text x="60" y="540" class="mono">5. PostPhysicsWallUpdate [Platforms]</text>
+
+  <!-- Bottom-Left: dst-server Host Agent -->
+  <rect x="32" y="586" width="320" height="206" class="panel" stroke="#be123c"/>
+  <rect x="32" y="586" width="320" height="36" rx="10" fill="#ffe4e6"/>
+  <text x="48" y="609" class="sec" fill="#be123c">dst-server Rust Agent Bridge</text>
+
+  <rect x="48" y="634" width="288" height="142" class="card" stroke="#fda4af"/>
+  <text x="60" y="654" class="ctitle">Zero-Mod -cloudserver Pipe IPC</text>
+  <text x="60" y="673" class="mono">globalvariableoverrides.lua (main:372)</text>
+  <text x="60" y="692" class="cbody">FD 3 -&gt; ExecuteConsoleCommand (DST_RPC|)</text>
+  <text x="60" y="709" class="cbody">FD 4 &lt;- TheSim:LuaPrintRemote:</text>
+  <text x="60" y="728" class="mono">DST_DRIVER|  DST_CONTROL|</text>
+  <text x="60" y="745" class="mono">DST_RPC|     DST_OTEL| (ring buffer)</text>
+  <text x="60" y="764" class="cbody">Strict RFC 8259 JSON (dst_server/wire.lua)</text>
+
+  <!-- Right Top: Main Sim Lua VM -->
+  <rect x="392" y="126" width="816" height="476" class="panel" stroke="#0f766e"/>
+  <rect x="392" y="126" width="816" height="36" rx="10" fill="#ccfbf1"/>
+  <text x="410" y="149" class="sec" fill="#0f766e">Main Sim Lua 5.1 VM (scripts/main.lua -- MAIN = 1, recreated on SimReset)</text>
+
+  <!-- 6 Subsystem Cards inside Main VM (2x3 Grid) -->
+  <!-- Row 1 -->
+  <rect x="410" y="176" width="252" height="196" class="card" stroke="#5eead4"/>
+  <text x="422" y="197" class="ctitle">runtime/ -- Boot, Loop &amp; RPC</text>
+  <text x="422" y="216" class="mono">main / mainfunctions / gamelogic</text>
+  <text x="422" y="234" class="mono">scheduler / networkclientrpc</text>
+  <text x="422" y="255" class="cbody">- strict.lua + Class property setters</text>
+  <text x="422" y="273" class="cbody">- DoTaskInTime(0) -&gt; tick n + 1</text>
+  <text x="422" y="291" class="cbody">- 136 RPC / 15 CLIENT / 15 SHARD</text>
+  <text x="422" y="309" class="cbody">- RPC_Timeline per-tick causality</text>
+  <text x="422" y="327" class="cbody">- SaveGame + DataDumper + v5.27</text>
+  <text x="422" y="345" class="cbody">- ModManager isolated env sandbox</text>
+
+  <rect x="674" y="176" width="252" height="196" class="card" stroke="#c4b5fd"/>
+  <text x="686" y="197" class="ctitle">entities/ -- ECS, Replicas &amp; Actions</text>
+  <text x="686" y="216" class="mono">entityscript / entityreplica</text>
+  <text x="686" y="234" class="mono">actions (308) / componentactions</text>
+  <text x="686" y="255" class="cbody">- 816 master components + 19 replicas</text>
+  <text x="686" y="273" class="cbody">- 15 SetClassifiedTarget prefabs</text>
+  <text x="686" y="291" class="cbody">- 221 byte-ID action collectors</text>
+  <text x="686" y="309" class="cbody">- SourceModifierList (117x usage)</text>
+  <text x="686" y="327" class="cbody">- 3 topologies: Master, Predicted</text>
+  <text x="686" y="345" class="cbody">  (preview_cb), Direct (non_preview)</text>
+
+  <rect x="938" y="176" width="252" height="196" class="card" stroke="#c4b5fd"/>
+  <text x="950" y="197" class="ctitle">ai/ -- StateGraphs &amp; Brains</text>
+  <text x="950" y="216" class="mono">stategraph (264) / brain (199)</text>
+  <text x="950" y="234" class="mono">behaviourtree / behaviours (29)</text>
+  <text x="950" y="255" class="cbody">- SGManager 4-bucket 0-idle scheduler</text>
+  <text x="950" y="273" class="cbody">- State-stamped bufferedevents</text>
+  <text x="950" y="291" class="cbody">- SGwilson vs SGwilson_client lag sync</text>
+  <text x="950" y="309" class="cbody">- Brains destroyed to nil on sleep</text>
+  <text x="950" y="327" class="cbody">- SGManager ticks BEFORE BrainManager</text>
+  <text x="950" y="345" class="cbody">  in Update(dt) (0 wasted idle ticks)</text>
+
+  <!-- Row 2 -->
+  <rect x="410" y="386" width="252" height="198" class="card" stroke="#86efac"/>
+  <text x="422" y="407" class="ctitle">world/ -- Live Multi-Shard Sim</text>
+  <text x="422" y="426" class="mono">TheWorld + .net + .shard</text>
+  <text x="422" y="444" class="mono">forest / cave / virtualroomset</text>
+  <text x="422" y="465" class="cbody">- Clock, Moon, NightmareClock, Seasons</text>
+  <text x="422" y="483" class="cbody">- Lunar Hail &amp; Cave Acid Rain + Quakes</text>
+  <text x="422" y="501" class="cbody">- Undertile temporary tiles &amp; Dock BFS</text>
+  <text x="422" y="519" class="cbody">- Atrium resetruins &amp; RiftSpawner</text>
+  <text x="422" y="537" class="cbody">- Virtual Rooms: 19-room Vault &amp;</text>
+  <text x="422" y="555" class="cbody">  in-place Charlie Boss Arena morph</text>
+
+  <rect x="674" y="386" width="252" height="198" class="card" stroke="#fdba74"/>
+  <text x="686" y="407" class="ctitle">gameplay/ -- Rules &amp; Formulas</text>
+  <text x="686" y="426" class="mono">player_common / combat / builder</text>
+  <text x="686" y="444" class="mono">cooking / farming_manager / boat</text>
+  <text x="686" y="465" class="cbody">- 19 survivors + 12 32-bit skill trees</text>
+  <text x="686" y="483" class="cbody">- Physical vs Planar 13-step damage</text>
+  <text x="686" y="501" class="cbody">- Sanity vs Lunacy &amp; Crock Pot priority</text>
+  <text x="686" y="519" class="cbody">- Zero-sum 3-nutrient Giant Crops</text>
+  <text x="686" y="537" class="cbody">- 958 Recipe2 + 0.7^n boat mast decay</text>
+  <text x="686" y="555" class="cbody">- Lunar vs Shadow alignments &amp; Stage</text>
+
+  <rect x="938" y="386" width="252" height="198" class="card" stroke="#fdba74"/>
+  <text x="950" y="407" class="ctitle">frontend/ -- UI, Data &amp; Media</text>
+  <text x="950" y="426" class="mono">input / frontend / playerhud</text>
+  <text x="950" y="444" class="mono">tuning / strings / prefabskins</text>
+  <text x="950" y="465" class="cbody">- TheFrontEnd consumes input before</text>
+  <text x="950" y="483" class="cbody">  PlayerController; 7 controller schemes</text>
+  <text x="950" y="501" class="cbody">- 136 Screens + 274 Widgets (Redux)</text>
+  <text x="950" y="519" class="cbody">- DoRecipeClick -&gt; builder_replica RPC</text>
+  <text x="950" y="537" class="cbody">- 1,846 skins (PREFAB_SKINS_IDS wire)</text>
+  <text x="950" y="555" class="cbody">- 1,915 Scrapbook + 10-bus FMOD + LUTs</text>
+
+  <!-- Right Bottom: Isolated Worldgen VM -->
+  <rect x="392" y="622" width="816" height="170" class="panel" stroke="#15803d"/>
+  <rect x="392" y="622" width="816" height="36" rx="10" fill="#dcfce7"/>
+  <text x="410" y="645" class="sec" fill="#15803d">Isolated Worldgen Worker VM (scripts/worldgen_main.lua -- WORLDGEN_MAIN = 1, mirrored in crates/dst-worldgen)</text>
+
+  <rect x="410" y="670" width="780" height="106" class="card" stroke="#86efac"/>
+  <text x="424" y="692" class="mono">GEN_PARAMETERS -&gt; Level -&gt; PrefabSwaps -&gt; ChooseTasks -&gt; AddSetPeices -&gt; forest_map.Generate (up to 5 tries)</text>
+  <text x="424" y="714" class="cbody">1. Story Graph (storygen.lua): Lock-and-Key task linking (LinkNodesByKeys on Forest vs RestrictNodesByKey on Cave), BG/Blocker/Cove subnodes.</text>
+  <text x="424" y="734" class="cbody">2. C++ WorldSim + Post-Passes: Voronoi -&gt; Tilemap -&gt; Roads -&gt; Bitmask Mazes &amp; 343 Static Layouts -&gt; Ocean Noise -&gt; Monkey Docks -&gt; Archive.</text>
+  <text x="424" y="754" class="cbody">3. Output: CheckMapSaveData -&gt; AddWorldEntities (pocket containers at 0,0) -&gt; chunked DataDumper strings (map, meta, ents[prefab]).</text>
+
+  <!-- Cross-Boundary Connector Arrows -->
+  <path d="M352,320 L390,320" class="edge" stroke="#2563eb" marker-end="url(#arr-blue)"/>
+  <path d="M352,685 L372,685 L372,260 L390,260" class="edge" stroke="#be123c" marker-end="url(#arr-rose)"/>
+  <path d="M352,240 L378,240 L378,710 L390,710" class="edge dash" stroke="#15803d" marker-end="url(#arr-green)"/>
+  <path d="M800,622 L800,604" class="edge dash" stroke="#15803d" marker-end="url(#arr-green)"/>
+</svg>

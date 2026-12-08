@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1220 620" role="img" aria-labelledby="net-title net-desc">
+  <title id="net-title">DST 3-Tier Server-to-Client State Replication and Prediction Topology</title>
+  <desc id="net-desc">Shows how authoritative Master Sim components project state across Public Replicas/Tags, Target-Scoped Classified Prefabs, and Global World/Shard Network entities to Client UI and Prediction.</desc>
+  <defs>
+    <style>
+      .bg { fill: #f8f6f0; }
+      .panel { fill: #ffffff; stroke-width: 2; rx: 12; }
+      .tier { stroke-width: 1.8; rx: 9; }
+      .card { fill: #fcfbf7; stroke-width: 1.5; rx: 7; }
+      .h1 { font: 700 21px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; fill: #1e293b; }
+      .sub { font: 400 13px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+      .sec { font: 700 14.5px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+      .ctitle { font: 700 13px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+      .body { font: 400 12px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; fill: #334155; }
+      .mono { font: 600 11.5px "JetBrains Mono", "SFMono-Regular", Consolas, monospace; fill: #1e293b; }
+      .edge { fill: none; stroke-width: 2.2; stroke-linecap: round; }
+    </style>
+    <marker id="arr-b" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M1,1 L8,5 L1,9" fill="none" stroke="#2563eb" stroke-width="1.8"/>
+    </marker>
+    <marker id="arr-p" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M1,1 L8,5 L1,9" fill="none" stroke="#7c3aed" stroke-width="1.8"/>
+    </marker>
+    <marker id="arr-g" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M1,1 L8,5 L1,9" fill="none" stroke="#0f766e" stroke-width="1.8"/>
+    </marker>
+    <marker id="arr-o" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M1,1 L8,5 L1,9" fill="none" stroke="#c2410c" stroke-width="1.8"/>
+    </marker>
+  </defs>
+
+  <rect width="1220" height="620" class="bg"/>
+
+  <text x="28" y="36" class="h1">Three-Tier Server-to-Client Replication &amp; Prediction Topology</text>
+  <text x="28" y="58" class="sub">Clients never instantiate authoritative inst.components.*; all action discovery, HUD badges, and lag-compensated states read from Tiers 1-3.</text>
+
+  <!-- Left Panel: Master Sim -->
+  <rect x="28" y="78" width="290" height="430" class="panel" stroke="#c2410c"/>
+  <rect x="28" y="78" width="290" height="34" rx="10" fill="#ffedd5"/>
+  <text x="44" y="100" class="sec" fill="#c2410c">Master Sim (ismastersim = true)</text>
+
+  <rect x="44" y="126" width="258" height="114" class="card" stroke="#fdba74"/>
+  <text x="56" y="146" class="ctitle">Authoritative Components (816)</text>
+  <text x="56" y="165" class="mono">inst.components.health / combat</text>
+  <text x="56" y="182" class="mono">inventory / container / builder</text>
+  <text x="56" y="201" class="body">Class property setters (props) push</text>
+  <text x="56" y="217" class="body">mutations into replicas &amp; classifieds</text>
+  <text x="56" y="232" class="body">automatically on field assignment.</text>
+
+  <rect x="44" y="254" width="258" height="110" class="card" stroke="#fdba74"/>
+  <text x="56" y="274" class="ctitle">Authoritative SG &amp; AI</text>
+  <text x="56" y="293" class="mono">SGwilson + Creature SG / Brains</text>
+  <text x="56" y="312" class="body">- Mirrors 20 SGTagsToEntTags</text>
+  <text x="56" y="328" class="body">- Pulses currentstate:set_local(0)</text>
+  <text x="56" y="344" class="body">- Fast-forwards remote action 1 tick</text>
+
+  <rect x="44" y="378" width="258" height="114" class="card" stroke="#fdba74"/>
+  <text x="56" y="398" class="ctitle">World &amp; Cluster Authorities</text>
+  <text x="56" y="417" class="mono">TheWorld + TheWorld.shard</text>
+  <text x="56" y="436" class="body">Drives clock, seasons, weather,</text>
+  <text x="56" y="452" class="body">rifts, and relays cross-shard state</text>
+  <text x="56" y="468" class="body">via 11 shard_* sync components.</text>
+
+  <!-- Center Column: 3 Network Replication Tiers -->
+  <!-- Tier 1 -->
+  <rect x="364" y="78" width="460" height="132" class="tier" fill="#eff6ff" stroke="#2563eb"/>
+  <text x="380" y="101" class="sec" fill="#1d4ed8">Tier 1: Public Entity State (All Clients in &lt;= 64u Relevancy)</text>
+  <text x="380" y="123" class="mono">C++ Entity Tags ("_combat", "busy", "isdead", "CHOP_workable")</text>
+  <text x="380" y="142" class="mono">inst.actionreplica.actioncomponents (net_bytearray, IDs 1..221)</text>
+  <text x="380" y="161" class="mono">19 *_replica.lua Public NetVars (_target, _stacksize, _iswet, _issane)</text>
+  <text x="380" y="183" class="body">Gated on client by ValidateReplicaComponent: returns replica iff HasTag("_cmp").</text>
+  <text x="380" y="199" class="body">Removing a component swaps "_cmp" -&gt; "__cmp" to preserve C++ netvar layout.</text>
+
+  <!-- Tier 2 -->
+  <rect x="364" y="226" width="460" height="142" class="tier" fill="#f5f3ff" stroke="#7c3aed"/>
+  <text x="380" y="249" class="sec" fill="#6d28d9">Tier 2: Target-Scoped Private State (15 *_classified Prefabs)</text>
+  <text x="380" y="271" class="mono">inst.Network:SetClassifiedTarget(owning_player | nil | self)</text>
+  <text x="380" y="290" class="mono">player_classified (~110 netvars) | inventory_classified | wx78_classified</text>
+  <text x="380" y="309" class="mono">container_classified | inventoryitem_classified | sentient weapons</text>
+  <text x="380" y="331" class="body">- Replicates ONLY to target player (or all viewers if container opencount &gt; 1).</text>
+  <text x="380" y="349" class="body">- Fires local dirty events ("healthdelta", "itemget", "refreshcrafting").</text>
+
+  <!-- Tier 3 -->
+  <rect x="364" y="384" width="460" height="124" class="tier" fill="#f0fdfa" stroke="#0f766e"/>
+  <text x="380" y="407" class="sec" fill="#0f766e">Tier 3: Global Always-Awake World State (6 *_network Prefabs)</text>
+  <text x="380" y="429" class="mono">TheWorld.net (forest_network / cave_network, SetCanSleep(false))</text>
+  <text x="380" y="448" class="mono">clock | seasons | weather / caveweather | nightmareclock | quaker | voter</text>
+  <text x="380" y="470" class="body">Dirty callbacks update TheWorld.components.worldstate and trigger</text>
+  <text x="380" y="488" class="body">entity and component WatchWorldState(var, fn) subscribers everywhere.</text>
+
+  <!-- Right Panel: Client Sim -->
+  <rect x="870" y="78" width="322" height="430" class="panel" stroke="#1e293b"/>
+  <rect x="870" y="78" width="322" height="34" rx="10" fill="#e2e8f0"/>
+  <text x="886" y="100" class="sec" fill="#0f172a">Client Sim (ismastersim = false)</text>
+
+  <rect x="886" y="126" width="290" height="106" class="card" stroke="#94a3b8"/>
+  <text x="898" y="146" class="ctitle">Action Discovery (No Components)</text>
+  <text x="898" y="165" class="mono">PlayerActionPicker + CollectActions</text>
+  <text x="898" y="184" class="body">Resolves SCENE / USEITEM / POINT /</text>
+  <text x="898" y="200" class="body">EQUIPPED / INVENTORY actions purely</text>
+  <text x="898" y="216" class="body">from actioncomponents IDs &amp; replicas.</text>
+
+  <rect x="886" y="246" width="290" height="120" class="card" stroke="#94a3b8"/>
+  <text x="898" y="266" class="ctitle">Lag-Compensated Movement &amp; SG</text>
+  <text x="898" y="285" class="mono">LocoMotor + SGwilson_client</text>
+  <text x="898" y="304" class="body">- Holds *_lag anim until currentstate</text>
+  <text x="898" y="320" class="body">  matches server_states (2s timeout)</text>
+  <text x="898" y="336" class="body">- Or runs full local autopredict</text>
+  <text x="898" y="352" class="body">- Aborts on nopredict / pausepredict</text>
+
+  <rect x="886" y="380" width="290" height="112" class="card" stroke="#94a3b8"/>
+  <text x="898" y="400" class="ctitle">PlayerHud &amp; Optimistic Stack Proxy</text>
+  <text x="898" y="419" class="mono">PlayerHud + EntityScriptProxy</text>
+  <text x="898" y="438" class="body">Wraps split stacks with per-slot</text>
+  <text x="898" y="454" class="body">stackable_preview_context so 1 item</text>
+  <text x="898" y="470" class="body">displays 2 counts during RPC RTT.</text>
+
+  <!-- Forward Arrows: Master -> Tiers -> Client -->
+  <path d="M318,150 L362,150" class="edge" stroke="#2563eb" marker-end="url(#arr-b)"/>
+  <path d="M318,285 L362,285" class="edge" stroke="#7c3aed" marker-end="url(#arr-p)"/>
+  <path d="M318,440 L362,440" class="edge" stroke="#0f766e" marker-end="url(#arr-g)"/>
+
+  <path d="M824,150 L868,150" class="edge" stroke="#2563eb" marker-end="url(#arr-b)"/>
+  <path d="M824,295 L868,295" class="edge" stroke="#7c3aed" marker-end="url(#arr-p)"/>
+  <path d="M824,440 L868,440" class="edge" stroke="#0f766e" marker-end="url(#arr-g)"/>
+
+  <!-- Bottom Return Channel: Client -> Server RPC -->
+  <rect x="28" y="528" width="1164" height="68" class="panel" stroke="#c2410c"/>
+  <text x="48" y="553" class="sec" fill="#c2410c">Client -&gt; Server Untrusted Return Path: SendRPCToServer (136 RPC Handlers) &amp; Slash Commands</text>
+  <text x="48" y="575" class="body">Rate-limited (&lt;= 20 + 5*mods queued/sender), tick-serialized via RPC_Timeline, range-checked (&lt;= 64u), boat-coord transformed, and skin-ownership verified.</text>
+  <path d="M1030,508 L1030,526" class="edge" stroke="#c2410c"/>
+  <path d="M170,528 L170,510" class="edge" stroke="#c2410c" marker-end="url(#arr-o)"/>
+</svg>

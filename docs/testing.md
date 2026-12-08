@@ -19,7 +19,7 @@ cargo nextest run --locked -p dst-server -E 'test(recovery)'
 Run the regular Rust and Lua suites with the same commands as CI.
 
 ```sh
-cargo nextest run --locked -p dst-server --all-targets
+cargo nextest run --locked -p dst-server -p dst-worldgen --all-targets --profile ci
 cargo build --locked -p dst-server --bin dst-server --example rpc_fixture
 uv run --locked --only-group dev pytest tests/lua
 ```

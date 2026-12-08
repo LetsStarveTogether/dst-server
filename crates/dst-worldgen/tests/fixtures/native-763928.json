@@ -1,0 +1,1466 @@
+{
+  "cases": {
+    "c12346": {
+      "attempt": 2,
+      "map": {
+        "adj": true,
+        "height": 431,
+        "layers": {
+          "nav": "e35db6730ffa5c9054b6647ef0f8c71eeb5bc7b625cfa71e9088e8f1ef2d2987",
+          "nodeidtilemap": "63bcb25a8da2256c36d17858082beff3cf61c0e24d23ae342ffade30b2f39719",
+          "tiledata": "74a135b089769e07923c0003640e5b9e122abf4d1c34fbe4296604ca441d85c1",
+          "tiles": "76a4f93a11661a1f19807ff7c4e0b3e87e00cd4667a1bb3c9f59476939760fd8"
+        },
+        "persistdata": false,
+        "width": 431
+      },
+      "normalized_native_world_sha256": "8efa6188a179c38cab05846b27c91c69aa675160f7029108e4f965e836658831",
+      "overrides": {
+        "world_size": "small"
+      },
+      "prefab_swaps": [
+        "regular grass",
+        "regular twigs",
+        "juicy berries"
+      ],
+      "preset": "DST_CAVE",
+      "seed": 12346,
+      "tasks": [
+        {
+          "id": "MudWorld",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "TentaclePillar"
+          ]
+        },
+        {
+          "id": "MudCave",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "FarmingBoon",
+            "MiscBoon"
+          ]
+        },
+        {
+          "id": "MudLights",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "MudPit",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "TentaclePillar",
+            "ResurrectionStone"
+          ]
+        },
+        {
+          "id": "BigBatCave",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "TentaclePillar"
+          ]
+        },
+        {
+          "id": "RockyLand",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "TentaclePillar"
+          ]
+        },
+        {
+          "id": "RedForest",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "TentaclePillar"
+          ]
+        },
+        {
+          "id": "GreenForest",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "TentaclePillar"
+          ]
+        },
+        {
+          "id": "BlueForest",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "TentaclePillar",
+            "skeleton_notplayer"
+          ]
+        },
+        {
+          "id": "SpillagmiteCaverns",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "TentaclePillar"
+          ]
+        },
+        {
+          "id": "MoonCaveForest",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "ArchiveMaze",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "CaveExitTask1",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "CaveExitTask2",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "CaveExitTask3",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "CaveExitTask4",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "CaveExitTask5",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "CaveExitTask6",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "CaveExitTask7",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "CaveExitTask8",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "CaveExitTask9",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "CaveExitTask10",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "CentipedeCaveTask",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "ResurrectionStone",
+            "TentaclePillarToAtrium"
+          ]
+        },
+        {
+          "id": "ToadStoolTask1",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "ToadStoolTask2",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "ToadStoolTask3",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "LichenLand",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "Residential",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "Military",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "Sacred",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "TheLabyrinth",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "SacredAltar",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "AtriumMaze",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "CaveSwamp",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "SwampySinkhole",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "TentaclePillar"
+          ]
+        },
+        {
+          "id": "SpiderLand",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "BatCloister",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "TentaclePillar"
+          ]
+        },
+        {
+          "id": "MuddySacred",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "CookingBoon"
+          ]
+        },
+        {
+          "id": "Residential3",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "Level2WoodBoon"
+          ]
+        },
+        {
+          "id": "PleasantSinkhole",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "Ice Hounds"
+          ]
+        },
+        {
+          "id": "CaveJungle",
+          "random_set_pieces": [],
+          "set_pieces": []
+        }
+      ]
+    },
+    "s12346": {
+      "attempt": 1,
+      "map": {
+        "adj": true,
+        "height": 441,
+        "layers": {
+          "nav": "200b6d4d9e38f563afe0df224905fa0f02f0c758e0988eccb4508ee05d5aebc9",
+          "nodeidtilemap": "6a365fe0669d8869bba60d57746ef3b295a7bcf4f66c24673289cf4dba5400a2",
+          "tiledata": "8b363d38a94e7c54bcc5f9ef510f2cd4e34cba706a73992d7e77fd8c959286ea",
+          "tiles": "be9e30c5d365323d33f26b4f348438c56c07c2c23608724f55e3ff5e884ffb36"
+        },
+        "persistdata": false,
+        "width": 441
+      },
+      "normalized_native_world_sha256": "c2a05d67382d3ab9d507a1fcc1422606733d4b500965516ae1357c37e72d692a",
+      "overrides": {
+        "roads": "never",
+        "world_size": "small"
+      },
+      "prefab_swaps": [
+        "regular grass",
+        "regular twigs",
+        "juicy berries"
+      ],
+      "preset": "SURVIVAL_TOGETHER",
+      "seed": 12346,
+      "tasks": [
+        {
+          "id": "Make a pick",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "CaveEntrance",
+            "MooseNest",
+            "WormholeGrass"
+          ]
+        },
+        {
+          "id": "Dig that rock",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "WormholeGrass"
+          ]
+        },
+        {
+          "id": "Great Plains",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "Level2RockBoon",
+            "ResurrectionStone"
+          ]
+        },
+        {
+          "id": "Squeltch",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "CaveEntrance",
+            "FarmingBoon",
+            "WormholeGrass"
+          ]
+        },
+        {
+          "id": "Beeeees!",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "CaveEntrance",
+            "Level2WoodBoon",
+            "MooseNest"
+          ]
+        },
+        {
+          "id": "Speak to the king",
+          "random_set_pieces": [
+            "Sculptures_2",
+            "Chessy_2"
+          ],
+          "set_pieces": [
+            "CaveEntrance",
+            "MooseNest",
+            "WormholeGrass",
+            "ResurrectionStone"
+          ]
+        },
+        {
+          "id": "Forest hunters",
+          "random_set_pieces": [
+            "Maxwell5"
+          ],
+          "set_pieces": [
+            "CaveEntrance",
+            "MooseNest"
+          ]
+        },
+        {
+          "id": "Badlands",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "MiscBoon"
+          ]
+        },
+        {
+          "id": "For a nice walk",
+          "random_set_pieces": [
+            "Chessy_6"
+          ],
+          "set_pieces": [
+            "CaveEntrance",
+            "MooseNest",
+            "WormholeGrass"
+          ]
+        },
+        {
+          "id": "Lightning Bluff",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "RockBoon"
+          ]
+        },
+        {
+          "id": "MoonIsland_IslandShards",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "MoonIsland_Beach",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "MoonIsland_Forest",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "MoonIsland_Baths",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "BathbombedHotspring"
+          ]
+        },
+        {
+          "id": "MoonIsland_Mine",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "MoonAltarRockGlass",
+            "MoonAltarRockSeed",
+            "MoonAltarRockIdol",
+            "MoonFissures"
+          ]
+        },
+        {
+          "id": "Befriend the pigs",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "CaveEntrance",
+            "MooseNest",
+            "WormholeGrass"
+          ]
+        },
+        {
+          "id": "The hunters",
+          "random_set_pieces": [
+            "Sculptures_1"
+          ],
+          "set_pieces": [
+            "CaveEntrance",
+            "Beefalo Farm",
+            "WormholeGrass"
+          ]
+        },
+        {
+          "id": "MooseBreedingTask",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "Level2GrassBoon",
+            "GrassBoon"
+          ]
+        },
+        {
+          "id": "Killer bees!",
+          "random_set_pieces": [
+            "Chessy_4"
+          ],
+          "set_pieces": [
+            "CaveEntrance"
+          ]
+        },
+        {
+          "id": "Make a Beehat",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "CookingBoon",
+            "CaveEntrance",
+            "MooseNest",
+            "WormholeGrass"
+          ]
+        }
+      ]
+    },
+    "s20261118": {
+      "attempt": 1,
+      "map": {
+        "adj": true,
+        "height": 366,
+        "layers": {
+          "nav": "9aae2406520f11b50e26a76e0a9138b230e15e7a195c9325c87aea06d8614f01",
+          "nodeidtilemap": "8c2d4447b88bb927b7fc1510bbbfdc988c41b277dcfccccffab911105c5cc475",
+          "tiledata": "89d40666b3437a1ec471f1e3ae328f9fd85b7be1b9f0b688b0a62233d333b434",
+          "tiles": "fa1d99e0beddfa224b96ce064aca5ed70447288f4a52dc8a59e51349da8a8e47"
+        },
+        "persistdata": false,
+        "width": 366
+      },
+      "normalized_native_world_sha256": "0b1700f9ed848ccce2c2e2c9f6cd3001a6ae1facec1199b34ee9a71f657ec954",
+      "overrides": {
+        "roads": "never",
+        "world_size": "small"
+      },
+      "prefab_swaps": [
+        "regular grass",
+        "regular twigs",
+        "regular berries"
+      ],
+      "preset": "SURVIVAL_TOGETHER",
+      "seed": 20261118,
+      "tasks": [
+        {
+          "id": "Make a pick",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "CaveEntrance",
+            "MooseNest",
+            "WormholeGrass"
+          ]
+        },
+        {
+          "id": "Dig that rock",
+          "random_set_pieces": [
+            "Sculptures_1"
+          ],
+          "set_pieces": [
+            "CaveEntrance",
+            "Level2WoodBoon",
+            "FishingBoon",
+            "WormholeGrass",
+            "WoodBoon"
+          ]
+        },
+        {
+          "id": "Great Plains",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "CaveEntrance"
+          ]
+        },
+        {
+          "id": "Squeltch",
+          "random_set_pieces": [
+            "Maxwell1"
+          ],
+          "set_pieces": [
+            "CaveEntrance",
+            "ResurrectionStone"
+          ]
+        },
+        {
+          "id": "Beeeees!",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "MooseNest",
+            "ResurrectionStone"
+          ]
+        },
+        {
+          "id": "Speak to the king",
+          "random_set_pieces": [
+            "Maxwell7"
+          ],
+          "set_pieces": [
+            "CaveEntrance",
+            "MooseNest",
+            "WormholeGrass",
+            "Level2GrassBoon",
+            "GrassBoon"
+          ]
+        },
+        {
+          "id": "Forest hunters",
+          "random_set_pieces": [
+            "Maxwell3"
+          ],
+          "set_pieces": [
+            "CaveEntrance",
+            "MooseNest",
+            "WormholeGrass"
+          ]
+        },
+        {
+          "id": "Badlands",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "hound_rocks",
+            "WormholeGrass"
+          ]
+        },
+        {
+          "id": "For a nice walk",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "CaveEntrance",
+            "MooseNest",
+            "FishingBoon",
+            "WormholeGrass"
+          ]
+        },
+        {
+          "id": "Lightning Bluff",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "MoonIsland_IslandShards",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "MoonIsland_Beach",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "MoonIsland_Forest",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "MoonFissures"
+          ]
+        },
+        {
+          "id": "MoonIsland_Baths",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "BathbombedHotspring"
+          ]
+        },
+        {
+          "id": "MoonIsland_Mine",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "MoonAltarRockGlass",
+            "MoonAltarRockSeed",
+            "MoonAltarRockIdol"
+          ]
+        },
+        {
+          "id": "Mole Colony Deciduous",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "Mole Colony Rocks",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "RockBoon",
+            "WeaponBoon"
+          ]
+        },
+        {
+          "id": "Magic meadow",
+          "random_set_pieces": [
+            "Maxwell5",
+            "Sculptures_5"
+          ],
+          "set_pieces": [
+            "CaveEntrance",
+            "MooseNest",
+            "Sleeping Spider",
+            "WormholeGrass"
+          ]
+        },
+        {
+          "id": "Make a Beehat",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "CaveEntrance",
+            "MooseNest"
+          ]
+        },
+        {
+          "id": "Frogs and bugs",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "CaveEntrance",
+            "MooseNest",
+            "WormholeGrass"
+          ]
+        }
+      ]
+    }
+  },
+  "held_out": {
+    "next_unit": 0.17300133760389902,
+    "overrides": {
+      "roads": "never",
+      "world_size": "small"
+    },
+    "prefab_swaps": [
+      "regular grass",
+      "regular twigs",
+      "regular berries"
+    ],
+    "preset": "SURVIVAL_TOGETHER",
+    "seed": 81731,
+    "tasks": [
+      {
+        "id": "Make a pick",
+        "random_set_pieces": [],
+        "set_pieces": [
+          "WormholeGrass",
+          "Level2WoodBoon",
+          "MooseNest",
+          "CaveEntrance"
+        ]
+      },
+      {
+        "id": "Dig that rock",
+        "random_set_pieces": [],
+        "set_pieces": [
+          "WeaponBoon",
+          "WormholeGrass",
+          "ResurrectionStone",
+          "CaveEntrance"
+        ]
+      },
+      {
+        "id": "Great Plains",
+        "random_set_pieces": [
+          "Chessy_6"
+        ],
+        "set_pieces": [
+          "ResurrectionStone",
+          "GrassBoon",
+          "CaveEntrance"
+        ]
+      },
+      {
+        "id": "Squeltch",
+        "random_set_pieces": [
+          "Sculptures_1",
+          "Chessy_4"
+        ],
+        "set_pieces": [
+          "WormholeGrass",
+          "CaveEntrance",
+          "TwigsBoon"
+        ]
+      },
+      {
+        "id": "Beeeees!",
+        "random_set_pieces": [],
+        "set_pieces": [
+          "WormholeGrass",
+          "MooseNest",
+          "CaveEntrance"
+        ]
+      },
+      {
+        "id": "Speak to the king",
+        "random_set_pieces": [
+          "Maxwell5"
+        ],
+        "set_pieces": [
+          "WormholeGrass",
+          "MiscBoon",
+          "MooseNest"
+        ]
+      },
+      {
+        "id": "Forest hunters",
+        "random_set_pieces": [
+          "Sculptures_4"
+        ],
+        "set_pieces": [
+          "MooseNest",
+          "CaveEntrance"
+        ]
+      },
+      {
+        "id": "Badlands",
+        "random_set_pieces": [
+          "Maxwell6"
+        ],
+        "set_pieces": [
+          "hound_rocks",
+          "WeaponBoon"
+        ]
+      },
+      {
+        "id": "For a nice walk",
+        "random_set_pieces": [],
+        "set_pieces": [
+          "MooseNest",
+          "CaveEntrance"
+        ]
+      },
+      {
+        "id": "Lightning Bluff",
+        "random_set_pieces": [],
+        "set_pieces": []
+      },
+      {
+        "id": "MoonIsland_IslandShards",
+        "random_set_pieces": [],
+        "set_pieces": []
+      },
+      {
+        "id": "MoonIsland_Beach",
+        "random_set_pieces": [],
+        "set_pieces": []
+      },
+      {
+        "id": "MoonIsland_Forest",
+        "random_set_pieces": [],
+        "set_pieces": [
+          "MoonFissures"
+        ]
+      },
+      {
+        "id": "MoonIsland_Baths",
+        "random_set_pieces": [],
+        "set_pieces": [
+          "BathbombedHotspring"
+        ]
+      },
+      {
+        "id": "MoonIsland_Mine",
+        "random_set_pieces": [],
+        "set_pieces": [
+          "MoonAltarRockGlass",
+          "MoonAltarRockIdol",
+          "MoonAltarRockSeed"
+        ]
+      },
+      {
+        "id": "MooseBreedingTask",
+        "random_set_pieces": [],
+        "set_pieces": []
+      },
+      {
+        "id": "Kill the spiders",
+        "random_set_pieces": [],
+        "set_pieces": [
+          "WormholeGrass",
+          "CaveEntrance"
+        ]
+      },
+      {
+        "id": "Mole Colony Rocks",
+        "random_set_pieces": [],
+        "set_pieces": [
+          "GrassBoon"
+        ]
+      },
+      {
+        "id": "Magic meadow",
+        "random_set_pieces": [],
+        "set_pieces": [
+          "WormholeGrass",
+          "MooseNest",
+          "CaveEntrance"
+        ]
+      },
+      {
+        "id": "Make a Beehat",
+        "random_set_pieces": [],
+        "set_pieces": [
+          "WormholeGrass",
+          "MooseNest",
+          "CaveEntrance"
+        ]
+      }
+    ]
+  },
+  "rng": [
+    {
+      "integer_1_10": [
+        1,
+        6,
+        8,
+        10,
+        6,
+        4
+      ],
+      "seed": 0,
+      "unit": [
+        0.040615945365423324,
+        0.592307522565198,
+        0.7509623902735678,
+        0.9429519860872422,
+        0.5219798429221799,
+        0.35349603354779446
+      ]
+    },
+    {
+      "integer_1_10": [
+        10,
+        7,
+        10,
+        7,
+        4,
+        8
+      ],
+      "seed": 1,
+      "unit": [
+        0.9390237508199699,
+        0.6919574480717903,
+        0.969771549797098,
+        0.6498325815540349,
+        0.30470737845280843,
+        0.7621454744977284
+      ]
+    },
+    {
+      "integer_1_10": [
+        5,
+        3,
+        10,
+        2,
+        3,
+        6
+      ],
+      "seed": 42,
+      "unit": [
+        0.4421448061340826,
+        0.23623736720444574,
+        0.9536763082616209,
+        0.14759166658567072,
+        0.2652577902807989,
+        0.5656732350042261
+      ]
+    },
+    {
+      "integer_1_10": [
+        6,
+        1,
+        8,
+        9,
+        8,
+        6
+      ],
+      "seed": 12345,
+      "unit": [
+        0.524180723941927,
+        0.08856452537899942,
+        0.729952663120337,
+        0.824061272857725,
+        0.7199391642864652,
+        0.5945841443246659
+      ]
+    },
+    {
+      "integer_1_10": [
+        8,
+        6,
+        3,
+        10,
+        2,
+        9
+      ],
+      "seed": 12346,
+      "unit": [
+        0.7834786027165779,
+        0.5043994452581739,
+        0.24455504474336165,
+        0.9498469151905381,
+        0.11184692874360991,
+        0.8573572907730372
+      ]
+    },
+    {
+      "integer_1_10": [
+        9,
+        3,
+        8,
+        8,
+        10,
+        6
+      ],
+      "seed": 20261118,
+      "unit": [
+        0.8617696896804892,
+        0.2965193843228089,
+        0.7213061916924329,
+        0.731382448163671,
+        0.9839444349016865,
+        0.5300335706048723
+      ]
+    },
+    {
+      "integer_1_10": [
+        7,
+        5,
+        10,
+        1,
+        8,
+        7
+      ],
+      "seed": 2147483648,
+      "unit": [
+        0.6198428218764819,
+        0.44828835419572155,
+        0.9806920785877602,
+        0.09073113256383947,
+        0.7566502782880912,
+        0.6682667489322524
+      ]
+    },
+    {
+      "integer_1_10": [
+        3,
+        5,
+        6,
+        8,
+        10,
+        10
+      ],
+      "seed": 4294967295,
+      "unit": [
+        0.21300626085442637,
+        0.4801133695245053,
+        0.5713913528182059,
+        0.7743273651633242,
+        0.9495316001003449,
+        0.9424392001103701
+      ]
+    }
+  ],
+  "selection_settings": {
+    "cave": {
+      "next_unit": 0.3687293684037238,
+      "overrides": {
+        "prefabswaps_start": "highly random",
+        "task_set": "cave_default",
+        "world_size": "small"
+      },
+      "prefab_swaps": [
+        "regular grass",
+        "regular twigs",
+        "juicy berries"
+      ],
+      "preset": "DST_CAVE",
+      "seed": 81731,
+      "tasks": [
+        {
+          "id": "MudWorld",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "TentaclePillar"
+          ]
+        },
+        {
+          "id": "MudCave",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "TentaclePillar",
+            "skeleton_notplayer",
+            "ResurrectionStone"
+          ]
+        },
+        {
+          "id": "MudLights",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "TentaclePillar"
+          ]
+        },
+        {
+          "id": "MudPit",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "TentaclePillar"
+          ]
+        },
+        {
+          "id": "BigBatCave",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "RockyLand",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "TentaclePillar"
+          ]
+        },
+        {
+          "id": "RedForest",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "TentaclePillar"
+          ]
+        },
+        {
+          "id": "GreenForest",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "BlueForest",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "TentaclePillar"
+          ]
+        },
+        {
+          "id": "SpillagmiteCaverns",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "TentaclePillar"
+          ]
+        },
+        {
+          "id": "MoonCaveForest",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "ArchiveMaze",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "CaveExitTask1",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "CaveExitTask2",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "CaveExitTask3",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "CaveExitTask4",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "TwigsBoon"
+          ]
+        },
+        {
+          "id": "CaveExitTask5",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "Level4Boon"
+          ]
+        },
+        {
+          "id": "CaveExitTask6",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "WoodBoon",
+            "Level2WoodBoon"
+          ]
+        },
+        {
+          "id": "CaveExitTask7",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "CaveExitTask8",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "CaveExitTask9",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "CaveExitTask10",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "CentipedeCaveTask",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "TentaclePillar",
+            "TentaclePillarToAtrium"
+          ]
+        },
+        {
+          "id": "ToadStoolTask1",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "ToadStoolTask2",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "WeaponBoon"
+          ]
+        },
+        {
+          "id": "ToadStoolTask3",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "LichenLand",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "Residential",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "Military",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "Sacred",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "TheLabyrinth",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "SacredAltar",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "AtriumMaze",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "RabbitSpiderWar",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "PleasantSinkhole",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "TentaclePillar"
+          ]
+        },
+        {
+          "id": "MilitaryPits",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "Residential3",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "CaveSwamp",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "ResurrectionStone"
+          ]
+        },
+        {
+          "id": "MoreAltars",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "Residential2",
+          "random_set_pieces": [],
+          "set_pieces": []
+        },
+        {
+          "id": "FungalNoiseForest",
+          "random_set_pieces": [],
+          "set_pieces": []
+        }
+      ]
+    },
+    "forest": {
+      "next_unit": 0.0183012478561842,
+      "overrides": {
+        "prefabswaps_start": "classic",
+        "roads": "never",
+        "task_set": "classic",
+        "world_size": "small"
+      },
+      "prefab_swaps": [
+        "regular grass",
+        "regular twigs",
+        "regular berries"
+      ],
+      "preset": "SURVIVAL_TOGETHER",
+      "seed": 81731,
+      "tasks": [
+        {
+          "id": "Make a pick",
+          "random_set_pieces": [
+            "Chessy_4"
+          ],
+          "set_pieces": [
+            "wasphive_grass_easy",
+            "CaveEntrance"
+          ]
+        },
+        {
+          "id": "Dig that rock",
+          "random_set_pieces": [
+            "Chessy_6"
+          ],
+          "set_pieces": [
+            "Level2GrassBoon",
+            "CaveEntrance",
+            "WormholeGrass"
+          ]
+        },
+        {
+          "id": "Great Plains",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "Beefalo Farm",
+            "ResurrectionStone",
+            "CaveEntrance",
+            "WormholeGrass"
+          ]
+        },
+        {
+          "id": "Squeltch",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "CaveEntrance",
+            "WormholeGrass"
+          ]
+        },
+        {
+          "id": "Beeeees!",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "ResurrectionStone",
+            "CaveEntrance",
+            "WormholeGrass"
+          ]
+        },
+        {
+          "id": "Speak to the king classic",
+          "random_set_pieces": [
+            "Chessy_5"
+          ],
+          "set_pieces": [
+            "MiscBoon",
+            "CaveEntrance"
+          ]
+        },
+        {
+          "id": "Forest hunters",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "CaveEntrance",
+            "WormholeGrass"
+          ]
+        },
+        {
+          "id": "For a nice walk",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "Level2GrassBoon",
+            "WormholeGrass"
+          ]
+        },
+        {
+          "id": "Magic meadow",
+          "random_set_pieces": [
+            "Sculptures_1"
+          ],
+          "set_pieces": [
+            "WormholeGrass"
+          ]
+        },
+        {
+          "id": "Frogs and bugs",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "CaveEntrance"
+          ]
+        },
+        {
+          "id": "Befriend the pigs",
+          "random_set_pieces": [],
+          "set_pieces": [
+            "CaveEntrance"
+          ]
+        },
+        {
+          "id": "Kill the spiders",
+          "random_set_pieces": [
+            "Maxwell5",
+            "Chessy_2"
+          ],
+          "set_pieces": [
+            "CaveEntrance",
+            "WormholeGrass"
+          ]
+        }
+      ]
+    }
+  },
+  "story": {
+    "12346": {
+      "initial_vertex_ids_sha256": "1c339883dea80afb08fcd83d7cc0e786c0bcff54f3d41a1a3a44a9694d5d6018",
+      "lunar_next_unit": null,
+      "lunar_sha256": "801db85095adec1c3d73d3ec8a1fb5bb2f68d268c411335dbcfcaa9a72be9194",
+      "mainland_next_unit": 0.9332364706632766,
+      "mainland_sha256": "463a559725fb403db5f796b686aefb49d3b09b014b63a49a02fe5ecd11c51d1b",
+      "mainland_sites_sha256": "af23ec4596ed375f8f0d7c1ae6c3ed43f5abd4772541bc50fcc781abb6d82182",
+      "surface_sites_sha256": "9a9368c1310f59b7fe2bb8c9bc8a8d7b92e2981edd5db28878e6f48fc6093fe5"
+    },
+    "20261118": {
+      "initial_vertex_ids_sha256": "66c0c14b8fbd13b56824dc5044c038dece6fa2b31ce9e48feb7c6eb3ec5068e2",
+      "lunar_next_unit": 0.6070276712083787,
+      "lunar_sha256": "caa6297cae44fbe2cec067e7cc8f7d8dd1d274e871946f96e27e717d42d8b0d1",
+      "mainland_next_unit": 0.5259291393509901,
+      "mainland_sha256": "a21fa7f3776f40fee2024cb80a24233ccd81cb584d25b6b205bd3289d64863e7"
+    },
+    "81731": {
+      "initial_vertex_ids_sha256": "4d2bcde18e18ef7d3544f0bda55381c108eb45d6d20c97c1250436de4dd0d4eb",
+      "lunar_next_unit": null,
+      "lunar_sha256": "6708dcd7d189e196a87094b233fd8202349e4cea6912b732b44c4a3b8ba76018",
+      "mainland_next_unit": 0.11718468626895563,
+      "mainland_sha256": "394185401ef29afeb47d56f77424b985ccc05fe5df048df3202d23dd4e9523b6",
+      "mainland_sites_sha256": "dc098d34dd91f5b78cbeb1ac79c96484160b495303382d3cb07533b41256f30b",
+      "surface_sites_sha256": "a95b052f73baf6991233de91ffde5668085bd41f0e7dbe32ff0161dee2ece9ae"
+    }
+  },
+  "target_build": 763928,
+  "terrain": {
+    "12346": {
+      "cell_polygons_sha256": "7aa5a248d30283297b0f1fe739818c3caf21998c528841367295ae4fe42a51e3",
+      "convert_tiledata_sha256": "a2fdfaeabd86196a56ddd5e119354f983d7bf60ea93b75b71a317978ce89df4a",
+      "convert_tiles_sha256": "e7cf63d9864cb2fcc365f0360fd45e2d4343a4dcc406a7ea904aab46f439c7a3",
+      "flags_sha256": "b6613647d9fddb8b9817bc541daf68ad679337af41b75e717f49b10ae3e727a9",
+      "force_next_unit": 0.2652978089790088,
+      "force_tiledata_sha256": "d614f4d6b43c8f89dba296cb80342e5b475089c03a0aad94ccd667edff9d9b9d",
+      "force_tiles_sha256": "2b021733e9c46b3802c586d598be437f3ccda8a3d0cb6ab4ece0edefd7ccc630",
+      "initial_nodeidtilemap_sha256": "38eb3fce4049592bf1534eb2c21628c2647eb64a06bc0aa798870c352f2364c2",
+      "saved_topology_sha256": "a47dcaad3501004131b529684e1b5e0fb5944838029b93f13734299dd64be737",
+      "separate_tiledata_sha256": "69655604a76dff47aa4ea0dc8f8d8b822c3cf51ace702ff4ed4f40f5146e21b1",
+      "separate_tiles_sha256": "da413e0e8abf6244bbe3c5206a4160e54b4283c4a23970c75abca8d99aabf552",
+      "side": 441,
+      "tile_sites_sha256": "889cae06aae495aaed9c5db945137cdb411d627e4812dc8918970b83b2098930",
+      "topology_nodes_sha256": "41a832c1d363b5b107a9649856ede9f916013ccf17933175ab0063f9a3feed71",
+      "topology_polygons_sha256": "3fe9a831231c4bc6f0b4f5eaad415431b0dbf11d7280eec848d2a6ae204aec53"
+    },
+    "20261118": {
+      "cell_polygons_sha256": "d2ecb1864795ac8c830c674d6ba2d507a7d77b79ac66da61b85fea3a71c4710f",
+      "convert_tiles_sha256": "56b99543081561ea806bbec4025fb1bc9ef0ec5e45ec6d0c23156436ae34958d",
+      "flags_sha256": "70b4ed4c315328178a8c00a44329342da6e832bed774083641cc2131abba1dc1",
+      "force_tiles_sha256": "84c89316c3115d9a6810718512b450ce71bc1c5b791fc914ddba8917c4841942",
+      "separate_tiles_sha256": "9a4eea7c4e4f9a3df35721e51b134d648406fb53ec8a4b09ac1556ebaaa654b5",
+      "side": 366,
+      "tile_sites_sha256": "0ece9729e803a40e8712f52c17769cfa443efb201db8d086a724e9e80edc8b51"
+    },
+    "81731": {
+      "cell_polygons_sha256": "bda25bfafe26ca7f43457ebf7079803e33ffee8fdd60edde03d3effcaf8c3c9d",
+      "convert_tiles_sha256": "cabdfac6f696f0a3aaaac297515965a5321bd4acec4998210a96daaa1a333604",
+      "flags_sha256": "35f7d6c5a0f39ab017e6b57d38cc965fad6dc8751e782709f255dcbaf08d7121",
+      "force_tiles_sha256": "7ff087ece02d4346daef11743dde651e4363e93dd170df860b76d0dc1d967fb1",
+      "initial_nodeidtilemap_sha256": "9a4342487c12b2fb9dccd8cbf71d0e768c260fa0a41eee7714a3456b41eb8375",
+      "saved_topology_sha256": "ed37dcac76e0dfb2018c5cd08fb3699bae042f4ce12ba372b8db90007a914a74",
+      "separate_tiles_sha256": "b3ab4ba41fcaacb55088b42648d9c10560cd06870b81292d445c4a653d2934b7",
+      "side": 338,
+      "tile_sites_sha256": "4a5583f81827c8e97c4819328dd53a14225254d7529edd52f1c1a730dd4f92c3",
+      "topology_nodes_sha256": "fb15784f3e4f75b66c5b3872459ff36efe3f96b3a0ce14caf35e8ae877781904"
+    }
+  },
+  "terrain_held_out": {
+    "convert_tiles_sha256": "deb348e9c79bd03312364ece6f97895fabaec396736ce95ffdf24e348cf0103c",
+    "force_tiles_sha256": "5a5fc903882a35df2455778a1456099f7fea695cda0892cd2b8005e5adcc7e66",
+    "saved_topology_sha256": "995cbc72f1204f67e449ae28af1b67b5c77184cfdedf3fe48ddee410dda23805",
+    "seed": 947801,
+    "separate_tiles_sha256": "6ed86a72e653f660491c29dff42231741daf898056f431f75b07bdd87a069284",
+    "side": 352,
+    "topology_nodes_sha256": "175a336ddddcaf72015c1099b63ff32407bb3d38fda8dd0f6dfef23567c71612"
+  }
+}
