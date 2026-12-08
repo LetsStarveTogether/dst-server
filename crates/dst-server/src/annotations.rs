@@ -6,32 +6,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::lua::unparenthesized;
+use crate::lua::{identifier, prefix_name, unparenthesized};
 use anyhow::{Context, Result, ensure};
 use full_moon::{
-    ast::{self, BinOp, Expression, FunctionBody, Index, Parameter, Prefix, Suffix, Var},
+    ast::{self, BinOp, Expression, FunctionBody, Index, Parameter, Suffix, Var},
     node::Node,
-    tokenizer::{Symbol, TokenReference, TokenType},
+    tokenizer::{Symbol, TokenType},
     visitors::{Visit, Visitor},
 };
-
-fn identifier(token: &TokenReference) -> &str {
-    match token.token_type() {
-        TokenType::Identifier { identifier } => identifier.as_str(),
-        _ => "arg",
-    }
-}
-
-fn prefix_name(prefix: &Prefix) -> Option<&str> {
-    match prefix {
-        Prefix::Name(name) => Some(identifier(name)),
-        Prefix::Expression(expression) => match unparenthesized(expression) {
-            Expression::Var(Var::Name(name)) => Some(identifier(name)),
-            _ => None,
-        },
-        _ => None,
-    }
-}
 
 fn infer_type(value: &Expression) -> &'static str {
     match unparenthesized(value) {

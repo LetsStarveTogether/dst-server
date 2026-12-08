@@ -39,14 +39,17 @@ Enable `podman-auto-update.timer` if you want systemd to update these tagged ima
    An earlier 0.7 candidate's pinned rollback lacks the original player file evidence and requires operator review.
    After a rollback, wait until the room clears its used allowance before reverting to an earlier 0.7 candidate.
    Older candidates reject the saved list of participating shards.
-3. Upgrade the Host, Python clients and bot first.
+3. Stage matching builds of the Agent image, Host, Python clients and bot.
+   The [Room interface](../crates/dst-server/schema/room_rpc.capnp) and [Host interface](../crates/dst-server/schema/host.capnp) have new IDs for typed requests and replies.
+   Keep the previous client available to manage rooms until their Agent is replaced.
    Test a release and a beta room on private copies with separate sockets, ports, credentials and Mod data.
    Check both shards can load, save, regenerate and move their previous session directories into that room's trash.
 4. Announce the canary stop and save both shards.
    Check the native exit receipts and stop the service.
    Back up world data, management state, permissions, Mods and UGC outside the room.
    Preserve the room lock inode, the original ports and the opening schedule.
-5. Install the candidate image for one room, reload systemd, and start the service according to its previous schedule.
+5. Install the candidate image and matching clients for one room, then reload systemd.
+   Start the service according to its previous schedule.
    Inspect the effective restart settings and all shard identities.
    Keep new player progress on failure and verify that the previous image can load a copy before returning to that version.
 
@@ -72,6 +75,8 @@ Reload systemd after installing the drop-in.
 The Agent stays available during scheduled closures and after Mod maintenance exhausts its attempts.
 It checks the policy on startup, every 30 seconds, and after configuration or maintenance changes.
 At an opening it completes pending maintenance and recovery before starting all configured shards.
+The Agent remembers processed openings and closing notices in memory.
+Restarting it during an opening can trigger another Mod check or repeat a closing notice for the same minute.
 At closure it saves and stops all games, keeping the container and control socket available.
 Changing policy times or timezone takes effect through the same scheduler.
 
@@ -112,7 +117,7 @@ The final notice has at most another five seconds.
 True confirms the game call, without confirming that each player saw it.
 False, error or unknown first results continue directly to saving; an unknown command is not resent.
 Existing Stop, Restart, MOD or schedule deadlines are reused if earlier, including an explicit no-notice choice.
-Stop, Restart and UpdateMods reserve that choice before the Controller records internal acceptance.
+Stop, GentlemanShutdown, Restart and UpdateMods reserve that choice before the Controller records internal acceptance.
 A signal before Room execution preserves the original notice choice.
 The interrupted request still reports its actual result.
 Internal acceptance establishes operation ownership and does not confirm final RPC success.
@@ -168,6 +173,8 @@ Default completion budgets include the notice delay and up to ten seconds for it
 | UpdateMods | 7210 seconds | 7140 seconds |
 
 Kill keeps its 150-second budget.
+The [gentleman shutdown](management.md#gentleman-shutdown) request checks occupancy before announcing.
+Its completion budget is 175 seconds plus the requested delay, or 295 seconds by default.
 A custom notice replaces the default delay; zero delay sends at most one immediate notice.
 Omitting notice in a JSON call request keeps the default; explicit null and Rust `None` disable it.
 Host update operations default to no notice, and Python `Host.update_mods()` continues to send null explicitly.
@@ -227,8 +234,8 @@ Lua resources, the Cap'n Proto protocol schema and gameplay presets are compiled
 Container builds install the native Agent and patch the game script ZIP using that same revision.
 Certificate roots and timezone data are supplied by the runtime image and linked libraries.
 
-[`tools/build_manifest.py`](../tools/build_manifest.py) records SDK/Python versions and source revisions.
-It also records source, Lua and artifact digests, the toolchain identity and the installed game version when supplied.
+The release manifest identifies the SDK package, Git revision, game build and channel.
+It lists the size and SHA-256 of each downloadable artifact.
 Native and Python artifacts also compile `SOURCE_REVISION` and `SOURCE_DIRTY` into their telemetry resource identity.
 `SOURCE_REVISION` accepts a full 40- or 64-digit hexadecimal Git object ID; `SOURCE_DIRTY` accepts `true`, `false` or `unknown`.
 Absent revision yields no `dst.build.revision` and `dst.build.dirty="unknown"` regardless of the supplied clean flag.

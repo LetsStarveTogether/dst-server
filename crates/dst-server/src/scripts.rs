@@ -9,7 +9,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use full_moon::ast::Stmt;
 use include_dir::{Dir, include_dir};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,7 +19,7 @@ pub const MANIFEST: &str = "scripts/dst_server_bundle.json";
 pub const ORIGINAL_ENTRYPOINT: &[u8] = b"-- Intentionally blank\n";
 pub const BOOTSTRAP: &[u8] = b"require(\"dst_server.bootstrap\").start()\n";
 const MAIN: &str = "scripts/main.lua";
-const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ENTRIES: usize = 20_000;
 const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -52,10 +51,7 @@ struct Inspected {
 }
 
 fn digest(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::hex_lower(&Sha256::digest(bytes))
 }
 
 fn source_digest(files: &BTreeMap<String, String>) -> Result<String> {
@@ -152,12 +148,9 @@ fn read_entry(archive: &mut ZipArchive<File>, name: &str) -> Result<Vec<u8>> {
 fn check_startup(source: &[u8]) -> Result<()> {
     let source = std::str::from_utf8(source).context("native main.lua must be UTF-8")?;
     let ast = crate::lua::parse_script(source).context("invalid native main.lua")?;
-    let found = ast.nodes().stmts().any(|statement| {
-        let Stmt::FunctionCall(call) = statement else {
-            return false;
-        };
-        matches!(crate::lua::string_call(call), Some(("require", name)) if name == "globalvariableoverrides")
-    });
+    let found = crate::lua::top_level_string_calls(&ast, false)?
+        .into_iter()
+        .any(|(function, name)| function == "require" && name == "globalvariableoverrides");
     ensure!(
         found,
         "native main.lua no longer loads globalvariableoverrides at top level"
@@ -309,334 +302,128 @@ fn build_with_payload(
     payload: &BTreeMap<String, Vec<u8>>,
     version: &str,
 ) -> Result<ScriptBundle> {
-    validate_payload(payload)?;
-    let mut original = open_archive(source)?;
-    let inspected = inspect(&mut original, None)?;
-    let mut files = inspected.native.clone();
-    files.insert(ENTRYPOINT.to_owned(), digest(BOOTSTRAP));
-    files.extend(
-        payload
-            .iter()
-            .map(|(name, bytes)| (name.clone(), digest(bytes))),
-    );
-    let manifest = Manifest {
-        sdk_version: version.to_owned(),
-        source_digest: source_digest(&inspected.native)?,
-        files,
-        sdk_files: payload.keys().cloned().collect(),
-    };
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let filename = output
-        .file_name()
-        .context("bundle output must have a filename")?
-        .to_string_lossy();
-    let mut temporary = tempfile::Builder::new()
-        .prefix(&format!(".{filename}."))
-        .suffix(".tmp")
-        .tempfile_in(parent)?;
-    {
-        let mut writer = ZipWriter::new(temporary.as_file_mut());
-        writer.set_raw_comment(original.comment().into())?;
-        for name in inspected
-            .names
-            .iter()
-            .filter(|name| name.as_str() != MANIFEST && !owned(name))
-        {
-            let file = original.by_name(name)?;
-            if name == ENTRYPOINT {
-                let options = file
-                    .options()
-                    .into_full_options()
-                    .with_file_comment(file.comment());
-                writer.start_file(name, options)?;
-                writer.write_all(BOOTSTRAP)?;
-            } else {
-                writer.raw_copy_file(file)?;
-            }
-        }
-        let options = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Deflated)
-            .unix_permissions(0o644);
-        for (name, bytes) in payload {
-            writer.start_file(name, options)?;
-            writer.write_all(bytes)?;
-        }
-        writer.start_file(MANIFEST, options)?;
-        serde_json::to_writer(&mut writer, &manifest)?;
-        writer.write_all(b"\n")?;
-        writer.finish()?;
-    }
-    temporary
-        .as_file()
-        .set_permissions(original.into_inner().metadata()?.permissions())?;
-    temporary.as_file().sync_all()?;
-    let mut result = verify_with_payload(temporary.path(), None, payload, version)?;
-    temporary.persist(output).map_err(|error| error.error)?;
-    File::open(parent)?.sync_all()?;
-    result.path = std::path::absolute(output)?;
-    Ok(result)
+    BundleSource::open(source)?.write(output, None, payload, version)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt};
-    use zip::DateTime;
+/// The frozen source file can be read concurrently, with one inspection for all its derivatives.
+pub(crate) struct BundleSource {
+    source: PathBuf,
+    inspected: Inspected,
+    permissions: std::fs::Permissions,
+}
 
-    fn native(directory: &Path) -> PathBuf {
-        let path = directory.join("native.zip");
-        let mut writer = ZipWriter::new(File::create(&path).unwrap());
-        writer.set_comment("native archive comment").unwrap();
-        let options = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Deflated)
-            .unix_permissions(0o640)
-            .last_modified_time(DateTime::from_date_and_time(2026, 9, 16, 1, 2, 4).unwrap())
-            .into_full_options()
-            .with_file_comment("native member comment");
-        for (name, content) in [
-            (MAIN, b"require(\"globalvariableoverrides\")\r\n".as_slice()),
-            (ENTRYPOINT, ORIGINAL_ENTRYPOINT),
-            (
-                "scripts/components/native.lua",
-                b"-- native\r\nreturn '\xff'\0\n",
-            ),
-        ] {
-            writer.start_file(name, options.clone()).unwrap();
-            writer.write_all(content).unwrap();
-        }
-        writer.finish().unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-        path
+impl BundleSource {
+    pub(crate) fn open(source: &Path) -> Result<Self> {
+        let mut archive = open_archive(source)?;
+        let inspected = inspect(&mut archive, None)?;
+        Ok(Self {
+            source: source.to_owned(),
+            inspected,
+            permissions: source.metadata()?.permissions(),
+        })
     }
 
-    fn rewrite(path: &Path, changes: &[(&str, &[u8])]) {
-        let mut original = ZipArchive::new(File::open(path).unwrap()).unwrap();
-        let mut temporary = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
+    pub(crate) fn for_seed(&self, output: &Path, seed: Option<u32>) -> Result<ScriptBundle> {
+        self.write(output, seed, &payload()?, SDK_VERSION)
+    }
+
+    fn write(
+        &self,
+        output: &Path,
+        seed: Option<u32>,
+        payload: &BTreeMap<String, Vec<u8>>,
+        version: &str,
+    ) -> Result<ScriptBundle> {
+        validate_payload(payload)?;
+        let path = std::path::absolute(output)?;
+        path.to_str().context("bundle path must be valid UTF-8")?;
+        let original = &mut open_archive(&self.source)?;
+        let worldgen = "scripts/worldgen_main.lua";
+        let seeded = seed
+            .map(|seed| -> Result<_> {
+                let mut bytes = format!("SEED = {seed}\n").into_bytes();
+                bytes.extend(read_entry(original, worldgen)?);
+                Ok(bytes)
+            })
+            .transpose()?;
+        let mut files = self.inspected.native.clone();
+        if let Some(bytes) = &seeded {
+            files.insert(worldgen.into(), digest(bytes));
+        }
+        let native_digest = source_digest(&files)?;
+        files.insert(ENTRYPOINT.to_owned(), digest(BOOTSTRAP));
+        files.extend(
+            payload
+                .iter()
+                .map(|(name, bytes)| (name.clone(), digest(bytes))),
+        );
+        let manifest = Manifest {
+            sdk_version: version.to_owned(),
+            source_digest: native_digest,
+            files,
+            sdk_files: payload.keys().cloned().collect(),
+        };
+        let parent = output
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let filename = output
+            .file_name()
+            .context("bundle output must have a filename")?
+            .to_string_lossy();
+        let mut temporary = tempfile::Builder::new()
+            .prefix(&format!(".{filename}."))
+            .suffix(".tmp")
+            .tempfile_in(parent)?;
         {
             let mut writer = ZipWriter::new(temporary.as_file_mut());
-            writer.set_raw_comment(original.comment().into()).unwrap();
-            let mut remaining: BTreeMap<_, _> = changes.iter().copied().collect();
-            for index in 0..original.len() {
-                let file = original.by_index(index).unwrap();
-                let name = file.name().unwrap().into_owned();
-                if let Some(bytes) = remaining.remove(name.as_str()) {
+            writer.set_raw_comment(original.comment().into())?;
+            for name in self
+                .inspected
+                .names
+                .iter()
+                .filter(|name| name.as_str() != MANIFEST && !owned(name))
+            {
+                let file = original.by_name(name)?;
+                let replacement = if name == ENTRYPOINT {
+                    Some(BOOTSTRAP)
+                } else {
+                    seeded.as_deref().filter(|_| name == worldgen)
+                };
+                if let Some(bytes) = replacement {
                     let options = file
                         .options()
                         .into_full_options()
                         .with_file_comment(file.comment());
-                    writer.start_file(name, options).unwrap();
-                    writer.write_all(bytes).unwrap();
+                    writer.start_file(name, options)?;
+                    writer.write_all(bytes)?;
                 } else {
-                    writer.raw_copy_file(file).unwrap();
+                    writer.raw_copy_file(file)?;
                 }
             }
-            for (name, bytes) in remaining {
-                writer
-                    .start_file(name, SimpleFileOptions::default())
-                    .unwrap();
-                writer.write_all(bytes).unwrap();
+            let options = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .unix_permissions(0o644);
+            for (name, bytes) in payload {
+                writer.start_file(name, options)?;
+                writer.write_all(bytes)?;
             }
-            writer.finish().unwrap();
+            writer.start_file(MANIFEST, options)?;
+            serde_json::to_writer(&mut writer, &manifest)?;
+            writer.write_all(b"\n")?;
+            writer.finish()?;
         }
-        temporary.persist(path).unwrap();
-    }
-
-    #[test]
-    fn startup_validation_accepts_native_string_forms() {
-        for source in [
-            "require 'globalvariableoverrides'",
-            "require[[globalvariableoverrides]]",
-            "require[=[\nglobalvariableoverrides]=]",
-            "require(('globalvariableoverrides'))",
-            "local value = 'a\\\r\nb'; require('globalvariableoverrides')",
-        ] {
-            check_startup(source.as_bytes()).unwrap();
-        }
-        let source = format!(
-            "require('globalvariableoverrides')\n{}",
-            "local x = 1 + 2\n".repeat(1000)
-        );
-        check_startup(source.as_bytes()).unwrap();
-        let nested = format!(
-            "local x = {}1{}\nrequire('globalvariableoverrides')",
-            "(".repeat(1000),
-            ")".repeat(1000)
-        );
-        assert!(check_startup(nested.as_bytes()).is_err());
-    }
-
-    #[test]
-    fn native_bytes_metadata_provenance_and_repeatability_survive() {
-        assert_eq!(
-            digest(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        let directory = tempfile::tempdir().unwrap();
-        let source = native(directory.path());
-        let original = fs::read(&source).unwrap();
-        let output = directory.path().join("managed.zip");
-        let result = build_bundle(&source, &output).unwrap();
-        assert_eq!(fs::read(&source).unwrap(), original);
-        assert_eq!(
-            fs::metadata(&output).unwrap().permissions().mode() & 0o777,
-            0o640
-        );
-        assert_eq!(verify_bundle(&output, Some(&source)).unwrap(), result);
-        let mut native = open_archive(&source).unwrap();
-        let mut bundled = open_archive(&output).unwrap();
-        assert_eq!(native.comment(), bundled.comment());
-        assert_eq!(result.native_files, native.len());
-        for index in 0..native.len() {
-            let old = native.by_index(index).unwrap();
-            let name = old.name().unwrap().into_owned();
-            let new = bundled.by_name(&name).unwrap();
-            assert_eq!(
-                (old.last_modified(), old.comment(), old.unix_mode()),
-                (new.last_modified(), new.comment(), new.unix_mode())
-            );
-            drop(old);
-            drop(new);
-            let expected = if name == ENTRYPOINT {
-                BOOTSTRAP.to_vec()
-            } else {
-                read_entry(&mut native, &name).unwrap()
-            };
-            assert_eq!(read_entry(&mut bundled, &name).unwrap(), expected);
-        }
-        let before = fs::read(&output).unwrap();
-        assert_eq!(build_bundle(&output, &output).unwrap(), result);
-        assert_eq!(fs::read(&output).unwrap(), before);
-    }
-
-    #[test]
-    fn managed_upgrade_removes_obsolete_resources() {
-        let directory = tempfile::tempdir().unwrap();
-        let source = native(directory.path());
-        let output = directory.path().join("managed.zip");
-        let mut old = payload().unwrap();
-        old.insert(
-            "scripts/dst_server/obsolete.lua".to_owned(),
-            b"return {}\n".to_vec(),
-        );
-        let before = build_with_payload(&source, &output, &old, "old").unwrap();
-        assert!(verify_bundle(&output, None).is_err());
-        let after = build_bundle(&output, &output).unwrap();
-        assert_eq!(after.source_digest, before.source_digest);
-        assert_eq!(after.sdk_version, SDK_VERSION);
-        assert_eq!(verify_bundle(&output, Some(&source)).unwrap(), after);
-        assert!(
-            open_archive(&output)
-                .unwrap()
-                .by_name("scripts/dst_server/obsolete.lua")
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn unsafe_or_changed_sources_leave_output_untouched() {
-        for (name, content) in [
-            (ENTRYPOINT, b"-- upstream changed\n".as_slice()),
-            (MAIN, b"return {}\n"),
-            (MAIN, b"-- require('globalvariableoverrides')\n"),
-            (
-                MAIN,
-                b"if false then require('globalvariableoverrides') end\n",
-            ),
-            (
-                MAIN,
-                b"function helper() require('globalvariableoverrides') end\n",
-            ),
-            ("scripts/dst_server/custom.lua", b"return {}\n"),
-            ("scripts/../outside.lua", b"return {}\n"),
-        ] {
-            let directory = tempfile::tempdir().unwrap();
-            let source = native(directory.path());
-            rewrite(&source, &[(name, content)]);
-            let output = directory.path().join("managed.zip");
-            fs::write(&output, b"existing output").unwrap();
-            assert!(build_bundle(&source, &output).is_err(), "accepted {name}");
-            assert_eq!(fs::read(output).unwrap(), b"existing output");
-            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
-        }
-    }
-
-    #[test]
-    fn corruption_and_wrong_native_source_are_rejected() {
-        for name in [
-            "scripts/components/native.lua",
-            "scripts/dst_server/bootstrap.lua",
-            ENTRYPOINT,
-        ] {
-            let directory = tempfile::tempdir().unwrap();
-            let source = native(directory.path());
-            let output = directory.path().join("managed.zip");
-            build_bundle(&source, &output).unwrap();
-            rewrite(&output, &[(name, b"tampered\n")]);
-            let before = fs::read(&output).unwrap();
-            assert!(verify_bundle(&output, None).is_err());
-            assert!(build_bundle(&output, &output).is_err());
-            assert_eq!(fs::read(&output).unwrap(), before);
-        }
-        let directory = tempfile::tempdir().unwrap();
-        let source = native(directory.path());
-        let output = directory.path().join("managed.zip");
-        build_bundle(&source, &output).unwrap();
-        rewrite(
-            &source,
-            &[("scripts/components/native.lua", b"different native version")],
-        );
-        assert!(verify_bundle(output, Some(&source)).is_err());
-    }
-
-    #[test]
-    fn directory_limits_and_duplicate_records_are_checked_before_zip_indexing() {
-        let le16 = |bytes: &[u8], offset: usize| {
-            u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
-        };
-        let le32 = |bytes: &[u8], offset: usize| {
-            u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
-        };
-        let directory = tempfile::tempdir().unwrap();
-        let source = native(directory.path());
-        let bytes = fs::read(&source).unwrap();
-        let end = bytes
-            .windows(4)
-            .rposition(|part| part == b"PK\x05\x06")
-            .unwrap();
-        let start = le32(&bytes, end + 16) as usize;
-        let length = 46
-            + usize::from(le16(&bytes, start + 28))
-            + usize::from(le16(&bytes, start + 30))
-            + usize::from(le16(&bytes, start + 32));
-        let mut duplicate = bytes[..end].to_vec();
-        duplicate.extend_from_slice(&bytes[start..start + length]);
-        let mut end_record = bytes[end..].to_vec();
-        let count = le16(&end_record, 10) + 1;
-        end_record[8..10].copy_from_slice(&count.to_le_bytes());
-        end_record[10..12].copy_from_slice(&count.to_le_bytes());
-        let size = le32(&end_record, 12) + length as u32;
-        end_record[12..16].copy_from_slice(&size.to_le_bytes());
-        duplicate.extend_from_slice(&end_record);
-        fs::write(&source, duplicate).unwrap();
-        assert!(
-            open_archive(&source)
-                .unwrap_err()
-                .to_string()
-                .contains("duplicate")
-        );
-        let mut excessive = bytes.clone();
-        let count = (MAX_ENTRIES as u16 + 1).to_le_bytes();
-        excessive[end + 8..end + 10].copy_from_slice(&count);
-        excessive[end + 10..end + 12].copy_from_slice(&count);
-        fs::write(&source, excessive).unwrap();
-        assert!(
-            open_archive(&source)
-                .unwrap_err()
-                .to_string()
-                .contains("too many")
-        );
+        temporary
+            .as_file()
+            .set_permissions(self.permissions.clone())?;
+        temporary.as_file().sync_all()?;
+        let mut result = verify_with_payload(temporary.path(), None, payload, version)?;
+        temporary.persist(output).map_err(|error| error.error)?;
+        File::open(parent)?.sync_all()?;
+        result.path = path;
+        Ok(result)
     }
 }
+
+#[cfg(test)]
+mod tests;

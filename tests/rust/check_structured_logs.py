@@ -1,6 +1,7 @@
 """Check Netdata projections and live batches with isolated readers."""
 
 import asyncio
+import json
 import sys
 import tempfile
 from contextlib import asynccontextmanager
@@ -8,7 +9,19 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 
-from dst_server import EventFilter, Host, NetdataLogs, RoomStream, subscribe_history
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from check_history import capture_body, coverage_rows, journal_host
+from dst_server import (
+    Client,
+    EventFilter,
+    Host,
+    NetdataLogs,
+    RoomStream,
+    read_timeline,
+    subscribe_history,
+)
+from dst_server._native import decode_room_message
+from dst_server.history import HistoryRecord
 
 START = datetime(2026, 11, 22, tzinfo=UTC)
 UID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
@@ -46,6 +59,7 @@ async def check_search(directory: Path) -> None:
     plugin.write_text(f"#!{sys.executable}\n{PLUGIN}")
     plugin.chmod(0o755)
     reader = NetdataLogs(plugin)
+    host = journal_host(directory, [])
     where = EventFilter(
         events=("dst.player.ate",), shards=("Caves,East",), userid="KU_a.b"
     )
@@ -73,6 +87,23 @@ async def check_search(directory: Path) -> None:
         else:
             assert result.coverage.hits[0].event_name == "dst.telemetry.coverage"
             assert result.coverage.error is None
+        timeline = await read_timeline(
+            host,
+            "north",
+            [1],
+            since=result.since,
+            until=result.until,
+            where=where,
+            netdata=reader,
+            streams=[source],
+            limit=3,
+        )
+        assert not timeline.failures
+        assert timeline.incomplete
+        (item,) = timeline.entries
+        assert item.uid == UID
+        assert len(item.occurrences) == 2 + len(result.coverage.hits)
+        assert item.conflict == (service != "broken")
 
 
 def event(player: str) -> dict:
@@ -104,25 +135,50 @@ def live_host(stream: AsyncMock, lifecycle: AsyncMock) -> AsyncMock:
         assert room == 1
         client = AsyncMock()
         client.subscribe.side_effect = [stream, lifecycle]
-        stream.__aenter__.return_value = stream
-        lifecycle.__aenter__.return_value = lifecycle
+        stream.__aenter__.return_value._subscription = stream
+        lifecycle.__aenter__.return_value._subscription = lifecycle
         yield client
 
     host.connect = connect
     return host
 
 
+EMPTY_BATCH = {
+    "observations": [],
+    "observation_indices": [],
+    "auxiliary": [],
+    "auxiliary_indices": [],
+    "rejections": [],
+    "dropped": 0,
+    "closed": True,
+}
+
+
 async def check_live() -> None:
     stream, lifecycle = AsyncMock(), AsyncMock()
     host = live_host(stream, lifecycle)
-    stream.next.side_effect = [
-        {"records": [event("KU_b")], "dropped": 7, "closed": False},
-        {"records": [event("KU_a")], "dropped": 0, "closed": True},
+    log = event("KU_a")
+    log["attributes"]["custom"] = {"value": 42}
+    log["resource"]["tenant"] = "test"
+    observation = decode_room_message(
+        "DST_RECORD|" + json.dumps(log), "dst-001.service", False, None
+    )
+    assert observation is not None
+    stream.next_history.side_effect = [
+        {**EMPTY_BATCH, "dropped": 7, "closed": False},
+        {
+            **EMPTY_BATCH,
+            "observations": [observation],
+            "observation_indices": [2],
+            "rejections": [{"index": 1, "reason": "invalid_gameplay"}],
+            "dropped": 3,
+        },
     ]
-    lifecycle.next.return_value = {
-        "records": [{"event": "room_status", "status": {"active": True}}],
+    lifecycle.next_history.return_value = {
+        **EMPTY_BATCH,
+        "auxiliary": [{"event": "room_status", "status": {"active": True}}],
+        "auxiliary_indices": [0],
         "dropped": 2,
-        "closed": True,
     }
     async with subscribe_history(
         host, 1, where=EventFilter(userid="KU_a"), buffer_batches=1
@@ -131,8 +187,16 @@ async def check_live() -> None:
     game = [b for b in batches if b.stream == "events"]
     assert game[0].dropped == 7
     assert not game[0].observations
-    assert game[1].closed
-    assert game[1].observations[0].uid == UID
+    last = game[1]
+    assert last.closed
+    assert last.dropped == 3
+    assert last.observation_indices == (2,)
+    assert last.rejections == ({"index": 1, "reason": "invalid_gameplay"},)
+    (record,) = last.observations
+    assert record.uid == UID
+    assert record.attributes["custom"] == {"value": 42}
+    assert record.resource["tenant"] == "test"
+    assert observation["kind"] == "gameplay"
     [status] = [b for b in batches if b.stream == "lifecycle"]
     assert status.auxiliary[0]["event"] == "room_status"
     assert status.dropped == 2
@@ -140,8 +204,6 @@ async def check_live() -> None:
     stream.__aexit__.assert_awaited_once()
     lifecycle.__aexit__.assert_awaited_once()
     await check_live_arguments()
-    await check_live_order()
-    await check_live_reconciliation()
     await check_live_disconnect()
     await check_live_cancellation()
 
@@ -159,7 +221,7 @@ async def check_live_arguments() -> None:
         ("max_items", 513),
     ]:
         try:
-            async with subscribe_history(host, 1, **{key: value}):
+            async with subscribe_history(host, 1, **{key: value}):  # ty: ignore[invalid-argument-type]
                 raise AssertionError(key)
         except (TypeError, ValueError) as exc:
             reason = str(exc)
@@ -167,36 +229,44 @@ async def check_live_arguments() -> None:
     host.connect.assert_not_called()
 
 
-async def check_live_order() -> None:
-    import json
-    import runpy
-
-    fixtures = runpy.run_path(str(Path(__file__).with_name("check_history.py")))
-    journal, _ = fixtures["coverage_rows"](fixtures["capture_body"]())
-    coverage = json.loads(journal.message.removeprefix("DST_RECORD|"))
-    status = {"event": "room_status", "status": {}}
-    events, lifecycle = AsyncMock(), AsyncMock()
-    events.next.return_value = {"records": [], "dropped": 0, "closed": True}
-    lifecycle.next.side_effect = [
-        {"records": [coverage, status], "dropped": 0, "closed": False},
-        {"records": [status, coverage], "dropped": 0, "closed": True},
-    ]
-    async with subscribe_history(live_host(events, lifecycle), 1) as live:
-        first, last = [batch async for batch in live if batch.stream == "lifecycle"]
-    assert (first.observation_indices, first.auxiliary_indices) == ((0,), (1,))
-    assert (last.observation_indices, last.auxiliary_indices) == ((1,), (0,))
-
-
-async def check_live_reconciliation() -> None:
+async def check_live_socket(socket: str) -> None:
     from types import SimpleNamespace
 
     from dst_server import HistorySelection
 
-    events, lifecycle = AsyncMock(), AsyncMock()
-    host = live_host(events, lifecycle)
-    events.next.return_value = {"records": [event("a")], "dropped": 0, "closed": True}
-    lifecycle.next.return_value = {"records": [], "dropped": 0, "closed": True}
-    async with subscribe_history(host, 1) as live:
+    journal, _ = coverage_rows(capture_body())
+    coverage = json.loads(journal.message.removeprefix("DST_RECORD|"))
+    status = {"event": "room_status", "status": {}}
+    host = AsyncMock(spec=Host)
+    client = await Client.connect(socket)
+    host.connect.return_value = client
+    async with (
+        asyncio.timeout(5),
+        subscribe_history(host, 1, where=EventFilter(userid="KU_a")) as live,
+    ):
+
+        async def publish(**streams: list) -> None:
+            await client.call(
+                "edit_configuration", {"changes": [("/cluster/publish", streams)]}
+            )
+
+        await publish(events=[event("KU_b"), {}, event("KU_a")])
+        batch = await anext(live)
+        assert batch.stream == "events"
+        assert batch.observation_indices == (2,)
+        assert batch.rejections == ({"index": 1, "reason": "invalid_envelope"},)
+        [record] = batch.observations
+        assert isinstance(record, HistoryRecord)
+        assert record.uid == UID
+        assert record.event["data"]["userid"] == "KU_a"
+
+        await publish(lifecycle=[coverage, status])
+        first = await anext(live)
+        await publish(lifecycle=[status, coverage])
+        last = await anext(live)
+        assert (first.observation_indices, first.auxiliary_indices) == ((0,), (1,))
+        assert (last.observation_indices, last.auxiliary_indices) == ((1,), (0,))
+
         registration = live.registered_at
         receipt = registration + timedelta(seconds=1)
         delayed_uid = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
@@ -209,11 +279,15 @@ async def check_live_reconciliation() -> None:
                 else ()
             )
             records = tuple(SimpleNamespace(uid=uid) for uid in uids)
-            return SimpleNamespace(records=records, has_more=False)
+            return SimpleNamespace(
+                records=records,
+                has_more=False,
+                candidates_read=len(records),
+                next_cursor=str(len(records)) if records else None,
+            )
 
         host.history_page.side_effect = read_receipts
-        seen = {row.uid async for batch in live for row in batch.observations}
-        assert seen == {UID}
+        seen = {record.uid}
         async for page in live.backfill(
             registration - timedelta(days=1), until=registration
         ):
@@ -228,8 +302,8 @@ async def check_live_reconciliation() -> None:
 async def check_live_disconnect() -> None:
     events, lifecycle = AsyncMock(), AsyncMock()
     error = ConnectionError("fixture disconnected")
-    events.next.side_effect = error
-    lifecycle.next.return_value = {"records": [], "dropped": 3, "closed": True}
+    events.next_history.side_effect = error
+    lifecycle.next_history.return_value = {**EMPTY_BATCH, "dropped": 3}
     async with (
         asyncio.timeout(2),
         subscribe_history(live_host(events, lifecycle), 1) as live,
@@ -248,14 +322,14 @@ async def check_live_cancellation() -> None:
     events, lifecycle = AsyncMock(), AsyncMock()
     started, cancelled = asyncio.Event(), asyncio.Event()
 
-    async def pending(_: int) -> None:
+    async def pending(_: int, _where: dict) -> None:
         started.set()
         try:
             await asyncio.Event().wait()
         finally:
             cancelled.set()
 
-    events.next.side_effect = lifecycle.next.side_effect = pending
+    events.next_history.side_effect = lifecycle.next_history.side_effect = pending
     reader = None
 
     async def subscribe() -> None:

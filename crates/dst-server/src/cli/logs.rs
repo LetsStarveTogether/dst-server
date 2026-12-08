@@ -1,6 +1,6 @@
 //! CLI adapters for the shared local log readers.
 
-use std::{io::Write, path::PathBuf};
+use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
@@ -8,6 +8,7 @@ use serde_json::json;
 
 use crate::logs::history::{EventFilter, HistoryQuery, HistorySelection};
 use crate::logs::{JournalLogs, JournalQuery, JournalUnits, NetdataLogQuery, NetdataLogs};
+use crate::model::positive_duration;
 
 #[derive(Args)]
 pub struct Arguments {
@@ -120,20 +121,12 @@ pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
             .unwrap_or(serde_json::Value::Null),
         Command::Journal { query, .. } | Command::Telemetry { query, .. } => super::input(query)?,
     };
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let cancelled = async {
-        tokio::select! {
-            _ = interrupt.recv() => {},
-            _ = terminate.recv() => {},
-        }
-    };
-    tokio::pin!(cancelled);
+    let mut stop = super::ShutdownSignal::install()?;
     match arguments.command {
         Command::History(args) => {
             let query = HistoryQuery {
                 selection: HistorySelection {
-                    rooms: super::host_cli::numbers(&args.rooms)?.into_iter().collect(),
+                    rooms: super::numbers(&args.rooms)?.into_iter().collect(),
                     since: args.since,
                     until: args.until,
                     user: args.user,
@@ -157,11 +150,11 @@ pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
             let page = query
                 .read(
                     &reader,
-                    crate::host_operations::duration(args.limits.timeout)?,
-                    &mut cancelled,
+                    positive_duration("timeout", args.limits.timeout)?,
+                    stop.cancelled(),
                 )
                 .await?;
-            super::emit(&page, compact)?;
+            stop.send(page, compact).await?;
         }
         Command::Journal {
             units,
@@ -181,46 +174,38 @@ pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
                 max_record_bytes: limits.max_record_bytes,
                 max_output_bytes: limits.max_output_bytes,
             };
-            let duration = crate::host_operations::duration(limits.timeout)?;
+            let duration = positive_duration("timeout", limits.timeout)?;
             if !follow {
-                super::emit(
-                    &reader
-                        .query_cancellable(units, &query, duration, &mut cancelled)
-                        .await?,
-                    compact,
-                )?;
+                let page = reader
+                    .query_cancellable(units, &query, duration, stop.cancelled())
+                    .await?;
+                stop.send(page, compact).await?;
                 return Ok(true);
             }
 
             let mut stream = reader.follow(units, &query).await?;
-            let result: Result<()> = async {
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = &mut cancelled => break,
-                        record = stream.next_record() => {
-                            let Some(record) = record? else { break };
-                            super::emit(&record, compact)?;
-                        }
-                    }
+            let follow = async {
+                let mut out = super::Output::stdout()?;
+                while let Some(record) = stream.next_record().await? {
+                    out.send(record, compact).await?;
                 }
-                Ok(())
-            }
-            .await;
+                anyhow::Ok(())
+            };
+            let result = tokio::select! {
+                biased;
+                _ = stop.wait() => Ok(()),
+                result = follow => result,
+            };
             let closed = stream.close().await;
             let diagnostics = stream.diagnostics();
             if !diagnostics.is_empty() || stream.diagnostics_truncated() {
-                writeln!(
-                    std::io::stderr().lock(),
-                    "{}",
-                    json!({
-                        "diagnostics": diagnostics,
-                        "diagnostics_truncated": stream.diagnostics_truncated(),
-                    })
-                )?;
+                let notice = json!({
+                    "diagnostics": diagnostics,
+                    "diagnostics_truncated": stream.diagnostics_truncated(),
+                });
+                super::diagnostic(format!("{notice}\n")).await;
             }
-            result?;
-            closed?;
+            crate::logs::finish_read(result, closed)?;
         }
         Command::Telemetry {
             structured,
@@ -241,24 +226,23 @@ pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
             )?;
             if structured {
                 let search: crate::logs::history::TelemetrySearch = serde_json::from_value(value)?;
-                let timeout = crate::host_operations::duration(limits.timeout)?;
+                let timeout = positive_duration("timeout", limits.timeout)?;
                 let result = search
-                    .read_cancellable(&reader, timeout, &mut cancelled)
+                    .read_cancellable(&reader, timeout, stop.cancelled())
                     .await?;
-                super::emit(&result, compact)?;
-                return Ok(result.gameplay.error.is_none() && result.coverage.error.is_none());
+                let success = result.gameplay.error.is_none() && result.coverage.error.is_none();
+                stop.send(result, compact).await?;
+                return Ok(success);
             }
             let query: NetdataLogQuery = serde_json::from_value(value)?;
             let result = reader
                 .query_cancellable(
                     &query,
-                    crate::host_operations::duration(limits.timeout)?,
-                    &mut cancelled,
+                    positive_duration("timeout", limits.timeout)?,
+                    stop.cancelled(),
                 )
                 .await?;
-            let mut value = serde_json::to_value(&result)?;
-            value["truncated"] = json!(result.truncated());
-            super::emit(&value, compact)?;
+            stop.send(result, compact).await?;
         }
     }
     Ok(true)

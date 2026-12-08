@@ -47,7 +47,7 @@ pub struct ProcessSpec {
     pub cwd: PathBuf,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamKind {
     Reply,
@@ -104,6 +104,15 @@ pub struct ExitSummary {
     pub output_drained: bool,
     pub protocol_error: Option<String>,
     pub stats: OutputStats,
+}
+
+impl ExitSummary {
+    pub(crate) fn is_clean(&self) -> bool {
+        self.output_drained
+            && self.protocol_error.is_none()
+            && !self.forced
+            && self.returncode == Some(0)
+    }
 }
 
 impl From<&ExitReport> for ExitSummary {
@@ -433,14 +442,13 @@ impl GameProcess {
 
     pub async fn wait(&self) -> io::Result<ExitReport> {
         let mut completion = self.completion.clone();
-        loop {
-            if let Some(result) = completion.borrow_and_update().clone() {
-                return result.map_err(io::Error::other);
-            }
-            completion.changed().await.map_err(|_| {
-                io::Error::other("process supervisor stopped without an exit report")
-            })?;
-        }
+        completion
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| io::Error::other("process supervisor stopped without an exit report"))?
+            .clone()
+            .expect("completed exit report")
+            .map_err(io::Error::other)
     }
 
     /// Send SIGTERM, escalate after the grace period, reap, then drain output.
@@ -742,7 +750,7 @@ pub fn native_message(line: &[u8]) -> &[u8] {
     message.strip_prefix(b" ").unwrap_or(message)
 }
 
-fn signal_group(pid: u32, signal: libc::c_int) -> io::Result<()> {
+pub(crate) fn signal_group(pid: u32, signal: libc::c_int) -> io::Result<()> {
     // SAFETY: the child was started as leader of this owned process group.
     if unsafe { libc::kill(-(pid as libc::pid_t), signal) } == -1 {
         let error = io::Error::last_os_error();

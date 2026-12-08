@@ -1,4 +1,5 @@
 local json = require("json")
+local values = require("dst_server.values")
 local wire = {}
 local object_marker = {}
 local indeterminate = {}
@@ -6,7 +7,12 @@ local rejected = {}
 local stale_reference = {}
 local success_prefix = '{"ok":true,"data":'
 local maximum_line_bytes = 64 * 1024
+local maximum_depth = 64
 local escapes = { ['"'] = '\\"', ["\\"] = "\\\\" }
+
+function wire.encode_line(prefix, encode, record)
+    return prefix .. encode(record, maximum_line_bytes - #prefix - 1)
+end
 
 function wire.write_line(line)
     -- LuaPrintRemote normally returns nil; only a raised error is observable.
@@ -92,7 +98,7 @@ local function quote(value, remaining)
     end) .. '"'
 end
 
-function wire.encode(value, limit)
+local function encode_json(value, limit, initial_depth)
     local parts, seen = {}, {}
     local remaining = limit or maximum_line_bytes
 
@@ -102,7 +108,8 @@ function wire.encode(value, limit)
         parts[#parts + 1] = text
     end
 
-    local function encode(item)
+    local function encode(item, depth)
+        if depth > maximum_depth then error("invalid_json_value", 0) end
         if item == nil or item == json.null then
             append("null")
             return
@@ -162,7 +169,7 @@ function wire.encode(value, limit)
                 first = false
                 append(quote(key, remaining))
                 append(":")
-                encode(child)
+                encode(child, depth + 1)
             end
             append("}")
         else
@@ -171,22 +178,22 @@ function wire.encode(value, limit)
                 if index > 1 then
                     append(",")
                 end
-                encode(rawget(item, index))
+                encode(rawget(item, index), depth + 1)
             end
             append("]")
         end
         seen[item] = nil
     end
 
-    encode(value)
+    encode(value, initial_depth)
     return table.concat(parts)
 end
 
-local previous_context
-
-local function counter(value)
-    return type(value) == "number" and value >= 0 and value <= 9007199254740991 and value == math.floor(value)
+function wire.encode(value, limit)
+    return encode_json(value, limit, 0)
 end
+
+local previous_context
 
 local function event_context(frame, limit)
     local cached = previous_context
@@ -195,9 +202,9 @@ local function event_context(frame, limit)
         and cached.cycle == frame.cycle then
         return cached.prefix
     end
-    if type(frame.nonce) ~= "string" or not counter(frame.generation)
+    if type(frame.nonce) ~= "string" or not values.is_safe_integer(frame.generation)
         or (frame.session_id ~= json.null and type(frame.session_id) ~= "string")
-        or (frame.cycle ~= json.null and not counter(frame.cycle)) then
+        or (frame.cycle ~= json.null and not values.is_safe_integer(frame.cycle)) then
         error("invalid_json_value", 0)
     end
     local context = {
@@ -211,15 +218,30 @@ end
 
 -- The driver builds this fixed envelope. Its payload still uses the full JSON encoder.
 function wire.encode_event(frame, limit)
-    limit = limit or maximum_line_bytes
-    if type(frame.event) ~= "string" or type(frame.data) ~= "table" or not counter(frame.seq) or frame.seq == 0
-        or not counter(frame.tick) or not counter(frame.monotonic_ms) then
+    if type(frame.event) ~= "string" or type(frame.data) ~= "table"
+        or not values.is_safe_integer(frame.seq) or frame.seq == 0
+        or not values.is_safe_integer(frame.tick) or not values.is_safe_integer(frame.monotonic_ms) then
         error("invalid_json_value", 0)
     end
     local context = event_context(frame, limit)
     local header = string.format('%s,"seq":%.17g,"event":%s,"tick":%.17g,"monotonic_ms":%.17g,"data":',
         context, frame.seq, quote(frame.event, limit - #context), frame.tick, frame.monotonic_ms)
-    return header .. wire.encode(frame.data, limit - #header - 1) .. "}"
+    return header .. encode_json(frame.data, limit - #header - 1, 1) .. "}"
+end
+
+local decoded_escapes = {
+    ['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t",
+}
+local json_literals = { ["true"] = true, ["false"] = false, ["null"] = json.null }
+
+local function encode_utf8(code)
+    if code < 128 then return string.char(code) end
+    if code < 2048 then return string.char(192 + math.floor(code / 64), 128 + code % 64) end
+    if code < 65536 then
+        return string.char(224 + math.floor(code / 4096), 128 + math.floor(code / 64) % 64, 128 + code % 64)
+    end
+    return string.char(240 + math.floor(code / 262144), 128 + math.floor(code / 4096) % 64,
+        128 + math.floor(code / 64) % 64, 128 + code % 64)
 end
 
 -- The native JSON decoder uses loadstring, accepts Lua expressions and loses
@@ -232,22 +254,12 @@ function wire.decode(source, limit)
     local function whitespace()
         position = string.find(source, "[^ \t\r\n]", position) or length + 1
     end
-    local function unicode(code)
-        if code < 128 then return string.char(code) end
-        if code < 2048 then return string.char(192 + math.floor(code / 64), 128 + code % 64) end
-        if code < 65536 then
-            return string.char(224 + math.floor(code / 4096), 128 + math.floor(code / 64) % 64, 128 + code % 64)
-        end
-        return string.char(240 + math.floor(code / 262144), 128 + math.floor(code / 4096) % 64,
-            128 + math.floor(code / 64) % 64, 128 + code % 64)
-    end
     local function hex()
         local digits = source:sub(position, position + 3)
         if #digits ~= 4 or not digits:match("^%x%x%x%x$") then invalid() end
         position = position + 4
         return tonumber(digits, 16)
     end
-    local decoded_escapes = { ['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
     local function string_value()
         if source:sub(position, position) ~= '"' then invalid() end
         position = position + 1
@@ -275,7 +287,7 @@ function wire.decode(source, limit)
                     if low < 56320 or low > 57343 then invalid() end
                     code = 65536 + (code - 55296) * 1024 + low - 56320
                 elseif code >= 56320 and code <= 57343 then invalid() end
-                parts[#parts + 1] = unicode(code)
+                parts[#parts + 1] = encode_utf8(code)
             else
                 if decoded_escapes[escaped] == nil then invalid() end
                 parts[#parts + 1] = decoded_escapes[escaped]
@@ -288,7 +300,7 @@ function wire.decode(source, limit)
         position = last + 1
     end
     parse = function(depth)
-        if depth > 64 then invalid() end
+        if depth > maximum_depth then invalid() end
         whitespace()
         local character = source:sub(position, position)
         if character == '"' then return string_value() end
@@ -319,7 +331,7 @@ function wire.decode(source, limit)
             position = position + 1
             return value
         end
-        for token, value in pairs({ ["true"] = true, ["false"] = false, ["null"] = json.null }) do
+        for token, value in pairs(json_literals) do
             if source:sub(position, position + #token - 1) == token then
                 position = position + #token
                 return value
@@ -351,7 +363,8 @@ function wire.response(callback, limit)
     local ok, data = pcall(callback)
     local payload, failure
     if ok then
-        ok, data = pcall(wire.encode, data, limit - #success_prefix - 1)
+        -- The RPC envelope places this value at result.data.
+        ok, data = pcall(encode_json, data, limit - #success_prefix - 1, 2)
         if ok then
             payload = success_prefix .. data .. "}"
             if #payload > limit then

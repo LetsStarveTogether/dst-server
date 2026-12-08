@@ -53,7 +53,9 @@ impl Check for ShardConfig {
 
 impl ShardConfig {
     fn check_mods_and_level(&self) -> Result<()> {
-        self.mods().check()?;
+        if let Some(mods) = &self.mods {
+            mods.check()?;
+        }
         if let Some(level) = self.level.as_ref().and_then(Option::as_ref) {
             level.check()?;
         }
@@ -65,15 +67,26 @@ impl Check for ClusterConfig {
     fn check(&self) -> Result<()> {
         let settings = self.settings();
         settings.check()?;
-        self.mod_settings().check()?;
-        let event_game = super::event_game_mode(&settings.game_mode()).is_some();
+        if let Some(mod_settings) = &self.mod_settings {
+            mod_settings.check()?;
+        }
+        let game_mode = settings.game_mode();
+        let event = super::event_game_mode(&game_mode);
         for shard in self.shards.values() {
             shard.check()?;
-            if event_game {
+            if let Some(mode) = event {
                 ensure!(
-                    shard.level.as_ref().is_some_and(Option::is_some),
-                    "event game modes require level data for every shard"
+                    matches!(&shard.level, Some(Some(level)) if level.location == mode),
+                    "game_mode {mode} requires a matching level on every shard"
                 );
+                if let Some(Some(world)) = &shard.world
+                    && world.enabled()
+                {
+                    ensure!(
+                        world.preset_kinds().all(|kind| kind == mode),
+                        "game_mode {mode} conflicts with an enabled world preset"
+                    );
+                }
             }
         }
         settings.check_topology(
@@ -195,13 +208,19 @@ impl Check for ModSettings {
     }
 }
 
-impl Check for WorldgenOverride {
-    fn check(&self) -> Result<()> {
-        let kinds: BTreeSet<_> = [self.worldgen_preset(), self.settings_preset()]
+impl WorldgenOverride {
+    fn preset_kinds(&self) -> impl Iterator<Item = &'static str> {
+        self.worldgen_preset
             .iter()
+            .chain(&self.settings_preset)
             .flatten()
             .filter_map(|preset| super::preset_kind(preset))
-            .collect();
+    }
+}
+
+impl Check for WorldgenOverride {
+    fn check(&self) -> Result<()> {
+        let kinds: BTreeSet<_> = self.preset_kinds().collect();
         ensure!(
             kinds.len() <= 1,
             "different built-in world types cannot be combined"
@@ -232,8 +251,12 @@ impl Check for LevelDataOverride {
                 .is_some_and(|value| !value.is_empty()),
             "level data requires explicit task_set"
         );
-        if let Some([start, end]) = self.background_node_range() {
-            ensure!(start >= 0 && end >= start, "invalid background_node_range");
+        if let Some(Some(range)) = &self.background_node_range {
+            ensure!(
+                matches!(range.as_slice(), [start, end, tail @ ..]
+                    if *start >= 0 && end >= start && (tail.is_empty() || self.location == "cave")),
+                "invalid background_node_range"
+            );
         }
         if self.numrandom_set_pieces().unwrap_or(0) > 0 {
             ensure!(

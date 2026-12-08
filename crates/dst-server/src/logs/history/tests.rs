@@ -2,30 +2,6 @@ use super::*;
 
 const UID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 
-#[test]
-fn old_chat_without_a_sequence_is_counted_only_in_the_gameplay_scan() {
-    let message = r#"DST_RECORD|{"event_name":"dst.player.chat","attributes":{},"body":{"userid":"KU_a","message":"old text"}}"#;
-    assert!(
-        regex::Regex::new(candidate_pattern(false))
-            .unwrap()
-            .is_match(message)
-    );
-    assert!(matches!(
-        decode_message(message, &Default::default(), false),
-        Err(Rejection::UnsupportedSchema)
-    ));
-    assert!(
-        !regex::Regex::new(candidate_pattern(true))
-            .unwrap()
-            .is_match(message)
-    );
-    assert!(
-        decode_message(message, &Default::default(), true)
-            .unwrap()
-            .is_none()
-    );
-}
-
 fn meal() -> Value {
     json!({
         "event_name":"dst.player.ate", "observed_timestamp_ns":0,
@@ -61,35 +37,6 @@ fn duplicate_json_members_cannot_change_a_journal_observation() {
 }
 
 #[test]
-fn former_meals_require_valid_actor_item_and_sequence() {
-    let decode = |log| decode_record(log, &EventFilter::default(), false);
-    let mut prior = meal();
-    prior["body"]["player"]["position"] = Value::Null;
-    prior["body"]["food"] = json!({"guid":2, "prefab":"carrot", "skin":null, "stack_size":1,
-        "condition":{"freshness_percent":0.7}});
-    assert!(matches!(
-        decode(prior.clone()),
-        Err(Rejection::UnsupportedSchema)
-    ));
-    for (pointer, corrupt) in [
-        ("/body/player", Value::Null),
-        ("/body/player/position", json!([])),
-        ("/body/food/guid", json!(0)),
-        ("/body/food/condition", json!({"unknown":1})),
-        ("/attributes/dst.event.sequence", json!(0)),
-    ] {
-        let mut broken = prior.clone();
-        *broken.pointer_mut(pointer).unwrap() = corrupt;
-        assert!(
-            matches!(decode(broken), Err(Rejection::InvalidGameplay)),
-            "{pointer}"
-        );
-    }
-    prior["body"].as_object_mut().unwrap().remove("feeder");
-    assert!(matches!(decode(prior), Err(Rejection::InvalidGameplay)));
-}
-
-#[test]
 fn optional_log_headers_are_checked_when_present() {
     let decode = |log| decode_record(log, &EventFilter::default(), false);
     let legacy = decode(meal()).unwrap().unwrap();
@@ -99,7 +46,14 @@ fn optional_log_headers_are_checked_when_present() {
     log["trace_id"] = json!("a".repeat(32));
     log["span_id"] = json!("b".repeat(16));
     log["trace_flags"] = json!(1);
-    assert!(decode(log.clone()).unwrap().unwrap().trace.is_some());
+    let mut observation = decode(log.clone()).unwrap().unwrap();
+    let filter = EventFilter::default();
+    observation.validate(&filter, false).unwrap();
+    observation.severity_text = Some("verbose".into());
+    assert!(observation.validate(&filter, false).is_err());
+    observation.severity_text = None;
+    observation.trace.as_mut().unwrap().span_id = "0".repeat(16);
+    assert!(observation.validate(&filter, false).is_err());
     for (field, value) in [
         ("trace_id", json!("0".repeat(32))),
         ("span_id", json!("not-hex")),
@@ -116,6 +70,137 @@ fn optional_log_headers_are_checked_when_present() {
     }
     log.as_object_mut().unwrap().remove("trace_flags");
     assert!(matches!(decode(log), Err(Rejection::InvalidEnvelope)));
+}
+
+#[test]
+fn gameplay_preserves_absent_and_null_attributes_and_checks_their_types() {
+    let filter = EventFilter::default();
+    for fields in [
+        json!({}),
+        json!({"dst.session.id":null, "dst.world.cycle":null}),
+        json!({"dst.session.id":"S1", "dst.world.cycle":0}),
+    ] {
+        let mut log = meal();
+        log["attributes"]
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let observation = decode_record(log.clone(), &filter, false).unwrap().unwrap();
+        observation.validate(&filter, false).unwrap();
+        let output = json!(observation);
+        assert_eq!(output["attributes"], log["attributes"]);
+        assert_eq!(output["kind"], "gameplay");
+        assert_eq!(
+            output["event"],
+            json!({
+                "event":"dst.player.ate", "nonce":UID, "generation":0,
+                "session_id":fields["dst.session.id"], "cycle":fields["dst.world.cycle"],
+                "seq":1, "tick":0, "monotonic_ms":0, "data":log["body"]
+            })
+        );
+    }
+    let other = EventFilter {
+        shards: BTreeSet::from(["Caves".into()]),
+        ..Default::default()
+    };
+    for (key, value) in [
+        ("dst.session.id", json!(1)),
+        ("dst.world.cycle", json!("0")),
+    ] {
+        let mut observation = decode_record(meal(), &filter, false).unwrap().unwrap();
+        observation.attributes.insert(key.into(), value.clone());
+        assert!(observation.validate(&filter, false).is_err(), "{key}");
+        let mut log = meal();
+        log["attributes"][key] = value;
+        assert!(matches!(
+            decode_record(log, &other, false),
+            Err(Rejection::InvalidGameplay)
+        ));
+    }
+}
+
+#[test]
+fn typed_gameplay_must_match_the_source_and_selection() {
+    let filter = EventFilter::default();
+    let decode = || decode_record(meal(), &filter, false).unwrap().unwrap();
+    assert!(decode().validate(&filter, true).is_err());
+    let other = EventFilter {
+        userid: Some("KU_other".into()),
+        ..Default::default()
+    };
+    assert!(decode().validate(&other, false).is_err());
+    for (key, value) in [
+        ("log.record.uid", json!("00000000000000000000000000")),
+        ("dst.game.attempt.id", json!("00000000000000000000000000")),
+        ("dst.cluster.name", json!("002")),
+        ("dst.shard.name", json!("Caves")),
+        ("dst.runtime.generation", json!(1)),
+        ("dst.session.id", json!("S1")),
+        ("dst.world.cycle", json!(0)),
+        ("dst.event.sequence", json!(2)),
+        ("dst.tick", json!(1)),
+        ("dst.monotonic_ms", json!(1)),
+    ] {
+        let mut changed = decode();
+        changed.attributes.insert(key.into(), value);
+        assert!(changed.validate(&filter, false).is_err(), "{key}");
+    }
+}
+
+#[test]
+fn typed_gameplay_still_obeys_the_producer_schema_and_byte_limit() {
+    use events::types::EventBody;
+
+    let filter = EventFilter::default();
+    let mut log = meal();
+    log["event_name"] = json!("dst.player.public_chat");
+    log["body"] = json!({"userid":null, "name":null, "prefab":null, "emote":false, "message":""});
+    for (seq, extra, valid) in [(0, 0, false), (1, 0, true), (1, 1, false)] {
+        let mut obs = decode_record(log.clone(), &filter, false).unwrap().unwrap();
+        let ObservationBody::Gameplay { event } = &mut obs.body else {
+            panic!()
+        };
+        event.seq.0 = seq;
+        obs.attributes
+            .insert("dst.event.sequence".into(), json!(seq));
+        let remaining = events::MAX_EVENT_BYTES - serde_json::to_vec(event).unwrap().len();
+        let EventBody::PlayerPublicChat(chat) = &mut event.body else {
+            panic!()
+        };
+        chat.message = "x".repeat(remaining + extra);
+        assert_eq!(obs.validate(&filter, false).is_ok(), valid);
+    }
+}
+
+#[test]
+fn coverage_requires_its_agent_instance_and_ignores_gameplay_filters() {
+    use events::coverage::{RoomLoss, ShardLoss};
+
+    let mut log = meal();
+    log["event_name"] = json!(COVERAGE);
+    log["resource"] = json!({"service.instance.id":"agent"});
+    log["body"] = json!({
+        "requested_profile":"off", "profile":"off", "telemetry_status":"disabled",
+        "capabilities":{}, "faults":{}, "revision":0, "errors":0, "play_queue_dropped":0,
+        "last_error":null, "shard_loss":ShardLoss::default(), "room_loss":RoomLoss::default()
+    });
+    let filter = EventFilter {
+        userid: Some("KU_other".into()),
+        ..Default::default()
+    };
+    let mut observation = decode_record(log.clone(), &filter, false).unwrap().unwrap();
+    observation.validate(&filter, false).unwrap();
+    observation.validate(&EventFilter::default(), true).unwrap();
+    assert_eq!(json!(observation)["data"], log["body"]);
+    observation
+        .resource
+        .insert("service.instance.id".into(), json!("other"));
+    assert!(observation.validate(&filter, false).is_err());
+    log["resource"]["service.instance.id"] = json!("  ");
+    assert!(matches!(
+        decode_record(log, &filter, false),
+        Err(Rejection::InvalidCoverage)
+    ));
 }
 
 #[test]

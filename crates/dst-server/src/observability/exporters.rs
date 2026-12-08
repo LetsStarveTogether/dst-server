@@ -17,20 +17,17 @@ pub(super) struct Metrics {
 impl PushMetricExporter for Metrics {
     async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
         let result = self.inner.export(metrics).await;
-        self.health.sdk_result("metrics", "export", &result);
-        result
+        self.health.sdk_result("metrics", "export", result)
     }
 
     fn force_flush(&self) -> OTelSdkResult {
         let result = self.inner.force_flush();
-        self.health.sdk_result("metrics", "flush", &result);
-        result
+        self.health.sdk_result("metrics", "flush", result)
     }
 
     fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
         let result = self.inner.shutdown_with_timeout(timeout);
-        self.health.sdk_result("metrics", "shutdown", &result);
-        result
+        self.health.sdk_result("metrics", "shutdown", result)
     }
 
     fn temporality(&self) -> Temporality {
@@ -47,20 +44,17 @@ pub(super) struct Traces {
 impl SpanExporter for Traces {
     async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
         let result = self.inner.export(batch).await;
-        self.health.sdk_result("traces", "export", &result);
-        result
+        self.health.sdk_result("traces", "export", result)
     }
 
     fn force_flush(&self) -> OTelSdkResult {
         let result = self.inner.force_flush();
-        self.health.sdk_result("traces", "flush", &result);
-        result
+        self.health.sdk_result("traces", "flush", result)
     }
 
     fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
         let result = self.inner.shutdown_with_timeout(timeout);
-        self.health.sdk_result("traces", "shutdown", &result);
-        result
+        self.health.sdk_result("traces", "shutdown", result)
     }
 
     fn set_resource(&mut self, resource: &Resource) {

@@ -1,22 +1,36 @@
-use crate as dst_server;
 use std::{
+    borrow::Cow,
+    collections::BTreeSet,
     ffi::OsString,
     io::{BufRead, Read, Write},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
-use dst_server::{driver::TelemetryProfile, rpc::StreamKind};
-use dst_server::{model, rpc, settings};
-use serde_json::{Value, json};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::Generator;
+use serde_json::json;
 
-#[path = "archive_cli.rs"]
-mod archive_cli;
-#[path = "host_cli.rs"]
-mod host_cli;
-#[path = "logs_cli.rs"]
-mod logs_cli;
+use crate::{
+    driver::TelemetryProfile,
+    model,
+    room::RoomReply,
+    rooms::Catalog,
+    rpc::{self, StreamKind},
+    settings,
+};
+
+mod archive;
+mod host;
+mod logs;
+mod maps;
+use crate::output::{Output, diagnostic, emit, send_json};
+
+const DEFAULT_CLUSTER: &str = "/cluster";
+
+fn default_socket() -> PathBuf {
+    Path::new(DEFAULT_CLUSTER).join(crate::files::AGENT_SOCKET)
+}
 
 #[derive(Parser)]
 #[command(version, about = "Manage Don't Starve Together rooms")]
@@ -32,7 +46,7 @@ struct Arguments {
 enum Command {
     /// Supervise every shard of one room and serve its local SDK socket.
     Agent {
-        #[arg(long, default_value = "/cluster")]
+        #[arg(long, default_value = DEFAULT_CLUSTER)]
         cluster: PathBuf,
         #[arg(
             long,
@@ -47,16 +61,18 @@ enum Command {
         #[arg(long)]
         offline: bool,
     },
-    Host(host_cli::Arguments),
-    Archive(archive_cli::Arguments),
-    Logs(logs_cli::Arguments),
+    Host(host::Arguments),
+    Archive(archive::Arguments),
+    Logs(logs::Arguments),
+    /// Inspect, render, compare or generate DST world maps.
+    Map(maps::Arguments),
     /// Call any room or player operation; describe lists methods and arguments.
     Call {
         method: String,
         /// JSON object, @filename, or - for stdin.
         #[arg(default_value = "{}")]
         arguments: String,
-        #[arg(long, default_value = "/cluster/.dst-agent.sock")]
+        #[arg(long, default_values_os_t = [default_socket()])]
         socket: Vec<PathBuf>,
         #[arg(long)]
         shard: Option<String>,
@@ -72,12 +88,12 @@ enum Command {
     Subscribe {
         #[arg(value_enum)]
         kind: StreamKind,
-        #[arg(long, default_value = "/cluster/.dst-agent.sock")]
+        #[arg(long, default_value_os_t = default_socket())]
         socket: PathBuf,
     },
     /// Run trusted Lua on a shard, or read one command per line interactively.
     Console {
-        #[arg(long, default_value = "/cluster/.dst-agent.sock")]
+        #[arg(long, default_value_os_t = default_socket())]
         socket: PathBuf,
         #[arg(long)]
         shard: String,
@@ -103,13 +119,8 @@ enum Command {
     },
     /// Exercise a disposable room inside the P0 test container.
     Probe {
-        #[arg(long)]
-        cluster: PathBuf,
-        #[arg(
-            long,
-            default_value = "/install/bin64/dontstarve_dedicated_server_nullrenderer_x64"
-        )]
-        executable: PathBuf,
+        #[command(flatten)]
+        target: ProbeTarget,
         #[arg(long, default_value_t = 300)]
         timeout: u64,
         #[arg(long, default_value_t = 2)]
@@ -117,13 +128,8 @@ enum Command {
     },
     /// Enumerate or apply fixed native snapshots before loading a disposable world.
     ProbeRecovery {
-        #[arg(long)]
-        cluster: PathBuf,
-        #[arg(
-            long,
-            default_value = "/install/bin64/dontstarve_dedicated_server_nullrenderer_x64"
-        )]
-        executable: PathBuf,
+        #[command(flatten)]
+        target: ProbeTarget,
         #[arg(long, default_value_t = 120)]
         timeout: u64,
         #[arg(long)]
@@ -131,18 +137,24 @@ enum Command {
     },
     /// Save or inspect a synthetic native player in a disposable test room.
     ProbePlayer {
-        #[arg(long)]
-        cluster: PathBuf,
-        #[arg(
-            long,
-            default_value = "/install/bin64/dontstarve_dedicated_server_nullrenderer_x64"
-        )]
-        executable: PathBuf,
+        #[command(flatten)]
+        target: ProbeTarget,
         #[arg(long, default_value_t = 300)]
         timeout: u64,
         #[arg(long)]
         health: Option<u32>,
     },
+}
+
+#[derive(Args)]
+struct ProbeTarget {
+    #[arg(long)]
+    cluster: PathBuf,
+    #[arg(
+        long,
+        default_value = "/install/bin64/dontstarve_dedicated_server_nullrenderer_x64"
+    )]
+    executable: PathBuf,
 }
 
 impl ValueEnum for StreamKind {
@@ -200,9 +212,16 @@ enum Config {
 
 #[derive(Subcommand)]
 enum Template {
-    List,
+    List {
+        /// JSON catalog. Defaults to the bundled LST templates.
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+    },
     Build {
         name: String,
+        /// JSON catalog. Defaults to the bundled LST templates with their Steam group.
+        #[arg(long)]
+        catalog: Option<PathBuf>,
         #[arg(long, default_value_t = 1)]
         number: u16,
         #[arg(long)]
@@ -216,6 +235,38 @@ enum Template {
     },
 }
 
+fn catalog(path: Option<&Path>) -> Result<Cow<'static, Catalog>> {
+    match path {
+        None => Ok(Cow::Borrowed(Catalog::lst())),
+        Some(path) => {
+            let value = read_json(std::fs::File::open(path).context("open template catalog")?)?;
+            Ok(Cow::Owned(Catalog::from_value(value)?))
+        }
+    }
+}
+
+fn numbers(values: &[String]) -> Result<Vec<u16>> {
+    let mut result = BTreeSet::new();
+    for value in values.iter().flat_map(|value| value.split(',')) {
+        let (start, end) = value.split_once('-').unwrap_or((value, value));
+        ensure!(
+            [start, end]
+                .iter()
+                .all(|bound| (1..=3).contains(&bound.len())
+                    && bound.bytes().all(|byte| byte.is_ascii_digit())),
+            "invalid room selection"
+        );
+        let start: u16 = start.parse()?;
+        let end: u16 = end.parse()?;
+        ensure!(
+            start <= end && end <= crate::rooms::MAX_ROOM_SLOT,
+            "room numbers must be between 000 and 299 in ascending ranges"
+        );
+        result.extend(start..=end);
+    }
+    Ok(result.into_iter().collect())
+}
+
 fn read_json<T: serde::de::DeserializeOwned>(source: impl Read) -> Result<T> {
     let mut data = Vec::new();
     source
@@ -224,27 +275,45 @@ fn read_json<T: serde::de::DeserializeOwned>(source: impl Read) -> Result<T> {
     model::parse_json(&data).context("invalid JSON input")
 }
 
+fn read_probe_targets(source: impl Read) -> Result<crate::recovery::SavedRoom> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Target {
+        #[serde(default = "apply")]
+        mode: String,
+        #[serde(flatten)]
+        saved: crate::recovery::SavedShard,
+    }
+    fn apply() -> String {
+        "apply".into()
+    }
+    let targets: std::collections::BTreeMap<String, Target> = read_json(source)?;
+    targets
+        .into_iter()
+        .map(|(name, target)| {
+            ensure!(target.mode == "apply", "recovery target mode must be apply");
+            Ok((name, target.saved))
+        })
+        .collect()
+}
+
 fn input<T: serde::de::DeserializeOwned>(source: &str) -> Result<T> {
+    read_input(source, |reader| read_json(reader))
+}
+
+fn read_input<T>(source: &str, parse: impl FnOnce(&mut dyn Read) -> Result<T>) -> Result<T> {
     if source == "-" {
-        read_json(std::io::stdin())
+        parse(&mut std::io::stdin().lock())
     } else if let Some(path) = source.strip_prefix('@') {
-        read_json(std::fs::File::open(path)?)
+        parse(&mut std::fs::File::open(path)?)
     } else {
-        read_json(source.as_bytes())
+        parse(&mut source.as_bytes())
     }
 }
 
-fn emit(value: &impl serde::Serialize, compact: bool) -> Result<()> {
-    writeln!(
-        std::io::stdout().lock(),
-        "{}",
-        if compact {
-            serde_json::to_string(value)?
-        } else {
-            serde_json::to_string_pretty(value)?
-        }
-    )?;
-    Ok(())
+// Check paths echoed in JSON before the command can modify anything.
+fn json_path(path: &Path) -> Result<&str> {
+    path.to_str().context("path must be valid UTF-8")
 }
 
 fn write_text(output: Option<&Path>, content: &str) -> Result<()> {
@@ -256,7 +325,52 @@ fn write_text(output: Option<&Path>, content: &str) -> Result<()> {
     Ok(())
 }
 
-async fn remote(socket: &Path, envelope: model::Envelope) -> model::Result<Value> {
+struct ShutdownSignal {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignal {
+    fn install() -> Result<Self> {
+        Ok(Self {
+            interrupt: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?,
+            terminate: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?,
+        })
+    }
+
+    async fn wait(&mut self) -> &'static str {
+        tokio::select! {
+            _ = self.interrupt.recv() => "interrupted",
+            _ = self.terminate.recv() => "terminated",
+        }
+    }
+
+    async fn cancelled(&mut self) {
+        self.wait().await;
+    }
+
+    async fn send(
+        &mut self,
+        value: impl serde::Serialize + Send + 'static,
+        compact: bool,
+    ) -> Result<()> {
+        tokio::select! {
+            reason = self.wait() => anyhow::bail!("output {reason}"),
+            result = send_json(value, compact) => result,
+        }
+    }
+}
+
+async fn until_signal<T>(label: &str, job: impl Future<Output = Result<T>>) -> Result<T> {
+    let mut stop = ShutdownSignal::install()?;
+    tokio::select! {
+        biased;
+        reason = stop.wait() => anyhow::bail!("{label} {reason}"),
+        result = job => result,
+    }
+}
+
+async fn remote(socket: &Path, envelope: model::Envelope) -> model::Result<RoomReply> {
     let client = rpc::Client::connect(socket).await?;
     let result = client.call(envelope).await;
     let _ = client.close().await;
@@ -273,29 +387,35 @@ pub fn main(arguments: impl IntoIterator<Item = OsString>) -> u8 {
     };
     let compact = arguments.json;
     let agent = matches!(arguments.command, Command::Agent { .. });
-    let result = tokio::runtime::Builder::new_current_thread()
+    let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(anyhow::Error::from)
-        .and_then(|runtime| runtime.block_on(run(arguments)));
-    match result {
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            crate::output::progress(format_args!("{error}"));
+            return 1;
+        }
+    };
+    match runtime.block_on(run(arguments)) {
         Ok(status) => status,
         Err(error) => {
-            if compact {
+            let line = if compact {
                 let value = error
                     .downcast_ref::<model::Error>()
                     .and_then(|error| serde_json::to_value(error).ok())
                     .unwrap_or_else(|| json!({"code":"invalid","message":format!("{error:#}")}));
-                eprintln!("{}", json!({"error":value}));
+                format!("{}\n", json!({"error":value}))
             } else {
-                eprintln!("{error:#}");
-            }
+                format!("{error:#}\n")
+            };
+            runtime.block_on(diagnostic(line));
             if agent
                 && error
                     .downcast_ref::<model::Error>()
                     .is_some_and(model::Error::requires_repair)
             {
-                dst_server::agent::CONFIG_EXIT_STATUS
+                crate::agent::CONFIG_EXIT_STATUS
             } else {
                 1
             }
@@ -326,7 +446,7 @@ async fn run(arguments: Arguments) -> Result<u8> {
                     })?,
                 (None, None) => TelemetryProfile::default(),
             };
-            let mut driver = dst_server::driver::DriverOptions {
+            let mut driver = crate::driver::DriverOptions {
                 profile,
                 ..Default::default()
             };
@@ -334,7 +454,7 @@ async fn run(arguments: Arguments) -> Result<u8> {
                 driver.extra_args.push("-offline".into());
             }
             return tokio::task::LocalSet::new()
-                .run_until(dst_server::agent::run(dst_server::agent::Options {
+                .run_until(crate::agent::run(crate::agent::Options {
                     cluster,
                     executable,
                     socket,
@@ -343,19 +463,22 @@ async fn run(arguments: Arguments) -> Result<u8> {
                 .await;
         }
         Command::Host(arguments) => {
-            return host_cli::run(arguments, compact)
+            return host::run(arguments, compact)
                 .await
                 .map(|success| if success { 0 } else { 1 });
         }
         Command::Archive(arguments) => {
-            return archive_cli::run(arguments, compact)
+            archive::run(arguments, compact).await?;
+            return Ok(0);
+        }
+        Command::Logs(arguments) => {
+            return logs::run(arguments, compact)
                 .await
                 .map(|success| if success { 0 } else { 1 });
         }
-        Command::Logs(arguments) => {
-            return logs_cli::run(arguments, compact)
-                .await
-                .map(|success| if success { 0 } else { 1 });
+        Command::Map(arguments) => {
+            maps::run(arguments, compact).await?;
+            return Ok(0);
         }
         Command::Call {
             method,
@@ -364,9 +487,7 @@ async fn run(arguments: Arguments) -> Result<u8> {
             shard,
             timeout,
         } => {
-            let request = serde_json::from_value::<model::Request>(
-                json!({"method":method,"arguments":input::<Value>(&arguments)?}),
-            )?;
+            let request = model::Request::from_arguments(&method, input(&arguments)?)?;
             let envelope = model::Envelope {
                 target: shard.map_or(model::Target::Room, model::Target::Shard),
                 request,
@@ -377,6 +498,9 @@ async fn run(arguments: Arguments) -> Result<u8> {
                 socket.len() <= 1024,
                 "at most 1024 target sockets are allowed"
             );
+            for path in &socket {
+                json_path(path)?;
+            }
             let results = crate::batch::collect(
                 socket.into_iter().map(|socket| {
                     let envelope = envelope.clone();
@@ -408,17 +532,16 @@ async fn run(arguments: Arguments) -> Result<u8> {
             compact,
         )?,
         Command::Subscribe { kind, socket } => {
-            let mut interrupt =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-            let mut terminate =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let mut stop = ShutdownSignal::install()?;
             let run = async {
                 let client = rpc::Client::connect(socket).await?;
                 let subscription = client.subscribe(kind).await?;
+                let mut out = Output::stdout()?;
                 loop {
                     let batch = subscription.next(512).await?;
-                    emit(&batch, compact)?;
-                    if batch.closed {
+                    let closed = batch.closed;
+                    out.send(batch, compact).await?;
+                    if closed {
                         break;
                     }
                 }
@@ -428,8 +551,7 @@ async fn run(arguments: Arguments) -> Result<u8> {
             };
             tokio::select! {
                 result = run => result?,
-                _ = interrupt.recv() => (),
-                _ = terminate.recv() => (),
+                _ = stop.wait() => (),
             }
         }
         Command::Console {
@@ -465,21 +587,21 @@ async fn run(arguments: Arguments) -> Result<u8> {
         }
         Command::Scripts(command) => match command {
             Scripts::Build { source, output } => {
-                emit(&dst_server::scripts::build_bundle(source, output)?, compact)?
+                emit(&crate::scripts::build_bundle(source, output)?, compact)?
             }
             Scripts::Verify { path, source } => emit(
-                &dst_server::scripts::verify_bundle(path, source.as_deref())?,
+                &crate::scripts::verify_bundle(path, source.as_deref())?,
                 compact,
             )?,
         },
         Command::Annotations(command) => match command {
             Annotations::Components { source, output } => write_text(
                 output.as_deref(),
-                &dst_server::annotations::generate_components(source)?,
+                &crate::annotations::generate_components(source)?,
             )?,
             Annotations::Modutil { source, output } => write_text(
                 output.as_deref(),
-                &dst_server::annotations::generate_modutil(source)?,
+                &crate::annotations::generate_modutil(source)?,
             )?,
         },
         Command::Config(command) => match command {
@@ -491,7 +613,7 @@ async fn run(arguments: Arguments) -> Result<u8> {
             } => {
                 let value = input(&value)?;
                 let value = if model == "Room" {
-                    let room = dst_server::rooms::Room::from_value(value)?;
+                    let room = crate::rooms::Room::from_value(value)?;
                     if resolved {
                         room.resolved()
                     } else {
@@ -518,9 +640,12 @@ async fn run(arguments: Arguments) -> Result<u8> {
             )?,
         },
         Command::Template(command) => match command {
-            Template::List => emit(&dst_server::rooms::template_names(), compact)?,
+            Template::List { catalog: path } => {
+                emit(&catalog(path.as_deref())?.template_names(), compact)?
+            }
             Template::Build {
                 name,
+                catalog: path,
                 number,
                 token_file,
                 cluster_key,
@@ -528,12 +653,16 @@ async fn run(arguments: Arguments) -> Result<u8> {
                 secrets,
             } => {
                 let token = std::fs::read_to_string(token_file)?;
-                let settings = settings.as_deref().map(input).transpose()?;
-                let configuration = dst_server::rooms::build_template(
+                let cluster_key = cluster_key.as_deref();
+                let settings = settings
+                    .as_deref()
+                    .map(|source| settings::RoomPreset::settings_patch(input(source)?, cluster_key))
+                    .transpose()?;
+                let configuration = catalog(path.as_deref())?.build_template(
                     &name,
                     number,
                     token.trim(),
-                    cluster_key.as_deref(),
+                    cluster_key,
                     settings,
                 )?;
                 if secrets {
@@ -543,48 +672,104 @@ async fn run(arguments: Arguments) -> Result<u8> {
                 }
             }
         },
-        Command::Completion { shell } => clap_complete::generate(
-            shell,
-            &mut Arguments::command(),
-            "dst-server",
-            &mut std::io::stdout(),
-        ),
+        Command::Completion { shell } => {
+            let mut command = Arguments::command().bin_name("dst-server");
+            command.build();
+            shell.try_generate(&command, &mut std::io::stdout().lock())?;
+        }
         Command::Inspect { directory } => {
-            emit(&dst_server::configuration::discover(directory)?, compact)?
+            emit(&crate::configuration::discover(directory)?, compact)?
         }
         Command::Probe {
-            cluster,
-            executable,
+            target,
             timeout,
             rounds,
         } => {
-            let report = dst_server::probe::run(&cluster, &executable, timeout, rounds).await?;
-            emit(&report, compact)?;
+            let mut stop = ShutdownSignal::install()?;
+            let report = crate::probe::run(
+                &target.cluster,
+                &target.executable,
+                timeout,
+                rounds,
+                stop.cancelled(),
+            )
+            .await?;
+            stop.send(report, compact).await?;
         }
         Command::ProbeRecovery {
-            cluster,
-            executable,
+            target,
             timeout,
             targets,
         } => {
             let targets = targets
-                .map(|path| read_json(std::fs::File::open(path)?))
+                .map(|path| read_probe_targets(std::fs::File::open(path)?))
                 .transpose()?;
-            let report =
-                dst_server::probe::recovery(&cluster, &executable, timeout, targets.as_ref())
-                    .await?;
-            emit(&report, compact)?;
+            let mut stop = ShutdownSignal::install()?;
+            let report = crate::probe::recovery(
+                &target.cluster,
+                &target.executable,
+                timeout,
+                targets.as_ref(),
+                stop.cancelled(),
+            )
+            .await?;
+            stop.send(report, compact).await?;
         }
         Command::ProbePlayer {
-            cluster,
-            executable,
+            target,
             timeout,
             health,
         } => {
-            let report =
-                dst_server::probe::player_fixture(&cluster, &executable, timeout, health).await?;
-            emit(&report, compact)?;
+            let mut stop = ShutdownSignal::install()?;
+            let report = crate::probe::player_fixture(
+                &target.cluster,
+                &target.executable,
+                timeout,
+                health,
+                stop.cancelled(),
+            )
+            .await?;
+            stop.send(report, compact).await?;
         }
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::numbers;
+
+    #[test]
+    fn recovery_targets_allow_only_the_optional_apply_mode() {
+        let input = |fields: &str| {
+            let json = format!(
+                r#"{{"Master":{{"session_id":"S","snapshot_id":1,"world_file":"session/S/0000000001"{fields}}}}}"#
+            );
+            super::read_probe_targets(json.as_bytes())
+        };
+        assert_eq!(input("").unwrap(), input(r#","mode":"apply""#).unwrap());
+        for invalid in [
+            r#","mode":"catalog""#,
+            r#","mode":null"#,
+            r#","mode":{"apply":null}"#,
+            r#","original_id":2,"original_file":"session/S/0000000002""#,
+            r#","unknown":true"#,
+            r#","snapshot_id":2"#,
+        ] {
+            assert!(input(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn selections_are_bounded_and_deduplicated() {
+        assert_eq!(
+            numbers(&["002-004,003".into(), "001,000,299".into()]).unwrap(),
+            [0, 1, 2, 3, 4, 299]
+        );
+        for input in [
+            "", "-1", "1-", "4-2", "1-300", "1-2-3", "1,a", "0001", "1,", "+1",
+        ] {
+            assert!(numbers(&[input.into()]).is_err(), "{input}");
+        }
+    }
 }

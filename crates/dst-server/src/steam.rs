@@ -351,7 +351,7 @@ impl Client {
     }
 
     async fn request(&self, params: &[(String, String)]) -> Result<Vec<u8>, Error> {
-        let mut response = self
+        let response = self
             .http
             .post(&self.endpoint)
             .form(params)
@@ -374,20 +374,10 @@ impl Client {
                 retry_after,
             });
         }
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-        {
-            return Err(Error::ResponseTooLarge);
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(Error::transport)? {
-            if chunk.len() > MAX_RESPONSE_BYTES.saturating_sub(body.len()) {
-                return Err(Error::ResponseTooLarge);
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(body)
+        crate::read_http_body(response, MAX_RESPONSE_BYTES, Error::transport, || {
+            Error::ResponseTooLarge
+        })
+        .await
     }
 }
 

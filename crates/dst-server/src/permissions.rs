@@ -1,9 +1,9 @@
 use anyhow::Result;
-use serde_json::{Value, json};
 
 use crate::{
     files::{RoomLock, RoomReader, StoppedRoom, edit_permission, permission_users},
     model::Request,
+    room::{Permissions, RoomReply},
 };
 
 pub(crate) enum OfflinePermission<'a> {
@@ -53,16 +53,16 @@ impl<'a> OfflinePermission<'a> {
 }
 
 impl PermissionQuery<'_> {
-    pub(crate) fn read(self, room: &RoomReader) -> Result<Value> {
+    pub(crate) fn read(self, room: &RoomReader) -> Result<RoomReply> {
         match self {
-            Self::All => read(room),
+            Self::All => read(room).map(RoomReply::Permissions),
             Self::Blocklist => {
                 let mut users = users(room, "blocklist.txt")?;
                 users.sort();
                 users.dedup();
-                Ok(json!(users))
+                Ok(RoomReply::Users(users))
             }
-            Self::Contains(file, userid) => Ok(json!(contains(room, file, userid)?)),
+            Self::Contains(file, userid) => contains(room, file, userid).map(RoomReply::Bool),
         }
     }
 }
@@ -73,12 +73,12 @@ fn users(room: &RoomReader, file: &str) -> Result<Vec<String>> {
     ))
 }
 
-pub(crate) fn read(room: &RoomReader) -> Result<Value> {
-    let mut result = serde_json::Map::new();
-    for field in crate::settings::PERMISSION_FIELDS {
-        result.insert(field.into(), json!(users(room, &format!("{field}.txt"))?));
-    }
-    Ok(Value::Object(result))
+pub(crate) fn read(room: &RoomReader) -> Result<Permissions> {
+    Ok(Permissions {
+        adminlist: users(room, "adminlist.txt")?,
+        whitelist: users(room, "whitelist.txt")?,
+        blocklist: users(room, "blocklist.txt")?,
+    })
 }
 
 pub(crate) fn contains(room: &RoomReader, file: &str, userid: &str) -> Result<bool> {
@@ -97,12 +97,12 @@ pub(crate) fn set_admin(lock: &mut RoomLock, userid: &str, enabled: bool) -> Res
 }
 
 impl PermissionEdit<'_> {
-    pub(crate) fn apply(self, stopped: &mut StoppedRoom<'_>) -> Result<Value> {
+    pub(crate) fn apply(self, stopped: &mut StoppedRoom<'_>) -> Result<RoomReply> {
         let source = stopped.read_optional_bytes(self.file)?.unwrap_or_default();
         let updated = edit_permission(&source, self.userid, self.remove);
         if updated != source {
             stopped.replace_permission(self.file, &updated)?;
         }
-        Ok(Value::Null)
+        Ok(RoomReply::Done)
     }
 }

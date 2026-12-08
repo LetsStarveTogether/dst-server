@@ -4,10 +4,11 @@
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, BinaryIO, Protocol, Self, cast
-lazy from asyncio import CancelledError, shield
+lazy from asyncio import CancelledError
 lazy from collections.abc import AsyncGenerator, Mapping
 lazy from os import PathLike
 
+lazy from ._cleanup import finish
 lazy from ._native import ClusterArchive as _Archive
 lazy from ._native import ImportedCluster
 lazy from ._native import export_archive as _export_archive
@@ -69,7 +70,7 @@ class ClusterArchive:
         object_prefix: str = "",
         url_prefix: str | None = None,
     ) -> ArchiveUploadResult:
-        """Upload with explicit S3 settings, waiting for abort on cancellation."""
+        """Await cleanup on cancellation. CancelledError notes any committed key."""
         upload = self._archive.start_upload(
             bucket=bucket,
             endpoint=endpoint,
@@ -82,8 +83,10 @@ class ClusterArchive:
         )
         try:
             return ArchiveUploadResult(**await upload.wait())
-        except CancelledError:
-            await shield(upload.cancel())
+        except CancelledError as error:
+            key = await finish(upload.cancel(), propagating=True)
+            if key is not None:
+                error.add_note(f"archive upload committed as {key!r}")
             raise
 
     def close(self) -> None:

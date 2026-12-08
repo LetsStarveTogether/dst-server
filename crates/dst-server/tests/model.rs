@@ -1,7 +1,7 @@
+use dst_server::host::HostOperation;
 use dst_server::model::{
-    Countdown, EntityRef, Envelope, Error, ErrorCode, MAX_SAFE_INTEGER, OperationHistory,
-    OperationStatus, Outcome, PlayerLocation, PlayerState, Readiness, Request, Scope,
-    SessionIdentity, ShardResult, Target, describe,
+    Countdown, CountdownParameter, EntityRef, Envelope, ErrorCode, MAX_SAFE_INTEGER, Request,
+    Scope, SessionIdentity, Target, describe,
 };
 use serde_json::{Value, json};
 
@@ -16,18 +16,43 @@ fn call(target: Target, method: &str, arguments: Value) -> dst_server::model::Re
 
 #[test]
 fn configuration_field_edits_validate_scope_and_paths() {
+    let host_edit = |mut arguments: Value| {
+        arguments["operation"] = json!("edit");
+        serde_json::from_value::<HostOperation>(arguments)
+            .unwrap()
+            .validate()
+    };
     for arguments in [
         json!({}),
+        json!({"changes":[["",2]]}),
         json!({"changes":[["/number",2]]}),
-        json!({"changes":[["/deployment/image","other"]]}),
-        json!({"unset":["/template"]}),
+        json!({"changes":[["/policy/timezone","UTC"],["/cluster",{"whitelist":null}]]}),
+        json!({"changes":[["/cluster/adminlist/0",null]]}),
+        json!({"changes":[["/cluster/settings/~2",null]]}),
+        json!({"unset":["cluster/settings/max_players"]}),
+        json!({"unset":["/cluster/blocklist"]}),
+        json!({"unset":["/policy/timezone","/cluster/settings/~"]}),
+        json!({"unset":["/template/name"]}),
         json!({"unset":["/cluster_other"]}),
         json!({"unset":["/policy~1timezone"]}),
     ] {
+        assert!(host_edit(arguments.clone()).is_err(), "{arguments}");
         assert!(call(Target::Room, "edit_configuration", arguments).is_err());
     }
-    let arguments =
-        json!({"changes":[["/policy/timezone","UTC"]],"unset":["/cluster/settings/max_snapshots"]});
+    for arguments in [
+        json!({"changes":[["/deployment/image","other"]]}),
+        json!({"unset":["/template"]}),
+    ] {
+        host_edit(arguments.clone()).unwrap();
+        let error = call(Target::Room, "edit_configuration", arguments).unwrap_err();
+        assert_eq!(error.details()["field"], "pointer");
+        assert!(error.message.contains("inactive room service"));
+    }
+    let arguments = json!({
+        "changes":[["/policy/schedule/-",{"start":"01:00","end":"08:00"}],["/cluster/seed",1]],
+        "unset":["/cluster/shards/Master/mods/entries/a~1b~0c"]
+    });
+    host_edit(arguments.clone()).unwrap();
     assert!(call(Target::Room, "edit_configuration", arguments.clone()).is_ok());
     assert!(
         call(
@@ -46,6 +71,81 @@ fn configuration_field_edits_validate_scope_and_paths() {
         assert_eq!(
             method.arguments_schema["properties"][name]["default"],
             json!([])
+        );
+    }
+}
+
+#[test]
+fn configure_preserves_sparse_fields_and_secrets_but_redacts_debug_output() {
+    let configuration = json!({
+        "token":"local-token",
+        "settings":{"cluster_key":"shared-key","cluster_password":"room-password","cluster_name":null},
+        "shards":{"Master":{"settings":{}, "world":null}}
+    });
+    let request = call(
+        Target::Room,
+        "configure",
+        json!({"configuration":configuration}),
+    )
+    .unwrap()
+    .request;
+    let arguments = json!({"configuration":configuration,"replace_permissions":false});
+    assert_eq!(request.arguments().unwrap(), arguments);
+    assert_eq!(json!(request)["arguments"], arguments);
+    let debug = format!("{request:?}");
+    for secret in ["local-token", "shared-key", "room-password"] {
+        assert!(!debug.contains(secret));
+    }
+}
+
+#[test]
+fn configure_requires_a_valid_cluster_before_dispatch() {
+    for configuration in [
+        json!([]),
+        json!({}),
+        json!({"shards":{}}),
+        json!({"shards":{"Master":{}}}),
+        json!({"shards":{"Master":{"settings":[]}}}),
+        json!({"shards":{"Master":{"settings":{}}},"unknown":true}),
+        json!({"shards":{"Master":{"settings":{}}},"settings":{"max_players":0}}),
+    ] {
+        assert!(
+            Request::from_arguments("configure", json!({"configuration":configuration})).is_err()
+        );
+    }
+    let method = describe(Scope::Room)
+        .into_iter()
+        .find(|method| method.name == "configure")
+        .unwrap();
+    let schema = &method.arguments_schema["properties"]["configuration"];
+    assert_eq!(schema["required"], json!(["shards"]));
+    assert_eq!(schema["properties"]["shards"]["minProperties"], 1);
+}
+
+#[test]
+fn set_policy_requires_an_object_and_validates_before_transport() {
+    let request = call(Target::Room, "set_policy", json!({"policy":{}}))
+        .unwrap()
+        .request;
+    assert_eq!(
+        request,
+        Request::SetPolicy {
+            policy: Default::default()
+        }
+    );
+    for arguments in [
+        json!({}),
+        json!({"policy":[]}),
+        json!({"policy":{"unexpected":true}}),
+        json!({"policy":{"schedule":[["23:00","01:00"]]}}),
+        json!({"policy":{"schedule":[{"start":"12:00","end":"12:00"}]}}),
+        json!({"policy":{"timezone":"Invalid/Zone"}}),
+    ] {
+        assert_eq!(
+            call(Target::Room, "set_policy", arguments)
+                .unwrap_err()
+                .code,
+            ErrorCode::Invalid
         );
     }
 }
@@ -85,6 +185,75 @@ fn account_and_vote_requests_validate_before_transport() {
         )
         .is_ok()
     );
+}
+
+#[test]
+fn gentleman_shutdown_defaults_match_host_requests_and_discovery() {
+    let method = "gentleman_shutdown";
+    let message = "同志们，{remaining} 秒后关服维护啦 (｡･ω･)ﾉ";
+    let envelope = call(Target::Room, method, json!({})).unwrap();
+    assert_eq!(envelope.request, Request::gentleman_shutdown());
+    let host: HostOperation = serde_json::from_value(json!({"operation":method})).unwrap();
+    assert_eq!(
+        json!(host),
+        json!({"operation":method,"message":message,"interval":10.0,"delay":120.0})
+    );
+    assert_eq!(envelope.timeout().unwrap().as_secs(), 295);
+    let description = envelope.request.metadata().description();
+    assert!(description.mutation);
+    assert_eq!(description.scopes, [Scope::Room]);
+    assert_eq!(description.arguments_schema["required"], json!([]));
+    let fields = &description.arguments_schema["properties"];
+    assert_eq!(fields["message"]["default"], message);
+    assert_eq!(fields["interval"]["default"], 10.0);
+    assert_eq!(fields["delay"]["default"], 120.0);
+    for delay in [0.0, 0.25, 300.0] {
+        let request = call(Target::Room, method, json!({"delay":delay})).unwrap();
+        assert_eq!(request.timeout().unwrap().as_secs_f64(), 175.0 + delay);
+    }
+}
+
+#[test]
+fn gentleman_shutdown_rejects_invalid_messages_and_durations_before_dispatch() {
+    for arguments in [
+        json!({"message":""}),
+        json!({"message":" \n\t\u{3000}"}),
+        json!({"message":"a\0b"}),
+        json!({"message":"a".repeat(dst_server::model::MAX_SOURCE_BYTES + 1)}),
+        json!({"message":"\\".repeat(2048)}),
+        json!({"message":"closing","interval":0}),
+        json!({"message":"closing","interval":f64::MIN_POSITIVE}),
+        json!({"message":"closing","delay":-1}),
+        json!({"message":"closing","delay":1e19}),
+    ] {
+        let error = call(Target::Room, "gentleman_shutdown", arguments).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Invalid);
+    }
+}
+
+#[test]
+fn gentleman_shutdown_checks_the_rendered_notice_before_dispatch() {
+    let method = "gentleman_shutdown";
+    for message in [
+        "{unknown}".into(),
+        "{remaining".into(),
+        "{when}".repeat(200),
+    ] {
+        let error = call(Target::Room, method, json!({"message":message})).unwrap_err();
+        assert_eq!(error.details()["field"], "message");
+        let host: HostOperation = serde_json::from_value(json!({
+            "operation": method, "message": message,
+        }))
+        .unwrap();
+        assert!(host.validate().is_err());
+    }
+    // The encoded frame can shrink after rendering, too.
+    for arguments in [
+        json!({"message":"{when}".repeat(200), "delay":0}),
+        json!({"message":"\\".repeat(1600) + &"{remaining}".repeat(100)}),
+    ] {
+        call(Target::Room, method, arguments).unwrap();
+    }
 }
 
 #[test]
@@ -152,8 +321,9 @@ fn deadlines_must_fit_the_monotonic_clock_before_execution() {
     };
     assert!(notice.validate().is_err());
     assert!(call(Target::Room, "stop", json!({"notice":notice})).is_err());
-    assert!(dst_server::host_operations::duration(seconds).is_err());
-    assert!(dst_server::host_operations::duration(f64::MIN_POSITIVE).is_err());
+    for timeout in [seconds, f64::MIN_POSITIVE] {
+        assert!(HostOperation::WaitReady { timeout }.validate().is_err());
+    }
 }
 
 #[test]
@@ -339,8 +509,59 @@ fn invalid_calls_fail_before_mutation_and_do_not_echo_inputs() {
 }
 
 #[test]
+fn requests_require_objects_at_every_boundary() {
+    for input in [
+        json!([{"scope":"room"},{"method":"regenerate"}]),
+        json!({"target":["shard","Master"],"request":{"method":"status"}}),
+        json!({"target":{"scope":{"room":null}},"request":{"method":"status"}}),
+        json!({"target":{"scope":"room"},"request":["regenerate"]}),
+    ] {
+        assert!(
+            Envelope::from_json(&serde_json::to_vec(&input).unwrap()).is_err(),
+            "{input}"
+        );
+    }
+    for input in [
+        json!({"operation":"call","request":["regenerate"]}),
+        json!({"operation":"update_mods","notice":["abc",0,10,{}]}),
+    ] {
+        assert!(serde_json::from_value::<HostOperation>(input).is_err());
+    }
+}
+
+#[test]
+fn request_arguments_preserve_large_numbers_and_require_objects() {
+    let seed = (1_u128 << 100) + 1;
+    let changes = json!([[
+        "/cluster/shards/Master/mods/entries/local/configuration_options/seed",
+        seed
+    ]]);
+    let request =
+        Request::from_arguments("edit_configuration", json!({"changes":changes})).unwrap();
+    assert_eq!(
+        request.arguments().unwrap(),
+        json!({"changes":changes,"unset":[]})
+    );
+    let notice = json!({"template":"{seed}", "parameters":{"seed":seed}});
+    let stop = call(Target::Room, "stop", json!({"notice":notice})).unwrap();
+    assert_eq!(
+        stop.request.arguments().unwrap()["notice"]["parameters"],
+        notice["parameters"]
+    );
+    for arguments in [Value::Null, json!([]), json!({"unknown":1})] {
+        assert!(
+            Request::from_arguments("status", arguments)
+                .unwrap_err()
+                .is_data()
+        );
+    }
+}
+
+#[test]
 fn registry_is_the_discovery_contract_for_every_method() {
     let mut seen = std::collections::HashSet::new();
+    let room = describe(Scope::Room);
+    let shard = describe(Scope::Shard);
     for method in dst_server::model::METHODS {
         assert!(seen.insert(method.name));
         let description = method.description();
@@ -354,7 +575,8 @@ fn registry_is_the_discovery_contract_for_every_method() {
                     "command" => json!("rollback"),
                     "source" => json!("return 1"),
                     "message" => json!("hello"),
-                    "configuration" | "policy" => json!({}),
+                    "configuration" => json!({"shards":{"Master":{"settings":{}}}}),
+                    "policy" => json!({}),
                     "paused" | "enabled" => json!(true),
                     "session_id" | "shard_id" => json!("1"),
                     "item" => json!("twigs"),
@@ -380,25 +602,17 @@ fn registry_is_the_discovery_contract_for_every_method() {
         };
         let envelope = call(target, method.name, Value::Object(arguments)).unwrap();
         assert_eq!(envelope.request.method(), method.name);
-        assert_eq!(envelope.request.mutating(), method.mutation);
         assert_eq!(
-            envelope.timeout().unwrap().as_secs_f64(),
-            method.default_timeout
+            room.contains(&description),
+            method.scopes.contains(&Scope::Room)
         );
-        assert!(
-            describe(envelope.target.scope())
-                .iter()
-                .any(|item| item == &description)
+        assert_eq!(
+            shard.contains(&description),
+            method.scopes.contains(&Scope::Shard)
         );
         let serialized = serde_json::to_vec(&envelope).unwrap();
         assert_eq!(Envelope::from_json(&serialized).unwrap(), envelope);
     }
-    assert!(seen.contains("rollback_to_snapshot"));
-    assert!(
-        describe(Scope::Shard)
-            .iter()
-            .all(|method| method.name != "update_mods")
-    );
 }
 
 #[test]
@@ -407,7 +621,7 @@ fn countdown_templates_reject_execution_and_preserve_literal_braces() {
         template: "{{literal}} {remaining} {minutes} {when} {name}".into(),
         delay: 0.0,
         interval: 30.0,
-        parameters: std::collections::BTreeMap::from([("name".into(), json!("房间"))]),
+        parameters: [("name".into(), CountdownParameter::Text("房间".into()))].into(),
     };
     assert!(base.validate().is_ok());
     for template in [
@@ -419,18 +633,20 @@ fn countdown_templates_reject_execution_and_preserve_literal_braces() {
         "{",
         "}",
     ] {
-        assert!(
-            Countdown {
-                template: template.into(),
-                ..base.clone()
-            }
-            .validate()
-            .is_err()
-        );
+        let notice = Countdown {
+            template: template.into(),
+            ..base.clone()
+        };
+        let error = notice.validate().unwrap_err();
+        assert_eq!(error.details()["field"], "notice.template");
+        for remaining in [0.0, f64::NAN] {
+            let failure = dst_server::policy::render_countdown(&notice, remaining).unwrap_err();
+            assert_eq!(failure.downcast_ref(), Some(&error));
+        }
     }
     assert!(
         Countdown {
-            parameters: std::collections::BTreeMap::from([("when".into(), json!("override"))]),
+            parameters: [("when".into(), CountdownParameter::Text("override".into()))].into(),
             ..base.clone()
         }
         .validate()
@@ -447,7 +663,7 @@ fn countdown_templates_reject_execution_and_preserve_literal_braces() {
 }
 
 #[test]
-fn world_identity_readiness_and_operation_results_are_unambiguous() {
+fn restarting_the_same_world_invalidates_entity_references() {
     let identity = SessionIdentity {
         session_id: "world".into(),
         process_id: "first-process".into(),
@@ -461,7 +677,7 @@ fn world_identity_readiness_and_operation_results_are_unambiguous() {
     assert!(entity.validate_current("World", &identity).is_ok());
     let restarted = SessionIdentity {
         process_id: "next-process".into(),
-        ..identity.clone()
+        ..identity
     };
     assert_eq!(
         entity
@@ -470,83 +686,4 @@ fn world_identity_readiness_and_operation_results_are_unambiguous() {
             .code,
         ErrorCode::StaleReference
     );
-    let mut readiness = Readiness::default();
-    assert_eq!(
-        readiness.require("World").unwrap_err().message,
-        "game process is stopped"
-    );
-    readiness.process_running = true;
-    assert_eq!(
-        readiness.require("World").unwrap_err().message,
-        "world is still loading"
-    );
-    readiness.world_loaded = true;
-    assert_eq!(
-        readiness.require("World").unwrap_err().message,
-        "required game control is unavailable"
-    );
-    readiness.control_ready = true;
-    readiness.missing_shards.push("Cave".into());
-    assert!(!readiness.ready());
-    assert_eq!(
-        readiness.require("World").unwrap_err().details["readiness"]["missing_shards"],
-        json!(["Cave"])
-    );
-    readiness.missing_shards.clear();
-    assert!(readiness.require("World").is_ok());
-
-    let mut player = PlayerLocation {
-        userid: "player".into(),
-        shard: Some("World".into()),
-        identity: Some(identity),
-        state: PlayerState::Departing,
-        player: Value::Null,
-    };
-    assert_eq!(
-        player.require_active().unwrap_err().code,
-        ErrorCode::NotReady
-    );
-    player.state = PlayerState::Conflict;
-    assert_eq!(
-        player.require_active().unwrap_err().code,
-        ErrorCode::Conflict
-    );
-    player.state = PlayerState::Active;
-    assert_eq!(player.require_active().unwrap().0, "World");
-
-    let results: Vec<ShardResult<Value>> = vec![
-        ShardResult {
-            shard: "World".into(),
-            result: Outcome::Success { value: Value::Null },
-        },
-        ShardResult {
-            shard: "Cave".into(),
-            result: Outcome::Failure {
-                error: Error::new(ErrorCode::Unknown, "command confirmation was lost"),
-            },
-        },
-    ];
-    let history = OperationHistory {
-        current: None,
-        last: Some(OperationStatus {
-            id: "operation-id".into(),
-            method: "execute_all".into(),
-            target: Target::Room,
-            started_at_ns: 1_700_000_000_000_000_001,
-            completed_at_ns: Some(1_700_000_000_000_000_010),
-            error: Some(ErrorCode::PartialFailure),
-        }),
-    };
-    let encoded = serde_json::to_vec(&history).unwrap();
-    assert_eq!(
-        serde_json::from_slice::<OperationHistory>(&encoded).unwrap(),
-        history
-    );
-    assert_eq!(json!(history)["last"]["error"], "partial_failure");
-    let partial = json!(results);
-    assert_eq!(
-        partial[0]["result"],
-        json!({"status":"success", "value":null})
-    );
-    assert_eq!(partial[1]["result"]["error"]["code"], "unknown");
 }

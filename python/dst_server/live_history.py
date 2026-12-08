@@ -5,23 +5,37 @@ from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
-from typing import Any, Literal, Self
+from typing import Any, Literal, Self, TypedDict
 
-import dst_server
-
-from ._native import decode_live_batch
-from .events import SubscriptionBatch
+from ._native import Subscription
 from .history import (
     CoverageChange,
     EventFilter,
     HistoryPage,
     HistoryRecord,
+    RejectionReason,
+    _NativeObservation,
     _observation,
     read_history,
 )
 from .host import Host
 
 type LiveStream = Literal["events", "lifecycle"]
+
+
+class LiveRejection(TypedDict, closed=True):
+    index: int
+    reason: RejectionReason
+
+
+class _NativeBatch(TypedDict, closed=True):
+    observations: list[_NativeObservation]
+    observation_indices: list[int]
+    auxiliary: list[dict[str, Any]]
+    auxiliary_indices: list[int]
+    rejections: list[LiveRejection]
+    dropped: int
+    closed: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,7 +46,7 @@ class LiveHistoryBatch:
     stream: LiveStream
     observations: tuple[HistoryRecord | CoverageChange, ...]
     auxiliary: tuple[dict[str, Any], ...]
-    rejections: tuple[dict[str, Any], ...]
+    rejections: tuple[LiveRejection, ...]
     dropped: int | None
     closed: bool
     error: Exception | None = None
@@ -50,33 +64,31 @@ type _Queue = asyncio.Queue[LiveHistoryBatch]
 async def _pump(
     room: int,
     stream: LiveStream,
-    sub: dst_server.Subscription,
-    predicate: dict[str, Any],
+    sub: Subscription,
+    predicate: dict[str, object],
     queue: _Queue,
     max_items: int,
 ) -> None:
-    def decode(batch: SubscriptionBatch) -> LiveHistoryBatch:
-        decoded = decode_live_batch(batch["records"], predicate, stream)
+    def decode(batch: _NativeBatch) -> LiveHistoryBatch:
         rows = tuple(
-            _observation(row, f"dst-{room:03}.service")
-            for row in decoded["observations"]
+            _observation(row, f"dst-{room:03}.service") for row in batch["observations"]
         )
         return LiveHistoryBatch(
             room,
             stream,
             rows,
-            tuple(decoded["auxiliary"]),
-            tuple(decoded["rejections"]),
+            tuple(batch["auxiliary"]),
+            tuple(batch["rejections"]),
             batch["dropped"],
             batch["closed"],
-            observation_indices=tuple(decoded["observation_indices"]),
-            auxiliary_indices=tuple(decoded["auxiliary_indices"]),
+            observation_indices=tuple(batch["observation_indices"]),
+            auxiliary_indices=tuple(batch["auxiliary_indices"]),
         )
 
     while True:
         batch = None
         try:
-            batch = await sub.next(max_items)
+            batch = await sub.next_history(max_items, predicate)
             result = decode(batch)
         except Exception as exc:
             result = LiveHistoryBatch(
@@ -163,11 +175,7 @@ async def subscribe_history(
     if type(max_items) is not int or not 1 <= max_items <= _MAX_BATCH:
         message = f"max_items must be an integer in 1..{_MAX_BATCH}"
         raise ValueError(message)
-    if where is None:
-        where = EventFilter()
-    elif not isinstance(where, EventFilter):
-        message = "where must be an EventFilter or None"
-        raise TypeError(message)
+    where = EventFilter.resolve(where)
     predicate = asdict(where)
     queue: _Queue = asyncio.Queue(buffer_batches)
     tasks = []
@@ -176,9 +184,10 @@ async def subscribe_history(
         try:
             for stream in _STREAMS:
                 sub = await stack.enter_async_context(await client.subscribe(stream))
+                reader = sub._subscription  # ruff: ignore[private-member-access]
                 tasks.append(
                     asyncio.create_task(
-                        _pump(room, stream, sub, predicate, queue, max_items)
+                        _pump(room, stream, reader, predicate, queue, max_items)
                     )
                 )
             yield LiveHistory(host, room, where, queue)

@@ -11,26 +11,28 @@ local messages = {
     write_failed = true,
 }
 
-local function publish(encoded)
-    -- An attempted send consumes its sequence even when delivery is uncertain.
-    state.sequence = state.sequence + 1
-    local ok, failure = wire.write_line(state.prefix .. encoded)
-    telemetry.output(ok, failure)
+function telemetry.write(line)
+    local ok, failure = wire.write_line(line)
+    if ok then telemetry.recover("output") else telemetry.report("output", failure) end
     return ok
 end
 
-local function write(event_name, data, occurrence)
+local function capture_occurrence()
+    local world = TheWorld
+    return GetTick(), math.floor(GetTimeReal()),
+        world and world.state and world.state.cycles,
+        world and world.meta and world.meta.session_identifier
+end
+
+local function publish(event_name, data, occurrence)
     local tick, milliseconds, cycle, session
     if occurrence then
         tick, milliseconds = occurrence.tick, occurrence.monotonic_ms
         cycle, session = occurrence.cycle, occurrence.session_id
     else
-        tick, milliseconds = GetTick(), math.floor(GetTimeReal())
-        local world = TheWorld
-        cycle = world and world.state and world.state.cycles
-        session = world and world.meta and world.meta.session_identifier
+        tick, milliseconds, cycle, session = capture_occurrence()
     end
-    local encoded = wire.encode_event({
+    local line = wire.encode_line("DST_OTEL|", wire.encode_event, {
         nonce = state.nonce,
         generation = state.generation,
         session_id = session or json.null,
@@ -40,8 +42,10 @@ local function write(event_name, data, occurrence)
         monotonic_ms = milliseconds,
         cycle = cycle == nil and json.null or cycle,
         data = data,
-    }, state.max_line_bytes - #state.prefix - 1)
-    return publish(encoded)
+    })
+    -- An attempted send consumes its sequence even when delivery is uncertain.
+    state.sequence = state.sequence + 1
+    return telemetry.write(line)
 end
 
 function telemetry.report(stage, message, count)
@@ -53,10 +57,6 @@ function telemetry.report(stage, message, count)
     state.health_revision = state.health_revision + 1
     state.faults[stage] = message
     state.last_error = { stage = stage, message = message, count = state.errors, revision = state.health_revision }
-end
-
-function telemetry.output(ok, failure)
-    if ok then telemetry.recover("output") else telemetry.report("output", failure) end
 end
 
 function telemetry.recover(stage)
@@ -76,7 +76,7 @@ end
 
 function telemetry.emit(event_name, data, occurrence)
     if not state.telemetry_active then return end
-    local ok, failure = pcall(write, event_name, data, occurrence)
+    local ok, failure = pcall(publish, event_name, data, occurrence)
     if not ok then
         telemetry.report("emit." .. event_name, failure == "response_too_large" and "event_too_large" or "encoding_failed")
     elseif next(state.faults) ~= nil then
@@ -144,11 +144,11 @@ function telemetry.play(event_name, data)
     elseif size == capacity then
         drop_play("play.queue", "queue_full", 1)
     else
-        local world = TheWorld
+        local tick, milliseconds, cycle, session = capture_occurrence()
         local row = {
-            event = event_name, data = data, tick = GetTick(), monotonic_ms = math.floor(GetTimeReal()),
-            cycle = world.state and world.state.cycles or json.null,
-            session_id = world.meta and world.meta.session_identifier or json.null,
+            event = event_name, data = data, tick = tick, monotonic_ms = milliseconds,
+            cycle = cycle == nil and json.null or cycle,
+            session_id = session or json.null,
         }
         queue[(head - 1 + size) % capacity + 1] = row
         size = size + 1

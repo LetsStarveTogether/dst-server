@@ -1,6 +1,7 @@
 //! Local transport fixture for Python cancellation and interpreter lifecycle checks.
 use dst_server::{
     model::Request,
+    room::RoomReply,
     rpc::{self, EventHub, Incoming, StreamKind},
 };
 use serde_json::json;
@@ -32,25 +33,50 @@ async fn main() -> anyhow::Result<()> {
                     let release = release.clone();
                     let events = events.clone();
                     tokio::spawn(async move {
-                        if matches!(call.request.request, Request::Save {}) {
-                            accepted.fetch_add(1, Ordering::SeqCst);
-                            release.notified().await;
-                            completed.fetch_add(1, Ordering::SeqCst);
-                        } else if matches!(call.request.request, Request::Start {}) {
-                            // The test releases accepted saves after disconnecting their caller.
-                            release.notify_one();
+                        let request = call.request.request;
+                        let reply = match &request {
+                            Request::Save {} => {
+                                accepted.fetch_add(1, Ordering::SeqCst);
+                                release.notified().await;
+                                completed.fetch_add(1, Ordering::SeqCst);
+                                RoomReply::Bool(true)
+                            }
+                            Request::Announce { .. } => {
+                                // The test releases accepted saves after disconnecting their caller.
+                                release.notify_one();
+                                RoomReply::Bool(true)
+                            }
+                            Request::Configure { .. } | Request::EditConfiguration { .. } => {
+                                RoomReply::Configured { changed: Vec::new(), policy_changed: false }
+                            }
+                            Request::Regenerate { .. } => RoomReply::Done,
+                            Request::Runtime {} => RoomReply::Native(json!({
+                                "accepted": accepted.load(Ordering::SeqCst),
+                                "completed": completed.load(Ordering::SeqCst),
+                                "exact": 9_007_199_254_740_993_u64,
+                                "unsigned": u64::MAX,
+                                "huge": "1267650600228229401496703205376".parse::<serde_json::Number>().unwrap(),
+                                "nested": [null, false, 0, "", {"float": 0.25}],
+                            })),
+                            _ => panic!("unexpected fixture request: {}", request.method()),
+                        };
+                        if let Request::EditConfiguration { changes, .. } = &request
+                            && let [(path, batch)] = changes.as_slice()
+                            && path == "/cluster/publish"
+                        {
+                            for kind in [StreamKind::Events, StreamKind::Lifecycle] {
+                                if let Some(records) = batch[kind.as_str()].as_array() {
+                                    for record in records {
+                                        events.publish(kind, record);
+                                    }
+                                }
+                            }
+                        } else if let RoomReply::Native(report) = &reply {
+                            events.publish(StreamKind::Events, report);
+                        } else {
+                            events.publish(StreamKind::Events, &json!(request));
                         }
-                        let result = json!({
-                            "accepted": accepted.load(Ordering::SeqCst),
-                            "completed": completed.load(Ordering::SeqCst),
-                            "exact": 9_007_199_254_740_993_u64,
-                            "unsigned": u64::MAX,
-                            "huge": "1267650600228229401496703205376".parse::<serde_json::Number>().unwrap(),
-                            "nested": [null, false, 0, "", {"float": 0.25}],
-                            "request": call.request,
-                        });
-                        events.publish(StreamKind::Events, &result);
-                        let _ = call.reply.send(Ok(result));
+                        let _ = call.reply.send(Ok(reply));
                     });
                 }
             });

@@ -100,7 +100,7 @@ impl TryFrom<JournalFields> for JournalRecord {
 impl JournalRecord {
     pub fn from_fields(fields: Map<String, Value>) -> Result<Self> {
         for value in fields.values() {
-            field_text(value)?;
+            validate_field(value)?;
         }
         let cursor = fields
             .get("__CURSOR")
@@ -186,6 +186,28 @@ fn field_bytes(items: &[Value]) -> Option<Vec<u8>> {
         .iter()
         .map(|v| u8::try_from(v.as_u64()?).ok())
         .collect()
+}
+
+fn validate_field(value: &Value) -> Result<()> {
+    match value {
+        Value::Null | Value::String(_) => Ok(()),
+        Value::Array(items) if items.iter().all(|item| item.is_u64() || item.is_i64()) => {
+            ensure!(
+                items
+                    .iter()
+                    .all(|item| item.as_u64().and_then(|n| u8::try_from(n).ok()).is_some()),
+                "invalid journal field value"
+            );
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                validate_field(item)?;
+            }
+            Ok(())
+        }
+        _ => bail!("invalid journal field value"),
+    }
 }
 
 fn field_text(value: &Value) -> Result<String> {
@@ -375,11 +397,26 @@ impl JournalLogs {
         completion_timeout: Duration,
         cancelled: impl Future<Output = ()>,
     ) -> Result<JournalResult> {
+        self.query_fields(units, request, None, completion_timeout, cancelled)
+            .await
+    }
+
+    pub(super) async fn query_fields(
+        &self,
+        units: Option<JournalUnits<'_>>,
+        request: &JournalQuery,
+        fields: Option<&str>,
+        completion_timeout: Duration,
+        cancelled: impl Future<Output = ()>,
+    ) -> Result<JournalResult> {
         ensure!(
             !completion_timeout.is_zero(),
             "log completion timeout must be positive"
         );
-        let command = self.command(units, request, false)?;
+        let mut command = self.command(units, request, false)?;
+        if let Some(fields) = fields {
+            command.push(format!("--output-fields={fields}").into());
+        }
         let limit = request.page_size();
         // Older journalctl interprets --lines=+N as a request for the newest N entries.
         let forward = request.direction == Some(Direction::Forward);
@@ -398,7 +435,7 @@ impl JournalLogs {
         let mut stream = JournalStream {
             output,
             cursor: request.cursor.clone(),
-            grep: request.grep.is_some(),
+            allow_no_match: request.grep.is_some(),
         };
         let result = tokio::select! {
             biased;
@@ -409,6 +446,9 @@ impl JournalLogs {
                 let mut records = Vec::new();
                 let mut has_more = false;
                 while let Some(record) = stream.next_record().await? {
+                    if request.cursor.as_deref() == Some(record.cursor()) {
+                        bail!(JournalCursorError { cursor: record.cursor().to_owned() });
+                    }
                     if records.len() < limit {
                         records.push(record);
                     } else {
@@ -419,11 +459,9 @@ impl JournalLogs {
                     }
                 }
                 Ok((records, has_more))
-            }) => result.context("journal query timed out").and_then(|result| result),
+            }) => result.context("journal query timed out").flatten(),
         };
-        let closed = stream.close().await;
-        let (records, has_more) = result?;
-        closed?;
+        let (records, has_more) = super::finish_read(result, stream.close().await)?;
         Ok(JournalResult {
             next_cursor: records.last().map(|record| record.cursor().to_owned()),
             records,
@@ -446,7 +484,7 @@ impl JournalLogs {
         Ok(JournalStream {
             output: LogOutput::spawn(command, self.max_record_bytes, None, None, None)?,
             cursor: request.cursor.clone(),
-            grep: request.grep.is_some(),
+            allow_no_match: false,
         })
     }
 }
@@ -458,7 +496,7 @@ impl JournalLogs {
 pub struct JournalStream {
     output: LogOutput,
     cursor: Option<String>,
-    grep: bool,
+    allow_no_match: bool,
 }
 
 /// Read diagnostics while another task is waiting for the next journal record.
@@ -502,13 +540,18 @@ impl JournalStream {
     }
     async fn read_record(&mut self) -> Result<Option<JournalRecord>> {
         let line = match self.output.next_line().await {
-            Ok(line) => line,
+            Ok(line) => {
+                self.allow_no_match = false;
+                line
+            }
             Err(error)
-                if self.grep
+                if self.allow_no_match
                     && error
                         .downcast_ref::<LogProcessError>()
                         .is_some_and(|error| {
-                            error.returncode == 1 && error.diagnostics.is_empty()
+                            error.returncode == 1
+                                && error.diagnostics.is_empty()
+                                && !error.diagnostics_truncated
                         }) =>
             {
                 None
@@ -540,7 +583,7 @@ mod tests {
                 diagnostics: Arc::default(),
             },
             cursor: Some("anchor".into()),
-            grep: false,
+            allow_no_match: false,
         };
         sender
             .send(br#"{"__CURSOR":"anchor","__REALTIME_TIMESTAMP":"1"}"#.to_vec())

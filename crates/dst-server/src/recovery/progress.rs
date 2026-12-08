@@ -150,11 +150,7 @@ pub(super) fn world_digest(room: &RoomReader, path: &Path) -> Result<String> {
 }
 
 fn hex(digest: Sha256) -> String {
-    digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::hex_lower(&digest.finalize())
 }
 
 fn file_digest(mut file: File, mut digest: Sha256) -> Result<Sha256> {

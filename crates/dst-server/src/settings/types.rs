@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, bail, ensure};
 use garde::Validate;
 use serde::{Deserialize, Serialize};
-use serde_json::{Number, Value, json};
+use serde_json::{Number, Value};
 
 use crate::{lua, validation};
 
@@ -67,29 +67,87 @@ impl<T: Resolve> Resolve for BTreeMap<String, T> {
     }
 }
 
+macro_rules! field_default {
+    ($ty:ty) => {
+        <$ty as Default>::default()
+    };
+    ($ty:ty, $default:expr) => {
+        $default
+    };
+}
+
+// The outer Option records presence, including an explicit null in the inner Option.
+macro_rules! overlay_fields {
+    ($base:ident, $patch:ident, $($field:ident),+ $(,)?) => {
+        $(if $patch.$field.is_some() {
+            $base.$field.clone_from(&$patch.$field);
+        })+
+    };
+}
+
 macro_rules! sparse_model {
     (
-        $(#[$meta:meta])* $name:ident {
+        fields $(#[$meta:meta])* $name:ident {
             required { $($(#[$required_meta:meta])* $required:ident: $required_ty:ty,)* }
-            optional { $($(#[$field_meta:meta])* $field:ident: $ty:ty = $default:expr $(=> $adjust:ident)?,)* }
-            $(when_present { $($present:ident),+ })?
+            optional { $($(#[$field_meta:meta])* $field:ident: $ty:ty,)* }
         }
     ) => {
         $(#[$meta])*
-        #[derive(Clone, PartialEq, Serialize, Deserialize, Validate)]
-        #[serde(deny_unknown_fields)]
+        #[derive(Clone, PartialEq, Serialize, Validate)]
+        #[garde(allow_unvalidated)]
         pub struct $name {
             $($(#[$required_meta])* pub $required: $required_ty,)*
             $(
                 $(#[$field_meta])*
-                #[serde(default, deserialize_with = "validation::present", skip_serializing_if = "Option::is_none")]
+                #[serde(skip_serializing_if = "Option::is_none")]
                 pub $field: Option<$ty>,
             )*
         }
 
+        validation::object! {
+            @deserialize
+            #[serde(deny_unknown_fields)]
+            struct $name {
+                $($required: $required_ty,)*
+                $(
+                    #[serde(default, deserialize_with = "validation::present")]
+                    $field: Option<$ty>,
+                )*
+            }
+        }
+    };
+    (patch $name:ident { $($(#[$meta:meta])* $field:ident: $ty:ty $(= $default:expr)?,)* }) => {
+        sparse_model! {
+            #[derive(Default)]
+            $name {
+                required {}
+                optional { $($(#[$meta])* $field: $ty $(= $default)?,)* }
+            }
+        }
+
+        impl $name {
+            pub(super) fn overlay(&mut self, patch: &Self) {
+                overlay_fields!(self, patch, $($field,)*);
+            }
+        }
+    };
+    (
+        $(#[$meta:meta])* $name:ident {
+            required { $($(#[$required_meta:meta])* $required:ident: $required_ty:ty,)* }
+            optional { $($(#[$field_meta:meta])* $field:ident: $ty:ty $(= $default:expr)? $(=> $adjust:ident)?,)* }
+            $(when_present { $($present:ident),+ })?
+        }
+    ) => {
+        sparse_model! {
+            fields $(#[$meta])* $name {
+                required { $($(#[$required_meta])* $required: $required_ty,)* }
+                optional { $($(#[$field_meta])* $field: $ty,)* }
+            }
+        }
+
         impl $name {
             $(pub fn $field(&self) -> $ty {
-                self.$field.clone().unwrap_or_else(|| $default)$(.$adjust(self))?
+                self.$field.clone().unwrap_or_else(|| field_default!($ty $(, $default)?))$(.$adjust(self))?
             })*
         }
 
@@ -116,35 +174,53 @@ macro_rules! sparse_model {
 }
 
 macro_rules! choices {
-    ($name:ident { $($variant:ident => $value:literal),+ $(,)? }) => {
-        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    ($(
+        $(#[$meta:meta])*
+        $name:ident { $($(#[$variant_meta:meta])* $variant:ident,)+ }
+    )+) => {$(
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq, Serialize)]
+        #[serde(rename_all = "snake_case")]
         pub enum $name {
-            $(#[serde(rename = $value)] $variant),+
+            $($(#[$variant_meta])* $variant,)+
         }
-        scalar_resolve!($name);
-        impl IniValue for $name {
-            fn parse(text: &str) -> Result<Value> {
-                Ok(json!(text))
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                use serde::de::IntoDeserializer;
+
+                type Remote = $name;
+                $(#[$meta])*
+                #[derive(Deserialize)]
+                #[serde(remote = "Remote", rename_all = "snake_case")]
+                enum Choice {
+                    $($(#[$variant_meta])* $variant,)+
+                }
+                Choice::deserialize(String::deserialize(deserializer)?.into_deserializer())
             }
         }
-    };
+        scalar_resolve!($name);
+    )+};
 }
 
 macro_rules! world_model {
     ($name:ident, $loaded:ident {
-        $($(#[$meta:meta])* $field:ident: $ty:ty = $default:expr,)*
+        $($(#[$meta:meta])* $field:ident: $ty:ty $(= $default:expr)?,)*
     } loaded {
-        $($(#[$extra_meta:meta])* $extra:ident: $extra_ty:ty = $extra_default:expr,)*
+        $($(#[$extra_meta:meta])* $extra:ident: $extra_ty:ty $(= $extra_default:expr)?,)*
     }) => {
-        sparse_model! {
-            #[derive(Default)]
-            $name {
-                required {}
-                optional { $($(#[$meta])* $field: $ty = $default,)* }
+        sparse_model! { patch $name {
+            $($(#[$meta])* $field: $ty $(= $default)?,)*
+        } }
+
+        impl $loaded {
+            fn overlay(&mut self, patch: &Self) {
+                overlay_fields!(self, patch, $($field,)* $($extra,)*);
+                self.custom.extend(patch.custom.clone());
             }
         }
 
         #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Validate)]
+        #[garde(allow_unvalidated)]
         pub struct $loaded {
             $(
                 $(#[$meta])*
@@ -164,8 +240,8 @@ macro_rules! world_model {
         impl Resolve for $loaded {
             fn resolved(&self) -> Value {
                 let mut value = Value::Object([
-                    $((stringify!($field).trim_start_matches("r#").into(), self.$field.clone().unwrap_or_else(|| $default).resolved()),)*
-                    $((stringify!($extra).trim_start_matches("r#").into(), self.$extra.clone().unwrap_or_else(|| $extra_default).resolved()),)*
+                    $((stringify!($field).trim_start_matches("r#").into(), self.$field.clone().unwrap_or_else(|| field_default!($ty $(, $default)?)).resolved()),)*
+                    $((stringify!($extra).trim_start_matches("r#").into(), self.$extra.clone().unwrap_or_else(|| field_default!($extra_ty $(, $extra_default)?)).resolved()),)*
                 ].into_iter().collect());
                 value.as_object_mut().expect("world fields").extend(
                     self.custom.iter().map(|(key, value)| (key.clone(), value.resolved()))
@@ -176,53 +252,67 @@ macro_rules! world_model {
     };
 }
 
-trait IniValue {
-    fn parse(text: &str) -> Result<Value>;
+trait IniValue: Sized + Resolve {
+    fn parse(text: String) -> Result<Self>;
+
+    fn literal(text: &str) -> Result<Value> {
+        Ok(Self::parse(text.into())?.resolved())
+    }
 }
 
 impl IniValue for bool {
-    fn parse(text: &str) -> Result<Value> {
+    fn parse(text: String) -> Result<Self> {
+        if text.eq_ignore_ascii_case("true") {
+            return Ok(true);
+        }
         ensure!(
-            text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("false"),
+            text.eq_ignore_ascii_case("false"),
             "INI boolean must be true or false"
         );
-        Ok(json!(text.eq_ignore_ascii_case("true")))
+        Ok(false)
     }
 }
 
 impl IniValue for u64 {
-    fn parse(text: &str) -> Result<Value> {
+    fn parse(text: String) -> Result<Self> {
         ensure!(
             !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()),
             "INI integer must be unsigned decimal"
         );
-        Ok(json!(text.parse::<u64>().map_err(|_| anyhow::anyhow!(
-            "INI integer exceeds uint64"
-        ))?))
+        text.parse().context("INI integer exceeds uint64")
     }
 }
 
 impl IniValue for String {
-    fn parse(text: &str) -> Result<Value> {
-        Ok(json!(text))
+    fn parse(text: String) -> Result<Self> {
+        Ok(text)
     }
 }
 
 impl<T: IniValue> IniValue for Option<T> {
-    fn parse(text: &str) -> Result<Value> {
-        T::parse(text)
+    fn parse(text: String) -> Result<Self> {
+        T::parse(text).map(Some)
+    }
+}
+
+impl IniValue for ClusterLanguage {
+    fn parse(text: String) -> Result<Self> {
+        use serde::de::value::{Error, StringDeserializer};
+        Self::deserialize(StringDeserializer::<Error>::new(text))
+            .map_err(|_| anyhow::anyhow!("invalid cluster language"))
+    }
+
+    // The single-field API reads a string literal before model validation.
+    fn literal(text: &str) -> Result<Value> {
+        Ok(text.into())
     }
 }
 
 macro_rules! ini_model {
-    ($name:ident { $($section:literal { $($(#[$meta:meta])* $field:ident: $ty:ty = $default:expr,)* })* }) => {
-        sparse_model! {
-            #[derive(Default)]
-            $name {
-                required {}
-                optional { $($($(#[$meta])* $field: $ty = $default,)*)* }
-            }
-        }
+    ($name:ident { $($section:literal { $($(#[$meta:meta])* $field:ident: $ty:ty $(= $default:expr)?,)* })* }) => {
+        sparse_model! { patch $name {
+            $($($(#[$meta])* $field: $ty $(= $default)?,)*)*
+        } }
 
         impl $name {
             pub const SECTIONS: &'static [(&'static str, &'static [&'static str])] = &[
@@ -231,29 +321,37 @@ macro_rules! ini_model {
 
             pub fn parse_field(section: &str, name: &str, text: &str) -> Result<Value> {
                 match name {
-                    $($(stringify!($field) if section.eq_ignore_ascii_case($section) => <$ty as IniValue>::parse(text),)*)*
+                    $($(stringify!($field) if section.eq_ignore_ascii_case($section) => <$ty as IniValue>::literal(text),)*)*
                     _ => bail!("unknown INI option"),
                 }
             }
 
             pub(crate) fn from_ini(document: crate::files::IniDocument) -> Result<Self> {
                 use super::checks::Check;
-                let mut values = serde_json::Map::new();
+                let settings = Self::from_ini_fields(document)?;
+                settings.check()?;
+                Ok(settings)
+            }
+
+            pub(super) fn from_ini_fields(document: crate::files::IniDocument) -> Result<Self> {
+                let mut settings = Self::default();
                 for (section, fields) in document {
-                    let (_, options) = Self::SECTIONS.iter()
-                        .find(|(name, _)| name.eq_ignore_ascii_case(&section))
-                        .context("unknown INI section")?;
-                    for (name, text) in fields {
-                        ensure!(options.contains(&name.as_str()), "unknown INI option");
-                        let value = Self::parse_field(&section, &name, &text)
-                            .with_context(|| format!("invalid {section}.{name}"))?;
-                        values.insert(name, value);
+                    match section.as_str() {
+                        $(s if s.eq_ignore_ascii_case($section) => {
+                            for (name, text) in fields {
+                                match name.as_str() {
+                                    $(stringify!($field) => {
+                                        settings.$field = Some(<$ty as IniValue>::parse(text)
+                                            .with_context(|| format!("invalid {section}.{name}"))?);
+                                    })*
+                                    _ => bail!("unknown INI option"),
+                                }
+                            }
+                        })*
+                        _ => bail!("unknown INI section"),
                     }
                 }
-                let settings: Self = serde_path_to_error::deserialize(Value::Object(values))
-                    .map_err(|error| anyhow::anyhow!("invalid INI option at {}", error.path()))?;
                 settings.validate()?;
-                settings.check()?;
                 Ok(settings)
             }
         }

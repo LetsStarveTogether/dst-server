@@ -30,6 +30,9 @@ use tonic::{
     transport::{Certificate, Identity, Server, ServerTlsConfig},
 };
 
+#[path = "fixtures/otlp.rs"]
+mod otlp_fixture;
+
 struct Credentials(tempfile::TempDir);
 
 impl Credentials {
@@ -300,14 +303,11 @@ impl Drop for Collector {
 }
 
 fn event() -> LogEvent {
-    LogEvent {
-        trace: None,
-        event_name: "dst.tls.test".into(),
-        body: json!({"verified":true, "private":"tls-payload-secret"}),
-        observed_timestamp_ns: 1,
-        severity_text: "INFO".into(),
-        attributes: Default::default(),
-    }
+    otlp_fixture::log_event(
+        "dst.tls.test",
+        json!({"verified":true, "private":"tls-payload-secret"}),
+        1,
+    )
 }
 
 #[tokio::test]

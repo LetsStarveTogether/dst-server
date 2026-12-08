@@ -1,17 +1,21 @@
-//! Real write failures through the production configuration API.
+//! Real write failures through the production configuration and archive APIs.
 //!
 //! The ENOSPC worker runs explicitly inside a disposable 64 KiB tmpfs container.
-//! The ordinary test uses a child process with RLIMIT_FSIZE, affecting no sibling.
+//! The ordinary tests use child processes with RLIMIT_FSIZE, affecting no sibling.
 
 use std::{
     ffi::CString,
     fs,
-    os::unix::ffi::OsStrExt,
+    io::Write,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
 };
 
-use dst_server::files::{FileChanges, PermissionFiles, RoomLock};
+use dst_server::{
+    archive::{ClusterArchive, memory_file},
+    files::{FileChanges, PermissionFiles, RoomLock},
+};
 use serde_json::json;
 
 const FIRST: &str = "Master/modoverrides.lua";
@@ -106,11 +110,7 @@ fn actual_partial_writes_fail_with_efbig_in_an_isolated_child() {
     assert!(String::from_utf8_lossy(&result.stdout).contains("\"errno\":27"));
 }
 
-#[test]
-#[ignore = "run only through the isolated child test"]
-fn file_size_worker() {
-    assert_eq!(std::env::var("DST_FILE_SIZE_WORKER").as_deref(), Ok("1"));
-    let root = tempfile::tempdir().unwrap();
+fn limit_file_size() {
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     // SAFETY: getrlimit receives writable storage for its complete output.
     assert_eq!(
@@ -127,6 +127,14 @@ fn file_size_worker() {
         assert_ne!(libc::signal(libc::SIGXFSZ, libc::SIG_IGN), libc::SIG_ERR);
         assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
     }
+}
+
+#[test]
+#[ignore = "run only through the isolated child test"]
+fn file_size_worker() {
+    assert_eq!(std::env::var("DST_FILE_SIZE_WORKER").as_deref(), Ok("1"));
+    let root = tempfile::tempdir().unwrap();
+    limit_file_size();
     let partial_bytes = failed_partial_update(root.path(), libc::EFBIG);
     assert_eq!(partial_bytes, 4096);
     let mut lock = RoomLock::try_acquire(root.path()).unwrap();
@@ -142,6 +150,62 @@ fn file_size_worker() {
         "FILESYSTEM_FAILURE_REPORT {}",
         json!({"case":"partial_update_efbig", "errno":libc::EFBIG, "partial_bytes":partial_bytes, "reapplied":true})
     );
+}
+
+#[test]
+fn interrupted_archive_save_never_publishes_a_partial_file() {
+    let root = tempfile::tempdir().unwrap();
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "archive_size_worker", "--ignored", "--nocapture"])
+        .current_dir(root.path())
+        .env("DST_ARCHIVE_SIZE_WORKER", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        result.status.code(),
+        Some(42),
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!root.path().join("partial.7z").exists());
+}
+
+#[test]
+#[ignore = "run only through the isolated child test"]
+fn archive_size_worker() {
+    assert_eq!(std::env::var("DST_ARCHIVE_SIZE_WORKER").as_deref(), Ok("1"));
+    let mut file = memory_file().unwrap();
+    file.write_all(&[1; 8192]).unwrap();
+    let archive = ClusterArchive::from_file("archive.7z".into(), file).unwrap();
+    assert!(archive.save("invalid/").is_err());
+    assert!(archive.save("invalid/.").is_err());
+    archive.save("saved.7z").unwrap();
+    let mode = fs::metadata("saved.7z").unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(fs::read("saved.7z").unwrap(), [1; 8192]);
+    fs::write("saved.7z", b"existing").unwrap();
+    assert_errno(&archive.save("saved.7z").unwrap_err(), libc::EEXIST);
+    std::os::unix::fs::symlink("saved.7z", "link.7z").unwrap();
+    assert_errno(&archive.save("link.7z").unwrap_err(), libc::EEXIST);
+    assert!(Path::new("link.7z").is_symlink());
+    assert_eq!(fs::read("saved.7z").unwrap(), b"existing");
+
+    limit_file_size();
+    assert_errno(&archive.save("partial.7z").unwrap_err(), libc::EFBIG);
+    assert_eq!(fs::read_dir(".").unwrap().count(), 2);
+
+    extern "C" fn interrupt(_: i32) {
+        // SAFETY: _exit is async-signal-safe and skips cleanup without dumping core.
+        unsafe { libc::_exit(42) }
+    }
+    let handler = interrupt as *const () as libc::sighandler_t;
+    // SAFETY: this disposable child only writes to its temporary directory.
+    assert_ne!(
+        unsafe { libc::signal(libc::SIGXFSZ, handler) },
+        libc::SIG_ERR
+    );
+    archive.save("partial.7z").unwrap();
 }
 
 #[test]

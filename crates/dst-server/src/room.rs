@@ -3,8 +3,8 @@
 use crate::{
     configuration::{self, Cluster},
     driver::{
-        Driver, DriverError, DriverErrorCode, DriverEvents, DriverOptions, DriverState,
-        control_ready,
+        Driver, DriverControl, DriverError, DriverErrorCode, DriverEvents, DriverOptions,
+        DriverState,
     },
     files::{RoomLock, RoomReader},
     model::*,
@@ -15,7 +15,7 @@ use crate::{
     telemetry::{LogEvent, TelemetryConfig},
 };
 use futures::future::join_all;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -27,7 +27,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, watch},
     time::{Instant, sleep, timeout},
 };
 
@@ -35,14 +35,21 @@ const COMMAND: Duration = Duration::from_secs(120);
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 mod configuration_edits;
+mod failure;
 mod players;
 mod readiness;
+mod reply;
 mod telemetry;
+#[cfg(test)]
+mod tests;
+pub use self::configuration_edits::RoomConfiguration;
+use self::failure::RunAttempt;
+pub use self::reply::*;
 use self::telemetry::RoomTelemetry;
+pub use self::telemetry::{ReceiverStats, StreamLoss, TelemetryClose, TelemetryStats};
 mod shutdown;
 mod worlds;
-use shutdown::StopIntent;
-pub(crate) use shutdown::{ShutdownDeadlines, StopReservation};
+pub(crate) use shutdown::{ShutdownDeadlines, StopIntent, StopReservation};
 
 struct IdleRegeneration {
     expected_sessions: BTreeMap<String, String>,
@@ -51,6 +58,7 @@ struct IdleRegeneration {
 
 enum PreparedMutation {
     ReservedStop(StopReservation),
+    ReservedKill(OwnedSemaphorePermit),
     IdleRegeneration(IdleRegeneration),
 }
 
@@ -62,23 +70,22 @@ fn interrupted_by_shutdown(error: Error) -> Error {
     }
 }
 
-pub(crate) fn mod_download_outcome(result: &Result<Value>) -> &'static str {
+pub(crate) fn mod_download_outcome(result: &Result<RoomReply>) -> &'static str {
     match result {
-        Ok(value) if value["download_completed"] == true => "download_completed",
+        Ok(RoomReply::Downloaded(download)) if download.download_completed => "download_completed",
         Ok(_) => "download_skipped",
         Err(_) => "download_failed",
     }
 }
 
+pub(super) struct ObservedOperation {
+    operation: OperationStatus,
+    observation: Option<crate::observability::OperationObservation>,
+}
+
 enum StartOutcome {
     Ready,
     Cancelled,
-}
-
-struct RunAttempt {
-    id: String,
-    failure: Option<recovery::FailureRecord>,
-    source: Option<Source>,
 }
 
 pub struct StoppedOperation {
@@ -98,7 +105,7 @@ impl StoppedOperation {
     pub fn executable(&self) -> &Path {
         &self.room.executable
     }
-    pub fn with_lock<T>(
+    pub(crate) fn with_lock<T>(
         &self,
         callback: impl FnOnce(&mut RoomLock) -> anyhow::Result<T>,
     ) -> Result<T> {
@@ -107,7 +114,7 @@ impl StoppedOperation {
     pub(crate) fn record_native_error(
         &self,
         shard: &str,
-        command: &Value,
+        command: &str,
         error: &Error,
         exit: Option<&crate::process::ExitSummary>,
     ) {
@@ -144,7 +151,7 @@ impl StoppedOperation {
         {
             return Err(Error::shutdown(ErrorCode::Unknown));
         }
-        Ok(())
+        self.room.ensure_launch_allowed()
     }
     pub(crate) async fn interrupted(&self) {
         let mut interrupted = self.interrupted.clone();
@@ -163,7 +170,15 @@ impl StoppedOperation {
     ) -> Result<Driver> {
         let _drivers = self.room.drivers.lock().unwrap();
         self.check_interrupted()?;
-        Driver::spawn(cluster, self.executable(), shard, nonce, arguments, None)
+        Driver::spawn(
+            self.reader(),
+            cluster,
+            self.executable(),
+            shard,
+            nonce,
+            arguments,
+            None,
+        )
     }
 }
 
@@ -171,6 +186,7 @@ pub struct Room {
     directory: PathBuf,
     cluster_name: String,
     executable: PathBuf,
+    shard_executables: BTreeMap<String, PathBuf>,
     runtime: Mutex<Option<tokio::runtime::Handle>>,
     reader: RoomReader,
     lock: Mutex<Option<RoomLock>>,
@@ -191,7 +207,7 @@ pub struct Room {
     fault_cleanup: Mutex<Option<watch::Receiver<Option<Result<StopResult>>>>>,
     telemetry: Arc<RoomTelemetry>,
     relays: Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    telemetry_close: Mutex<Option<watch::Receiver<Option<Result<Value>>>>>,
+    telemetry_close: Mutex<Option<watch::Receiver<Option<Result<TelemetryClose>>>>>,
 }
 
 impl Room {
@@ -208,19 +224,7 @@ impl Room {
         let initial = RoomStatus {
             phase: Phase::Stopped,
             master: cluster.master().name.clone(),
-            shards: cluster
-                .shards
-                .iter()
-                .map(|shard| ShardStatus {
-                    name: shard.name.clone(),
-                    is_master: shard.master,
-                    phase: Phase::Stopped,
-                    pid: None,
-                    identity: None,
-                    readiness: Readiness::default(),
-                    error: None,
-                })
-                .collect(),
+            shards: shard_statuses(&cluster, Phase::Stopped),
             operations: OperationHistory::default(),
             error: None,
         };
@@ -238,6 +242,7 @@ impl Room {
             cluster_name,
             directory: cluster.directory.clone(),
             executable: executable.as_ref().to_owned(),
+            shard_executables: BTreeMap::new(),
             runtime: Mutex::new(tokio::runtime::Handle::try_current().ok()),
             reader: RoomReader::try_clone(&lock).map_err(configuration::launch_error)?,
             lock: Mutex::new(Some(lock)),
@@ -320,6 +325,33 @@ impl Room {
         }
     }
 
+    pub(super) fn start_observed(
+        &self,
+        method: &str,
+        context: &mut OperationContext,
+    ) -> ObservedOperation {
+        let operation = context.status(method, Target::Room);
+        let observation = self.begin_operation(&operation, context, "started");
+        ObservedOperation {
+            operation,
+            observation,
+        }
+    }
+
+    pub(super) fn finish_observed<T>(
+        &self,
+        observed: ObservedOperation,
+        context: &OperationContext,
+        result: &Result<T>,
+    ) {
+        self.finish_operation(
+            &observed.operation,
+            context,
+            observed.observation,
+            result.as_ref().map(|_| "completed"),
+        );
+    }
+
     fn record_operation(
         &self,
         operation: &OperationStatus,
@@ -397,191 +429,6 @@ impl Room {
         .then_some(receipts)
     }
 
-    fn failure_trigger(
-        &self,
-        kind: FailureTriggerKind,
-        stage: FailureStage,
-        code: ErrorCode,
-        force_requested: bool,
-        context: Option<&OperationContext>,
-    ) -> FailureTrigger {
-        FailureTrigger {
-            kind,
-            stage,
-            code: Some(code),
-            command: None,
-            force_requested,
-            operation_id: self
-                .status()
-                .operations
-                .current
-                .map(|operation| operation.id)
-                .or_else(|| context.map(|context| context.id.clone())),
-            observed_at_ms: timestamp() / 1_000_000,
-        }
-    }
-    fn record_failure(
-        &self,
-        trigger: FailureTrigger,
-        states: &BTreeMap<String, DriverState>,
-        failed: &BTreeSet<String>,
-    ) {
-        let required = self
-            .cluster
-            .lock()
-            .unwrap()
-            .shards
-            .iter()
-            .map(|shard| shard.name.clone())
-            .collect();
-        let mut attempt = self.attempt.lock().unwrap();
-        let Some(attempt) = attempt.as_mut() else {
-            return;
-        };
-        if let Some(record) = &mut attempt.failure {
-            record.trigger.force_requested |= trigger.force_requested;
-            if !record.complete {
-                record.merge_observed(states);
-            }
-        } else {
-            attempt.failure = Some(recovery::FailureRecord::capture(
-                attempt.id.clone(),
-                trigger,
-                &required,
-                states,
-                failed,
-            ));
-        }
-    }
-
-    fn merge_failure(&self, states: &BTreeMap<String, DriverState>) {
-        if let Some(record) = self
-            .attempt
-            .lock()
-            .unwrap()
-            .as_mut()
-            .and_then(|run| run.failure.as_mut())
-            && !record.complete
-        {
-            record.merge_observed(states);
-        }
-    }
-
-    pub fn last_failure(&self) -> Option<recovery::FailureRecord> {
-        self.attempt.lock().unwrap().as_ref()?.failure.clone()
-    }
-
-    pub(crate) fn finish_failure(&self) -> Result<()> {
-        self.finish_failure_after(None)
-    }
-    fn finish_failure_after(&self, before: Option<&BTreeMap<String, DriverState>>) -> Result<()> {
-        let states = self.driver_states();
-        let mut current = self.attempt.lock().unwrap();
-        let Some(run) = current.as_mut() else {
-            return Ok(());
-        };
-        let Some(record) = run.failure.as_mut() else {
-            *current = None;
-            return Ok(());
-        };
-        if !record.complete {
-            if let Some(before) = before {
-                record.merge_observed(before);
-            }
-            record.finish(&states);
-            self.record_management(
-                "dst.recovery.transition",
-                json!({"stage":"failure_finalized","source":run.source,"failure":record}),
-                "ERROR",
-                None,
-            );
-            self.with_lock(|lock| recovery::observe_failure(lock, &record.classification))?;
-        }
-        Ok(())
-    }
-    pub async fn force_fault(self: &Arc<Self>, error: Error) -> Result<StopResult> {
-        self.force_fault_in_context(error, &BTreeSet::new(), None)
-            .await
-    }
-
-    pub(crate) async fn force_fault_in_context(
-        self: &Arc<Self>,
-        error: Error,
-        failed: &BTreeSet<String>,
-        parent: Option<&OperationContext>,
-    ) -> Result<StopResult> {
-        let context = parent.map_or_else(
-            || OperationContext::new(Source::RoomApi, Layer::Room, None),
-            |parent| parent.child(Layer::Room),
-        );
-        self.restart_required.store(true, Ordering::Release);
-        let states = self.driver_states();
-        let stage = match self.status().phase {
-            Phase::Preparing => FailureStage::Prepare,
-            Phase::Starting => FailureStage::Startup,
-            _ => FailureStage::Runtime,
-        };
-        let mut trigger = self.failure_trigger(
-            FailureTriggerKind::Operation,
-            stage,
-            error.code,
-            false,
-            Some(&context),
-        );
-        trigger.command = error.details["command"].as_str().map(str::to_owned);
-        self.record_failure(trigger, &states, failed);
-        self.start_fault_cleanup(error, context);
-        self.wait_fault_cleanup()
-            .await?
-            .ok_or_else(|| Error::new(ErrorCode::Internal, "fault cleanup was not started"))
-    }
-
-    fn start_fault_cleanup(self: &Arc<Self>, error: Error, mut context: OperationContext) {
-        let mut current = self.fault_cleanup.lock().unwrap();
-        if current.is_some() {
-            return;
-        }
-        let (complete, completion) = watch::channel(None);
-        *current = Some(completion);
-        self.interrupt();
-        let room = self.clone();
-        tokio::spawn(async move {
-            let permit = room.mutation.clone().acquire_owned().await;
-            let operation = context.status("fault_cleanup", Target::Room);
-            let observation = room.begin_operation(&operation, &mut context, "started");
-            let result = if permit.is_ok() {
-                room.stop_inner(false, Some(&context)).await
-            } else {
-                Err(Error::new(
-                    ErrorCode::Internal,
-                    "room operation queue closed",
-                ))
-            };
-            room.set_phase(Phase::Failed, Some(error));
-            room.finish_operation(
-                &operation,
-                &context,
-                observation,
-                result.as_ref().map(|_| "completed"),
-            );
-            drop(permit);
-            complete.send_replace(Some(result));
-        });
-    }
-
-    pub(crate) async fn wait_fault_cleanup(&self) -> Result<Option<StopResult>> {
-        let completion = self.fault_cleanup.lock().unwrap().clone();
-        let Some(mut completion) = completion else {
-            return Ok(None);
-        };
-        completion
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_| Error::new(ErrorCode::Internal, "fault cleanup worker exited"))?
-            .clone()
-            .expect("completed fault cleanup")
-            .map(Some)
-    }
     pub fn status(&self) -> RoomStatus {
         self.status.borrow().clone()
     }
@@ -591,11 +438,20 @@ impl Room {
     pub fn requires_container_restart(&self) -> bool {
         self.restart_required.load(Ordering::Acquire)
     }
+    fn ensure_launch_allowed(&self) -> Result<()> {
+        if self.requires_container_restart() {
+            return Err(Error::new(
+                ErrorCode::NotReady,
+                "the room container must be recreated before launching another process",
+            ));
+        }
+        Ok(())
+    }
     /// Read files from the directory opened for this room.
     pub fn reader(&self) -> &RoomReader {
         &self.reader
     }
-    pub fn with_lock<T>(
+    pub(crate) fn with_lock<T>(
         &self,
         callback: impl FnOnce(&mut RoomLock) -> anyhow::Result<T>,
     ) -> Result<T> {
@@ -653,7 +509,7 @@ impl Room {
             Ok(())
         }
     }
-    fn drivers(&self) -> BTreeMap<String, Driver> {
+    pub(crate) fn drivers(&self) -> BTreeMap<String, Driver> {
         self.drivers.lock().unwrap().clone()
     }
     fn driver(&self, name: &str) -> Result<Driver> {
@@ -690,7 +546,7 @@ impl Room {
         &self,
         operation: &OperationStatus,
         envelope: &Envelope,
-        result: &Result<Value>,
+        result: &Result<RoomReply>,
         context: &OperationContext,
     ) {
         if !matches!(
@@ -718,7 +574,10 @@ impl Room {
             Some(error) if error.code == ErrorCode::Unknown => "unknown",
             Some(_) => "failure",
         });
-        body["result"] = json!(result.as_ref().ok().and_then(Value::as_bool));
+        body["result"] = match result {
+            Ok(RoomReply::Bool(value)) => Value::Bool(*value),
+            _ => Value::Null,
+        };
         body["error_code"] = json!(error.map(|error| error.code));
         self.record_management(
             "dst.admin.operation",
@@ -739,31 +598,16 @@ impl Room {
         }
     }
 
-    fn refresh_shard(&self, state: &DriverState) {
+    fn observe_driver(&self, state: &DriverState) {
         if let Some(observer) = self.telemetry.observer.as_ref() {
             observer.observe_state(state, &self.cluster_name);
         }
+    }
+
+    fn refresh_shard(&self, state: &DriverState) {
+        self.observe_driver(state);
         self.status.send_modify(|status| {
-            if let Some(shard) = status
-                .shards
-                .iter_mut()
-                .find(|shard| shard.name == state.shard)
-            {
-                shard.pid = state.running.then_some(state.pid);
-                shard.identity = identity(state).ok();
-                shard.readiness.observe(state);
-                shard.error = state
-                    .failure
-                    .as_ref()
-                    .map(|failure| driver_error(failure.clone()));
-                if !state.running {
-                    shard.phase = if state.failure.is_some() {
-                        Phase::Failed
-                    } else {
-                        Phase::Stopped
-                    };
-                }
-            }
+            status.update_shard(state);
         });
     }
     fn interrupt(&self) {
@@ -772,25 +616,60 @@ impl Room {
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
-    /// A timeout or dropped caller only stops waiting; the accepted mutation remains owned here.
-    pub async fn invoke(self: &Arc<Self>, envelope: Envelope) -> Result<Value> {
-        self.invoke_inner(envelope, false, None, None).await
+    fn request_kill(&self, context: &OperationContext) {
+        let states = self.driver_states();
+        let mut trigger = self.failure_trigger(
+            FailureTriggerKind::ForcedStop,
+            FailureStage::Shutdown,
+            ErrorCode::Unknown,
+            true,
+            Some(context),
+        );
+        trigger.operation_id = Some(context.id.clone());
+        self.record_failure(trigger, &states, &states.keys().cloned().collect());
+        self.restart_required.store(true, Ordering::Release);
+        self.interrupt();
+        for driver in self.drivers().values() {
+            driver.request_kill();
+        }
     }
 
-    /// The Agent already owns the caller's wait and retains this result through cleanup.
-    pub(crate) async fn invoke_until_complete(
+    pub(crate) fn reserve_request(&self) -> Result<OwnedSemaphorePermit> {
+        self.requests
+            .clone()
+            .try_acquire_owned()
+            .map_err(|error| match error {
+                TryAcquireError::Closed => Error::shutdown(ErrorCode::NotReady),
+                TryAcquireError::NoPermits => {
+                    Error::new(ErrorCode::Busy, "room request limit reached")
+                }
+            })
+    }
+
+    pub(crate) async fn kill_reserved(
         self: &Arc<Self>,
-        envelope: Envelope,
-    ) -> Result<Value> {
-        self.invoke_inner(envelope, true, None, None).await
+        slot: OwnedSemaphorePermit,
+        parent: &OperationContext,
+    ) -> Result<RoomReply> {
+        self.invoke_inner(
+            Envelope::new(Target::Room, Request::Kill {})?,
+            Some(parent),
+            Some(PreparedMutation::ReservedKill(slot)),
+        )
+        .await
+    }
+
+    /// A timeout or dropped caller only stops waiting; the accepted mutation remains owned here.
+    pub async fn invoke(self: &Arc<Self>, envelope: Envelope) -> Result<RoomReply> {
+        self.invoke_inner(envelope, None, None).await
     }
 
     pub(crate) async fn invoke_in_context(
         self: &Arc<Self>,
         envelope: Envelope,
         context: &OperationContext,
-    ) -> Result<Value> {
-        self.invoke_inner(envelope, true, Some(context), None)
+    ) -> Result<RoomReply> {
+        self.invoke_inner(envelope, Some(context), None)
             .await
             .map_err(interrupted_by_shutdown)
     }
@@ -811,22 +690,20 @@ impl Room {
         };
         self.invoke_inner(
             Envelope::new(Target::Room, request)?,
-            true,
             Some(context),
             Some(PreparedMutation::IdleRegeneration(idle)),
         )
         .await
-        .map(|result| result != Value::Bool(false))
+        .map(|reply| !matches!(reply, RoomReply::Bool(false)))
         .map_err(interrupted_by_shutdown)
     }
 
     async fn invoke_inner(
         self: &Arc<Self>,
         envelope: Envelope,
-        wait_for_completion: bool,
         parent: Option<&OperationContext>,
         prepared: Option<PreparedMutation>,
-    ) -> Result<Value> {
+    ) -> Result<RoomReply> {
         envelope.validate()?;
         if let Target::Shard(name) = &envelope.target
             && !self
@@ -839,206 +716,185 @@ impl Room {
         {
             return Err(Error::new(ErrorCode::NotFound, "unknown shard"));
         }
-        let wait = envelope.timeout()?;
-        let deadline = envelope.request.completion_timeout()?;
-        let (mut reservation, idle) = match prepared {
-            Some(PreparedMutation::ReservedStop(stop)) => (Some(stop), None),
-            Some(PreparedMutation::IdleRegeneration(idle)) => (None, Some(idle)),
-            None => (None, None),
-        };
-        let mut interrupted = reservation.as_ref().map_or_else(
-            || self.interrupted.subscribe(),
-            |reservation| reservation.interrupted.clone(),
-        );
-        let interruption_revision = reservation
-            .as_ref()
-            .map_or_else(|| *interrupted.borrow(), |reservation| reservation.revision);
         if matches!(envelope.request, Request::Status {}) {
             return self
                 .dispatch(&envelope.target, &envelope.request, None, None)
                 .await;
         }
-        if !matches!(envelope.request, Request::Kill {}) {
-            self.ensure_open()?;
-        }
-        let mut request_slot = if reservation.is_some() {
-            None
-        } else {
-            Some(
-                self.requests
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| Error::new(ErrorCode::Busy, "room request limit reached"))?,
-            )
-        };
+        let wait = envelope.timeout()?;
         if !envelope.request.mutating() {
+            self.ensure_open()?;
+            let _slot = self.reserve_request()?;
             return tokio::select! {
                 biased;
                 _ = sleep(wait) => Err(Error::new(ErrorCode::Timeout, "query wait timed out")),
                 result = self.dispatch(&envelope.target, &envelope.request, None, None) => result,
             };
         }
-        let mut context = parent
-            .map_or_else(
-                || OperationContext::new(Source::RoomApi, Layer::Room, None),
-                |parent| parent.child(Layer::Room),
-            )
+        let context = OperationContext::child_or(parent, Source::RoomApi, Layer::Room)
             .with_request_players(&envelope.request);
-        let operation = context.status(envelope.request.method(), envelope.target.clone());
-        let killing = matches!(envelope.request, Request::Kill {});
-        if killing {
-            let states = self.driver_states();
-            let mut trigger = self.failure_trigger(
-                FailureTriggerKind::ForcedStop,
-                FailureStage::Shutdown,
-                ErrorCode::Unknown,
-                true,
-                Some(&context),
-            );
-            trigger.operation_id = Some(operation.id.clone());
-            self.record_failure(trigger, &states, &states.keys().cloned().collect());
-            self.restart_required.store(true, Ordering::Release);
-            self.interrupt();
-            for driver in self.drivers().values() {
-                driver.request_kill();
-            }
-        }
-        let mut permit = if killing || reservation.is_some() {
-            None
+        let operation_id = context.id.clone();
+        let worker = self.spawn_mutation(envelope, context, prepared)?;
+        // The parent owns the caller's deadline and waits through child cleanup.
+        let completed = if parent.is_some() {
+            worker.await
         } else {
-            Some(self.mutation.clone().try_acquire_owned().map_err(|_| {
-                Error::new(ErrorCode::Busy, "another room mutation is running")
-                    .with_details(json!({"operation": self.status().operations.current}))
-            })?)
-        };
-        if let Some(reservation) = reservation.as_mut() {
-            let (slot, mutation) = reservation.handoff(&context)?;
-            request_slot = Some(slot);
-            permit = Some(mutation);
-        } else if !killing {
-            let _drivers = self.drivers.lock().unwrap();
-            self.ensure_open()?;
-            if *interrupted.borrow() != interruption_revision {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "operation interrupted before admission",
-                ));
-            }
-            if let Request::Stop { notice }
-            | Request::Restart { notice }
-            | Request::UpdateMods { notice, .. } = &envelope.request
-            {
-                self.register_stop_intent(&operation.id, notice);
-            }
-        }
-        let operation_id = operation.id.clone();
-        let (reply, receive) = oneshot::channel();
-        let room = self.clone();
-        tokio::spawn(async move {
-            let operation_permit = match permit {
-                Some(permit) => permit,
-                None => match room.mutation.clone().acquire_owned().await {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        let _ = reply.send(Err(Error::new(
-                            ErrorCode::Internal,
-                            "room mutation queue closed",
-                        )));
-                        return;
-                    }
-                },
-            };
-            let mut operation = operation;
-            operation.started_at_ns = timestamp();
-            room.status
-                .send_modify(|state| state.operations.current = Some(operation.clone()));
-            let observation = room.begin_operation(&operation, &mut context, "started");
-            let mut result = if !killing && *interrupted.borrow() != interruption_revision {
-                Err(Error::new(
-                    ErrorCode::Unknown,
-                    "operation interrupted before execution",
-                ))
-            } else if let Request::UpdateMods { notice, restart } = &envelope.request {
-                room.update_mods(notice, *restart, interrupted.clone(), &context, deadline)
-                    .await
-            } else {
-                let dispatch = room.dispatch(
-                    &envelope.target,
-                    &envelope.request,
-                    Some(&context),
-                    idle.as_ref(),
-                );
-                tokio::select! {
-                    result=async {
-                        if matches!(envelope.request, Request::Start {}) {
-                            dispatch.await
-                        } else {
-                            timeout(deadline,dispatch).await.unwrap_or_else(|_|Err(Error::new(ErrorCode::Unknown,"operation deadline expired; the world outcome may be unknown")))
-                        }
-                    }=>result,
-                    _=interrupted.changed(),if !killing=>Err(Error::new(ErrorCode::Unknown,"operation interrupted by room shutdown")),
-                }
-            };
-            let phase = room.status().phase;
-            if result.is_err() && matches!(phase, Phase::Starting | Phase::Stopping) {
-                let failed_start =
-                    phase == Phase::Starting && *interrupted.borrow() == interruption_revision;
-                if failed_start {
-                    let states = room.driver_states();
-                    let trigger = room.failure_trigger(
-                        FailureTriggerKind::Operation,
-                        FailureStage::Startup,
-                        result.as_ref().unwrap_err().code,
-                        false,
-                        Some(&context),
-                    );
-                    room.record_failure(trigger, &states, &BTreeSet::new());
-                    room.restart_required.store(true, Ordering::Release);
-                }
-                let cleanup = room.stop_inner(false, Some(&context)).await;
-                if let Err(error) = &mut result {
-                    record_cleanup(error, cleanup);
-                }
-                if failed_start {
-                    room.set_phase(Phase::Failed, result.as_ref().err().cloned());
-                }
-            }
-            room.finish_operation(
-                &operation,
-                &context,
-                observation,
-                result.as_ref().map(|value| match &envelope.request {
-                    Request::Start {} => "ready",
-                    Request::UpdateMods { .. } => mod_download_outcome(&result),
-                    Request::Regenerate { .. } if value == &Value::Bool(false) => "skipped",
-                    _ => "completed",
-                }),
-            );
-            room.record_admin_operation(&operation, &envelope, &result, &context);
-            room.status.send_modify(|state| {
-                if let Some(mut operation) = state.operations.current.take() {
-                    operation.complete(&result);
-                    state.operations.last = Some(operation);
-                }
-            });
-            room.publish_status();
-            room.clear_stop_intent(&operation.id);
-            drop(operation_permit);
-            drop(request_slot);
-            let _ = reply.send(result);
-        });
-        let completed = if wait_for_completion {
-            receive.await
-        } else {
-            timeout(wait, receive).await.map_err(|_| {
+            timeout(wait, worker).await.map_err(|_| {
                 Error::new(
                     ErrorCode::Timeout,
                     "caller wait timed out; the operation is still owned by the room",
                 )
-                .with_details(json!({"operation_id":operation_id}))
+                .with_public(PublicError {
+                    operation_id: Some(operation_id),
+                    ..Default::default()
+                })
             })?
         };
         completed.map_err(|_| Error::new(ErrorCode::Internal, "operation worker exited"))?
+    }
+
+    fn spawn_mutation(
+        self: &Arc<Self>,
+        envelope: Envelope,
+        context: OperationContext,
+        prepared: Option<PreparedMutation>,
+    ) -> Result<tokio::task::JoinHandle<Result<RoomReply>>> {
+        let duration = envelope.request.completion_timeout()?;
+        let interrupted = self.interrupted.subscribe();
+        let killing = matches!(envelope.request, Request::Kill {});
+        let (slot, permit, idle) = match prepared {
+            Some(PreparedMutation::ReservedStop(mut stop)) => {
+                let (slot, permit) = stop.handoff(&context)?;
+                (slot, Some(permit), None)
+            }
+            Some(PreparedMutation::ReservedKill(slot)) => (slot, None, None),
+            None if killing => (self.reserve_request()?, None, None),
+            other => {
+                self.ensure_open()?;
+                let slot = self.reserve_request()?;
+                let permit = self.mutation.clone().try_acquire_owned().map_err(|_| {
+                    Error::new(ErrorCode::Busy, "another room mutation is running")
+                        .with_details(json!({"operation": self.status().operations.current}))
+                })?;
+                let _drivers = self.drivers.lock().unwrap();
+                self.ensure_open()?;
+                if interrupted.has_changed().unwrap_or(true) {
+                    return Err(Error::new(
+                        ErrorCode::Unknown,
+                        "operation interrupted before admission",
+                    ));
+                }
+                if let Some(intent) = StopIntent::for_request(&context.id, &envelope.request) {
+                    self.stop_intent.send_replace(Some(intent));
+                }
+                let idle = match other {
+                    Some(PreparedMutation::IdleRegeneration(idle)) => Some(idle),
+                    _ => None,
+                };
+                (slot, Some(permit), idle)
+            }
+        };
+        if killing {
+            self.request_kill(&context);
+        }
+        let room = self.clone();
+        Ok(tokio::spawn(async move {
+            let permit = match permit {
+                Some(permit) => Ok(permit),
+                None => room.mutation.clone().acquire_owned().await,
+            }
+            .map_err(|_| Error::new(ErrorCode::Internal, "room mutation queue closed"))?;
+            let result = room
+                .run_mutation(envelope, context, interrupted, duration, idle)
+                .await;
+            drop(permit);
+            drop(slot);
+            result
+        }))
+    }
+
+    async fn run_mutation(
+        self: &Arc<Self>,
+        envelope: Envelope,
+        mut context: OperationContext,
+        interrupted: watch::Receiver<u64>,
+        duration: Duration,
+        idle: Option<IdleRegeneration>,
+    ) -> Result<RoomReply> {
+        let operation = context.status(envelope.request.method(), envelope.target.clone());
+        self.status
+            .send_modify(|state| state.operations.current = Some(operation.clone()));
+        let observation = self.begin_operation(&operation, &mut context, "started");
+        let killing = matches!(envelope.request, Request::Kill {});
+        let mut result = if !killing && interrupted.has_changed().unwrap_or(true) {
+            Err(Error::new(
+                ErrorCode::Unknown,
+                "operation interrupted before execution",
+            ))
+        } else if let Request::UpdateMods { restart, .. } = &envelope.request {
+            self.update_mods(*restart, interrupted.clone(), &context, duration)
+                .await
+        } else {
+            let dispatch = self.dispatch(
+                &envelope.target,
+                &envelope.request,
+                Some(&context),
+                idle.as_ref(),
+            );
+            let mut cancelled = interrupted.clone();
+            tokio::select! {
+                result = async {
+                    if matches!(envelope.request, Request::Start {}) {
+                        dispatch.await
+                    } else {
+                        timeout(duration, dispatch).await.map_err(|_| Error::new(
+                            ErrorCode::Unknown,
+                            "operation deadline expired; the world outcome may be unknown",
+                        ))?
+                    }
+                } => result,
+                _ = cancelled.changed(), if !killing => Err(Error::new(
+                    ErrorCode::Unknown, "operation interrupted by room shutdown",
+                )),
+            }
+        };
+        let phase = self.status.borrow().phase;
+        let failed_world = phase == Phase::Starting && !interrupted.has_changed().unwrap_or(true);
+        // An interrupted start or reload hands cleanup to the stop worker.
+        if let Err(error) = &mut result
+            && (phase == Phase::Stopping || failed_world)
+        {
+            if failed_world && !self.requires_container_restart() {
+                self.record_operation_failure(error, Some(&context));
+            }
+            record_cleanup(error, self.stop_inner(false, Some(&context)).await);
+            if failed_world {
+                self.set_phase(Phase::Failed, Some(error.clone()));
+            }
+        }
+        self.finish_operation(
+            &operation,
+            &context,
+            observation,
+            result
+                .as_ref()
+                .map(|reply| match (&envelope.request, reply) {
+                    (Request::Start {}, _) => "ready",
+                    (Request::UpdateMods { .. }, _) => mod_download_outcome(&result),
+                    (Request::Regenerate { .. }, RoomReply::Bool(false)) => "skipped",
+                    _ => "completed",
+                }),
+        );
+        self.record_admin_operation(&operation, &envelope, &result, &context);
+        self.status.send_modify(|state| {
+            if let Some(mut operation) = state.operations.current.take() {
+                operation.complete(&result);
+                state.operations.last = Some(operation);
+            }
+        });
+        self.publish_status();
+        self.clear_stop_intent(&operation.id);
+        result
     }
 
     pub async fn shutdown_priority(self: &Arc<Self>) -> Result<StopResult> {
@@ -1049,34 +905,37 @@ impl Room {
         self: &Arc<Self>,
         parent: Option<&OperationContext>,
     ) -> Result<StopResult> {
+        self.stop_priority(false, parent).await
+    }
+
+    pub(crate) async fn stop_priority(
+        self: &Arc<Self>,
+        force: bool,
+        parent: Option<&OperationContext>,
+    ) -> Result<StopResult> {
         {
             let _drivers = self.drivers.lock().unwrap();
             self.shutdown_pending.fetch_add(1, Ordering::AcqRel);
         }
-        self.set_phase(Phase::Stopping, None);
-        self.interrupt();
+        let mut context = OperationContext::child_or(parent, Source::RoomApi, Layer::Room);
+        if force {
+            // The current mutation may itself be waiting for a shard to exit.
+            self.request_kill(&context);
+        } else {
+            self.interrupt();
+        }
         let permit = self.mutation.clone().try_acquire_owned().ok();
         let room = self.clone();
-        let mut context = parent.map_or_else(
-            || OperationContext::new(Source::RoomApi, Layer::Room, None),
-            |parent| parent.child(Layer::Room),
-        );
-        let (reply, receive) = oneshot::channel();
         tokio::spawn(async move {
             let permit = match permit {
                 Some(permit) => Ok(permit),
                 None => room.mutation.clone().acquire_owned().await,
             };
             let result = if let Ok(permit) = permit {
-                let operation = context.status("stop", Target::Room);
-                let observation = room.begin_operation(&operation, &mut context, "started");
-                let result = room.stop_inner(false, Some(&context)).await;
-                room.finish_operation(
-                    &operation,
-                    &context,
-                    observation,
-                    result.as_ref().map(|_| "completed"),
-                );
+                let method = if force { "kill" } else { "stop" };
+                let observed = room.start_observed(method, &mut context);
+                let result = room.stop_inner(force, Some(&context)).await;
+                room.finish_observed(observed, &context, &result);
                 drop(permit);
                 result
             } else {
@@ -1086,140 +945,46 @@ impl Room {
                 ))
             };
             room.shutdown_pending.fetch_sub(1, Ordering::AcqRel);
-            let _ = reply.send(result);
-        });
-        receive
-            .await
-            .map_err(|_| Error::new(ErrorCode::Internal, "priority shutdown worker exited"))?
+            result
+        })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Internal, "priority shutdown worker exited"))?
     }
     pub async fn shutdown(self: &Arc<Self>) -> Result<StopResult> {
-        let value = self
-            .invoke(Envelope::new(Target::Room, Request::Stop { notice: None })?)
-            .await?;
-        serde_json::from_value(value).map_err(internal)
+        self.invoke(Envelope::new(Target::Room, Request::Stop { notice: None })?)
+            .await?
+            .into_stopped()
     }
     pub async fn kill(self: &Arc<Self>) -> Result<StopResult> {
-        let value = self
-            .invoke(Envelope::new(Target::Room, Request::Kill {})?)
-            .await?;
-        serde_json::from_value(value).map_err(internal)
-    }
-
-    pub(crate) fn missing_world_file(&self, state: &DriverState) -> Option<Error> {
-        let event = state.load_failure.as_ref()?;
-        if event["event"] != "world_file_missing" {
-            return None;
-        }
-        let session = event["session_id"].as_str()?;
-        let path = self.directory.join(&state.shard).join("save/session");
-        Some(Error::configuration(
-            "session",
-            format!(
-                "missing world file for {} session {session} in {}",
-                state.shard,
-                path.display()
-            ),
-        ))
-    }
-
-    fn observe_monitored_shard(self: &Arc<Self>, driver: &Driver, state: &DriverState) {
-        if self
-            .drivers
-            .lock()
-            .unwrap()
-            .get(&state.shard)
-            .is_none_or(|current| !current.same_process(driver))
-        {
-            return;
-        }
-        self.refresh_shard(state);
-        let phase = self.status.borrow().phase;
-        if !matches!(phase, Phase::Starting | Phase::Running) {
-            return;
-        }
-        let load = recovery::verified_load_failure(state);
-        let missing = self.missing_world_file(state);
-        let load_error = load.is_some() || missing.is_some();
-        if state.running && load.is_none() && missing.is_none() {
-            return;
-        }
-        let error = if let Some(file) = &load {
-            Error::new(ErrorCode::Lua, "native world decode failed")
-                .with_details(json!({"shard":state.shard,"file":file}))
-        } else if let Some(error) = missing {
-            error
-        } else {
-            Error::new(
-                ErrorCode::Transport,
-                state.failure.as_ref().map_or_else(
-                    || "configured shard exited unexpectedly".into(),
-                    |error| error.message.clone(),
-                ),
-            )
-            .with_details(json!({"shard":state.shard}))
-        };
-        let stage = if phase == Phase::Starting {
-            FailureStage::Startup
-        } else {
-            FailureStage::Runtime
-        };
-        self.restart_required.store(true, Ordering::Release);
-        let mut trigger = self.failure_trigger(
-            if load_error {
-                FailureTriggerKind::Operation
-            } else {
-                FailureTriggerKind::ProcessExited
-            },
-            stage,
-            error.code,
-            false,
-            None,
-        );
-        if load_error {
-            trigger.command = Some("load_world".into());
-        }
-        self.record_failure(
-            trigger,
-            &self.driver_states(),
-            &BTreeSet::from([state.shard.clone()]),
-        );
-        self.set_phase(Phase::Failed, Some(error.clone()));
-        if state.running {
-            driver.request_shutdown(Instant::now() + Duration::from_secs(10));
-        }
-        self.start_fault_cleanup(
-            error,
-            OperationContext::new(Source::Recovery, Layer::Room, None),
-        );
+        self.invoke(Envelope::new(Target::Room, Request::Kill {})?)
+            .await?
+            .into_stopped()
     }
 
     pub(crate) fn launch_topology(&self) -> Result<Cluster> {
         configuration::launch_topology(self.reader())
     }
 
-    async fn start_inner(self: &Arc<Self>, context: Option<&OperationContext>) -> Result<Value> {
+    async fn start_inner(
+        self: &Arc<Self>,
+        context: Option<&OperationContext>,
+    ) -> Result<RoomReply> {
         self.start_for(Duration::from_secs_f64(START_TIMEOUT), context)
             .await
     }
 
-    async fn start_for(
+    pub(crate) async fn start_for(
         self: &Arc<Self>,
         duration: Duration,
         context: Option<&OperationContext>,
-    ) -> Result<Value> {
-        *self.runtime.lock().unwrap() = Some(tokio::runtime::Handle::current());
+    ) -> Result<RoomReply> {
         self.ensure_open()
             .map_err(|_| Error::shutdown(ErrorCode::Unknown))?;
         if self.status().phase == Phase::Running {
-            return value(self.status());
+            return Ok(RoomReply::Room(Box::new(self.status())));
         }
         self.require_stopped()?;
-        if self.requires_container_restart() {
-            return Err(Error::new(
-                ErrorCode::NotReady,
-                "the room container must be recreated after a forced or abnormal stop",
-            ));
-        }
+        self.ensure_launch_allowed()?;
         let cluster = self.launch_topology()?;
         self.drivers.lock().unwrap().clear();
         let attempt_id = self
@@ -1233,43 +998,34 @@ impl Room {
                 .map_err(configuration::launch_error)
                 .map_err(Into::into)
         })?;
+        *self.runtime.lock().unwrap() = Some(tokio::runtime::Handle::current());
         *self.attempt.lock().unwrap() = Some(RunAttempt {
             id: attempt_id,
+            startup_complete: false,
             source: context.map(|ctx| ctx.source),
             failure: None,
+            observation: Default::default(),
         });
         self.set_phase(Phase::Preparing, None);
         let result = self.prepare_and_start(cluster, duration).await;
         if matches!(result, Ok(StartOutcome::Cancelled)) {
-            let cleanup = self.stop_inner(false, context).await;
-            return Err(
-                Error::new(ErrorCode::Unknown, "startup interrupted by room shutdown")
-                    .with_details(json!({"cleanup":Outcome::from(cleanup)})),
-            );
+            let mut error = Error::new(ErrorCode::Unknown, "startup interrupted by room shutdown");
+            record_cleanup(&mut error, self.stop_inner(false, context).await);
+            return Err(error);
         }
         if let Err(mut error) = result {
-            let stage = if self.status().phase == Phase::Preparing {
-                FailureStage::Prepare
-            } else {
-                FailureStage::Startup
-            };
-            let trigger = self.failure_trigger(
-                FailureTriggerKind::Operation,
-                stage,
-                error.code,
-                false,
-                context,
-            );
-            self.record_failure(trigger, &self.driver_states(), &BTreeSet::new());
-            self.restart_required.store(true, Ordering::Release);
+            self.record_operation_failure(&error, context);
             let cleanup = self.stop_inner(false, context).await;
             record_cleanup(&mut error, cleanup);
             self.set_phase(Phase::Failed, Some(error.clone()));
             return Err(error);
         }
         self.with_lock(recovery::clear_failed_loads)?;
+        if let Some(run) = self.attempt.lock().unwrap().as_mut() {
+            run.startup_complete = true;
+        }
         self.set_phase(Phase::Running, None);
-        value(self.status())
+        Ok(RoomReply::Room(Box::new(self.status())))
     }
 
     async fn prepare_and_start(
@@ -1290,19 +1046,7 @@ impl Room {
         *self.cluster.lock().unwrap() = cluster.clone();
         self.status.send_modify(|status| {
             status.master = cluster.master().name.clone();
-            status.shards = cluster
-                .shards
-                .iter()
-                .map(|shard| ShardStatus {
-                    name: shard.name.clone(),
-                    is_master: shard.master,
-                    phase: Phase::Starting,
-                    pid: None,
-                    identity: None,
-                    readiness: Readiness::default(),
-                    error: None,
-                })
-                .collect();
+            status.shards = shard_statuses(&cluster, Phase::Starting);
         });
         self.set_phase(Phase::Starting, None);
         let options = &self.options;
@@ -1320,12 +1064,15 @@ impl Room {
             }
             let (sender, events) = DriverEvents::channel();
             let driver = Driver::spawn(
+                self.reader(),
                 &cluster,
-                &self.executable,
+                self.shard_executables
+                    .get(&shard.name)
+                    .unwrap_or(&self.executable),
                 &shard.name,
                 &nonce,
                 extra_args,
-                Some(sender),
+                (!self.telemetry.muted).then_some(sender),
             )?;
             drivers.insert(shard.name.clone(), driver.clone());
             self.monitor(shard.name.clone(), &driver, events);
@@ -1333,6 +1080,20 @@ impl Room {
         self.wait_ready(Instant::now() + duration, false)
             .await
             .map(|()| StartOutcome::Ready)
+    }
+
+    pub(crate) fn set_generation_installations(
+        &mut self,
+        executables: BTreeMap<String, PathBuf>,
+        capture: bool,
+    ) {
+        self.shard_executables = executables;
+        Arc::get_mut(&mut self.telemetry)
+            .expect("unstarted private generation room")
+            .muted = true;
+        if capture {
+            self.options.control = DriverControl::CaptureGeneration;
+        }
     }
 
     async fn stop_inner(
@@ -1376,7 +1137,6 @@ impl Room {
                     driver.stop(Duration::from_secs_f64(STOP_TIMEOUT)).await
                 };
                 let after = driver.snapshot();
-                let stopped = after.exit.clone();
                 let mut result = report.map_err(driver_error).and_then(|report| {
                     if !report.output_drained {
                         return Err(Error::new(
@@ -1410,8 +1170,11 @@ impl Room {
                         context,
                     );
                     self.record_failure(trigger, before, &BTreeSet::from([name.clone()]));
-                    error.details =
-                        json!({"stopped":stopped,"force_requested":force,"cause":error.details});
+                    error.context = ErrorContext::StopShard {
+                        stopped: after.exit.clone().map(Box::new),
+                        force_requested: force,
+                        cause: Box::new(std::mem::take(&mut error.context)),
+                    };
                 }
                 self.refresh_shard(&after);
                 ShardResult {
@@ -1442,7 +1205,7 @@ impl Room {
                     "some shard processes did not stop cleanly",
                 ),
             }
-            .with_details(value(&result)?);
+            .with_context(ErrorContext::Stopped(Box::new(result)));
             self.set_phase(Phase::Failed, Some(error.clone()));
             Err(error)
         } else {
@@ -1458,9 +1221,9 @@ impl Room {
         let mut worlds = BTreeMap::new();
         for mut shard in status.shards {
             let state = self.driver(&shard.name)?.snapshot();
-            shard.readiness.observe(&state);
+            let identity = shard.observe_readiness(&state);
             shard.readiness.require(&shard.name)?;
-            worlds.insert(shard.name, identity(&state)?);
+            worlds.insert(shard.name, identity?);
         }
         Ok(worlds)
     }
@@ -1509,15 +1272,15 @@ impl Room {
     }
     async fn update_mods(
         self: &Arc<Self>,
-        notice: &Option<Countdown>,
         restart: bool,
         mut cancelled: watch::Receiver<u64>,
         context: &OperationContext,
         duration: Duration,
-    ) -> Result<Value> {
+    ) -> Result<RoomReply> {
+        self.ensure_launch_allowed()?;
         let deadline = Instant::now() + duration;
         tokio::select! {
-            _ = self.countdown(notice, Some(context)) => {},
+            result = self.run_stop_notice(&context.id, Some(context)) => result?,
             _ = cancelled.changed() => return Err(Error::shutdown(ErrorCode::Unknown)),
             _ = tokio::time::sleep_until(deadline) => return Err(Error::new(ErrorCode::Unknown,"Mod operation deadline expired before stopping")),
         };
@@ -1535,12 +1298,7 @@ impl Room {
                 "Mod maintenance interrupted after stopping",
             ));
         }
-        if self.requires_container_restart() {
-            return Err(Error::new(
-                ErrorCode::NotReady,
-                "the room container must be recreated before Mod maintenance",
-            ));
-        }
+        self.ensure_launch_allowed()?;
         let proxy = crate::mods::proxy_from_env()?;
         let prepared = self.with_lock(|lock| {
             configuration::launch_topology(lock)?;
@@ -1576,9 +1334,22 @@ impl Room {
         tokio::pin!(update);
         let result = tokio::select! {
             result = &mut update => result,
-            _ = cancelled.changed() => { cancel.send_modify(|revision| *revision = revision.wrapping_add(1)); update.await },
-            _ = tokio::time::sleep_until(deadline) => { cancel.send_modify(|revision| *revision = revision.wrapping_add(1)); let _ = update.await; Err(Error::new(ErrorCode::Unknown, "Mod operation deadline expired after downloader cleanup")) },
-        }?;
+            _ = cancelled.changed() => {
+                cancel.send_modify(|revision| *revision = revision.wrapping_add(1));
+                update.await
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                cancel.send_modify(|revision| *revision = revision.wrapping_add(1));
+                let reason = Error::new(ErrorCode::Unknown, "Mod operation deadline expired during download");
+                Err(crate::mods::interruption(reason, update.await))
+            }
+        }
+        .inspect_err(|error| {
+            if error.cleanup_failed() {
+                self.restart_required.store(true, Ordering::Release);
+                self.set_phase(Phase::Failed, Some(error.clone()));
+            }
+        })?;
         if cancelled.has_changed().unwrap_or(true) {
             return Err(Error::new(
                 ErrorCode::Unknown,
@@ -1588,11 +1359,18 @@ impl Room {
         if restart {
             self.ensure_open()
                 .map_err(|_| Error::shutdown(ErrorCode::Unknown))?;
-            tokio::select! { started=tokio::time::timeout_at(deadline, self.start_inner(Some(context)))=>{started.map_err(|_|Error::new(ErrorCode::Unknown,"Mod operation deadline expired while restarting"))??;},_=cancelled.changed()=>return Err(Error::new(ErrorCode::Unknown,"Mod maintenance interrupted while restarting")) }
+            tokio::select! {
+                started = tokio::time::timeout_at(deadline, self.start_inner(Some(context))) => {
+                    started.map_err(|_| Error::new(ErrorCode::Unknown, "Mod operation deadline expired while restarting"))??;
+                }
+                _ = cancelled.changed() => {
+                    return Err(Error::new(ErrorCode::Unknown, "Mod maintenance interrupted while restarting"));
+                }
+            }
         }
-        Ok(result)
+        Ok(RoomReply::Downloaded(result))
     }
-    async fn announce(&self, message: &str, count: u64, interval: f64) -> Result<Value> {
+    async fn announce(&self, message: &str, count: u64, interval: f64) -> Result<RoomReply> {
         let interval = Duration::from_secs_f64(interval);
         for index in 0..count {
             if index > 0 {
@@ -1605,15 +1383,14 @@ impl Room {
                     json!({"message":message,"count":1}),
                 )
                 .await?;
-            if sent != true {
-                return Ok(sent);
+            if !native_result::<bool>("announce", sent)? {
+                return Ok(RoomReply::Bool(false));
             }
         }
-        Ok(json!(true))
+        Ok(RoomReply::Bool(true))
     }
 
-    async fn set_admin(&self, userid: &str, enabled: bool) -> Result<Value> {
-        self.ready_worlds()?;
+    async fn set_admin(&self, userid: &str, enabled: bool) -> Result<RoomReply> {
         let users = self.with_lock(|lock| crate::permissions::set_admin(lock, userid, enabled))?;
         let shards = self.all("reload_permissions", json!({})).await;
         if !shards.iter().all(|shard| {
@@ -1630,7 +1407,7 @@ impl Room {
             )
             .with_details(json!({"adminlist":users, "shards":shards})));
         }
-        Ok(Value::Null)
+        Ok(RoomReply::Done)
     }
 
     async fn dispatch(
@@ -1639,7 +1416,7 @@ impl Room {
         request: &Request,
         context: Option<&OperationContext>,
         idle: Option<&IdleRegeneration>,
-    ) -> Result<Value> {
+    ) -> Result<RoomReply> {
         if let Some(permission) = OfflinePermission::from_request(request)
             && self.require_stopped().is_ok()
         {
@@ -1655,13 +1432,13 @@ impl Room {
                 request,
                 Request::Start {}
                     | Request::Stop { .. }
+                    | Request::GentlemanShutdown { .. }
                     | Request::Kill {}
                     | Request::Restart { .. }
                     | Request::UpdateMods { .. }
                     | Request::Configure { .. }
                     | Request::EditConfiguration { .. }
                     | Request::SetPolicy { .. }
-                    | Request::SetAdmin { .. }
             )
         {
             self.ready_worlds()?;
@@ -1670,60 +1447,58 @@ impl Room {
             Request::Status {} => {
                 let status = self.status();
                 if let Target::Shard(name) = target {
-                    return value(
-                        status
-                            .shards
-                            .into_iter()
-                            .find(|shard| &shard.name == name)
-                            .ok_or_else(|| Error::new(ErrorCode::NotFound, "unknown shard"))?,
-                    );
+                    let shard = status
+                        .shards
+                        .into_iter()
+                        .find(|shard| &shard.name == name)
+                        .ok_or_else(|| Error::new(ErrorCode::NotFound, "unknown shard"))?;
+                    return Ok(RoomReply::Shard(Box::new(shard)));
                 }
-                value(status)
+                Ok(RoomReply::Room(Box::new(status)))
             }
             Request::Start {} => self.start_inner(context).await,
-            Request::Stop { notice } => {
-                self.countdown(notice, context).await;
-                value(self.stop_inner(false, context).await?)
+            Request::Stop { .. } | Request::GentlemanShutdown { .. } => {
+                let id = context.map_or("", |context| context.id.as_str());
+                self.run_stop_notice(id, context).await?;
+                self.stop_inner(false, context)
+                    .await
+                    .map(RoomReply::Stopped)
             }
-            Request::Kill {} => value(self.stop_inner(true, context).await?),
-            Request::Restart { notice } => {
-                self.countdown(notice, context).await;
+            Request::Kill {} => self.stop_inner(true, context).await.map(RoomReply::Stopped),
+            Request::Restart { .. } => {
+                let id = context.map_or("", |context| context.id.as_str());
+                self.run_stop_notice(id, context).await?;
                 self.stop_inner(false, context).await?;
                 self.start_inner(context).await
             }
-            Request::ReadConfiguration {} => self.read_configuration(),
-            Request::ReadPermissions {} => {
-                crate::permissions::read(self.reader()).map_err(file_error)
-            }
+            Request::ReadConfiguration {} => Ok(RoomReply::Configuration(Box::new(
+                self.read_configuration()?,
+            ))),
+            Request::ReadPermissions {} => crate::permissions::read(self.reader())
+                .map(RoomReply::Permissions)
+                .map_err(file_error),
             Request::IsAdmin { userid } => {
                 crate::permissions::contains(self.reader(), "adminlist.txt", userid)
-                    .map(Value::Bool)
+                    .map(RoomReply::Bool)
                     .map_err(file_error)
             }
             Request::SetAdmin { userid, enabled } => self.set_admin(userid, *enabled).await,
             Request::Configure {
                 configuration,
                 replace_permissions,
-            } => {
-                let cluster = crate::settings::ClusterConfig::from_value(configuration.clone())
-                    .map_err(|e| Error::invalid("configuration", e.to_string()))?;
-                Ok(json!({"changed": self.configure(&cluster, *replace_permissions)?}))
-            }
+            } => Ok(RoomReply::Configured {
+                changed: self.configure(configuration, *replace_permissions)?,
+                policy_changed: false,
+            }),
             Request::EditConfiguration { changes, unset } => {
                 self.edit_configuration(changes, unset)
             }
-            Request::SetPolicy { policy } => {
-                let policy: crate::policy::Policy = serde_json::from_value(policy.clone())
-                    .map_err(|e| Error::invalid("policy", e.to_string()))?;
-                policy
-                    .validate()
-                    .map_err(|e| Error::invalid("policy", e.to_string()))?;
-                self.with_lock(|lock| {
-                    policy.save(lock)?;
-                    Ok(json!(policy))
-                })
-            }
+            Request::SetPolicy { policy } => self.with_lock(|lock| {
+                policy.save(lock)?;
+                Ok(RoomReply::Policy(policy.clone()))
+            }),
             Request::Save {} => self.save().await,
+            Request::SaveMapSnapshot {} => self.save_map_snapshot().await.map(RoomReply::Saved),
             Request::Reset {}
             | Request::Rollback { .. }
             | Request::RollbackToDay { .. }
@@ -1742,16 +1517,12 @@ impl Room {
                     unreachable!()
                 };
                 let result = self.native(name, "evaluate", request.arguments()?).await?;
-                console_output(result)
+                console_output(result).map(RoomReply::Text)
             }
             Request::ExecuteAll { .. } => {
-                let mut shards = self.all("evaluate", request.arguments()?).await;
-                for shard in &mut shards {
-                    if let Outcome::Success { value } = &mut shard.result {
-                        shard.result = console_output(value.take()).into();
-                    }
-                }
-                shard_results(shards)
+                shard_results(self.all("evaluate", request.arguments()?).await, |value| {
+                    console_output(value).map(Value::String)
+                })
             }
             Request::ConnectedShards {} => {
                 let Target::Shard(name) = target else {
@@ -1759,6 +1530,7 @@ impl Room {
                 };
                 self.native(name, "connected_shards", json!({"current_name":name}))
                     .await
+                    .map(RoomReply::Native)
             }
             Request::GetPlayer { .. }
             | Request::Inventory { .. }
@@ -1781,7 +1553,12 @@ impl Room {
                     self.check_remote_vote_access(&master, starter_userid, &mut args)
                         .await?;
                 }
-                vote_result(self.native(&master, request.method(), args).await?)
+                let vote = vote_result(self.native(&master, request.method(), args).await?)?;
+                if matches!(request, Request::CancelVote {}) {
+                    native_result(request.method(), vote).map(RoomReply::Bool)
+                } else {
+                    Ok(RoomReply::Native(vote))
+                }
             }
             Request::Announce {
                 message,
@@ -1795,16 +1572,37 @@ impl Room {
             | Request::IsWhitelisted { .. }
             | Request::Whitelist { .. }
             | Request::Unwhitelist { .. } => {
-                self.native(&self.master(), request.method(), request.arguments()?)
-                    .await
+                let value = self
+                    .native(&self.master(), request.method(), request.arguments()?)
+                    .await?;
+                match request {
+                    Request::Blocklist {} => {
+                        native_result(request.method(), value).map(RoomReply::Users)
+                    }
+                    Request::IsBlocked { .. } | Request::IsWhitelisted { .. } => {
+                        native_result(request.method(), value).map(RoomReply::Bool)
+                    }
+                    _ => native_result(request.method(), value).map(|()| RoomReply::Done),
+                }
             }
             Request::UpdateMods { .. } => {
                 unreachable!("Mod updates are owned by the retained room worker")
             }
 
+            Request::Pause { .. } => match target {
+                Target::Shard(name) => {
+                    let value = self
+                        .native(name, request.method(), request.arguments()?)
+                        .await?;
+                    native_result(request.method(), value).map(RoomReply::Bool)
+                }
+                Target::Room => shard_results(
+                    self.all(request.method(), request.arguments()?).await,
+                    |value| native_result(request.method(), value).map(Value::Bool),
+                ),
+            },
             Request::ExecuteJson { .. }
             | Request::Evaluate { .. }
-            | Request::Pause { .. }
             | Request::Health {}
             | Request::Presence {}
             | Request::Room {}
@@ -1812,23 +1610,52 @@ impl Room {
             | Request::Runtime {}
             | Request::Mods {}
             | Request::ListPlayers {} => match target {
-                Target::Shard(name) => {
-                    self.native(name, request.method(), request.arguments()?)
-                        .await
-                }
+                Target::Shard(name) => self
+                    .native(name, request.method(), request.arguments()?)
+                    .await
+                    .map(RoomReply::Native),
                 Target::Room => {
-                    shard_results(self.all(request.method(), request.arguments()?).await)
+                    shard_results(self.all(request.method(), request.arguments()?).await, Ok)
                 }
             },
         }
     }
 }
 
-impl Readiness {
-    fn observe(&mut self, state: &DriverState) {
-        self.process_running = state.running;
-        self.world_loaded = state.running && state.native_ready && state.session_id.is_some();
-        self.control_ready = state.ready;
+impl RoomStatus {
+    fn update_shard(&mut self, state: &DriverState) -> Option<&mut ShardStatus> {
+        let shard = self
+            .shards
+            .iter_mut()
+            .find(|shard| shard.name == state.shard)?;
+        shard.pid = state.running.then_some(state.pid);
+        shard.identity = shard.observe_readiness(state).ok();
+        shard.error = state
+            .failure
+            .as_ref()
+            .map(|failure| driver_error(failure.clone()));
+        if !state.running {
+            shard.phase = if state.failure.is_some() {
+                Phase::Failed
+            } else {
+                Phase::Stopped
+            };
+        }
+        Some(shard)
+    }
+}
+
+impl ShardStatus {
+    fn observe_readiness(&mut self, state: &DriverState) -> Result<SessionIdentity> {
+        let current = identity(state);
+        if self.identity.as_ref() != current.as_ref().ok() {
+            self.readiness.missing_shards = vec![self.name.clone()];
+        }
+        self.readiness.process_running = state.running;
+        self.readiness.world_loaded =
+            state.running && state.native_ready && state.session_id.is_some();
+        self.readiness.control_ready = state.ready;
+        current
     }
 }
 
@@ -1843,11 +1670,40 @@ fn identity(state: &DriverState) -> Result<SessionIdentity> {
             .ok_or_else(|| Error::new(ErrorCode::NotReady, "Lua generation is unavailable"))?,
     })
 }
-fn value(value: impl Serialize) -> Result<Value> {
-    serde_json::to_value(value).map_err(internal)
+fn shard_statuses(cluster: &Cluster, phase: Phase) -> Vec<ShardStatus> {
+    cluster
+        .shards
+        .iter()
+        .map(|shard| ShardStatus {
+            name: shard.name.clone(),
+            is_master: shard.master,
+            phase,
+            pid: None,
+            identity: None,
+            readiness: Readiness::default(),
+            error: None,
+        })
+        .collect()
 }
 
-fn shard_results(shards: Vec<ShardResult>) -> Result<Value> {
+fn native_result<T: serde::de::DeserializeOwned>(method: &str, value: Value) -> Result<T> {
+    serde_json::from_value(value).map_err(|_| {
+        Error::new(
+            ErrorCode::Protocol,
+            format!("invalid native {method} result"),
+        )
+    })
+}
+
+fn shard_results(
+    mut shards: Vec<ShardResult>,
+    decode: impl Fn(Value) -> Result<Value>,
+) -> Result<RoomReply> {
+    for shard in &mut shards {
+        if let Outcome::Success { value } = &mut shard.result {
+            shard.result = decode(value.take()).into();
+        }
+    }
     if shards
         .iter()
         .any(|shard| matches!(shard.result, Outcome::Failure { .. }))
@@ -1858,31 +1714,28 @@ fn shard_results(shards: Vec<ShardResult>) -> Result<Value> {
         )
         .with_details(json!({"shards": shards})));
     }
-    value(shards)
+    Ok(RoomReply::Shards(shards))
 }
 
-fn console_output(mut evaluated: Value) -> Result<Value> {
+fn console_output(mut evaluated: Value) -> Result<String> {
     if !evaluated["error"].is_null() {
         let message = evaluated["error"]["message"]
             .as_str()
             .unwrap_or("Lua evaluation failed");
         return Err(Error::new(ErrorCode::Lua, message).with_details(evaluated));
     }
-    let output = evaluated
-        .get_mut("output")
-        .filter(|output| output.is_string())
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::Protocol,
-                "Lua evaluation returned no console output",
-            )
-        })?;
-    Ok(output.take())
+    let Some(Value::String(output)) = evaluated.get_mut("output") else {
+        return Err(Error::new(
+            ErrorCode::Protocol,
+            "Lua evaluation returned no console output",
+        ));
+    };
+    Ok(std::mem::take(output))
 }
 
 fn vote_result(result: Value) -> Result<Value> {
     if let Some(error) = result.get("error") {
-        return Err(serde_json::from_value(error.clone()).map_err(internal)?);
+        return Err(Error::deserialize(error).map_err(Error::internal)?);
     }
     Ok(result)
 }
@@ -1894,11 +1747,8 @@ fn native_arguments(mut arguments: Value) -> Value {
     }
     arguments
 }
-fn internal(error: impl std::fmt::Display) -> Error {
-    Error::new(ErrorCode::Internal, error.to_string())
-}
 pub(crate) fn file_error(error: anyhow::Error) -> Error {
-    error.downcast::<Error>().unwrap_or_else(internal)
+    error.downcast::<Error>().unwrap_or_else(Error::internal)
 }
 fn driver_error(error: DriverError) -> Error {
     let code = match error.code {
@@ -1914,77 +1764,34 @@ fn driver_error(error: DriverError) -> Error {
         DriverErrorCode::Transport => ErrorCode::Transport,
         DriverErrorCode::Protocol => ErrorCode::Protocol,
     };
-    Error::new(code, error.message.clone()).with_details(json!(error))
+    Error::new(code, error.message.clone()).with_context(ErrorContext::Driver(Box::new(error)))
 }
 
 fn shard_check(shard: &str, command: &str, mut error: Error) -> Error {
-    error.details = json!({"command":command,"shards":[shard],"cause":error.details});
+    error.context = ErrorContext::Check {
+        command: command.into(),
+        shards: BTreeSet::from([shard.into()]),
+        cause: Box::new(error.context),
+    };
     error
 }
 
-fn unconfirmed(command: &str, shard: &str, cause: Error) -> Error {
+fn unconfirmed(command: &str, shard: &str, cause: Error, dispatch: Option<Error>) -> Error {
     Error::new(
         ErrorCode::Unknown,
         format!("cannot confirm {command}: {cause}"),
     )
-    .with_details(json!({"command":command,"shard":shard,"cause":cause}))
+    .with_context(ErrorContext::Unconfirmed {
+        command: command.into(),
+        shard: shard.into(),
+        cause: Box::new(cause),
+        dispatch: dispatch.map(Box::new),
+    })
 }
 
 fn record_cleanup(error: &mut Error, cleanup: Result<StopResult>) {
-    if !error.details.is_null() && !error.details.is_object() {
-        error.details = json!({"cause":error.details});
-    }
-    error.details["cleanup"] = json!(Outcome::from(cleanup));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn login_timeout_reports_exit_without_creating_a_rollback_record() {
-        use std::{fs, os::unix::fs::PermissionsExt};
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().join("cluster");
-        fs::create_dir_all(root.join("Master")).unwrap();
-        fs::write(root.join("cluster.ini"), "").unwrap();
-        fs::write(root.join("Master/server.ini"), "[SHARD]\nis_master=true\n").unwrap();
-        let game = directory.path().join("game.py");
-        fs::write(&game, r#"#!/usr/bin/env python3
-import os
-os.write(1, b'CURL ERROR: (login.kleientertainment.com) [6]Could not resolve host: login.kleientertainment.com\n[0] Account Failed (6): ""\n')
-while os.read(3, 4096) != b'c_shutdown()\n': pass
-raise SystemExit(7)
-"#).unwrap();
-        fs::set_permissions(&game, fs::Permissions::from_mode(0o700)).unwrap();
-        let room = Room::open(
-            &root,
-            game,
-            DriverOptions::default(),
-            EventHub::default(),
-            Default::default(),
-        )
-        .unwrap();
-        let error = room
-            .start_for(Duration::from_millis(150), None)
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, ErrorCode::Timeout);
-        let record = room.last_failure().unwrap();
-        room.with_lock(|lock| {
-            assert!(!lock.read_state()?.contains_key("recovery"));
-            assert_eq!(record.cause, recovery::FailureCause::LoginTransport);
-            assert_eq!(record.trigger.code, Some(ErrorCode::Timeout));
-            assert_eq!(record.trigger.stage, FailureStage::Startup);
-            assert!(
-                record.complete && matches!(record.classification, recovery::Failure::Retryable)
-            );
-            let exit = record.shards["Master"].exit.as_ref().unwrap();
-            assert_eq!(exit.returncode, Some(7));
-            assert!(!exit.forced && exit.output_drained);
-            assert!(!lock.read_state()?.contains_key("agent_run"));
-            Ok(())
-        })
-        .unwrap();
-    }
+    error.context = ErrorContext::Cleanup {
+        cause: Box::new(std::mem::take(&mut error.context)),
+        cleanup: Box::new(Outcome::from(cleanup)),
+    };
 }

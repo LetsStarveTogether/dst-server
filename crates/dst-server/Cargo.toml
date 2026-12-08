@@ -5,10 +5,13 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+dst-worldgen = { path = "../dst-worldgen" }
+rayon = "1"
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 clap.workspace = true
 clap_complete = ">=4"
 full_moon.workspace = true
@@ -27,10 +30,10 @@ flate2 = { version = ">=1", default-features = false, features = ["zlib-rs"] }
 sha2 = ">=0.11"
 include_dir = ">=0.7"
 tempfile.workspace = true
-capnp = ">=0.27"
-capnp-rpc = ">=0.27"
+capnp = ">=0.28"
+capnp-rpc = ">=0.28"
 futures = ">=0.3"
-tokio-util = { version = ">=0.7", features = ["compat"] }
+tokio-util = { version = ">=0.7", features = ["compat", "rt"] }
 reqwest = { version = ">=0.13", default-features = false, features = ["rustls", "http2", "gzip", "json", "stream", "form"] }
 httpdate = ">=1"
 percent-encoding = ">=2"
@@ -38,14 +41,14 @@ scraper = { version = ">=0.29", default-features = false }
 regex = ">=1"
 chrono = { version = ">=0.4", features = ["serde"] }
 chrono-tz = ">=0.10"
-sevenz-rust2 = { version = ">=0.24", default-features = false, features = ["compress", "util", "zstd"] }
+sevenz-rust2 = { version = ">=0.28", default-features = false, features = ["compress", "util", "zstd"] }
 object_store = { version = ">=0.14", default-features = false, features = ["aws"] }
 garde = { version = ">=0.23", features = ["derive", "regex"] }
 serde_path_to_error = ">=0.1"
 thiserror = "2"
 
 [build-dependencies]
-capnpc = ">=0.27"
+capnpc = ">=0.28"
 pkg-config = ">=0.3"
 
 [dev-dependencies]

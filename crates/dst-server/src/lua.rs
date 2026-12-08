@@ -1,15 +1,22 @@
 //! Read the static Lua 5.1 data subset used by DST configuration and metadata.
 
-use std::{borrow::Cow, collections::BTreeMap, fmt::Write};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
+    fmt::Write,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use full_moon::{
     LuaVersion,
     ast::{
         Ast, BinOp, Call, Expression, Field, FunctionArgs, FunctionCall, LastStmt, Prefix, Stmt,
-        Suffix, UnOp,
+        Suffix, UnOp, Var,
     },
-    tokenizer::{Lexer, LexerResult, StringLiteralQuoteType, Symbol, TokenReference, TokenType},
+    node::Node,
+    tokenizer::{
+        Lexer, LexerResult, Position, StringLiteralQuoteType, Symbol, TokenReference, TokenType,
+    },
 };
 use serde_json::{Map, Number, Value};
 
@@ -27,13 +34,13 @@ pub fn parse_literal(source: &str) -> Result<Value> {
         source.len() <= MAX_SOURCE_BYTES - 7,
         "Lua source exceeds the byte limit"
     );
-    returned_value(&parse(&format!("return {source}"), false)?)
+    returned_value(&parse(&format!("return {source}"), Grammar::Literal)?)
 }
 
 /// Read a returned object, an empty configuration, or KLEI 1 metadata.
 /// A single terminal NUL is accepted for native snapshot metadata.
 pub fn parse_return_table(source: &str) -> Result<Value> {
-    let ast = parse(metadata_source(source)?, false)?;
+    let ast = parse(metadata_source(source)?, Grammar::Literal)?;
     if ast.nodes().stmts().next().is_none() && ast.nodes().last_stmt().is_none() {
         return Ok(Value::Object(Map::new()));
     }
@@ -92,7 +99,7 @@ pub(crate) fn normalize_line_endings(source: &str) -> Cow<'_, str> {
 
 /// Literal calls used by native Mod setup files. No Lua is executed.
 pub fn literal_calls(source: &str) -> Result<Vec<(String, Vec<Value>)>> {
-    let ast = parse(source, true)?;
+    let ast = parse(source, Grammar::LiteralCalls)?;
     let mut calls = Vec::new();
     for statement in ast.nodes().stmts() {
         let Stmt::FunctionCall(call) = statement else {
@@ -105,7 +112,7 @@ pub fn literal_calls(source: &str) -> Result<Vec<(String, Vec<Value>)>> {
             bail!("expected literal function calls");
         };
         for expression in statement.returns() {
-            let Expression::FunctionCall(call) = expression else {
+            let Expression::FunctionCall(call) = unparenthesized(expression) else {
                 bail!("expected a returned literal function call");
             };
             calls.push(literal_call(call)?);
@@ -114,18 +121,39 @@ pub fn literal_calls(source: &str) -> Result<Vec<(String, Vec<Value>)>> {
     Ok(calls)
 }
 
-fn direct_call(call: &FunctionCall) -> Option<(&str, &FunctionArgs)> {
-    let Prefix::Name(name) = call.prefix() else {
-        return None;
-    };
-    let TokenType::Identifier { identifier } = name.token_type() else {
-        return None;
-    };
-    let mut suffixes = call.suffixes();
-    match (suffixes.next(), suffixes.next()) {
-        (Some(Suffix::Call(Call::AnonymousCall(args))), None) => Some((identifier.as_str(), args)),
+pub(crate) fn identifier(token: &TokenReference) -> &str {
+    match token.token_type() {
+        TokenType::Identifier { identifier } => identifier.as_str(),
+        _ => "arg",
+    }
+}
+
+pub(crate) fn prefix_name(prefix: &Prefix) -> Option<&str> {
+    match prefix {
+        Prefix::Name(name) => Some(identifier(name)),
+        Prefix::Expression(expression) => match unparenthesized(expression) {
+            Expression::Var(Var::Name(name)) => Some(identifier(name)),
+            _ => None,
+        },
         _ => None,
     }
+}
+
+fn direct_call(call: &FunctionCall) -> Result<Option<(&str, &FunctionArgs)>> {
+    let mut suffixes = call.suffixes();
+    let (Some(Suffix::Call(Call::AnonymousCall(args))), None) = (suffixes.next(), suffixes.next())
+    else {
+        return Ok(None);
+    };
+    // Lua 5.1 treats a newline before the argument list's '(' as ambiguous.
+    if matches!(args.as_ref(), FunctionArgs::Parentheses { .. }) {
+        ensure!(
+            call.prefix().end_position().map(Position::line)
+                == args.start_position().map(Position::line),
+            "ambiguous Lua 5.1 function call"
+        );
+    }
+    Ok(prefix_name(call.prefix()).map(|name| (name, args.as_ref())))
 }
 
 pub(crate) fn unparenthesized(mut value: &Expression) -> &Expression {
@@ -135,9 +163,7 @@ pub(crate) fn unparenthesized(mut value: &Expression) -> &Expression {
     value
 }
 
-/// Recognize a named call taking one literal string without evaluating any Lua.
-pub(crate) fn string_call(call: &FunctionCall) -> Option<(&str, String)> {
-    let (name, arguments) = direct_call(call)?;
+fn string_argument(arguments: &FunctionArgs) -> Option<String> {
     let token = match arguments {
         FunctionArgs::String(token) => token,
         FunctionArgs::Parentheses { arguments, .. } if arguments.len() == 1 => {
@@ -148,12 +174,61 @@ pub(crate) fn string_call(call: &FunctionCall) -> Option<(&str, String)> {
         }
         _ => return None,
     };
-    Some((name, string(token).ok()?))
+    string(token).ok()
+}
+
+/// Only direct calls to globals that haven't been rebound in the top-level block.
+pub(crate) fn top_level_string_calls<'a>(
+    ast: &'a Ast,
+    include_return: bool,
+) -> Result<Vec<(&'a str, String)>> {
+    let mut calls = Vec::new();
+    let mut shadowed = HashSet::new();
+    let mut collect = |call: &'a FunctionCall, shadowed: &HashSet<&str>| -> Result<()> {
+        if let Some((name, args)) = direct_call(call)?
+            && !shadowed.contains(name)
+            && let Some(value) = string_argument(args)
+        {
+            calls.push((name, value));
+        }
+        Ok(())
+    };
+    for statement in ast.nodes().stmts() {
+        match statement {
+            Stmt::FunctionCall(call) => collect(call, &shadowed)?,
+            Stmt::LocalAssignment(local) => shadowed.extend(local.names().iter().map(identifier)),
+            Stmt::LocalFunction(function) => {
+                shadowed.insert(identifier(function.name()));
+            }
+            Stmt::FunctionDeclaration(function) => {
+                let name = function.name();
+                if name.method_name().is_none() && name.names().len() == 1 {
+                    shadowed.extend(name.names().iter().map(identifier));
+                }
+            }
+            Stmt::Assignment(assignment) => {
+                for variable in assignment.variables() {
+                    if let Var::Name(name) = variable {
+                        shadowed.insert(identifier(name));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if include_return && let Some(LastStmt::Return(statement)) = ast.nodes().last_stmt() {
+        for expression in statement.returns() {
+            if let Expression::FunctionCall(call) = unparenthesized(expression) {
+                collect(call, &shadowed)?;
+            }
+        }
+    }
+    Ok(calls)
 }
 
 fn literal_call(call: &FunctionCall) -> Result<(String, Vec<Value>)> {
     let (name, arguments) =
-        direct_call(call).context("expected one direct call to a named function")?;
+        direct_call(call)?.context("expected one direct call to a named function")?;
     let arguments = match arguments {
         FunctionArgs::Parentheses { arguments, .. } => arguments
             .iter()
@@ -163,99 +238,6 @@ fn literal_call(call: &FunctionCall) -> Result<(String, Vec<Value>)> {
         _ => bail!("unsupported literal function arguments"),
     };
     Ok((name.to_owned(), arguments))
-}
-
-fn parse(source: &str, calls: bool) -> Result<Ast> {
-    ensure!(
-        source.len() <= MAX_SOURCE_BYTES,
-        "Lua source exceeds the byte limit"
-    );
-    ensure!(
-        !source.contains('\0'),
-        "Lua source contains an embedded NUL"
-    );
-    let source = normalize_line_endings(source);
-    // Bound nesting before full_moon builds its recursive AST. Rejecting operators
-    // also prevents long unary/binary chains from bypassing the nesting limit.
-    let mut lexer = Lexer::new(&source, LuaVersion::lua51());
-    let mut depth = 0_usize;
-    let mut tokens = 0;
-    let mut minus = false;
-    let mut can_negate = true;
-    while let Some(token) = lexer.consume() {
-        let LexerResult::Ok(token) = token else {
-            bail!("invalid Lua 5.1 syntax");
-        };
-        tokens += 1;
-        ensure!(tokens <= MAX_TOKENS, "Lua source exceeds the token limit");
-        let kind = token.token_type();
-        ensure!(
-            !minus || matches!(kind, TokenType::Number { .. }),
-            "minus requires a literal number"
-        );
-        minus = matches!(
-            kind,
-            TokenType::Symbol {
-                symbol: Symbol::Minus
-            }
-        );
-        ensure!(!minus || can_negate, "only literal Lua data is supported");
-        can_negate = matches!(
-            kind,
-            TokenType::Symbol {
-                symbol: Symbol::Return
-                    | Symbol::Equal
-                    | Symbol::Comma
-                    | Symbol::Semicolon
-                    | Symbol::LeftBrace
-                    | Symbol::LeftBracket
-                    | Symbol::LeftParen
-            }
-        );
-        match kind {
-            TokenType::Symbol {
-                symbol: Symbol::LeftBrace | Symbol::LeftBracket,
-            } => {
-                depth += 1;
-                ensure!(depth <= MAX_NESTING, "Lua nesting exceeds the limit");
-            }
-            TokenType::Symbol {
-                symbol: Symbol::LeftParen,
-            } if calls => {
-                depth += 1;
-                ensure!(depth <= MAX_NESTING, "Lua nesting exceeds the limit");
-            }
-            TokenType::Symbol {
-                symbol: Symbol::RightParen,
-            } if calls => {
-                depth = depth.checked_sub(1).context("unbalanced Lua call")?;
-            }
-            TokenType::Symbol {
-                symbol: Symbol::RightBrace | Symbol::RightBracket,
-            } => {
-                depth = depth.checked_sub(1).context("unbalanced Lua table")?;
-            }
-            TokenType::Symbol {
-                symbol:
-                    Symbol::Return
-                    | Symbol::True
-                    | Symbol::False
-                    | Symbol::Minus
-                    | Symbol::Equal
-                    | Symbol::Comma
-                    | Symbol::Semicolon,
-            }
-            | TokenType::Identifier { .. }
-            | TokenType::Number { .. }
-            | TokenType::Eof => {}
-            TokenType::StringLiteral {
-                quote_type: StringLiteralQuoteType::Single | StringLiteralQuoteType::Double,
-                ..
-            } => {}
-            _ => bail!("only literal Lua data is supported"),
-        }
-    }
-    parse_script(&source)
 }
 
 fn returned_value(ast: &Ast) -> Result<Value> {
@@ -452,6 +434,54 @@ fn string_bytes(token: &TokenReference) -> Result<Vec<u8>> {
 
 /// Parse Lua 5.1 without evaluating it, checking depth before building its recursive AST.
 pub(crate) fn parse_script(source: &str) -> Result<Ast> {
+    parse(source, Grammar::Script)
+}
+
+enum Grammar {
+    Script,
+    Literal,
+    LiteralCalls,
+}
+
+impl Grammar {
+    fn check_token(
+        &self,
+        kind: &TokenType,
+        can_end_expression: bool,
+        after_minus: bool,
+    ) -> Result<()> {
+        use Symbol::*;
+
+        if matches!(self, Self::Script) {
+            return Ok(());
+        }
+        ensure!(
+            !after_minus || matches!(kind, TokenType::Number { .. }),
+            "minus requires a literal number"
+        );
+        match kind {
+            TokenType::Symbol { symbol: Minus } if !can_end_expression => Ok(()),
+            TokenType::Symbol {
+                symbol: LeftParen | RightParen,
+            } if matches!(self, Self::LiteralCalls) => Ok(()),
+            TokenType::Symbol {
+                symbol:
+                    LeftBrace | RightBrace | LeftBracket | RightBracket | Return | True | False | Equal
+                    | Comma | Semicolon,
+            }
+            | TokenType::Identifier { .. }
+            | TokenType::Number { .. }
+            | TokenType::StringLiteral {
+                quote_type: StringLiteralQuoteType::Single | StringLiteralQuoteType::Double,
+                ..
+            }
+            | TokenType::Eof => Ok(()),
+            _ => bail!("only literal Lua data is supported"),
+        }
+    }
+}
+
+fn parse(source: &str, grammar: Grammar) -> Result<Ast> {
     ensure!(
         source.len() <= MAX_SOURCE_BYTES,
         "Lua source exceeds the byte limit"
@@ -461,7 +491,7 @@ pub(crate) fn parse_script(source: &str) -> Result<Ast> {
         "Lua source contains an embedded NUL"
     );
     let source = normalize_line_endings(source);
-    check_script_depth(&source)?;
+    check_tokens(&source, grammar)?;
     let ast = full_moon::parse_fallible(&source, LuaVersion::lua51())
         .into_result()
         .map_err(|_| anyhow::anyhow!("invalid Lua 5.1 syntax"))?;
@@ -504,10 +534,11 @@ impl ScriptScope {
     }
 }
 
-fn check_script_depth(source: &str) -> Result<()> {
+fn check_tokens(source: &str, grammar: Grammar) -> Result<()> {
     let mut lexer = Lexer::new(source, LuaVersion::lua51());
     let mut scopes = vec![ScriptScope::new(None, false)];
     let mut can_end_expression = false;
+    let mut after_minus = false;
     let mut tokens = 0_usize;
     while let Some(token) = lexer.consume() {
         let LexerResult::Ok(token) = token else {
@@ -516,6 +547,8 @@ fn check_script_depth(source: &str) -> Result<()> {
         tokens += 1;
         ensure!(tokens <= MAX_TOKENS, "Lua source exceeds the token limit");
         let kind = token.token_type();
+        grammar.check_token(kind, can_end_expression, after_minus)?;
+        after_minus = token.is_symbol(Symbol::Minus);
         // These tokens after a complete expression start another Lua statement.
         if can_end_expression
             && matches!(
@@ -683,7 +716,7 @@ fn render(value: &Value, output: &mut String, depth: usize) -> Result<()> {
     Ok(())
 }
 
-fn render_string(string: &str, output: &mut String) -> Result<()> {
+pub(crate) fn render_string(string: &str, output: &mut String) -> Result<()> {
     ensure!(
         string.len() <= MAX_SOURCE_BYTES,
         "Lua string exceeds the byte limit"
@@ -702,7 +735,7 @@ fn render_string(string: &str, output: &mut String) -> Result<()> {
             character => output.push(character),
         }
         ensure!(
-            output.len() <= MAX_SOURCE_BYTES - 7,
+            output.len() <= MAX_SOURCE_BYTES,
             "Lua output exceeds the byte limit"
         );
     }
@@ -711,256 +744,4 @@ fn render_string(string: &str, output: &mut String) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn numeric_forms_and_empty_tables_keep_their_documented_types() {
-        for value in [json!(1.25), json!(-0.0), json!(1.0), json!(1e100)] {
-            let parsed = parse_literal(&render_literal(&value).unwrap()).unwrap();
-            assert_eq!(parsed, value);
-            assert!(parsed.is_f64());
-        }
-        assert_eq!(parse_literal("{}").unwrap(), json!({}));
-        assert_eq!(
-            parse_literal("{[2]='two', [1]='one'}").unwrap(),
-            json!(["one", "two"])
-        );
-        assert_eq!(parse_literal("-0XfF").unwrap(), json!(-255));
-        assert_eq!(parse_literal(".5").unwrap(), json!(0.5));
-    }
-
-    #[test]
-    fn escapes_match_lua_51_bytes() {
-        assert_eq!(
-            parse_literal(r#"'\a\b\f\n\r\t\v\\\'\"'"#).unwrap(),
-            json!("\u{7}\u{8}\u{c}\n\r\t\u{b}\\'\"")
-        );
-        assert_eq!(
-            parse_literal(r#"'\231\142\169\229\174\182\000\12\0499'"#).unwrap(),
-            json!("玩家\0\u{c}19")
-        );
-        for newline in ["\n", "\r", "\r\n", "\n\r"] {
-            assert_eq!(
-                parse_literal(&format!("'left\\{newline}right'")).unwrap(),
-                json!("left\nright")
-            );
-        }
-        for code in (0..=31).chain(127..=159) {
-            let value = Value::String(char::from_u32(code).unwrap().to_string());
-            assert_eq!(
-                parse_literal(&render_literal(&value).unwrap()).unwrap(),
-                value
-            );
-        }
-    }
-
-    #[test]
-    fn executable_ambiguous_or_lossy_data_is_rejected() {
-        for source in [
-            "require('untrusted')",
-            "{value=string.char(10)}",
-            "{a=other}",
-            "{['same']=1,same=2}",
-            r#"{same=1,['\115ame']=2}"#,
-            "{[1]='one',[3]='three'}",
-            "{[1]='one',name='two'}",
-            "{name='two',[1]='one'}",
-            "{[1]=1,2}",
-            "{[0]=1}",
-            "{[-1]=1}",
-            "{[1.0]=1}",
-            "{[true]=1}",
-            "{[name]=1}",
-            "nil",
-            "{value=nil}",
-            "[[long string]]",
-            r#"'\256'"#,
-            r#"'\255'"#,
-            r#"'\128'"#,
-            r#"'\x41'"#,
-            r#"'\q'"#,
-            "'value'; return 'injected'",
-            "1,2",
-            "9007199254740992",
-            "-9007199254740992",
-            "0x20000000000000",
-            "1e999",
-            "-1e999",
-            "0x1p2",
-            "1+2",
-            "- - 1",
-            "(1)",
-            "'embedded\0nul'",
-        ] {
-            assert!(parse_literal(source).is_err(), "accepted: {source:?}");
-        }
-        for value in [
-            Value::Null,
-            json!({"bad": null}),
-            json!(9007199254740992_i64),
-            json!(u64::MAX),
-        ] {
-            assert!(render_literal(&value).is_err());
-        }
-    }
-
-    #[test]
-    fn configuration_and_snapshot_headers_are_strict() {
-        assert_eq!(
-            parse_return_table(" \nKLEI     1 return {name='房间'}\0\n").unwrap(),
-            json!({"name": "房间"})
-        );
-        assert_eq!(parse_return_table("-- empty").unwrap(), json!({}));
-        assert_eq!(
-            parse_return_table("--[=[ { return arbitrary text } ]=]\nreturn {clock={cycles=2}}")
-                .unwrap(),
-            json!({"clock": {"cycles": 2}})
-        );
-        for source in [
-            "KLEI 2 return {}",
-            "KLEI1 return {}",
-            "KLEI 1return {}",
-            "KLEI 1 -- empty",
-            "return {}\0\0",
-            "return {}\0;return {}",
-            "return {1}",
-            "value={};return value",
-            "return",
-        ] {
-            assert!(parse_return_table(source).is_err(), "accepted: {source:?}");
-        }
-    }
-
-    #[test]
-    fn script_depth_is_bounded_per_expression_across_nested_scopes() {
-        for expression in [
-            format!("{}1{}", "(".repeat(1000), ")".repeat(1000)),
-            format!("{}1", "not ".repeat(1000)),
-            format!("1{}", "+1".repeat(1000)),
-            format!("1{}", "^1".repeat(1000)),
-            format!("'x'{}", "..'x'".repeat(1000)),
-            format!("{}1", "function() return ".repeat(1000)),
-            format!("{}1{}", "function() return ".repeat(32), " end".repeat(32)),
-            format!(
-                "1{}",
-                "+(function() local x = 1 return x end)()".repeat(1000)
-            ),
-            format!("{}1{}", "1+(".repeat(40), ")".repeat(40)),
-        ] {
-            let source = format!("local value = {expression}");
-            assert!(parse_script(&source).is_err());
-            assert!(crate::annotations::parse_modutil(&source, "modutil").is_err());
-            assert!(
-                crate::annotations::parse_component(&source, "widget", "Widget", "components")
-                    .is_err()
-            );
-        }
-        for (opening, closing) in [
-            ("do ", " end"),
-            ("if true then ", " end"),
-            ("repeat ", " until true"),
-        ] {
-            assert!(
-                parse_script(&format!("{}f(){}", opening.repeat(32), closing.repeat(32))).is_err()
-            );
-        }
-        parse_script(&format!(
-            "local value = {}1{}",
-            "function() return ".repeat(15),
-            " end".repeat(15)
-        ))
-        .unwrap();
-        let statements = "local n = 1 + 2\nvalue = n - 1\nprint(n) print(n)\n".repeat(1000);
-        parse_script(&statements).unwrap();
-        parse_script(&format!("function f() {statements} end")).unwrap();
-        parse_script(&"function f() return 1 + 2 end\n".repeat(1000)).unwrap();
-        parse_script(&format!(
-            "return {}nil",
-            "(a and b() and c and d) or ".repeat(20)
-        ))
-        .unwrap();
-        parse_script(&format!("local values = {{{}}}", "(1+2),".repeat(1000))).unwrap();
-        parse_script("if a then f() elseif b then g() else h() end\nwhile a do break end\nrepeat f() until a\nfor x=1,3 do f(x) end").unwrap();
-        parse_script(&format!(
-            "--{}\nlocal s = [[{}]]",
-            "(".repeat(1000),
-            "not ".repeat(1000)
-        ))
-        .unwrap();
-    }
-
-    #[test]
-    fn nested_call_arguments_are_bounded_on_a_small_stack() {
-        std::thread::Builder::new()
-            .stack_size(2 * 1024 * 1024)
-            .spawn(|| {
-                for (opening, closing) in [
-                    ("f(", ")"),
-                    ("f{", "}"),
-                    ("object:method(", ")"),
-                    ("object:method{", "}"),
-                ] {
-                    for depth in [33, 44, 56] {
-                        let expression =
-                            format!("{}1{}", opening.repeat(depth), closing.repeat(depth));
-                        assert!(check_script_depth(&expression).is_err(), "{expression}");
-                        assert!(literal_calls(&expression).is_err());
-                        let source = format!("local value = {expression}");
-                        assert!(parse_script(&source).is_err());
-                        assert!(crate::mods::scan_setup(&source).is_err());
-                        assert!(crate::annotations::parse_modutil(&source, "modutil").is_err());
-                        assert!(
-                            crate::annotations::parse_component(
-                                &source,
-                                "widget",
-                                "Widget",
-                                "components"
-                            )
-                            .is_err()
-                        );
-                    }
-                    let source = format!(
-                        "local value = {}1{}",
-                        opening.repeat(32),
-                        closing.repeat(32)
-                    );
-                    crate::annotations::parse_component(&source, "widget", "Widget", "components")
-                        .unwrap();
-                }
-                for (opening, closing) in [("(", ")"), ("{", "}"), ("value[", "]")] {
-                    parse_script(&format!(
-                        "local value = {}1{}",
-                        opening.repeat(64),
-                        closing.repeat(64)
-                    ))
-                    .unwrap();
-                }
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    #[test]
-    fn bounds_apply_before_recursive_parsing_and_during_rendering() {
-        let nested = format!(
-            "{}0{}",
-            "{".repeat(MAX_NESTING + 1),
-            "}".repeat(MAX_NESTING + 1)
-        );
-        assert!(parse_literal(&nested).is_err());
-        assert!(parse_literal(&format!("'{}'", "x".repeat(MAX_SOURCE_BYTES))).is_err());
-        assert!(parse_return_table(&" ".repeat(MAX_SOURCE_BYTES + 1)).is_err());
-        assert!(parse_literal(&format!("{{{}}}", "1,".repeat(MAX_TOKENS))).is_err());
-        assert!(parse_literal(&format!("{}1", "- ".repeat(MAX_TOKENS))).is_err());
-        assert!(parse_literal(&format!("1{}", "-1".repeat(MAX_TOKENS))).is_err());
-        let mut nested = json!(0);
-        for _ in 0..MAX_NESTING + 1 {
-            nested = json!([nested]);
-        }
-        assert!(render_literal(&nested).is_err());
-        assert!(render_literal(&json!("\0".repeat(MAX_SOURCE_BYTES / 2))).is_err());
-    }
-}
+mod tests;

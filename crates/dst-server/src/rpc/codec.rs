@@ -1,12 +1,14 @@
 //! Native RPC fields; serde_json::Value is only an in-memory SDK value here.
 
+use std::collections::BTreeMap;
+
 use capnp::message::{Builder, HeapAllocator, TypedBuilder};
 use serde_json::{Map, Number, Value};
 
-use crate::model::{Countdown, Envelope, Error, ErrorCode, Request, Target};
-use crate::room_capnp as wire;
+use crate::model::{Countdown, CountdownParameter, Envelope, Error, ErrorCode, Request, Target};
+use crate::{room::RoomReply, room_capnp as wire, room_rpc_capnp::outcome};
 
-use super::{MAX_MESSAGE, MAX_OUTCOME, Result, transport};
+use super::{Batch, MAX_MESSAGE, MAX_OUTCOME, Result, policy, transport};
 
 const MAX_DEPTH: usize = 64;
 
@@ -33,7 +35,7 @@ fn text(value: capnp::Result<capnp::text::Reader<'_>>) -> Result<String> {
         .to_owned())
 }
 
-pub(super) fn check_size(size: capnp::MessageSize, limit: usize) -> Result<()> {
+pub(crate) fn check_size(size: capnp::MessageSize, limit: usize) -> Result<()> {
     if size.word_count > (limit / 8) as u64 || size.cap_count != 0 {
         return Err(Error::new(
             ErrorCode::Overflow,
@@ -44,27 +46,57 @@ pub(super) fn check_size(size: capnp::MessageSize, limit: usize) -> Result<()> {
 }
 
 // Bound expanded values even when the wire uses compact, default-valued structs.
-struct Budget(usize);
+pub(crate) struct Budget {
+    remaining: usize,
+    depth: u8,
+}
 
 impl Budget {
-    fn new(bytes: usize) -> Self {
-        Self(bytes)
+    pub(crate) fn new(bytes: usize) -> Self {
+        Self {
+            remaining: bytes,
+            depth: 0,
+        }
     }
 
-    fn take(&mut self, bytes: usize) -> Result<()> {
-        self.0 = self
-            .0
+    pub(crate) fn nested<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        // Nested cleanup and stop failures can contain more errors.
+        if self.depth >= 16 {
+            return Err(Error::new(
+                ErrorCode::Overflow,
+                "RPC error context is too deeply nested",
+            )
+            .into());
+        }
+        self.depth += 1;
+        let result = f(self);
+        self.depth -= 1;
+        result
+    }
+
+    pub(crate) fn take(&mut self, bytes: usize) -> Result<()> {
+        self.remaining = self
+            .remaining
             .checked_sub(bytes)
             .ok_or_else(|| Error::new(ErrorCode::Overflow, "RPC value exceeds its size limit"))?;
         Ok(())
     }
 
-    fn text(&mut self, value: &str) -> Result<()> {
+    pub(crate) fn text(&mut self, value: &str) -> Result<()> {
         self.take(value.len().saturating_add(8) & !7)
     }
 
-    fn list(&mut self, length: usize, item_bytes: usize) -> Result<()> {
-        if length > self.0 / item_bytes {
+    pub(crate) fn entries(&mut self, length: usize) -> Result<u32> {
+        self.list(length, 40)?;
+        self.take(length * 16)?;
+        Ok(length as u32)
+    }
+
+    pub(crate) fn list(&mut self, length: usize, item_bytes: usize) -> Result<()> {
+        if length > self.remaining / item_bytes {
             return Err(Error::new(
                 ErrorCode::Overflow,
                 "RPC list exceeds its size limit",
@@ -85,24 +117,46 @@ fn check_depth(depth: usize) -> Result<()> {
     }
 }
 
+macro_rules! check_encoded_size {
+    ($encoded:expr, $limit:expr) => {{
+        let size = $encoded
+            .get_root_as_reader()
+            .map_err(invalid)?
+            .total_size()
+            .map_err(invalid)?;
+        check_size(size, $limit)?;
+        size
+    }};
+}
+
 pub(super) fn encode_value(value: &Value, limit: usize) -> Result<EncodedValue> {
     let mut encoded = message::<wire::value::Owned>();
     let mut budget = Budget::new(limit);
     write_value(encoded.init_root(), value, &mut budget, 0)?;
-    let size = encoded
-        .get_root_as_reader()
-        .map_err(invalid)?
-        .total_size()
-        .map_err(invalid)?;
-    check_size(size, limit)?;
+    let size = check_encoded_size!(encoded, limit);
     Ok(EncodedValue {
         message: encoded,
-        expanded_bytes: limit - budget.0,
+        expanded_bytes: limit - budget.remaining,
         native_bytes: size.word_count as usize * 8,
     })
 }
 
-fn write_value(
+pub(crate) fn write_entries<'a>(
+    mut entries: capnp::struct_list::Builder<'_, wire::value::entry::Owned>,
+    items: impl Iterator<Item = (&'a String, &'a Value)>,
+    budget: &mut Budget,
+    value_depth: usize,
+) -> Result<()> {
+    for (index, (key, value)) in items.enumerate() {
+        budget.text(key)?;
+        let mut entry = entries.reborrow().get(index as u32);
+        entry.set_key(key.as_str());
+        write_value(entry.init_value(), value, budget, value_depth)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_value(
     mut builder: wire::value::Builder<'_>,
     value: &Value,
     budget: &mut Budget,
@@ -114,18 +168,17 @@ fn write_value(
         Value::Null => builder.set_null(()),
         Value::Bool(value) => builder.set_boolean(*value),
         Value::Number(value) => {
-            if let Some(value) = value.as_i64() {
-                builder.set_signed(value);
-            } else if let Some(value) = value.as_u64() {
+            if let Some(value) = value.as_u64() {
                 builder.set_unsigned(value);
+            } else if let Some(value) = value.as_i64().filter(|&v| v < 0) {
+                builder.set_signed(value);
             } else if let Some(float) = value.as_f64()
                 && Number::from_f64(float).as_ref() == Some(value)
             {
                 builder.set_float(float);
             } else {
-                let decimal = value.to_string();
-                budget.text(&decimal)?;
-                builder.set_decimal(decimal.as_str());
+                budget.text(value.as_str())?;
+                builder.set_decimal(value.as_str());
             }
         }
         Value::String(value) => {
@@ -140,22 +193,44 @@ fn write_value(
             }
         }
         Value::Object(values) => {
-            budget.list(values.len(), 40)?;
-            budget.take(values.len() * 16)?;
-            let mut entries = builder.init_object(values.len() as u32);
-            for (index, (key, value)) in values.iter().enumerate() {
-                budget.text(key)?;
-                let mut entry = entries.reborrow().get(index as u32);
-                entry.set_key(key.as_str());
-                write_value(entry.init_value(), value, budget, depth + 1)?;
-            }
+            write_entries(
+                builder.init_object(budget.entries(values.len())?),
+                values.iter(),
+                budget,
+                depth + 1,
+            )?;
         }
     }
     Ok(())
 }
 
 pub(super) fn read_value(reader: wire::value::Reader<'_>) -> Result<Value> {
-    read_value_with_budget(reader, &mut Budget::new(MAX_MESSAGE), 0)
+    read_dynamic(reader, MAX_MESSAGE)
+}
+
+pub(crate) fn read_dynamic(reader: wire::value::Reader<'_>, limit: usize) -> Result<Value> {
+    read_value_with_budget(reader, &mut Budget::new(limit), 0)
+}
+
+pub(crate) fn write_dynamic(
+    out: wire::value::Builder<'_>,
+    value: &Value,
+    limit: usize,
+) -> Result<()> {
+    write_value(out, value, &mut Budget::new(limit), 0)
+}
+
+pub(super) fn read_batch(reader: wire::subscription::next_results::Reader<'_>) -> Result<Batch> {
+    if !reader.has_batch() {
+        return Err(transport("subscription reply has no batch"));
+    }
+    let batch = reader.get_batch().map_err(transport)?;
+    check_size(batch.total_size().map_err(transport)?, MAX_MESSAGE)?;
+    Ok(Batch {
+        records: read_values(batch.get_records().map_err(transport)?).map_err(transport)?,
+        dropped: batch.get_dropped(),
+        closed: batch.get_closed(),
+    })
 }
 
 pub(super) fn read_values(
@@ -176,7 +251,7 @@ fn read_list(
         .collect()
 }
 
-fn read_value_with_budget(
+pub(crate) fn read_value_with_budget(
     reader: wire::value::Reader<'_>,
     budget: &mut Budget,
     depth: usize,
@@ -198,8 +273,8 @@ fn read_value_with_budget(
             Value::String(value)
         }
         Which::Decimal(value) => {
-            let value = text(value)?;
-            budget.text(&value)?;
+            let value = value.map_err(invalid)?.to_str().map_err(invalid)?;
+            budget.text(value)?;
             Value::Number(value.parse::<Number>().map_err(invalid)?)
         }
         Which::List(values) => {
@@ -211,15 +286,17 @@ fn read_value_with_budget(
     })
 }
 
-fn read_entries(
+pub(crate) fn read_entries(
     entries: capnp::struct_list::Reader<'_, wire::value::entry::Owned>,
     budget: &mut Budget,
     depth: usize,
 ) -> Result<Map<String, Value>> {
-    budget.list(entries.len() as usize, 40)?;
-    budget.take(entries.len() as usize * 16)?;
+    budget.entries(entries.len() as usize)?;
     let mut values = Map::new();
     for entry in entries {
+        if !entry.has_key() || !entry.has_value() {
+            return Err(invalid("missing RPC object key or value"));
+        }
         let key = text(entry.get_key())?;
         budget.text(&key)?;
         if values.contains_key(&key) {
@@ -245,14 +322,7 @@ pub(super) fn encode_envelope(envelope: &Envelope) -> Result<EnvelopeMessage> {
     if let Some(timeout) = envelope.timeout {
         builder.init_timeout().set_value(timeout);
     }
-    check_size(
-        encoded
-            .get_root_as_reader()
-            .map_err(invalid)?
-            .total_size()
-            .map_err(invalid)?,
-        MAX_MESSAGE,
-    )?;
+    check_encoded_size!(encoded, MAX_MESSAGE);
     Ok(encoded)
 }
 
@@ -284,44 +354,73 @@ pub(super) fn read_envelope(reader: wire::envelope::Reader<'_>) -> Result<Envelo
     Ok(envelope)
 }
 
-fn write_countdown(mut builder: wire::countdown::Builder<'_>, value: &Countdown) -> Result<()> {
+pub(crate) fn write_countdown(
+    mut builder: wire::countdown::Builder<'_>,
+    value: &Countdown,
+) -> Result<()> {
     builder.set_template(value.template.as_str());
     builder.set_delay(value.delay);
     builder.set_interval(value.interval);
     let mut budget = Budget::new(MAX_MESSAGE);
-    budget.list(value.parameters.len(), 40)?;
-    budget.take(value.parameters.len() * 16)?;
-    let mut entries = builder.init_parameters(value.parameters.len() as u32);
-    for (index, (key, value)) in value.parameters.iter().enumerate() {
-        budget.text(key)?;
-        let mut entry = entries.reborrow().get(index as u32);
-        entry.set_key(key.as_str());
-        write_value(entry.init_value(), value, &mut budget, 0)?;
+    let mut entries = builder.init_parameters(budget.entries(value.parameters.len())?);
+    for (index, (name, parameter)) in (0..).zip(&value.parameters) {
+        budget.take(8)?; // Union discriminant in addition to the two pointers.
+        budget.text(name)?;
+        budget.text(parameter.as_str())?;
+        let mut entry = entries.reborrow().get(index);
+        entry.set_name(name.as_str());
+        match parameter {
+            CountdownParameter::Text(text) => entry.set_text(text.as_str()),
+            CountdownParameter::Number(number) => entry.set_decimal(number.as_str()),
+        }
     }
     Ok(())
 }
 
-fn read_countdown(reader: wire::countdown::Reader<'_>) -> Result<Countdown> {
+pub(crate) fn read_countdown(reader: wire::countdown::Reader<'_>) -> Result<Countdown> {
+    use wire::countdown::parameter::Which;
+    let entries = reader.get_parameters().map_err(invalid)?;
+    let mut budget = Budget::new(MAX_MESSAGE);
+    budget.entries(entries.len() as usize)?;
+    let mut parameters = BTreeMap::new();
+    for entry in entries {
+        if !entry.has_name() {
+            return Err(invalid("missing countdown parameter name"));
+        }
+        budget.take(8)?;
+        let name = text(entry.get_name())?;
+        budget.text(&name)?;
+        let parameter = match entry.which().map_err(invalid)? {
+            Which::Text(value) if entry.has_text() => CountdownParameter::Text(text(value)?),
+            Which::Decimal(value) => {
+                let value = value.map_err(invalid)?.to_str().map_err(invalid)?;
+                let number = value.parse::<Number>().map_err(invalid)?;
+                if number.as_str() != value || number.as_f64().is_none() {
+                    return Err(invalid("invalid countdown number"));
+                }
+                CountdownParameter::Number(number)
+            }
+            _ => return Err(invalid("missing countdown parameter value")),
+        };
+        budget.text(parameter.as_str())?;
+        if parameters.insert(name, parameter).is_some() {
+            return Err(invalid("duplicate countdown parameter"));
+        }
+    }
     Ok(Countdown {
         template: text(reader.get_template())?,
         delay: reader.get_delay(),
         interval: reader.get_interval(),
-        parameters: read_entries(
-            reader.get_parameters().map_err(invalid)?,
-            &mut Budget::new(MAX_MESSAGE),
-            0,
-        )?
-        .into_iter()
-        .collect(),
+        parameters,
     })
 }
 
 macro_rules! error_codes {
     ($($variant:ident),* $(,)?) => {
-        fn write_error_code(code: ErrorCode) -> wire::ErrorCode {
+        pub(crate) fn write_error_code(code: ErrorCode) -> wire::ErrorCode {
             match code { $(ErrorCode::$variant => wire::ErrorCode::$variant),* }
         }
-        fn read_error_code(code: wire::ErrorCode) -> ErrorCode {
+        pub(crate) fn read_error_code(code: wire::ErrorCode) -> ErrorCode {
             match code { $(wire::ErrorCode::$variant => ErrorCode::$variant),* }
         }
     };
@@ -333,674 +432,346 @@ error_codes! {
 }
 
 /// A decoded application error confirms a reply just as a decoded value does.
-pub(super) fn read_outcome(reader: wire::outcome::Reader<'_>) -> Result<Result<Value>> {
+pub(super) fn read_outcome(reader: outcome::Reader<'_>) -> Result<Result<RoomReply>> {
     check_size(reader.total_size().map_err(transport)?, MAX_OUTCOME)?;
-    let mut budget = Budget::new(MAX_OUTCOME);
-    Ok(match reader.which().map_err(transport)? {
-        wire::outcome::Value(value) => {
-            Ok(
-                read_value_with_budget(value.map_err(transport)?, &mut budget, 0)
-                    .map_err(transport)?,
-            )
+    match reader.which().map_err(transport)? {
+        outcome::Reply(value) if reader.has_reply() => {
+            super::reply::read(value.map_err(transport)?)
+                .map(Ok)
+                .map_err(|error| {
+                    Error::new(ErrorCode::Protocol, format!("invalid Agent reply: {error}"))
+                })
         }
-        wire::outcome::Error(error) => {
-            let error = error.map_err(transport)?;
-            let message = text(error.get_message()).map_err(transport)?;
-            budget.text(&message)?;
-            let code = read_error_code(error.get_code().map_err(transport)?);
-            let details =
-                read_value_with_budget(error.get_details().map_err(transport)?, &mut budget, 0)
-                    .map_err(transport)?;
-            Err(Error::new(code, message).with_details(details))
+        outcome::Error(error) if reader.has_error() => {
+            super::failure::read_error(error.map_err(transport)?, &mut Budget::new(MAX_OUTCOME))
+                .map(Err)
+                .map_err(|error| {
+                    Error::new(ErrorCode::Protocol, format!("invalid Agent error: {error}"))
+                })
         }
-    })
+        _ => Err(transport("RPC reply has no result or error")),
+    }
 }
 
-pub(super) fn encode_outcome(result: &Result<Value>) -> Result<TypedBuilder<wire::outcome::Owned>> {
-    let mut encoded = message::<wire::outcome::Owned>();
-    let builder: wire::outcome::Builder<'_> = encoded.init_root();
-    let mut budget = Budget::new(MAX_OUTCOME);
+pub(super) fn encode_outcome(result: &Result<RoomReply>) -> Result<TypedBuilder<outcome::Owned>> {
+    let mut encoded = message::<outcome::Owned>();
+    let builder = encoded.init_root();
     match result {
-        Ok(value) => write_value(builder.init_value(), value, &mut budget, 0)?,
+        Ok(value) => super::reply::write(builder.init_reply(), value),
         Err(error) => {
-            budget.text(&error.message)?;
-            let mut output = builder.init_error();
-            output.set_code(write_error_code(error.code));
-            output.set_message(error.message.as_str());
-            write_value(output.init_details(), &error.details, &mut budget, 0)?;
+            super::failure::write_error(builder.init_error(), error, &mut Budget::new(MAX_OUTCOME))
         }
     }
-    check_size(
-        encoded
-            .get_root_as_reader()
-            .map_err(invalid)?
-            .total_size()
-            .map_err(invalid)?,
-        MAX_OUTCOME,
-    )?;
+    .map_err(|error| error.downcast::<Error>().unwrap_or_else(Error::internal))?;
+    check_encoded_size!(encoded, MAX_OUTCOME);
     Ok(encoded)
 }
-fn write_request(mut builder: wire::request::Builder<'_>, request: &Request) -> Result<()> {
-    match request {
-        Request::Status {} => builder.set_status(()),
-        Request::Start {} => builder.set_start(()),
-        Request::Stop { notice } => {
-            let mut args = builder.init_stop();
-            if let Some(value) = notice {
-                write_countdown(args.reborrow().init_notice(), value)?;
+
+macro_rules! request_codec {
+    (
+        unit { $($u_var:ident => $u_set:ident),* $(,)? }
+        source { $($s_var:ident => $s_init:ident, $s_has:ident),* $(,)? }
+        userid { $($id_var:ident => $id_init:ident, $id_has:ident),* $(,)? }
+        fields {
+            $($var:ident => $init:ident, $has:ident {
+                $($field:ident: $kind:ident($($accessor:ident),+)),* $(,)?
+            }),* $(,)?
+        }
+    ) => {
+        pub(crate) fn write_request(mut builder: wire::request::Builder<'_>, request: &Request) -> Result<()> {
+            match request {
+                $(Request::$u_var {} => builder.$u_set(()),)*
+                $(Request::$s_var { source } => builder.$s_init().set_source(source.as_str()),)*
+                $(Request::$id_var { userid } => builder.$id_init().set_userid(userid.as_str()),)*
+                $(Request::$var { $($field),* } => {
+                    let mut args = builder.$init();
+                    $(request_codec!(@write args, $field, $kind($($accessor),+));)*
+                })*
+                Request::EditConfiguration { changes, unset } => {
+                    write_edits(builder.init_edit_configuration(), changes, unset)?;
+                }
             }
+            Ok(())
         }
-        Request::Restart { notice } => {
-            let mut args = builder.init_restart();
-            if let Some(value) = notice {
-                write_countdown(args.reborrow().init_notice(), value)?;
-            }
+
+        pub(crate) fn read_request(reader: wire::request::Reader<'_>) -> Result<Request> {
+            use wire::request::Which;
+            Ok(match reader.which().map_err(invalid)? {
+                $(Which::$u_var(()) => Request::$u_var {},)*
+                $(Which::$s_var(args) if reader.$s_has() => Request::$s_var {
+                    source: text(args.map_err(invalid)?.get_source())?,
+                },)*
+                $(Which::$id_var(args) if reader.$id_has() => Request::$id_var {
+                    userid: text(args.map_err(invalid)?.get_userid())?,
+                },)*
+                $(Which::$var(args) if reader.$has() => {
+                    let args = args.map_err(invalid)?;
+                    Request::$var {
+                        $($field: request_codec!(@read args, $kind($($accessor),+))),*
+                    }
+                })*
+                Which::EditConfiguration(args) if reader.has_edit_configuration() => {
+                    read_edits(args.map_err(invalid)?)?
+                }
+                _ => return Err(invalid("missing RPC command arguments")),
+            })
         }
-        Request::Kill {} => builder.set_kill(()),
-        Request::UpdateMods { restart, notice } => {
-            let mut args = builder.init_update_mods();
-            args.set_restart(*restart);
-            if let Some(value) = notice {
-                write_countdown(args.reborrow().init_notice(), value)?;
-            }
+    };
+    (@write $args:ident, $val:ident, scalar($set:ident, $_get:ident)) => {
+        $args.$set(*$val);
+    };
+    (@write $args:ident, $val:ident, text($set:ident, $_get:ident)) => {
+        $args.$set($val.as_str());
+    };
+    (@write $args:ident, $val:ident, opt_text($set:ident, $_has:ident, $_get:ident)) => {
+        if let Some(value) = $val {
+            $args.$set(value.as_str());
         }
-        Request::ReadConfiguration {} => builder.set_read_configuration(()),
-        Request::Configure {
-            configuration,
-            replace_permissions,
-        } => {
-            let mut args = builder.init_configure();
-            write_value(
-                args.reborrow().init_configuration(),
-                configuration,
-                &mut Budget::new(MAX_MESSAGE),
-                0,
-            )?;
-            args.set_replace_permissions(*replace_permissions);
+    };
+    (@write $args:ident, $val:ident, opt_box($init:ident, $_has:ident, $_get:ident)) => {
+        if let Some(value) = $val {
+            $args.reborrow().$init().set_value(*value);
         }
-        Request::EditConfiguration { changes, unset } => {
-            let mut args = builder.init_edit_configuration();
-            let mut budget = Budget::new(MAX_MESSAGE);
-            write_value(
-                args.reborrow().init_changes(),
-                &serde_json::to_value(changes).map_err(invalid)?,
-                &mut budget,
-                0,
-            )?;
-            budget.list(unset.len(), 8)?;
-            let mut pointers = args.init_unset(unset.len() as u32);
-            for (index, pointer) in unset.iter().enumerate() {
-                budget.text(pointer)?;
-                pointers.set(index as u32, pointer.as_str());
-            }
+    };
+    (@write $args:ident, $val:ident, opt_countdown($init:ident, $_has:ident, $_get:ident)) => {
+        if let Some(value) = $val {
+            write_countdown($args.reborrow().$init(), value)?;
         }
-        Request::SetPolicy { policy } => {
-            let mut args = builder.init_set_policy();
-            write_value(
-                args.reborrow().init_policy(),
-                policy,
-                &mut Budget::new(MAX_MESSAGE),
-                0,
-            )?;
+    };
+    (@write $args:ident, $val:ident, policy($init:ident, $_has:ident, $_get:ident)) => {
+        policy::write_policy($args.reborrow().$init(), $val).map_err(invalid)?;
+    };
+    (@write $args:ident, $val:ident, cluster($init:ident, $_has:ident, $_get:ident)) => {
+        write_dynamic($args.reborrow().$init(), &$val.as_value(), MAX_MESSAGE)?;
+    };
+    (@read $args:ident, scalar($_set:ident, $get:ident)) => {
+        $args.$get()
+    };
+    (@read $args:ident, text($_set:ident, $get:ident)) => {
+        text($args.$get())?
+    };
+    (@read $args:ident, opt_text($_set:ident, $has:ident, $get:ident)) => {
+        if $args.$has() { Some(text($args.$get())?) } else { None }
+    };
+    (@read $args:ident, opt_box($_init:ident, $has:ident, $get:ident)) => {
+        if $args.$has() { Some($args.$get().map_err(invalid)?.get_value()) } else { None }
+    };
+    (@read $args:ident, opt_countdown($_init:ident, $has:ident, $get:ident)) => {
+        if $args.$has() { Some(read_countdown($args.$get().map_err(invalid)?)?) } else { None }
+    };
+    (@read $args:ident, policy($_init:ident, $has:ident, $get:ident)) => {{
+        if !$args.$has() {
+            return Err(invalid("missing RPC policy"));
         }
-        Request::Execute { source } => {
-            let mut args = builder.init_execute();
-            args.set_source(source.as_str());
+        policy::read_policy($args.$get().map_err(invalid)?).map_err(invalid)?
+    }};
+    (@read $args:ident, cluster($_init:ident, $has:ident, $get:ident)) => {{
+        if !$args.$has() {
+            return Err(invalid("missing RPC cluster configuration"));
         }
-        Request::ExecuteJson { source } => {
-            let mut args = builder.init_execute_json();
-            args.set_source(source.as_str());
-        }
-        Request::Evaluate { source } => {
-            let mut args = builder.init_evaluate();
-            args.set_source(source.as_str());
-        }
-        Request::ExecuteAll { source } => {
-            let mut args = builder.init_execute_all();
-            args.set_source(source.as_str());
-        }
-        Request::Announce {
-            message,
-            count,
-            interval,
-        } => {
-            let mut args = builder.init_announce();
-            args.set_message(message.as_str());
-            args.set_count(*count);
-            args.set_interval(*interval);
-        }
-        Request::Save {} => builder.set_save(()),
-        Request::Pause { paused } => {
-            let mut args = builder.init_pause();
-            args.set_paused(*paused);
-        }
-        Request::Reset {} => builder.set_reset(()),
-        Request::Rollback { count } => {
-            let mut args = builder.init_rollback();
-            args.set_count(*count);
-        }
-        Request::Regenerate {
-            expected_session_id,
-            require_empty,
-        } => {
-            let mut args = builder.init_regenerate();
-            if let Some(value) = expected_session_id {
-                args.set_expected_session_id(value.as_str());
-            }
-            if let Some(value) = require_empty {
-                args.reborrow().init_require_empty().set_value(*value);
-            }
-        }
-        Request::RegenerateShard { preserve_settings } => {
-            let mut args = builder.init_regenerate_shard();
-            args.set_preserve_settings(*preserve_settings);
-        }
-        Request::Snapshots { limit, before } => {
-            let mut args = builder.init_snapshots();
-            args.set_limit(*limit);
-            if let Some(value) = before {
-                args.reborrow().init_before().set_value(*value);
-            }
-        }
-        Request::RollbackToDay { day } => {
-            let mut args = builder.init_rollback_to_day();
-            args.set_day(*day);
-        }
-        Request::RollbackToSnapshot {
-            session_id,
-            snapshot_id,
-        } => {
-            let mut args = builder.init_rollback_to_snapshot();
-            args.set_session_id(session_id.as_str());
-            args.set_snapshot_id(*snapshot_id);
-        }
-        Request::Health {} => builder.set_health(()),
-        Request::Presence {} => builder.set_presence(()),
-        Request::Room {} => builder.set_room(()),
-        Request::World {} => builder.set_world(()),
-        Request::Runtime {} => builder.set_runtime(()),
-        Request::Mods {} => builder.set_mods(()),
-        Request::ConnectedShards {} => builder.set_connected_shards(()),
-        Request::ListPlayers {} => builder.set_list_players(()),
-        Request::GetPlayer { userid } => {
-            let mut args = builder.init_get_player();
-            args.set_userid(userid.as_str());
-        }
-        Request::Inventory { userid } => {
-            let mut args = builder.init_inventory();
-            args.set_userid(userid.as_str());
-        }
-        Request::Kick { userid } => {
-            let mut args = builder.init_kick();
-            args.set_userid(userid.as_str());
-        }
-        Request::Ban { userid, seconds } => {
-            let mut args = builder.init_ban();
-            args.set_userid(userid.as_str());
-            if let Some(value) = seconds {
-                args.reborrow().init_seconds().set_value(*value);
-            }
-        }
-        Request::Blocklist {} => builder.set_blocklist(()),
-        Request::IsBlocked { userid } => {
-            let mut args = builder.init_is_blocked();
-            args.set_userid(userid.as_str());
-        }
-        Request::Unban { userid } => {
-            let mut args = builder.init_unban();
-            args.set_userid(userid.as_str());
-        }
-        Request::IsAdmin { userid } => {
-            let mut args = builder.init_is_admin();
-            args.set_userid(userid.as_str());
-        }
-        Request::ReadPermissions {} => builder.set_read_permissions(()),
-        Request::SetAdmin { userid, enabled } => {
-            let mut args = builder.init_set_admin();
-            args.set_userid(userid.as_str());
-            args.set_enabled(*enabled);
-        }
-        Request::SetVitals {
-            userid,
-            health,
-            hunger,
-            sanity,
-            temperature,
-            moisture,
-        } => {
-            let mut args = builder.init_set_vitals();
-            args.set_userid(userid.as_str());
-            if let Some(value) = health {
-                args.reborrow().init_health().set_value(*value);
-            }
-            if let Some(value) = hunger {
-                args.reborrow().init_hunger().set_value(*value);
-            }
-            if let Some(value) = sanity {
-                args.reborrow().init_sanity().set_value(*value);
-            }
-            if let Some(value) = temperature {
-                args.reborrow().init_temperature().set_value(*value);
-            }
-            if let Some(value) = moisture {
-                args.reborrow().init_moisture().set_value(*value);
-            }
-        }
-        Request::KillPlayer { userid } => {
-            let mut args = builder.init_kill_player();
-            args.set_userid(userid.as_str());
-        }
-        Request::Revive { userid } => {
-            let mut args = builder.init_revive();
-            args.set_userid(userid.as_str());
-        }
-        Request::Despawn { userid } => {
-            let mut args = builder.init_despawn();
-            args.set_userid(userid.as_str());
-        }
-        Request::Migrate {
-            userid,
-            shard_id,
-            portal_id,
-        } => {
-            let mut args = builder.init_migrate();
-            args.set_userid(userid.as_str());
-            args.set_shard_id(shard_id.as_str());
-            args.set_portal_id(*portal_id);
-        }
-        Request::Teleport { userid, x, y, z } => {
-            let mut args = builder.init_teleport();
-            args.set_userid(userid.as_str());
-            args.set_x(*x);
-            args.set_y(*y);
-            args.set_z(*z);
-        }
-        Request::Give {
-            userid,
-            item,
-            count,
-        } => {
-            let mut args = builder.init_give();
-            args.set_userid(userid.as_str());
-            args.set_item(item.as_str());
-            args.set_count(*count);
-        }
-        Request::Remove {
-            userid,
-            item,
-            count,
-        } => {
-            let mut args = builder.init_remove();
-            args.set_userid(userid.as_str());
-            args.set_item(item.as_str());
-            args.set_count(*count);
-        }
-        Request::IsWhitelisted { userid } => {
-            let mut args = builder.init_is_whitelisted();
-            args.set_userid(userid.as_str());
-        }
-        Request::Whitelist { userid } => {
-            let mut args = builder.init_whitelist();
-            args.set_userid(userid.as_str());
-        }
-        Request::Unwhitelist { userid } => {
-            let mut args = builder.init_unwhitelist();
-            args.set_userid(userid.as_str());
-        }
-        Request::VoteCommands {} => builder.set_vote_commands(()),
-        Request::GetVote {} => builder.set_get_vote(()),
-        Request::CancelVote {} => builder.set_cancel_vote(()),
-        Request::StartVote {
-            command,
-            starter_userid,
-            target_userid,
-        } => {
-            let mut args = builder.init_start_vote();
-            args.set_command(command.as_str());
-            args.set_starter_userid(starter_userid.as_str());
-            if let Some(userid) = target_userid {
-                args.set_target_userid(userid.as_str());
-            }
-        }
-    }
-    Ok(())
+        let value = read_value($args.$get().map_err(invalid)?)?;
+        Box::new(crate::settings::ClusterConfig::from_value(value).map_err(invalid)?)
+    }};
 }
 
-fn read_request(reader: wire::request::Reader<'_>) -> Result<Request> {
-    use wire::request::Which;
-    Ok(match reader.which().map_err(invalid)? {
-        Which::Status(()) => Request::Status {},
-        Which::Start(()) => Request::Start {},
-        Which::Stop(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Stop {
-                notice: if args.has_notice() {
-                    Some(read_countdown(args.get_notice().map_err(invalid)?)?)
-                } else {
-                    None
-                },
-            }
+fn edit_budget(changes: usize, unset: usize) -> Result<Budget> {
+    let mut budget = Budget::new(MAX_MESSAGE);
+    budget.list(changes, size_of::<(String, Value)>())?;
+    budget.list(unset, size_of::<String>())?;
+    // Each change has two pointers, each unset has one.
+    budget.take(changes * 16 + unset * 8)?;
+    Ok(budget)
+}
+
+fn write_edits(
+    mut args: wire::request::edit_configuration_arguments::Builder<'_>,
+    changes: &[(String, Value)],
+    unset: &[String],
+) -> Result<()> {
+    let mut budget = edit_budget(changes.len(), unset.len())?;
+    let mut entries = args.reborrow().init_changes(changes.len() as u32);
+    for (index, (pointer, value)) in (0..).zip(changes) {
+        budget.text(pointer)?;
+        let mut change = entries.reborrow().get(index);
+        change.set_pointer(pointer.as_str());
+        write_value(change.init_value(), value, &mut budget, 0)?;
+    }
+    for pointer in unset {
+        budget.text(pointer)?;
+    }
+    args.set_unset(unset).map_err(invalid)
+}
+
+fn read_edit_pointer(
+    value: capnp::Result<capnp::text::Reader<'_>>,
+    budget: &mut Budget,
+) -> Result<String> {
+    let pointer = value.map_err(invalid)?.to_str().map_err(invalid)?;
+    if pointer.is_empty() {
+        return Err(invalid("missing RPC configuration pointer"));
+    }
+    budget.text(pointer)?;
+    Ok(pointer.to_owned())
+}
+
+fn read_edits(args: wire::request::edit_configuration_arguments::Reader<'_>) -> Result<Request> {
+    let entries = args.get_changes().map_err(invalid)?;
+    let pointers = args.get_unset().map_err(invalid)?;
+    let mut budget = edit_budget(entries.len() as usize, pointers.len() as usize)?;
+    let mut changes = Vec::with_capacity(entries.len() as usize);
+    for change in entries {
+        if !change.has_pointer() || !change.has_value() {
+            return Err(invalid("missing RPC configuration pointer or value"));
         }
-        Which::Restart(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Restart {
-                notice: if args.has_notice() {
-                    Some(read_countdown(args.get_notice().map_err(invalid)?)?)
-                } else {
-                    None
-                },
-            }
-        }
-        Which::Kill(()) => Request::Kill {},
-        Which::UpdateMods(args) => {
-            let args = args.map_err(invalid)?;
-            Request::UpdateMods {
-                restart: args.get_restart(),
-                notice: if args.has_notice() {
-                    Some(read_countdown(args.get_notice().map_err(invalid)?)?)
-                } else {
-                    None
-                },
-            }
-        }
-        Which::ReadConfiguration(()) => Request::ReadConfiguration {},
-        Which::Configure(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Configure {
-                configuration: read_value(args.get_configuration().map_err(invalid)?)?,
-                replace_permissions: args.get_replace_permissions(),
-            }
-        }
-        Which::EditConfiguration(args) => {
-            let args = args.map_err(invalid)?;
-            Request::EditConfiguration {
-                changes: serde_json::from_value(read_value(args.get_changes().map_err(invalid)?)?)
-                    .map_err(invalid)?,
-                unset: args
-                    .get_unset()
-                    .map_err(invalid)?
-                    .iter()
-                    .map(text)
-                    .collect::<Result<_>>()?,
-            }
-        }
-        Which::SetPolicy(args) => {
-            let args = args.map_err(invalid)?;
-            Request::SetPolicy {
-                policy: read_value(args.get_policy().map_err(invalid)?)?,
-            }
-        }
-        Which::Execute(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Execute {
-                source: text(args.get_source())?,
-            }
-        }
-        Which::ExecuteJson(args) => {
-            let args = args.map_err(invalid)?;
-            Request::ExecuteJson {
-                source: text(args.get_source())?,
-            }
-        }
-        Which::Evaluate(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Evaluate {
-                source: text(args.get_source())?,
-            }
-        }
-        Which::ExecuteAll(args) => {
-            let args = args.map_err(invalid)?;
-            Request::ExecuteAll {
-                source: text(args.get_source())?,
-            }
-        }
-        Which::Announce(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Announce {
-                message: text(args.get_message())?,
-                count: args.get_count(),
-                interval: args.get_interval(),
-            }
-        }
-        Which::Save(()) => Request::Save {},
-        Which::Pause(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Pause {
-                paused: args.get_paused(),
-            }
-        }
-        Which::Reset(()) => Request::Reset {},
-        Which::Rollback(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Rollback {
-                count: args.get_count(),
-            }
-        }
-        Which::Regenerate(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Regenerate {
-                expected_session_id: if args.has_expected_session_id() {
-                    Some(text(args.get_expected_session_id())?)
-                } else {
-                    None
-                },
-                require_empty: if args.has_require_empty() {
-                    Some(args.get_require_empty().map_err(invalid)?.get_value())
-                } else {
-                    None
-                },
-            }
-        }
-        Which::RegenerateShard(args) => {
-            let args = args.map_err(invalid)?;
-            Request::RegenerateShard {
-                preserve_settings: args.get_preserve_settings(),
-            }
-        }
-        Which::Snapshots(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Snapshots {
-                limit: args.get_limit(),
-                before: if args.has_before() {
-                    Some(args.get_before().map_err(invalid)?.get_value())
-                } else {
-                    None
-                },
-            }
-        }
-        Which::RollbackToDay(args) => {
-            let args = args.map_err(invalid)?;
-            Request::RollbackToDay {
-                day: args.get_day(),
-            }
-        }
-        Which::RollbackToSnapshot(args) => {
-            let args = args.map_err(invalid)?;
-            Request::RollbackToSnapshot {
-                session_id: text(args.get_session_id())?,
-                snapshot_id: args.get_snapshot_id(),
-            }
-        }
-        Which::Health(()) => Request::Health {},
-        Which::Presence(()) => Request::Presence {},
-        Which::Room(()) => Request::Room {},
-        Which::World(()) => Request::World {},
-        Which::Runtime(()) => Request::Runtime {},
-        Which::Mods(()) => Request::Mods {},
-        Which::ConnectedShards(()) => Request::ConnectedShards {},
-        Which::ListPlayers(()) => Request::ListPlayers {},
-        Which::GetPlayer(args) => {
-            let args = args.map_err(invalid)?;
-            Request::GetPlayer {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::Inventory(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Inventory {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::Kick(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Kick {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::Ban(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Ban {
-                userid: text(args.get_userid())?,
-                seconds: if args.has_seconds() {
-                    Some(args.get_seconds().map_err(invalid)?.get_value())
-                } else {
-                    None
-                },
-            }
-        }
-        Which::Blocklist(()) => Request::Blocklist {},
-        Which::IsBlocked(args) => {
-            let args = args.map_err(invalid)?;
-            Request::IsBlocked {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::Unban(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Unban {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::IsAdmin(args) => {
-            let args = args.map_err(invalid)?;
-            Request::IsAdmin {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::ReadPermissions(()) => Request::ReadPermissions {},
-        Which::SetAdmin(args) => {
-            let args = args.map_err(invalid)?;
-            Request::SetAdmin {
-                userid: text(args.get_userid())?,
-                enabled: args.get_enabled(),
-            }
-        }
-        Which::SetVitals(args) => {
-            let args = args.map_err(invalid)?;
-            Request::SetVitals {
-                userid: text(args.get_userid())?,
-                health: if args.has_health() {
-                    Some(args.get_health().map_err(invalid)?.get_value())
-                } else {
-                    None
-                },
-                hunger: if args.has_hunger() {
-                    Some(args.get_hunger().map_err(invalid)?.get_value())
-                } else {
-                    None
-                },
-                sanity: if args.has_sanity() {
-                    Some(args.get_sanity().map_err(invalid)?.get_value())
-                } else {
-                    None
-                },
-                temperature: if args.has_temperature() {
-                    Some(args.get_temperature().map_err(invalid)?.get_value())
-                } else {
-                    None
-                },
-                moisture: if args.has_moisture() {
-                    Some(args.get_moisture().map_err(invalid)?.get_value())
-                } else {
-                    None
-                },
-            }
-        }
-        Which::KillPlayer(args) => {
-            let args = args.map_err(invalid)?;
-            Request::KillPlayer {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::Revive(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Revive {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::Despawn(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Despawn {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::Migrate(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Migrate {
-                userid: text(args.get_userid())?,
-                shard_id: text(args.get_shard_id())?,
-                portal_id: args.get_portal_id(),
-            }
-        }
-        Which::Teleport(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Teleport {
-                userid: text(args.get_userid())?,
-                x: args.get_x(),
-                y: args.get_y(),
-                z: args.get_z(),
-            }
-        }
-        Which::Give(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Give {
-                userid: text(args.get_userid())?,
-                item: text(args.get_item())?,
-                count: args.get_count(),
-            }
-        }
-        Which::Remove(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Remove {
-                userid: text(args.get_userid())?,
-                item: text(args.get_item())?,
-                count: args.get_count(),
-            }
-        }
-        Which::IsWhitelisted(args) => {
-            let args = args.map_err(invalid)?;
-            Request::IsWhitelisted {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::Whitelist(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Whitelist {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::Unwhitelist(args) => {
-            let args = args.map_err(invalid)?;
-            Request::Unwhitelist {
-                userid: text(args.get_userid())?,
-            }
-        }
-        Which::VoteCommands(()) => Request::VoteCommands {},
-        Which::GetVote(()) => Request::GetVote {},
-        Which::CancelVote(()) => Request::CancelVote {},
-        Which::StartVote(args) => {
-            let args = args.map_err(invalid)?;
-            Request::StartVote {
-                command: text(args.get_command())?,
-                starter_userid: text(args.get_starter_userid())?,
-                target_userid: if args.has_target_userid() {
-                    Some(text(args.get_target_userid())?)
-                } else {
-                    None
-                },
-            }
-        }
-    })
+        let pointer = read_edit_pointer(change.get_pointer(), &mut budget)?;
+        let value = read_value_with_budget(change.get_value().map_err(invalid)?, &mut budget, 0)?;
+        changes.push((pointer, value));
+    }
+    let unset = pointers
+        .iter()
+        .map(|pointer| read_edit_pointer(pointer, &mut budget))
+        .collect::<Result<_>>()?;
+    Ok(Request::EditConfiguration { changes, unset })
+}
+
+request_codec! {
+    unit {
+        Status => set_status,
+        Start => set_start,
+        Kill => set_kill,
+        ReadConfiguration => set_read_configuration,
+        Save => set_save,
+        SaveMapSnapshot => set_save_map_snapshot,
+        Reset => set_reset,
+        Health => set_health,
+        Presence => set_presence,
+        Room => set_room,
+        World => set_world,
+        Runtime => set_runtime,
+        Mods => set_mods,
+        ConnectedShards => set_connected_shards,
+        ListPlayers => set_list_players,
+        Blocklist => set_blocklist,
+        ReadPermissions => set_read_permissions,
+        VoteCommands => set_vote_commands,
+        GetVote => set_get_vote,
+        CancelVote => set_cancel_vote,
+    }
+    source {
+        Execute => init_execute, has_execute,
+        ExecuteJson => init_execute_json, has_execute_json,
+        Evaluate => init_evaluate, has_evaluate,
+        ExecuteAll => init_execute_all, has_execute_all,
+    }
+    userid {
+        GetPlayer => init_get_player, has_get_player,
+        Inventory => init_inventory, has_inventory,
+        Kick => init_kick, has_kick,
+        IsBlocked => init_is_blocked, has_is_blocked,
+        Unban => init_unban, has_unban,
+        IsAdmin => init_is_admin, has_is_admin,
+        KillPlayer => init_kill_player, has_kill_player,
+        Revive => init_revive, has_revive,
+        Despawn => init_despawn, has_despawn,
+        IsWhitelisted => init_is_whitelisted, has_is_whitelisted,
+        Whitelist => init_whitelist, has_whitelist,
+        Unwhitelist => init_unwhitelist, has_unwhitelist,
+    }
+    fields {
+        Stop => init_stop, has_stop {
+            notice: opt_countdown(init_notice, has_notice, get_notice),
+        },
+        GentlemanShutdown => init_gentleman_shutdown, has_gentleman_shutdown {
+            message: text(set_message, get_message),
+            interval: scalar(set_interval, get_interval),
+            delay: scalar(set_delay, get_delay),
+        },
+        Restart => init_restart, has_restart {
+            notice: opt_countdown(init_notice, has_notice, get_notice),
+        },
+        UpdateMods => init_update_mods, has_update_mods {
+            restart: scalar(set_restart, get_restart),
+            notice: opt_countdown(init_notice, has_notice, get_notice),
+        },
+        Configure => init_configure, has_configure {
+            configuration: cluster(init_configuration, has_configuration, get_configuration),
+            replace_permissions: scalar(set_replace_permissions, get_replace_permissions),
+        },
+        SetPolicy => init_set_policy, has_set_policy {
+            policy: policy(init_policy, has_policy, get_policy),
+        },
+        Announce => init_announce, has_announce {
+            message: text(set_message, get_message),
+            count: scalar(set_count, get_count),
+            interval: scalar(set_interval, get_interval),
+        },
+        Pause => init_pause, has_pause {
+            paused: scalar(set_paused, get_paused),
+        },
+        Rollback => init_rollback, has_rollback {
+            count: scalar(set_count, get_count),
+        },
+        Regenerate => init_regenerate, has_regenerate {
+            expected_session_id: opt_text(set_expected_session_id, has_expected_session_id, get_expected_session_id),
+            require_empty: opt_box(init_require_empty, has_require_empty, get_require_empty),
+        },
+        RegenerateShard => init_regenerate_shard, has_regenerate_shard {
+            preserve_settings: scalar(set_preserve_settings, get_preserve_settings),
+        },
+        Snapshots => init_snapshots, has_snapshots {
+            limit: scalar(set_limit, get_limit),
+            before: opt_box(init_before, has_before, get_before),
+        },
+        RollbackToDay => init_rollback_to_day, has_rollback_to_day {
+            day: scalar(set_day, get_day),
+        },
+        RollbackToSnapshot => init_rollback_to_snapshot, has_rollback_to_snapshot {
+            session_id: text(set_session_id, get_session_id),
+            snapshot_id: scalar(set_snapshot_id, get_snapshot_id),
+        },
+        Ban => init_ban, has_ban {
+            userid: text(set_userid, get_userid),
+            seconds: opt_box(init_seconds, has_seconds, get_seconds),
+        },
+        SetAdmin => init_set_admin, has_set_admin {
+            userid: text(set_userid, get_userid),
+            enabled: scalar(set_enabled, get_enabled),
+        },
+        SetVitals => init_set_vitals, has_set_vitals {
+            userid: text(set_userid, get_userid),
+            health: opt_box(init_health, has_health, get_health),
+            hunger: opt_box(init_hunger, has_hunger, get_hunger),
+            sanity: opt_box(init_sanity, has_sanity, get_sanity),
+            temperature: opt_box(init_temperature, has_temperature, get_temperature),
+            moisture: opt_box(init_moisture, has_moisture, get_moisture),
+        },
+        Migrate => init_migrate, has_migrate {
+            userid: text(set_userid, get_userid),
+            shard_id: text(set_shard_id, get_shard_id),
+            portal_id: scalar(set_portal_id, get_portal_id),
+        },
+        Teleport => init_teleport, has_teleport {
+            userid: text(set_userid, get_userid),
+            x: scalar(set_x, get_x),
+            y: scalar(set_y, get_y),
+            z: scalar(set_z, get_z),
+        },
+        Give => init_give, has_give {
+            userid: text(set_userid, get_userid),
+            item: text(set_item, get_item),
+            count: scalar(set_count, get_count),
+        },
+        Remove => init_remove, has_remove {
+            userid: text(set_userid, get_userid),
+            item: text(set_item, get_item),
+            count: scalar(set_count, get_count),
+        },
+        StartVote => init_start_vote, has_start_vote {
+            command: text(set_command, get_command),
+            starter_userid: text(set_starter_userid, get_starter_userid),
+            target_userid: opt_text(set_target_userid, has_target_userid, get_target_userid),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -1009,10 +780,59 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn countdown_parameters_preserve_decimal_precision_and_text() {
+        let value: Value = serde_json::from_str(
+            r#"{
+            "template":"{n} {d} {text}",
+            "parameters":{"n":18446744073709551616,"d":0.123456789012345678901,"text":"007"}
+        }"#,
+        )
+        .unwrap();
+        let notice = serde_json::from_value(value.clone()).unwrap();
+        let mut encoded = message::<wire::countdown::Owned>();
+        write_countdown(encoded.init_root(), &notice).unwrap();
+        let restored = read_countdown(encoded.get_root_as_reader().unwrap()).unwrap();
+        assert_eq!(json!(restored.parameters), value["parameters"]);
+        assert_eq!(
+            crate::policy::render_countdown(&restored, 0.0).unwrap(),
+            "18446744073709551616 0.123456789012345678901 007"
+        );
+        for invalid in [json!(null), json!(false), json!([]), json!({})] {
+            assert!(serde_json::from_value::<CountdownParameter>(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn countdown_rejects_duplicate_missing_and_nonfinite_wire_parameters() {
+        let mut encoded = message::<wire::countdown::Owned>();
+        for count in [1, 2] {
+            let mut root = encoded.init_root();
+            root.set_template("{x}");
+            let mut entries = root.init_parameters(count);
+            for i in 0..count {
+                let mut entry = entries.reborrow().get(i);
+                entry.set_name("x");
+                if count == 2 {
+                    entry.set_text("a");
+                }
+            }
+            assert!(read_countdown(encoded.get_root_as_reader().unwrap()).is_err());
+        }
+        let mut root = encoded.init_root();
+        root.set_template("{x}");
+        let mut entry = root.init_parameters(1).get(0);
+        entry.set_name("x");
+        entry.set_decimal("1e+999");
+        assert!(read_countdown(encoded.get_root_as_reader().unwrap()).is_err());
+    }
+
+    #[test]
     fn numbers_and_empty_values_survive_native_encoding() {
+        let exact = "[-0,0.10000000000000001,18446744073709551616]";
         let value = json!({
             "empty": [null, false, 0, "", [], {}],
             "numbers": [i64::MIN, u64::MAX, 9_007_199_254_740_993_u64, 0.25, -0.0],
+            "exact": serde_json::from_str::<Value>(exact).unwrap(),
             "large": "123456789012345678901234567890".parse::<Number>().unwrap(),
             "decimal": "0.12345678901234567890123456789".parse::<Number>().unwrap(),
             "text": "洞穴\u{0}🌲",
@@ -1024,6 +844,7 @@ mod tests {
                 .unwrap();
         let restored = read_value(reader.get_root().unwrap()).unwrap();
         assert_eq!(restored, value);
+        assert_eq!(restored["exact"].to_string(), exact);
         assert!(restored["numbers"][4].as_f64().unwrap().is_sign_negative());
 
         let scalar = encode_value(&json!(0.25), MAX_MESSAGE).unwrap();
@@ -1046,6 +867,49 @@ mod tests {
                 .unwrap(),
             wire::value::Unsigned(u64::MAX)
         ));
+    }
+
+    #[test]
+    fn a_missing_batch_is_not_an_empty_stream() {
+        let mut response = message::<wire::subscription::next_results::Owned>();
+        assert_eq!(
+            read_batch(response.init_root().into_reader())
+                .unwrap_err()
+                .code,
+            ErrorCode::Transport
+        );
+        response.init_root().init_batch().set_closed(true);
+        let batch = read_batch(response.get_root_as_reader().unwrap()).unwrap();
+        assert!(batch.closed && batch.records.is_empty());
+    }
+
+    #[test]
+    fn only_explicit_outcomes_confirm_a_reply() {
+        let mut missing = message::<crate::room_rpc_capnp::room::call_results::Owned>();
+        let mut empty = message::<crate::room_rpc_capnp::room::call_results::Owned>();
+        for outcome in [
+            missing.init_root().into_reader().get_result().unwrap(),
+            empty.init_root().init_result().into_reader(),
+        ] {
+            assert_eq!(
+                read_outcome(outcome).unwrap_err().code,
+                ErrorCode::Transport
+            );
+        }
+
+        let encoded = encode_outcome(&Ok(RoomReply::Done)).unwrap();
+        assert!(matches!(
+            read_outcome(encoded.get_root_as_reader().unwrap()),
+            Ok(Ok(RoomReply::Done))
+        ));
+        let error = transport("dispatcher closed");
+        let encoded = encode_outcome(&Err(error.clone())).unwrap();
+        assert_eq!(
+            read_outcome(encoded.get_root_as_reader().unwrap())
+                .unwrap()
+                .unwrap_err(),
+            error
+        );
     }
 
     #[test]
@@ -1154,6 +1018,116 @@ mod tests {
         assert_eq!(
             read_values(values.unwrap()).unwrap_err().code,
             ErrorCode::Overflow
+        );
+    }
+
+    #[test]
+    fn rollback_needs_an_explicit_argument_struct() {
+        let mut encoded = message::<wire::request::Owned>();
+        let capnp::dynamic_value::Builder::Struct(mut fields) = encoded.init_root().into() else {
+            unreachable!()
+        };
+        fields.clear_named("rollback").unwrap();
+        let request = encoded.get_root_as_reader().unwrap();
+        assert!(matches!(request.which(), Ok(wire::request::Rollback(_))));
+        assert_eq!(read_request(request).unwrap_err().code, ErrorCode::Invalid);
+    }
+
+    #[test]
+    fn configure_rejects_missing_and_invalid_cluster_data_before_dispatch() {
+        let mut encoded = message::<wire::request::Owned>();
+        encoded.init_root().init_configure();
+        assert_eq!(
+            read_request(encoded.get_root_as_reader().unwrap())
+                .unwrap_err()
+                .code,
+            ErrorCode::Invalid
+        );
+        write_dynamic(
+            encoded.init_root().init_configure().init_configuration(),
+            &json!({"shards":{"Master":{"settings":[]}}}),
+            MAX_MESSAGE,
+        )
+        .unwrap();
+        assert_eq!(
+            read_request(encoded.get_root_as_reader().unwrap())
+                .unwrap_err()
+                .code,
+            ErrorCode::Invalid
+        );
+    }
+
+    #[test]
+    fn configuration_edits_preserve_order_duplicates_and_explicit_nulls() {
+        let edit = Request::EditConfiguration {
+            changes: vec![
+                ("/cluster/settings/cluster_name".into(), json!("森林")),
+                (
+                    "/policy/schedule/-".into(),
+                    json!({"start":"01:00","end":"08:00"}),
+                ),
+                ("/cluster/settings/cluster_name".into(), Value::Null),
+            ],
+            unset: vec!["/policy/schedule/1".into(), "/policy/schedule/0".into()],
+        };
+        let envelope = Envelope::new(Target::Room, edit).unwrap();
+        let encoded = encode_envelope(&envelope).unwrap();
+        assert_eq!(
+            read_envelope(encoded.get_root_as_reader().unwrap()).unwrap(),
+            envelope
+        );
+    }
+
+    #[test]
+    fn configuration_edits_require_pointers_and_explicit_values() {
+        let mut encoded = message::<wire::request::Owned>();
+        for missing_value in [true, false] {
+            let mut change = encoded
+                .init_root()
+                .init_edit_configuration()
+                .init_changes(1)
+                .get(0);
+            if missing_value {
+                change.set_pointer("/policy");
+            } else {
+                change.init_value().set_null(());
+            }
+            assert_eq!(
+                read_request(encoded.get_root_as_reader().unwrap())
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Invalid
+            );
+        }
+        encoded.init_root().init_edit_configuration().init_unset(1);
+        assert_eq!(
+            read_request(encoded.get_root_as_reader().unwrap())
+                .unwrap_err()
+                .code,
+            ErrorCode::Invalid
+        );
+    }
+
+    #[test]
+    fn configuration_edit_counts_are_checked_before_reading_entries() {
+        for (changes, unset) in [(50_000, 0), (0, 100_000)] {
+            let mut encoded = message::<wire::request::Owned>();
+            let mut args = encoded.init_root().init_edit_configuration();
+            args.reborrow().init_changes(changes);
+            args.init_unset(unset);
+            let request = encoded.get_root_as_reader().unwrap();
+            check_size(request.total_size().unwrap(), MAX_MESSAGE).unwrap();
+            assert_eq!(read_request(request).unwrap_err().code, ErrorCode::Overflow);
+        }
+    }
+
+    #[test]
+    fn gentleman_shutdown_wire_defaults_match_the_sdk() {
+        let mut encoded = message::<wire::request::Owned>();
+        encoded.init_root().init_gentleman_shutdown();
+        assert_eq!(
+            read_request(encoded.get_root_as_reader().unwrap()).unwrap(),
+            Request::gentleman_shutdown()
         );
     }
 

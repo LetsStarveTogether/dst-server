@@ -320,7 +320,7 @@ while True:
         marker = root / "save-request"
         serial = json.loads(marker.read_text())["id"] + 1 if marker.exists() else 1
         (root / "save-request.new").write_text(
-            json.dumps({"id": serial, "snapshot_id": snapshot})
+            json.dumps({"id": serial, "snapshot_id": snapshot, "arguments": params})
         )
         (root / "save-request.new").replace(marker)
     if method == "evaluate":
@@ -454,3 +454,5 @@ while True:
     )
     emit(4, b"DST_RPC|", {**header, "result": result})
     os.write(4, b"DST_RemoteCommandDone\n")
+    if method == "execute_json" and params["source"] == "c_shutdown(); return true":
+        break

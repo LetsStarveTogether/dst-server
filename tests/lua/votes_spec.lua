@@ -14,10 +14,12 @@ TheWorld = {
         update = callback
     end,
 }
+local capture = dofile(root .. "/tests/lua/capture_remote.lua")
 local records = {}
-dofile(root .. "/tests/lua/capture_remote.lua")(function(line)
-    records[#records + 1] = require("dst_server.wire").decode(line:sub(10))
-    io.write(line:sub(10), "\n")
+capture(function(line)
+    local payload = capture.strip(line, "DST_OTEL|")
+    records[#records + 1] = require("dst_server.wire").decode(payload)
+    io.write(payload, "\n")
 end)
 
 package.loaded["screens/redux/popupdialog"], package.loaded.stats = {}, {}

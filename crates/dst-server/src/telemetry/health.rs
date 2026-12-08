@@ -2,6 +2,7 @@
 
 use super::{LogEvent, local::LocalLog};
 use crate::rpc::StreamKind;
+use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use serde_json::json;
 use std::{collections::BTreeMap, sync::Mutex};
 
@@ -11,7 +12,7 @@ mod log_collector;
 
 pub(crate) type HealthKey = (&'static str, &'static str, &'static str, Option<i32>, bool);
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct Failure {
     reason: &'static str,
     code: Option<i32>,
@@ -48,9 +49,13 @@ impl ExporterHealth {
         }
     }
 
-    pub(crate) fn counters(&self) -> (BTreeMap<HealthKey, u64>, BTreeMap<HealthKey, u64>) {
+    pub(crate) fn counters_for(&self, transitions: bool) -> BTreeMap<HealthKey, u64> {
         let state = self.state.lock().unwrap();
-        (state.calls.clone(), state.transitions.clone())
+        if transitions {
+            state.transitions.clone()
+        } else {
+            state.calls.clone()
+        }
     }
 
     pub(crate) fn observe(
@@ -64,38 +69,48 @@ impl ExporterHealth {
     ) {
         let key = (signal, stage, reason, code, failed);
         let mut state = self.state.lock().unwrap();
-        let body = {
-            *state.calls.entry(key).or_default() += 1;
-            if failed {
-                let current = state.failures.get_mut(&(signal, stage));
-                if let Some(current) =
-                    current.filter(|current| current.reason == reason && current.code == code)
-                {
-                    current.count += 1;
-                    current.records += records;
-                    return;
-                }
-                let now = crate::operation::timestamp();
-                let previous = state.failures.insert(
-                    (signal, stage),
-                    Failure {
-                        reason,
-                        code,
-                        count: 1,
-                        records,
-                        first_at_ns: now,
-                    },
-                );
-                *state.transitions.entry(key).or_default() += 1;
-                json!({"signal":signal,"stage":stage,"reason":reason,"code":code,"result":"failure","count":1,"records":records,"first_at_ns":now,"previous_count":previous.as_ref().map(|previous| previous.count),"previous_code":previous.as_ref().and_then(|previous| previous.code),"previous_records":previous.as_ref().map(|previous| previous.records),"previous_first_at_ns":previous.as_ref().map(|previous| previous.first_at_ns),"previous_reason":previous.map(|previous| previous.reason)})
-            } else if let Some(previous) = state.failures.remove(&(signal, stage)) {
-                *state.transitions.entry(key).or_default() += 1;
-                json!({"signal":signal,"stage":stage,"reason":reason,"code":code,"result":"recovered","count":previous.count,"records":previous.records,"first_at_ns":previous.first_at_ns,"previous_reason":previous.reason,"previous_code":previous.code})
-            } else {
+        *state.calls.entry(key).or_default() += 1;
+        let (failure, previous) = if failed {
+            if let Some(current) = state.failures.get_mut(&(signal, stage))
+                && current.reason == reason
+                && current.code == code
+            {
+                current.count += 1;
+                current.records += records;
                 return;
             }
+            let failure = Failure {
+                reason,
+                code,
+                count: 1,
+                records,
+                first_at_ns: crate::operation::timestamp(),
+            };
+            (failure, state.failures.insert((signal, stage), failure))
+        } else if let Some(previous) = state.failures.remove(&(signal, stage)) {
+            (previous, Some(previous))
+        } else {
+            return;
         };
+        *state.transitions.entry(key).or_default() += 1;
         if let Some(local) = &self.local {
+            let mut body = json!({
+                "result": if failed { "failure" } else { "recovered" },
+                "signal": signal,
+                "stage": stage,
+                "reason": reason,
+                "code": code,
+                "count": failure.count,
+                "records": failure.records,
+                "first_at_ns": failure.first_at_ns,
+                "previous_reason": previous.map(|p| p.reason),
+                "previous_code": previous.and_then(|p| p.code),
+            });
+            if failed {
+                body["previous_count"] = previous.map(|p| p.count).into();
+                body["previous_records"] = previous.map(|p| p.records).into();
+                body["previous_first_at_ns"] = previous.map(|p| p.first_at_ns).into();
+            }
             local.publish(
                 &LogEvent::new(
                     "dst.telemetry.exporter_health",
@@ -112,10 +127,9 @@ impl ExporterHealth {
         &self,
         signal: &'static str,
         stage: &'static str,
-        result: &opentelemetry_sdk::error::OTelSdkResult,
-    ) {
-        use opentelemetry_sdk::error::OTelSdkError;
-        let reason = match result {
+        result: OTelSdkResult,
+    ) -> OTelSdkResult {
+        let reason = match &result {
             Ok(()) if stage == "export" => "export_call_success",
             Ok(()) => "call_success",
             Err(OTelSdkError::AlreadyShutdown) => "closed",
@@ -123,6 +137,7 @@ impl ExporterHealth {
             Err(OTelSdkError::InternalFailure(_)) => "internal_failure",
         };
         self.observe(signal, stage, reason, None, result.is_err(), 0);
+        result
     }
 }
 
@@ -282,6 +297,7 @@ mod tests {
             health.observe("logs", "export", "retry", Some(14), true, 2);
         }
         health.observe("logs", "export", "permanent_error", Some(7), true, 2);
+        health.observe("logs", "export", "permanent_error", Some(7), true, 3);
         health.observe("logs", "export", "acknowledged", Some(0), false, 2);
         health.observe("logs", "export", "acknowledged", Some(0), false, 2);
         assert!(
@@ -295,6 +311,17 @@ mod tests {
         health.observe("logs", "admission", "accepted", None, false, 1);
         let records = records.drain();
         assert_eq!(records.len(), 5);
+        assert_eq!(
+            records[1]["body"],
+            json!({
+                "result": "failure", "signal": "logs", "stage": "export",
+                "reason": "retry", "code": 14, "count": 1, "records": 2,
+                "first_at_ns": records[1]["body"]["first_at_ns"].as_u64().unwrap(),
+                "previous_reason": null, "previous_code": null, "previous_count": null,
+                "previous_records": null, "previous_first_at_ns": null,
+            })
+        );
+        assert_eq!(records[2]["body"]["previous_reason"], "retry");
         assert_eq!(records[2]["body"]["previous_count"], 3);
         assert_eq!(records[2]["body"]["previous_records"], 6);
         assert_eq!(records[2]["body"]["previous_code"], 14);
@@ -302,8 +329,17 @@ mod tests {
             records[2]["body"]["previous_first_at_ns"],
             records[1]["body"]["first_at_ns"]
         );
-        assert_eq!(records[3]["body"]["previous_reason"], "permanent_error");
-        assert_eq!(records[3]["body"]["result"], "recovered");
+        assert_eq!(
+            records[3]["body"],
+            json!({
+                "result": "recovered", "signal": "logs", "stage": "export",
+                "reason": "acknowledged", "code": 0, "count": 2, "records": 5,
+                "first_at_ns": records[2]["body"]["first_at_ns"],
+                "previous_reason": "permanent_error", "previous_code": 7,
+            })
+        );
+        assert_eq!(health.counters_for(false).values().sum::<u64>(), 9);
+        assert_eq!(health.counters_for(true).values().sum::<u64>(), 5);
         assert_eq!(records[4]["body"]["stage"], "admission");
         assert!(health.state.lock().unwrap().failures.is_empty());
         assert!(output.close().await);

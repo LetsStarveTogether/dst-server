@@ -2,10 +2,20 @@ local telemetry = require("dst_server.telemetry")
 local values = require("dst_server.values")
 local message_events = {}
 
+local function wrap_after(global_name, stage, capture, skip)
+    local original = _G[global_name]
+    assert(type(original) == "function", global_name .. " is unavailable")
+    local guarded = telemetry.guard(stage, capture)
+    _G[global_name] = function(...)
+        if skip and skip(...) then return original(...) end
+        local results = telemetry.pack(original(...))
+        guarded(...)
+        return unpack(results, 1, results.n)
+    end
+end
+
 function message_events.install_public_chat()
-    local say = Networking_Say
-    assert(type(say) == "function", "Networking_Say is unavailable")
-    local capture_chat = telemetry.guard("player.public_chat", function(guid, userid, name, prefab, message, _, _, emote)
+    wrap_after("Networking_Say", "player.public_chat", function(guid, userid, name, prefab, message, _, _, emote)
         if type(message) ~= "string" or #message > MAX_CHAT_INPUT_LENGTH and message:utf8len() > MAX_CHAT_INPUT_LENGTH then
             return
         end
@@ -23,19 +33,11 @@ function message_events.install_public_chat()
             message = message,
             emote = not not emote,
         })
-    end)
-    Networking_Say = function(...)
-        if select(7, ...) then return say(...) end
-        local results = telemetry.pack(say(...))
-        capture_chat(...)
-        return unpack(results, 1, results.n)
-    end
+    end, function(...) return select(7, ...) end)
 end
 
 function message_events.install_dice()
-    local roll = Networking_RollAnnouncement
-    assert(type(roll) == "function", "Networking_RollAnnouncement is unavailable")
-    local capture_roll = telemetry.guard("player.dice_rolled", function(userid, name, prefab, _, rolls, maximum)
+    wrap_after("Networking_RollAnnouncement", "player.dice_rolled", function(userid, name, prefab, _, rolls, maximum)
         telemetry.emit("dst.player.dice_rolled", {
             userid = values.userid(userid) or json.null,
             name = name or json.null,
@@ -44,11 +46,6 @@ function message_events.install_dice()
             max = maximum,
         })
     end)
-    Networking_RollAnnouncement = function(...)
-        local results = telemetry.pack(roll(...))
-        capture_roll(...)
-        return unpack(results, 1, results.n)
-    end
 end
 
 return message_events

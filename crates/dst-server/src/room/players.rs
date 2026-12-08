@@ -1,6 +1,22 @@
 //! Route player operations using the observed world session and entity identity.
 use super::*;
 
+#[derive(Deserialize, garde::Validate)]
+#[garde(allow_unvalidated)]
+struct PlayerObservation {
+    #[garde(length(chars, min = 1))]
+    session_id: String,
+    present: bool,
+    departing: bool,
+    #[serde(deserialize_with = "Option::deserialize")]
+    loaded: Option<bool>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[garde(range(min = 1, max = MAX_SAFE_INTEGER))]
+    guid: Option<u64>,
+    #[serde(default)]
+    player: Value,
+}
+
 impl Room {
     async fn locate(
         &self,
@@ -14,38 +30,56 @@ impl Room {
             .into_iter()
             .filter(|(name, _)| requested.is_none_or(|target| name == target))
         {
-            let observed = self
+            let reply = self
                 .native(
                     &name,
                     "locate_player",
                     json!({"userid":userid, "include_details":include_details}),
                 )
                 .await?;
+            let invalid = || {
+                shard_check(
+                    &name,
+                    "locate_player",
+                    Error::new(ErrorCode::Protocol, "invalid native player observation"),
+                )
+            };
+            if !reply.is_object() {
+                return Err(invalid());
+            }
+            let observed: PlayerObservation =
+                crate::validation::decode(reply).map_err(|_| invalid())?;
+            if !observed.present && (observed.guid.is_some() || !observed.player.is_null())
+                || observed.guid.is_none() && (observed.loaded.is_some() || observed.departing)
+                || include_details && observed.present && observed.player["userid"] != userid
+            {
+                return Err(invalid());
+            }
             if identity(&self.driver(&name)?.snapshot())? != initial
-                || observed["session_id"] != initial.session_id
+                || observed.session_id != initial.session_id
             {
                 return Err(Error::new(
                     ErrorCode::StaleReference,
                     "world changed while locating the player",
                 ));
             }
-            if observed["present"] == true {
+            if observed.present {
                 observations.push((name, initial, observed));
             }
         }
         let avatars: Vec<_> = observations
             .iter()
-            .filter(|(_, _, observed)| observed["guid"].is_u64())
+            .filter(|(_, _, observed)| observed.guid.is_some())
             .collect();
         let active: Vec<_> = avatars
             .iter()
             .copied()
-            .filter(|(_, _, observed)| observed["departing"] != true && observed["loaded"] != false)
+            .filter(|(_, _, observed)| !observed.departing && observed.loaded != Some(false))
             .collect();
         let departing = avatars
             .iter()
             .copied()
-            .find(|(_, _, observed)| observed["departing"] == true);
+            .find(|(_, _, observed)| observed.departing);
         let state = if active.len() > 1 {
             PlayerState::Conflict
         } else if departing.is_some() {
@@ -71,13 +105,17 @@ impl Room {
                 state,
                 player: found
                     .or_else(|| observations.first())
-                    .map(|(_, _, observed)| observed["player"].clone())
+                    .map(|(_, _, observed)| observed.player.clone())
                     .unwrap_or(Value::Null),
             },
-            found.and_then(|(_, _, observed)| observed["guid"].as_u64()),
+            found.and_then(|(_, _, observed)| observed.guid),
         ))
     }
-    pub(super) async fn player_request(&self, target: &Target, request: &Request) -> Result<Value> {
+    pub(super) async fn player_request(
+        &self,
+        target: &Target,
+        request: &Request,
+    ) -> Result<RoomReply> {
         let userid = request.userid().expect("player request has a userid");
         let requested = match target {
             Target::Shard(name) => Some(name.as_str()),
@@ -87,9 +125,9 @@ impl Room {
         let (location, guid) = self.locate(userid, requested, include_details).await?;
         if include_details {
             return if requested.is_some() {
-                Ok(location.player)
+                Ok(RoomReply::Native(location.player))
             } else {
-                value(location)
+                Ok(RoomReply::Player(Box::new(location)))
             };
         }
         let (name, current) = location.require_active()?;
@@ -97,8 +135,7 @@ impl Room {
         if let Request::Migrate { shard_id, .. } = request {
             let mut destination = None;
             for candidate in self.drivers().into_keys() {
-                let runtime = self.native(&candidate, "runtime", json!({})).await?;
-                if runtime["shard_id"] == *shard_id {
+                if self.runtime(&candidate).await?.shard_id == *shard_id {
                     destination = Some(candidate);
                 }
             }
@@ -116,17 +153,22 @@ impl Room {
             }
         }
         let result = self.native(name, request.method(), args).await?;
-        if matches!(request, Request::Despawn { .. }) && result == true {
+        if matches!(request, Request::Despawn { .. }) {
+            let accepted = native_result::<bool>("despawn", result)
+                .map_err(|cause| unconfirmed("despawn", name, cause, None))?;
+            if !accepted {
+                return Ok(RoomReply::Bool(false));
+            }
             let deadline = Instant::now() + COMMAND;
             loop {
                 let (observed, observed_guid) = self
                     .locate(userid, None, false)
                     .await
-                    .map_err(|cause| unconfirmed("despawn", name, cause))?;
+                    .map_err(|cause| unconfirmed("despawn", name, cause, None))?;
                 let completed =
                     observed_guid != guid || observed.identity.as_ref() != Some(current);
                 if completed {
-                    return Ok(result);
+                    return Ok(RoomReply::Bool(true));
                 }
                 if Instant::now() >= deadline {
                     return Err(Error::new(
@@ -138,7 +180,13 @@ impl Room {
             }
         }
 
-        Ok(result)
+        match request {
+            Request::Inventory { .. } => Ok(RoomReply::Native(result)),
+            Request::Give { .. } | Request::Remove { .. } => {
+                native_result(request.method(), result).map(RoomReply::Count)
+            }
+            _ => native_result(request.method(), result).map(RoomReply::Bool),
+        }
     }
 
     pub(super) async fn check_remote_vote_access(
@@ -167,7 +215,7 @@ impl Room {
         Ok(())
     }
 
-    pub(super) async fn kick(&self, userid: &str) -> Result<Value> {
+    pub(super) async fn kick(&self, userid: &str) -> Result<RoomReply> {
         let deadline = Instant::now() + COMMAND;
         let mut kicked = false;
         loop {
@@ -183,7 +231,7 @@ impl Room {
                 ErrorCode::Unknown,
                 "could not confirm client disconnection",
             )? {
-                return Ok(json!(kicked));
+                return Ok(RoomReply::Bool(kicked));
             }
             if Instant::now() >= deadline {
                 return Err(Error::new(

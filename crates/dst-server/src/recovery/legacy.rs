@@ -6,8 +6,8 @@ use serde_json::{Map, Value};
 
 use super::{ClosedReason, FailedFiles, RecoveryState, SavedRoom};
 
-#[derive(Deserialize, Serialize)]
-struct ServiceTarget {
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct ServiceTarget {
     snapshot_id: u64,
     shards: SavedRoom,
     phase: String,
@@ -25,12 +25,13 @@ impl ServiceTarget {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
-enum Legacy {
+pub enum Legacy {
     Service {
         restarts_used: u8,
         last_open_window_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         closed: Option<ClosedReason>,
         retry: Option<Value>,
         target: Option<ServiceTarget>,
@@ -53,9 +54,14 @@ impl Legacy {
     }
 }
 
-/// The Host may be observing an older Agent that still owns this recovery.
-pub(crate) fn legacy_status(value: &Value) -> Result<Value> {
-    Ok(serde_json::to_value(Legacy::read(value)?)?)
+/// The closure reason is common to both current and historical status reports.
+pub(crate) fn legacy_status(value: &Value) -> Result<(Option<ClosedReason>, Legacy)> {
+    let mut record = Legacy::read(value)?;
+    let reason = match &mut record {
+        Legacy::Service { closed, .. } => closed.take(),
+        Legacy::Candidate { .. } => None,
+    };
+    Ok((reason, record))
 }
 
 pub(super) fn decode(value: &Value) -> Result<RecoveryState> {
@@ -115,17 +121,7 @@ pub(super) fn decode(value: &Value) -> Result<RecoveryState> {
 
 /// Called by the new Agent under the exclusive room lock, before its first start.
 pub(crate) fn upgrade(document: &mut Map<String, Value>) -> Result<()> {
-    let state = super::decode(document)?;
-    if document
-        .get("recovery")
-        .is_some_and(|value| value.get("phase").is_none())
-    {
-        if matches!(state, RecoveryState::Clear {}) {
-            document.remove("recovery");
-        } else {
-            document.insert("recovery".into(), serde_json::to_value(state)?);
-        }
-    }
+    super::decode(document)?.write_to(document)?;
     document.remove("agent_run");
     Ok(())
 }

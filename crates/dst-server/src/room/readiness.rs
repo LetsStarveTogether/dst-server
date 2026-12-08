@@ -1,5 +1,6 @@
 //! Native control and peer observations for all game processes in this room.
 use super::*;
+use crate::driver::{Health, Peer};
 use futures::future::try_join_all;
 
 struct ShardConnections {
@@ -16,23 +17,12 @@ impl ShardConnections {
         deadline: Instant,
     ) -> Result<Self> {
         let command_deadline = || deadline.min(Instant::now() + COMMAND);
-        let session = state
-            .runtime
-            .as_ref()
-            .and_then(|runtime| runtime["session_id"].as_str())
-            .filter(|session| !session.is_empty());
-        if verify_snapshot || session.is_none() || session != state.session_id.as_deref() {
-            let runtime = driver
+        let session = state.runtime.as_ref().map(|runtime| &runtime.session_id);
+        if verify_snapshot || session.is_none() || session != state.session_id.as_ref() {
+            driver
                 .request_until("runtime", json!({}), command_deadline())
                 .await
                 .map_err(|error| shard_check(name, "runtime", driver_error(error)))?;
-            if runtime["session_id"].as_str().is_none_or(str::is_empty) {
-                return Err(shard_check(
-                    name,
-                    "runtime",
-                    Error::new(ErrorCode::Protocol, "runtime has no world session"),
-                ));
-            }
         }
 
         let peers = driver
@@ -43,27 +33,17 @@ impl ShardConnections {
             )
             .await
             .map_err(|error| shard_check(name, "connected_shards", driver_error(error)))?;
-        let invalid = |message| {
+        let (id, peers) = Peer::parse(&peers, name).ok_or_else(|| {
             shard_check(
                 name,
                 "connected_shards",
-                Error::new(ErrorCode::Protocol, message),
+                Error::new(ErrorCode::Protocol, "invalid native shard connections"),
             )
-        };
-        let peers = peers
-            .as_array()
-            .ok_or_else(|| invalid("invalid native shard connections"))?;
-        let mut current = peers.iter().filter(|peer| peer["is_current"] == true);
-        let id = current
-            .next()
-            .filter(|peer| peer["name"] == name)
-            .and_then(|peer| peer["id"].as_str())
-            .filter(|id| !id.is_empty() && current.next().is_none())
-            .ok_or_else(|| invalid("invalid current shard in native connections"))?;
+        })?;
         let ready = peers
-            .iter()
-            .filter(|peer| peer["ready"] == true)
-            .filter_map(|peer| peer["id"].as_str().map(str::to_owned))
+            .into_iter()
+            .filter(|peer| peer.ready)
+            .map(|peer| peer.id.to_owned())
             .collect();
         Ok(Self {
             id: id.to_owned(),
@@ -110,54 +90,66 @@ impl ConnectionProbe {
 }
 
 impl Room {
-    pub async fn refresh_health(self: &Arc<Self>) -> Result<Value> {
-        let deadline = Instant::now() + SAMPLE_TIMEOUT;
+    pub async fn refresh_health(self: &Arc<Self>) -> Result<()> {
         let drivers = self.drivers();
+        self.probe_health(&drivers).await.inspect_err(|error| {
+            let failed = error.failed_shards();
+            self.status.send_modify(|status| {
+                for shard in &mut status.shards {
+                    if (failed.is_empty() || failed.contains(&shard.name))
+                        && shard.readiness.missing_shards.is_empty()
+                        && drivers
+                            .get(&shard.name)
+                            .is_some_and(|driver| shard.pid == Some(driver.pid()))
+                    {
+                        // Only a valid connection report can confirm the shard's own identity.
+                        shard.readiness.missing_shards.push(shard.name.clone());
+                    }
+                }
+            });
+        })
+    }
+
+    async fn probe_health(&self, drivers: &BTreeMap<String, Driver>) -> Result<()> {
+        let deadline = Instant::now() + SAMPLE_TIMEOUT;
         let checks = join_all(drivers.iter().map(|(name, driver)| async move {
             let health = driver
                 .request_until("health", json!({}), deadline)
                 .await
                 .map_err(driver_error)?;
-            if !control_ready(&health) {
+            let health = Health::parse(&health)
+                .ok_or_else(|| Error::new(ErrorCode::Protocol, "invalid shard health"))?;
+            if !health.control_ready {
                 return Err(Error::new(
                     ErrorCode::NotReady,
                     "shard control is unhealthy",
                 ));
             }
-            let probe = ConnectionProbe::read(name, driver, false, deadline).await;
-            Ok((health, probe))
+            Ok(ConnectionProbe::read(name, driver, false, deadline).await)
         }))
         .await;
 
-        let mut health = Vec::new();
         let mut failures = BTreeMap::new();
         let mut probes = Vec::new();
         for (shard, check) in drivers.keys().zip(checks) {
             match check {
-                Ok((value, probe)) => {
-                    health.push(ShardResult {
-                        shard: shard.clone(),
-                        result: Outcome::Success { value },
-                    });
-                    probes.push(probe);
-                }
+                Ok(probe) => probes.push(probe),
                 Err(error) => {
-                    failures.insert(shard, error);
+                    failures.insert(shard.clone(), error);
                 }
             }
         }
-        if health.is_empty() || !failures.is_empty() {
+        if probes.is_empty() || !failures.is_empty() {
             let code = failures
                 .values()
                 .next()
                 .map_or(ErrorCode::NotReady, |error| error.code);
             return Err(Error::new(code, "required shard health check failed")
-                .with_details(json!({"command":"health", "shards":failures.keys().collect::<Vec<_>>(), "failures":failures})));
+                .with_context(ErrorContext::Health(failures)));
         }
         let probes = probes.into_iter().collect::<Result<Vec<_>>>()?;
-        self.wait_for_connections(&drivers, deadline, false, probes)
-            .await?;
-        value(health)
+        self.wait_for_connections(drivers, deadline, false, probes)
+            .await
     }
 
     pub(super) async fn wait_ready(&self, deadline: Instant, verify_snapshot: bool) -> Result<()> {
@@ -175,16 +167,17 @@ impl Room {
         mut probes: Vec<ConnectionProbe>,
     ) -> Result<()> {
         loop {
-            let stable = drivers.values().zip(&probes).all(|(driver, probe)| {
-                let state = driver.snapshot();
-                state.ready && state.generation == probe.generation
-            });
+            let states: Vec<_> = drivers.values().map(Driver::snapshot).collect();
+            let stable = states
+                .iter()
+                .zip(&probes)
+                .all(|(state, probe)| state.ready && state.generation == probe.generation);
             let peers = probes
                 .into_iter()
                 .map(|probe| probe.peers)
                 .collect::<Result<Vec<_>>>();
             match peers {
-                Ok(peers) if stable && self.update_connections(drivers, &peers)? => return Ok(()),
+                Ok(peers) if stable && self.update_connections(&states, &peers)? => return Ok(()),
                 // Synchronizing snapshots can reload a shard during these reads.
                 Err(error)
                     if error.code == ErrorCode::NotReady
@@ -195,7 +188,7 @@ impl Room {
             tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(250)))
                 .await;
             if Instant::now() >= deadline {
-                let shards: Vec<_> = self
+                let shards = self
                     .status()
                     .shards
                     .into_iter()
@@ -206,7 +199,11 @@ impl Room {
                     ErrorCode::Timeout,
                     "configured shard connections did not become ready",
                 )
-                .with_details(json!({"command":"connected_shards", "shards":shards})));
+                .with_context(ErrorContext::Check {
+                    command: "connected_shards".into(),
+                    shards,
+                    cause: Box::default(),
+                }));
             }
             probes = ConnectionProbe::all(drivers, verify_snapshot, deadline).await?;
         }
@@ -214,38 +211,58 @@ impl Room {
 
     fn update_connections(
         &self,
-        drivers: &BTreeMap<String, Driver>,
+        states: &[DriverState],
         peers: &[ShardConnections],
     ) -> Result<bool> {
+        let master = self.master();
         let mut ids = BTreeMap::new();
-        for (name, view) in drivers.keys().zip(peers) {
-            if ids.insert(view.id.clone(), name.clone()).is_some() {
-                return Err(shard_check(
-                    name,
+        for (state, view) in states.iter().zip(peers) {
+            self.observe_driver(state);
+            let Some(runtime) = &state.runtime else {
+                return Ok(false);
+            };
+            let conflict = |command, message| {
+                shard_check(
+                    &state.shard,
+                    command,
+                    Error::new(ErrorCode::Conflict, message),
+                )
+            };
+            if runtime.is_master_shard != (state.shard == master) {
+                return Err(conflict(
+                    "runtime",
+                    "native master role disagrees with the room configuration",
+                ));
+            }
+            if view.id != runtime.shard_id {
+                return Err(conflict(
                     "connected_shards",
-                    Error::new(
-                        ErrorCode::Conflict,
-                        "shards report duplicate native identities",
-                    ),
+                    "current shard ID differs from the native runtime ID",
+                ));
+            }
+            if ids.insert(&view.id, &state.shard).is_some() {
+                return Err(conflict(
+                    "connected_shards",
+                    "shards report duplicate native identities",
                 ));
             }
         }
 
         let mut connected = true;
-        for ((name, driver), view) in drivers.iter().zip(peers) {
-            let missing: Vec<_> = ids
-                .iter()
-                .filter(|(id, _)| !view.ready.contains(id.as_str()))
-                .map(|(_, name)| name.clone())
-                .collect();
-            connected &= missing.is_empty();
-            self.refresh_shard(&driver.snapshot());
-            self.status.send_modify(|status| {
-                if let Some(shard) = status.shards.iter_mut().find(|shard| &shard.name == name) {
-                    shard.readiness.missing_shards = missing;
-                }
-            });
-        }
+        self.status.send_modify(|status| {
+            for (state, view) in states.iter().zip(peers) {
+                let Some(shard) = status.update_shard(state) else {
+                    connected = false;
+                    continue;
+                };
+                shard.readiness.missing_shards = ids
+                    .iter()
+                    .filter(|(id, _)| !view.ready.contains(id.as_str()))
+                    .map(|(_, &name)| name.clone())
+                    .collect();
+                connected &= shard.readiness.missing_shards.is_empty();
+            }
+        });
         Ok(connected)
     }
 }

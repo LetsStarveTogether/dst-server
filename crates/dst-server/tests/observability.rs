@@ -26,13 +26,17 @@ use opentelemetry_proto::tonic::{
             trace_service_server::{TraceService, TraceServiceServer},
         },
     },
-    common::v1::{KeyValue, any_value::Value as AnyValue},
+    common::v1::any_value::Value as AnyValue,
     metrics::v1::{Metric, metric::Data, number_data_point::Value as Number},
     trace::v1::Span,
 };
 use tokio::{net::TcpListener, sync::Semaphore, task::JoinHandle};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status, codec::CompressionEncoding, transport::Server};
+
+#[path = "fixtures/otlp.rs"]
+mod otlp_fixture;
+use otlp_fixture::{attribute, resource_attr};
 
 #[derive(Clone)]
 struct Capture {
@@ -174,14 +178,6 @@ impl Collector {
     }
 }
 
-fn attribute<'a>(values: &'a [KeyValue], name: &str) -> Option<&'a AnyValue> {
-    values
-        .iter()
-        .find(|value| value.key == name)
-        .and_then(|value| value.value.as_ref())
-        .and_then(|value| value.value.as_ref())
-}
-
 fn sum(metric: &Metric) -> i64 {
     let Some(Data::Sum(sum)) = &metric.data else {
         panic!("metric is not a sum")
@@ -221,7 +217,7 @@ fn source() -> DriverState {
         session_id: Some("session-one".into()),
         health: None,
         runtime: None,
-        last_native_save: None,
+        has_saved: false,
         last_control: None,
         control_count: 0,
         failure: None,
@@ -240,33 +236,10 @@ fn source() -> DriverState {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn exports_polled_presence_event_counts_and_operation_spans() -> anyhow::Result<()> {
+async fn exports_operation_spans_histograms_and_consistent_instance_id() -> anyhow::Result<()> {
     let collector = Collector::start().await?;
     let config = collector.config()?;
     let observability = Observability::new(&config)?;
-    let mut source = source();
-    observability.observe_state(&source, "cluster");
-    observability.observe_state(&source, "cluster");
-    let identity = SessionIdentity {
-        process_id: source.process_id.clone(),
-        generation: source.generation.unwrap(),
-        session_id: source.session_id.clone().unwrap(),
-    };
-    let mut reading = Presence {
-        session_id: identity.session_id.clone(),
-        observation: "poll".into(),
-        observation_restarted: false,
-        client_count: 3,
-        player_count: 2,
-        idle_seconds: 0.0,
-        observed_seconds: 30.0,
-        reliable: true,
-    };
-    let poll_started = chrono::Utc::now().timestamp();
-    observability.observe_presence("cluster", "Master", &identity, Some(&reading));
-    for _ in 0..2 {
-        observability.observe_gameplay("cluster", &source.shard, "dst.client.authenticated");
-    }
     observability.record_relay_drop("cluster", "Master", 3);
     observability
         .begin_operation("cluster", Some("Master"), "save", Some("session-one"))
@@ -293,18 +266,6 @@ async fn exports_polled_presence_event_counts_and_operation_spans() -> anyhow::R
     );
     observability.flush().await?;
     let metrics = collector.latest_metrics();
-    let clients = "dst.server.client.connection.count";
-    let entities = "dst.server.player.entity.count";
-    let freshness = "dst.server.presence.last_observed";
-    assert_eq!(sum(&metrics["dst.server.process.count"]), 1);
-    assert_eq!(gauge(&metrics[clients]), Some(Number::AsInt(3)));
-    assert_eq!(gauge(&metrics[entities]), Some(Number::AsInt(2)));
-    let Some(Number::AsInt(observed)) = gauge(&metrics[freshness]) else {
-        panic!("missing poll timestamp");
-    };
-    assert!((poll_started..=chrono::Utc::now().timestamp()).contains(&observed));
-    assert_eq!(sum(&metrics["dst.telemetry.event.count"]), 4);
-    assert_eq!(sum(&metrics["dst.telemetry.sequence.gap.count"]), 5);
     let Some(Data::Sum(delivery)) = &metrics["dst.telemetry.delivery.count"].data else {
         panic!("missing delivery count");
     };
@@ -376,12 +337,10 @@ async fn exports_polled_presence_event_counts_and_operation_spans() -> anyhow::R
         ),
         Some(&AnyValue::StringValue("session-one".into()))
     );
-    let instance = attribute(
-        &collector.capture.metrics.lock().unwrap()[0].resource_metrics[0]
+    let instance = resource_attr(
+        collector.capture.metrics.lock().unwrap()[0].resource_metrics[0]
             .resource
-            .as_ref()
-            .unwrap()
-            .attributes,
+            .as_ref(),
         "service.instance.id",
     )
     .cloned()
@@ -389,30 +348,71 @@ async fn exports_polled_presence_event_counts_and_operation_spans() -> anyhow::R
     assert!(matches!(&instance, AnyValue::StringValue(id) if id.parse::<ulid::Ulid>().is_ok()));
     for request in collector.capture.metrics.lock().unwrap().iter() {
         assert_eq!(
-            attribute(
-                &request.resource_metrics[0]
-                    .resource
-                    .as_ref()
-                    .unwrap()
-                    .attributes,
-                "service.instance.id"
+            resource_attr(
+                request.resource_metrics[0].resource.as_ref(),
+                "service.instance.id",
             ),
             Some(&instance)
         );
     }
     for request in collector.capture.traces.lock().unwrap().iter() {
         assert_eq!(
-            attribute(
-                &request.resource_spans[0]
-                    .resource
-                    .as_ref()
-                    .unwrap()
-                    .attributes,
-                "service.instance.id"
+            resource_attr(
+                request.resource_spans[0].resource.as_ref(),
+                "service.instance.id",
             ),
             Some(&instance)
         );
     }
+    observability.close().await?;
+    observability.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn exports_polled_presence_and_process_telemetry_deltas() -> anyhow::Result<()> {
+    let collector = Collector::start().await?;
+    let config = collector.config()?;
+    let observability = Observability::new(&config)?;
+    let mut source = source();
+    observability.observe_state(&source, "cluster");
+    observability.observe_state(&source, "cluster");
+    let identity = SessionIdentity {
+        process_id: source.process_id.clone(),
+        generation: source.generation.unwrap(),
+        session_id: source.session_id.clone().unwrap(),
+    };
+    let mut reading = Presence {
+        session_id: identity.session_id.clone(),
+        observation: "poll".into(),
+        observation_restarted: false,
+        client_count: 3,
+        player_count: 2,
+        idle_seconds: 0.0,
+        observed_seconds: 30.0,
+        reliable: true,
+    };
+    let poll_started = chrono::Utc::now().timestamp();
+    observability.observe_presence("cluster", "Master", &identity, Some(&reading));
+    for _ in 0..2 {
+        observability.observe_gameplay("cluster", &source.shard, "dst.client.authenticated");
+    }
+    observability.record_relay_drop("cluster", "Master", 3);
+    observability.flush().await?;
+    let metrics = collector.latest_metrics();
+    let clients = "dst.server.client.connection.count";
+    let entities = "dst.server.player.entity.count";
+    let freshness = "dst.server.presence.last_observed";
+    assert_eq!(sum(&metrics["dst.server.process.count"]), 1);
+    assert_eq!(gauge(&metrics[clients]), Some(Number::AsInt(3)));
+    assert_eq!(gauge(&metrics[entities]), Some(Number::AsInt(2)));
+    let Some(Number::AsInt(observed)) = gauge(&metrics[freshness]) else {
+        panic!("missing poll timestamp");
+    };
+    assert!((poll_started..=chrono::Utc::now().timestamp()).contains(&observed));
+    assert_eq!(sum(&metrics["dst.telemetry.event.count"]), 4);
+    assert_eq!(sum(&metrics["dst.telemetry.sequence.gap.count"]), 5);
+
     observability.observe_presence("cluster", "Master", &identity, None);
     observability.flush().await?;
     let metrics = collector.latest_metrics();
@@ -497,7 +497,6 @@ async fn exports_polled_presence_event_counts_and_operation_spans() -> anyhow::R
         ])
     );
     observability.close().await?;
-    observability.close().await?;
     Ok(())
 }
 
@@ -562,14 +561,14 @@ async fn final_log_metrics(cancel_wait: bool) -> anyhow::Result<()> {
             number("dst.telemetry.pending.bytes", "otlp", "pending"),
         ]
     };
-    let before = &room.telemetry_stats()["exporter"];
-    assert_eq!(before["pending_records"], 2);
-    assert!(before["pending_bytes"].as_u64().unwrap() > 0);
+    let before = room.telemetry_stats().exporter.unwrap();
+    assert_eq!(before.pending_records, 2);
+    assert!(before.pending_bytes > 0);
     let batches_before = collector.capture.metrics.lock().unwrap().len();
     let mut closing = Box::pin(room.close_telemetry());
     assert!(futures::poll!(&mut closing).is_pending());
     tokio::time::timeout(Duration::from_secs(1), async {
-        while room.telemetry_stats()["exporter"]["closed"] != true {
+        while !room.telemetry_stats().exporter.unwrap().closed {
             tokio::task::yield_now().await;
         }
     })
@@ -585,25 +584,24 @@ async fn final_log_metrics(cancel_wait: bool) -> anyhow::Result<()> {
     let after = snapshot(&collector.latest_metrics());
     let batches_after = collector.capture.metrics.lock().unwrap().len();
     let repeated = room.close_telemetry().await?;
-    assert_eq!(repeated, report);
+    assert_eq!(serde_json::json!(repeated), serde_json::json!(report));
     assert_eq!(
         collector.capture.metrics.lock().unwrap().len(),
         batches_after
     );
     logs.stop().await?;
     assert_eq!(batches_after, batches_before + 1);
-    assert_eq!(report["relays_drained"], true);
-    assert_eq!(report["output_drained"], true);
-    assert!(report["export_error"].is_null());
-    assert!(report["observability_error"].is_null());
-    let stats = &report["stats"]["exporter"];
+    assert!(report.relays_drained);
+    assert!(report.output_drained);
+    assert!(report.export_error.is_none());
+    assert!(report.observability_error.is_none());
+    let stats = report.stats.exporter.unwrap();
     let settled = [
-        "timed_out",
-        "shutdown_dropped",
-        "pending_records",
-        "pending_bytes",
-    ]
-    .map(|field| stats[field].as_i64().unwrap());
+        i64::try_from(stats.timed_out)?,
+        i64::try_from(stats.shutdown_dropped)?,
+        i64::try_from(stats.pending_records)?,
+        i64::try_from(stats.pending_bytes)?,
+    ];
     assert_eq!(settled, [1, 1, 0, 0]);
     assert_eq!(
         after, settled,
@@ -683,35 +681,27 @@ async fn sdk_partial_success_preserves_call_semantics_and_logs_link_to_real_span
     assert!(received.at.elapsed() < Duration::from_secs(10));
     let spans = collector.spans();
     assert_eq!(spans.len(), 2);
-    let instance = attribute(
-        &received.message.resource_logs[0]
-            .resource
-            .as_ref()
-            .unwrap()
-            .attributes,
+    let instance = resource_attr(
+        received.message.resource_logs[0].resource.as_ref(),
         "service.instance.id",
     )
     .unwrap();
     assert!(matches!(instance, AnyValue::StringValue(id) if id.parse::<ulid::Ulid>().is_ok()));
     assert_eq!(
-        attribute(
-            &collector.capture.metrics.lock().unwrap()[0].resource_metrics[0]
+        resource_attr(
+            collector.capture.metrics.lock().unwrap()[0].resource_metrics[0]
                 .resource
-                .as_ref()
-                .unwrap()
-                .attributes,
-            "service.instance.id"
+                .as_ref(),
+            "service.instance.id",
         ),
         Some(instance)
     );
     assert_eq!(
-        attribute(
-            &collector.capture.traces.lock().unwrap()[0].resource_spans[0]
+        resource_attr(
+            collector.capture.traces.lock().unwrap()[0].resource_spans[0]
                 .resource
-                .as_ref()
-                .unwrap()
-                .attributes,
-            "service.instance.id"
+                .as_ref(),
+            "service.instance.id",
         ),
         Some(instance)
     );

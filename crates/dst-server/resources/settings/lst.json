@@ -1,0 +1,941 @@
+{
+  "name_prefix": "LST-朗诵团-",
+  "base": {
+    "settings": {
+      "cluster_description": "Let's Start Together! QQ: 924715341 频道：饥荒联机版 Discord：yrC8B3b3Qe",
+      "cluster_language": "zh",
+      "max_players": 9,
+      "max_snapshots": 999999999,
+      "steam_group_id": 45524458
+    }
+  },
+  "deployment": {
+    "environment": {
+      "OTEL_EXPORTER_OTLP_ENDPOINT": "http://10.255.255.254:4317",
+      "OTEL_TRACES_EXPORTER": "none"
+    }
+  },
+  "port_plan": {
+    "base": 30000,
+    "stride": 10
+  },
+  "idle_regeneration": [
+    [
+      0,
+      100
+    ]
+  ],
+  "overrides": [
+    {
+      "rooms": [
+        [
+          100,
+          100
+        ]
+      ],
+      "label": "测试尝鲜",
+      "image": "quay.io/wh2099/dst-server:beta"
+    }
+  ],
+  "schedules": [
+    {
+      "label": "白饭",
+      "rooms": [
+        [
+          16,
+          19
+        ],
+        [
+          46,
+          49
+        ],
+        [
+          66,
+          66
+        ],
+        [
+          86,
+          89
+        ]
+      ],
+      "window": {
+        "end": "18:00",
+        "start": "10:00"
+      },
+      "name_suffix": "-白饭 | 每日 10-18 开放"
+    },
+    {
+      "label": "晚宴",
+      "rooms": [
+        [
+          20,
+          27
+        ],
+        [
+          50,
+          57
+        ],
+        [
+          67,
+          68
+        ],
+        [
+          90,
+          97
+        ]
+      ],
+      "window": {
+        "end": "00:00",
+        "start": "18:00"
+      },
+      "name_suffix": "-晚宴 | 每日 18-24 开放"
+    },
+    {
+      "label": "夜饮",
+      "rooms": [
+        [
+          28,
+          29
+        ],
+        [
+          58,
+          59
+        ],
+        [
+          69,
+          69
+        ],
+        [
+          98,
+          99
+        ]
+      ],
+      "window": {
+        "end": "08:00",
+        "start": "00:00"
+      },
+      "name_suffix": "-夜饮 | 每日 0-8 开放"
+    }
+  ],
+  "shared": {
+    "semi": {
+      "mods": {
+        "entries": {
+          "workshop-1803285852": {
+            "configuration_options": {
+              "": 0,
+              "AutoPickupAsh": true,
+              "AutoPickupEnabled": true,
+              "AutoPickupPoop": true,
+              "AutoPickupRange": 10,
+              "AutoPickupSeeds": true,
+              "AutoStackAsh": true,
+              "AutoStackEnabled": true,
+              "AutoStackMakeNewStackMainStack": true,
+              "AutoStackManuallyDroppedItems": false,
+              "AutoStackPoop": true,
+              "AutoStackRange": 12,
+              "AutoStackSeeds": true,
+              "AutoStackTwiggyTreeTwigs": false,
+              "ManualDropStackRange": 5,
+              "ManualStackAsh": false,
+              "ManualStackMakeNewStackMainStack": false,
+              "ManualStackPoop": false,
+              "ManualStackSeeds": false,
+              "PlayerMustHaveOneOfItemToAutoPickup": true,
+              "SmokePuffOnStacking": true,
+              "StackDuringPopulation": false
+            },
+            "enabled": true
+          },
+          "workshop-2189004162": {
+            "configuration_options": {
+              "DEBUG_ENABLED": false,
+              "DEBUG_SHOW_DISABLED": false,
+              "DEBUG_SHOW_NOTIMPLEMENTED": false,
+              "DEBUG_SHOW_PREFAB": false,
+              "alt_only_information": false,
+              "appeasement_value": "undefined",
+              "armor": "undefined",
+              "attack_range_type": "undefined",
+              "battlesong_range": "both",
+              "blink_range": false,
+              "boss_indicator": true,
+              "bottle_indicator": true,
+              "crash_reporter": false,
+              "danger_announcements": "undefined",
+              "death_indicator": false,
+              "display_attack_range": false,
+              "display_batwave_information": "undefined",
+              "display_cawnival": "undefined",
+              "display_compostvalue": "undefined",
+              "display_crafting_lookup_button": true,
+              "display_fertilizer": "undefined",
+              "display_finiteuses": true,
+              "display_food": "undefined",
+              "display_gyminfo": "undefined",
+              "display_harvestable": true,
+              "display_health": "undefined",
+              "display_hunger": "undefined",
+              "display_insight_menu_button": true,
+              "display_itemmimic_information": "undefined",
+              "display_mob_attack_damage": "undefined",
+              "display_oceanfishing": "undefined",
+              "display_perishable": "undefined",
+              "display_pickable": true,
+              "display_plant_stressors": "undefined",
+              "display_pollination": "undefined",
+              "display_rabbitking_information": "undefined",
+              "display_rechargeable": "undefined",
+              "display_sanity": "undefined",
+              "display_sanity_interactions": "undefined",
+              "display_sanityaura": "undefined",
+              "display_shadowthrall_information": "undefined",
+              "display_shared_stats": "undefined",
+              "display_shelter_info": "undefined",
+              "display_simplefishing": "undefined",
+              "display_spawner_information": "undefined",
+              "display_tackle_information": "undefined",
+              "display_timers": "undefined",
+              "display_unwrappable": "undefined",
+              "display_upgradeable": "undefined",
+              "display_weather": "undefined",
+              "display_weighable": "undefined",
+              "display_world_events": "undefined",
+              "display_worldmigrator": "undefined",
+              "display_yotb_appraisal": "undefined",
+              "display_yotb_winners": "undefined",
+              "domestication_information": "undefined",
+              "experimental_highlighting": true,
+              "follower_info": "undefined",
+              "followtext_insight_font_size": 28,
+              "food_effects": true,
+              "food_memory": "undefined",
+              "food_order": "interface",
+              "food_style": "long",
+              "food_units": true,
+              "fuel_highlighting": false,
+              "fuel_highlighting_color": "RED",
+              "fuel_verbosity": "undefined",
+              "growth_verbosity": "undefined",
+              "herd_information": "undefined",
+              "highlighting": true,
+              "highlighting_color": "GREEN",
+              "highlighting_darkness": true,
+              "hover_range_indicator": true,
+              "hoverer_insight_font_size": 30,
+              "hoverer_line_truncation": "None",
+              "hunt_indicator": "undefined",
+              "info_preload": "undefined",
+              "info_style": "text",
+              "insight_font": "UIFONT",
+              "inventorybar_insight_font_size": 25,
+              "item_worth": "undefined",
+              "itemtile_display": "percentages",
+              "klaus_sack_info": "undefined",
+              "klaus_sack_markers": "undefined",
+              "language": "automatic",
+              "lightningrod_range": 1,
+              "miniboss_indicator": true,
+              "naughtiness_verbosity": "undefined",
+              "nightmareclock_display": "undefined",
+              "notable_indicator": true,
+              "orchestrina_indicator": "undefined",
+              "pipspook_indicator": true,
+              "refresh_delay": "undefined",
+              "repair_values": "undefined",
+              "sinkhole_marks": 2,
+              "soil_moisture": 2,
+              "soil_nutrients": "undefined",
+              "soil_nutrients_needs_hat": "undefined",
+              "stewer_chef": "undefined",
+              "suspicious_marble_indicator": false,
+              "temperature_units": "game",
+              "text_coloring": true,
+              "time_style": "realtime_short",
+              "tumbleweed_info": "undefined",
+              "weapon_damage": "undefined",
+              "weather_detail": "undefined",
+              "wortox_soul_range": true,
+              "wx78_scanner_info": "undefined",
+              "信息控制": 0,
+              "指示器": 0,
+              "杂项": 0,
+              "格式": 0,
+              "调试": 0,
+              "食物相关": 0
+            },
+            "enabled": true
+          },
+          "workshop-2950657933": {
+            "configuration_options": {
+              "add_cklist1": [
+                "spoiled_food",
+                "poop",
+                "guano"
+              ],
+              "add_cklist2": [
+                "nightmarefuel",
+                "medal_tribute_symbol",
+                "boneshard"
+              ],
+              "add_cklist3": [],
+              "add_cklist4": [
+                "twigs"
+              ],
+              "add_cklist5": [
+                "silk",
+                "spidergland",
+                "sketch",
+                "blueprint"
+              ],
+              "ck_listtime1": 1,
+              "ck_listtime2": 3,
+              "ck_listtime3": 7,
+              "ck_listtime4": 15,
+              "ck_listtime5": 35
+            },
+            "enabled": true
+          },
+          "workshop-3046339764": {
+            "configuration_options": {
+              "antlion": true,
+              "birdcage": true,
+              "mermking": true,
+              "monkeyisland_portal": false,
+              "monkeyqueen": true,
+              "pigking": true
+            },
+            "enabled": true
+          },
+          "workshop-3223103565": {
+            "configuration_options": {
+              "SIB": false,
+              "SSB": false,
+              "mod_support_enabled": false,
+              "sort_bookstation": true,
+              "sort_chest": true,
+              "sort_dragonflychest": true
+            },
+            "enabled": true
+          }
+        }
+      },
+      "shards": {
+        "cave": {
+          "settings": {},
+          "world": {
+            "overrides": {
+              "kind": "cave",
+              "values": {
+                "boons": "often",
+                "grass": "often",
+                "grassgekkos": "never",
+                "krampus": "always",
+                "prefabswaps_start": "classic",
+                "reeds": "often",
+                "resettime": "none",
+                "sapling": "often",
+                "touchstone": "often"
+              }
+            }
+          }
+        },
+        "forest": {
+          "settings": {},
+          "world": {
+            "overrides": {
+              "kind": "forest",
+              "values": {
+                "antliontribute": "never",
+                "beefalo": "often",
+                "boons": "often",
+                "cactus": "often",
+                "grass": "often",
+                "grassgekkos": "never",
+                "krampus": "always",
+                "moon_starfish": "often",
+                "ocean_bullkelp": "often",
+                "prefabswaps_start": "classic",
+                "reeds": "often",
+                "resettime": "none",
+                "sapling": "often",
+                "tallbirds": "often",
+                "touchstone": "often",
+                "wildfires": "never"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "templates": [
+    {
+      "label": "纯净生存",
+      "name": "pure_survival",
+      "parts": [
+        "FOREST_CAVES"
+      ],
+      "preset": {
+        "settings": {
+          "pause_when_empty": true
+        }
+      },
+      "rooms": [
+        [
+          0,
+          29
+        ]
+      ]
+    },
+    {
+      "label": "纯净无尽",
+      "name": "pure_endless",
+      "parts": [
+        "FOREST_CAVES",
+        "ENDLESS"
+      ],
+      "preset": {
+        "settings": {
+          "pause_when_empty": true
+        }
+      },
+      "rooms": [
+        [
+          30,
+          59
+        ],
+        [
+          100,
+          100
+        ]
+      ]
+    },
+    {
+      "label": "半纯生存",
+      "name": "semi_survival",
+      "parts": [
+        "FOREST_CAVES",
+        "semi"
+      ],
+      "preset": {
+        "settings": {
+          "pause_when_empty": true
+        }
+      },
+      "rooms": [
+        [
+          60,
+          69
+        ]
+      ]
+    },
+    {
+      "label": "半纯无尽",
+      "name": "semi_endless",
+      "parts": [
+        "FOREST_CAVES",
+        "ENDLESS",
+        "semi"
+      ],
+      "preset": {
+        "settings": {
+          "pause_when_empty": true
+        }
+      },
+      "rooms": [
+        [
+          70,
+          99
+        ]
+      ]
+    },
+    {
+      "label": "挂皮肤",
+      "name": "afk",
+      "preset": {
+        "settings": {
+          "max_players": 64,
+          "max_snapshots": 9,
+          "pause_when_empty": true,
+          "tick_rate": 1,
+          "vote_enabled": false
+        },
+        "shards": {
+          "afk": {
+            "mods": {
+              "entries": {
+                "workshop-1981709850": {
+                  "configuration_options": {
+                    "character": "wendy",
+                    "clean_interval": 300,
+                    "dsc": true,
+                    "hasocean": false,
+                    "language": "ZH",
+                    "regen": false,
+                    "reroll_cd": 600,
+                    "showcounter": true
+                  },
+                  "enabled": true
+                }
+              }
+            },
+            "settings": {},
+            "world": {
+              "overrides": {
+                "kind": "forest",
+                "values": {
+                  "boons": "never",
+                  "fruitfly": "never",
+                  "has_ocean": true,
+                  "world_size": "small"
+                }
+              },
+              "settings_preset": "ENDLESS",
+              "worldgen_preset": "ENDLESS"
+            }
+          }
+        }
+      },
+      "rooms": [
+        [
+          200,
+          204
+        ]
+      ]
+    },
+    {
+      "label": "永夜生存",
+      "name": "lights_out_survival",
+      "parts": [
+        "FOREST_CAVES",
+        "LIGHTS_OUT_GENERATION",
+        "LIGHTS_OUT_SETTINGS"
+      ],
+      "preset": {
+        "settings": {
+          "pause_when_empty": true
+        }
+      },
+      "rooms": [
+        [
+          216,
+          217
+        ]
+      ]
+    },
+    {
+      "label": "永夜无尽",
+      "name": "lights_out_endless",
+      "parts": [
+        "FOREST_CAVES",
+        "LIGHTS_OUT_GENERATION",
+        "ENDLESS_SETTINGS",
+        "FOREST_ONLY_NIGHT"
+      ],
+      "preset": {
+        "settings": {
+          "pause_when_empty": true
+        }
+      },
+      "rooms": [
+        [
+          218,
+          219
+        ]
+      ]
+    },
+    {
+      "label": "岛屿冒险",
+      "name": "island_adventure",
+      "parts": [
+        "SHARDED"
+      ],
+      "preset": {
+        "mods": {
+          "entries": {
+            "workshop-1467214795": {
+              "configuration_options": {
+                "armorlimestonebuff": 0.8,
+                "mermlegs": true,
+                "newloot": true,
+                "newplayerboats": true,
+                "octopuskingtweak": true,
+                "octopustrade": true,
+                "windstaffbuff": 2,
+                "游戏功能": false,
+                "物品和建筑": false,
+                "生物改变": false
+              },
+              "enabled": true
+            },
+            "workshop-3435352667": {
+              "configuration_options": {
+                "devmode": false,
+                "droplootground": true,
+                "dynamicmusic": true,
+                "enable_walani": true,
+                "enable_wilbur": true,
+                "enable_woodlegs": true,
+                "gamemode_recipes": true,
+                "locale": false,
+                "pondfishable": true,
+                "quick_worthies": false,
+                "slotmachineloot": true,
+                "tuningmodifiers": true,
+                "waveforce": true,
+                "windgustable": "all",
+                "杂项": false,
+                "游戏功能": false,
+                "物品和建筑": false,
+                "生物改变": false,
+                "角色": false
+              },
+              "enabled": true
+            }
+          }
+        },
+        "settings": {
+          "max_players": 6,
+          "pause_when_empty": true
+        },
+        "shards": {
+          "shipwrecked": {
+            "settings": {},
+            "world": {
+              "settings_preset": "SHIPWRECKED_ENDLESS",
+              "worldgen_preset": "SHIPWRECKED_ENDLESS"
+            }
+          },
+          "volcano": {
+            "settings": {
+              "id": 2,
+              "is_master": false,
+              "master_server_port": 27017,
+              "name": "volcano",
+              "server_port": 11000
+            },
+            "world": {
+              "settings_preset": "SURVIVAL_VOLCANO_CLASSIC",
+              "worldgen_preset": "SURVIVAL_VOLCANO_CLASSIC"
+            }
+          }
+        }
+      },
+      "rooms": [
+        [
+          210,
+          212
+        ]
+      ]
+    },
+    {
+      "label": "云霄国度",
+      "name": "hamlet",
+      "preset": {
+        "settings": {
+          "max_players": 6,
+          "pause_when_empty": true
+        },
+        "shards": {
+          "hamlet": {
+            "mods": {
+              "entries": {
+                "workshop-3322803908": {
+                  "configuration_options": {},
+                  "enabled": true
+                }
+              }
+            },
+            "settings": {},
+            "world": {
+              "settings_preset": "PORKLAND_DEFAULT",
+              "worldgen_preset": "PORKLAND_DEFAULT"
+            }
+          }
+        }
+      },
+      "rooms": [
+        [
+          213,
+          215
+        ]
+      ]
+    },
+    {
+      "label": "冒险",
+      "name": "adventure",
+      "parts": [
+        "SHARDED"
+      ],
+      "preset": {
+        "settings": {
+          "pause_when_empty": true
+        },
+        "shards": {
+          "adventure": {
+            "mods": {
+              "entries": {
+                "workshop-1847959350": {
+                  "configuration_options": {
+                    "acoldreception": "2,3,4",
+                    "archipelago": "2,3,4,5",
+                    "autumnacoldreception": false,
+                    "autumnarchipelago": false,
+                    "autumndarkness": false,
+                    "autumnkingofwinter": false,
+                    "autumnthegameisafoot": false,
+                    "autumntwoworlds": false,
+                    "checkmate": "7",
+                    "darkness": "6",
+                    "dayacoldreception": false,
+                    "dayarchipelago": false,
+                    "daydarkness": false,
+                    "daykingofwinter": false,
+                    "daythegameisafoot": false,
+                    "daytwoworlds": false,
+                    "difficulty": 2,
+                    "experimentalcode": false,
+                    "kingofwinter": "2,3,4,5",
+                    "maxwellsdoor": "1",
+                    "null_option": 0,
+                    "repickcharacter": false,
+                    "sandboxpreconfigured": true,
+                    "springacoldreception": false,
+                    "springarchipelago": false,
+                    "springdarkness": false,
+                    "springkingofwinter": false,
+                    "springthegameisafoot": false,
+                    "springtwoworlds": false,
+                    "startseasonacoldreception": false,
+                    "startseasonarchipelago": false,
+                    "startseasondarkness": false,
+                    "startseasonkingofwinter": false,
+                    "startseasonthegameisafoot": false,
+                    "startseasontwoworlds": false,
+                    "summeracoldreception": false,
+                    "summerarchipelago": false,
+                    "summerdarkness": false,
+                    "summerkingofwinter": false,
+                    "summerthegameisafoot": false,
+                    "summertwoworlds": false,
+                    "thegameisafoot": "2,3,4,5",
+                    "twoworlds": "4,5",
+                    "winteracoldreception": false,
+                    "winterarchipelago": false,
+                    "winterdarkness": false,
+                    "winterkingofwinter": false,
+                    "winterthegameisafoot": false,
+                    "wintertwoworlds": false,
+                    "withocean": "oceanwormholes",
+                    "worldsizeacoldreception": false,
+                    "worldsizearchipelago": false,
+                    "worldsizedarkness": false,
+                    "worldsizekingofwinter": false,
+                    "worldsizethegameisafoot": false,
+                    "worldsizetwoworlds": false
+                  },
+                  "enabled": true
+                },
+                "workshop-756229217": {
+                  "configuration_options": {
+                    "ALLsave": true,
+                    "Ancient": 1,
+                    "Chests": 2,
+                    "DSlike": false,
+                    "Enemies": 1,
+                    "RegeneratePlayerHealth": 2,
+                    "RegeneratePlayerHunger": 0.25,
+                    "RegeneratePlayerSanity": 6,
+                    "Thulecite": 2,
+                    "adv_itemcarrysandbox": false,
+                    "agesave": true,
+                    "announcepickparts": false,
+                    "inventorysave": true,
+                    "inventorysavenumber": "all",
+                    "island_size_setting": "allsamesize",
+                    "min_players": "half",
+                    "newworld": true,
+                    "null_option": 0,
+                    "recipesave": true,
+                    "set_behaviour": 4,
+                    "spawntelemoonisland": true,
+                    "spawnteleworld": "forest",
+                    "statssave": false,
+                    "variate_islands": false,
+                    "variate_specialevent": 0,
+                    "variate_suck": true,
+                    "variateworld": false
+                  },
+                  "enabled": true
+                }
+              }
+            },
+            "settings": {},
+            "world": {
+              "overrides": {
+                "kind": "forest",
+                "values": {}
+              },
+              "settings_preset": "SURVIVAL_TOGETHER",
+              "worldgen_preset": "SURVIVAL_TOGETHER"
+            }
+          }
+        }
+      },
+      "rooms": [
+        [
+          205,
+          205
+        ]
+      ]
+    },
+    {
+      "label": "暴食",
+      "name": "gorge",
+      "parts": [
+        "QUAGMIRE",
+        "SHARDED"
+      ],
+      "preset": {
+        "mods": {
+          "entries": {
+            "workshop-1918927570": {
+              "configuration_options": {
+                "": 0,
+                "Gameplay": 0,
+                "Vote": 0,
+                "changablefemusic": true,
+                "fixed_gamemode": false,
+                "forceendmatch": false,
+                "gamemode": true,
+                "gamemodesign": false,
+                "kick": true,
+                "newsoil": false,
+                "perks": true,
+                "specialevents": false
+              },
+              "enabled": true
+            }
+          }
+        }
+      },
+      "rooms": [
+        [
+          206,
+          206
+        ]
+      ]
+    },
+    {
+      "label": "熔炉",
+      "name": "forge",
+      "parts": [
+        "LAVAARENA"
+      ],
+      "preset": {
+        "mods": {
+          "entries": {
+            "workshop-1938752683": {
+              "configuration_options": {
+                "ADJUST_FILTER": false,
+                "BATTLESTANDARD_EFFICIENCY": 1,
+                "COMMAND_SPAM_BAN_TIME": 10,
+                "DAMAGE_NUMBER_FONT_SIZE": 32,
+                "DAMAGE_NUMBER_HEIGHT": 40,
+                "DAMAGE_NUMBER_OPTIONS": "default",
+                "DAMAGE_NUMBER_PLAYERS": false,
+                "DEBUG": false,
+                "DEFAULT_FILTER": 1,
+                "DEFAULT_LOBBY_TAB": "news",
+                "DEFAULT_ROTATION": false,
+                "DIFFICULTY": "normal",
+                "DISPLAY_COLORED_STATS": true,
+                "DISPLAY_TARGET_BADGE": true,
+                "DISPLAY_TEAMMATES_DEBUFFS": false,
+                "Damage Number Options": 0,
+                "Detailed Summary Options": 0,
+                "EVENT_TRACKING": true,
+                "FORCE_START_DELAY_TIME": 30,
+                "FRIENDLY_FIRE": false,
+                "GAMETYPE": "forge",
+                "GIFT_SIDE": "right",
+                "Gameplay Settings": 0,
+                "HIDE_INDICATORS": true,
+                "JOINABLE_MIDMATCH": true,
+                "LOBBY_GEAR": true,
+                "Lobby Options": 0,
+                "MAX_MESSAGES": 100,
+                "MOB_ATTACK_RATE": 1,
+                "MOB_DAMAGE_DEALT": 1,
+                "MOB_DAMAGE_TAKEN": 1,
+                "MOB_DUPLICATOR": 1,
+                "MOB_HEALTH": 1,
+                "MOB_SIZE": 1,
+                "MOB_SPEED": 1,
+                "MODE": "reforged",
+                "Mutators": 0,
+                "NO_HUD": false,
+                "NO_REVIVES": false,
+                "NO_SLEEP": false,
+                "ONLY_SHOW_NONZERO_STATS": true,
+                "Other": 0,
+                "PING_KEYBIND": "KEY_R",
+                "PING_TRANSPARENCY": 100,
+                "PLAYER_DEBUFF_DISPLAY": "mini",
+                "Player HUD Options": 0,
+                "RESERVE_SLOTS": true,
+                "ROTATION": 0,
+                "SANDBOX": false,
+                "SERVER_ACHIEVEMENTS": false,
+                "SERVER_LEVEL": false,
+                "SHOW_CHAT_ICON": false,
+                "SPECTATORS_ONLY": true,
+                "SPECTATOR_ON_DEATH": false,
+                "VOTE_FORCE_START": true,
+                "VOTE_GAME_SETTINGS": true,
+                "VOTE_KICK": true,
+                "Visual Options": 0,
+                "Vote": 0,
+                "WAVESET": "swineclops"
+              },
+              "enabled": true
+            },
+            "workshop-2038128735": {
+              "configuration_options": {
+                "klaustrophobia": false
+              },
+              "enabled": true
+            },
+            "workshop-2633870801": {
+              "configuration_options": {
+                "Gameplay Settings": 0,
+                "MAP": "none",
+                "Other Settings": 0,
+                "WAVESET": "none",
+                "light_color_override": false
+              },
+              "enabled": true
+            },
+            "workshop-2961923603": {
+              "configuration_options": {},
+              "enabled": true
+            }
+          }
+        },
+        "settings": {
+          "autosaver_enabled": false,
+          "max_players": 6,
+          "tick_rate": 1
+        }
+      },
+      "rooms": [
+        [
+          207,
+          209
+        ]
+      ]
+    }
+  ]
+}

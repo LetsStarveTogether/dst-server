@@ -164,12 +164,13 @@ impl Observability {
                 .metrics
                 .as_ref()
                 .map(|settings| {
-                    sdk_transport(
+                    let exporter = sdk_transport(
                         opentelemetry_otlp::MetricExporter::builder().with_tonic(),
                         settings,
                     )?
                     .build()
-                    .map_err(|_| anyhow!("could not configure the OTLP metrics exporter"))
+                    .map_err(|_| anyhow!("could not configure the OTLP metrics exporter"))?;
+                    Ok((settings, exporter))
                 })
                 .transpose(),
         )?;
@@ -180,32 +181,32 @@ impl Observability {
                 .as_ref()
                 .map(|settings| {
                     settings.validate_batch(MAX_SPAN_QUEUE_SIZE)?;
-                    sdk_transport(
+                    let exporter = sdk_transport(
                         opentelemetry_otlp::SpanExporter::builder().with_tonic(),
                         settings,
                     )?
                     .build()
-                    .map_err(|_| anyhow!("could not configure the OTLP traces exporter"))
+                    .map_err(|_| anyhow!("could not configure the OTLP traces exporter"))?;
+                    Ok((settings, exporter))
                 })
                 .transpose(),
         )?;
         let health = Arc::new(crate::telemetry::health::ExporterHealth::new(
             outputs.as_ref().map(|(local, _)| local.clone()),
         ));
-        let metrics = metric_exporter.map(|exporter| {
+        let metrics = metric_exporter.map(|(settings, exporter)| {
             let reader = PeriodicReader::builder(exporters::Metrics {
                 inner: exporter,
                 health: health.clone(),
             })
-            .with_interval(config.metrics.as_ref().unwrap().schedule_delay)
+            .with_interval(settings.schedule_delay)
             .build();
             SdkMeterProvider::builder()
                 .with_resource(resource.clone())
                 .with_reader(reader)
                 .build()
         });
-        let traces = span_exporter.map(|exporter| {
-            let settings = config.traces.as_ref().unwrap();
+        let traces = span_exporter.map(|(settings, exporter)| {
             let batch = BatchConfigBuilder::default()
                 .with_max_queue_size(settings.queue_capacity)
                 .with_max_export_batch_size(settings.max_batch_records)

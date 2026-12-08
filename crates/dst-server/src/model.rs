@@ -7,7 +7,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Number, Value, json};
 
 pub const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
@@ -42,59 +42,8 @@ pub enum ErrorCode {
     Internal,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
-#[error("{message}")]
-#[serde(deny_unknown_fields)]
-pub struct Error {
-    pub code: ErrorCode,
-    pub message: String,
-    #[serde(default)]
-    pub details: Value,
-    #[serde(skip)]
-    requires_repair: bool,
-}
-
-impl Error {
-    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-            details: Value::Null,
-            requires_repair: false,
-        }
-    }
-
-    pub fn with_details(mut self, details: Value) -> Self {
-        self.details = details;
-        self
-    }
-
-    pub fn invalid(field: &str, message: impl Into<String>) -> Self {
-        Self::new(ErrorCode::Invalid, message).with_details(json!({ "field": field }))
-    }
-
-    pub(crate) fn configuration(field: &str, message: impl Into<String>) -> Self {
-        Self::invalid(field, message).requiring_repair()
-    }
-
-    pub(crate) fn requiring_repair(mut self) -> Self {
-        self.requires_repair = true;
-        self
-    }
-
-    pub(crate) fn requires_repair(&self) -> bool {
-        self.requires_repair
-    }
-
-    pub(crate) fn shutdown(code: ErrorCode) -> Self {
-        Self::new(code, "room shutdown is in progress").with_details(json!({"reason":"shutdown"}))
-    }
-
-    pub(crate) fn is_shutdown(&self) -> bool {
-        matches!(self.code, ErrorCode::Unknown | ErrorCode::NotReady)
-            && self.details["reason"] == "shutdown"
-    }
-}
+mod error;
+pub use error::{Error, ErrorContext, LocalDiagnostic, PublicError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -103,16 +52,13 @@ pub enum Scope {
     Shard,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    tag = "scope",
-    content = "shard",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-pub enum Target {
-    Room,
-    Shard(String),
+crate::validation::object! {
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    #[serde(tag = "scope", content = "shard", rename_all = "snake_case")]
+    pub enum Target {
+        Room,
+        Shard(String),
+    }
 }
 
 impl Target {
@@ -136,15 +82,45 @@ const SHARD: &[Scope] = &[Scope::Shard];
 const BOTH: &[Scope] = &[Scope::Room, Scope::Shard];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Countdown {
-    pub template: String,
-    #[serde(default = "notice_delay")]
-    pub delay: f64,
-    #[serde(default = "notice_interval")]
-    pub interval: f64,
-    #[serde(default)]
-    pub parameters: BTreeMap<String, Value>,
+#[serde(untagged, try_from = "Value")]
+pub enum CountdownParameter {
+    Text(String),
+    Number(Number),
+}
+
+// Serde's untagged enum buffer cannot represent integers wider than 64 bits.
+impl TryFrom<Value> for CountdownParameter {
+    type Error = &'static str;
+
+    fn try_from(value: Value) -> std::result::Result<Self, Self::Error> {
+        match value {
+            Value::String(text) => Ok(Self::Text(text)),
+            Value::Number(number) if number.as_f64().is_some() => Ok(Self::Number(number)),
+            _ => Err("countdown parameters must be text or finite numbers"),
+        }
+    }
+}
+
+impl CountdownParameter {
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Text(text) => text,
+            Self::Number(number) => number.as_str(),
+        }
+    }
+}
+
+crate::validation::object! {
+    #[derive(Debug, Clone, PartialEq, Serialize)]
+    pub struct Countdown {
+        pub template: String,
+        #[serde(default = "notice_delay")]
+        pub delay: f64,
+        #[serde(default = "notice_interval")]
+        pub interval: f64,
+        #[serde(default)]
+        pub parameters: BTreeMap<String, CountdownParameter>,
+    }
 }
 
 fn notice_delay() -> f64 {
@@ -153,14 +129,17 @@ fn notice_delay() -> f64 {
 fn notice_interval() -> f64 {
     30.0
 }
-fn one() -> u64 {
-    1
+
+pub(crate) fn gentleman_message() -> String {
+    crate::room_capnp::DEFAULT_GENTLEMAN_MESSAGE.to_owned()
 }
-fn hundred() -> u64 {
-    100
+
+pub(crate) fn gentleman_interval() -> f64 {
+    10.0
 }
-fn yes() -> bool {
-    true
+
+pub(crate) fn gentleman_delay() -> f64 {
+    120.0
 }
 
 fn default_notice(message: &str) -> Option<Countdown> {
@@ -181,23 +160,27 @@ fn restart_notice() -> Option<Countdown> {
 }
 
 fn mod_notice() -> Option<Countdown> {
-    default_notice("本房间{when}重启更新 MOD，预计耗时约 5 分钟，请提前安排游戏进度。")
+    default_notice(crate::policy::MOD_UPDATE_TEMPLATE)
 }
 
 impl Countdown {
-    pub fn validate(&self) -> Result<()> {
+    pub(crate) fn visit_template(
+        &self,
+        mut emit: impl FnMut(&str, Option<&str>) -> Result<()>,
+    ) -> Result<()> {
         text("notice.template", &self.template, MAX_SOURCE_BYTES)?;
         nonnegative("notice.delay", self.delay)?;
         positive_duration("notice.interval", self.interval)?;
+        let reserved = ["remaining", "minutes", "when"];
         for (name, value) in &self.parameters {
-            if ["remaining", "minutes", "when"].contains(&name.as_str()) {
+            if reserved.contains(&name.as_str()) {
                 return Err(Error::invalid(
                     "notice.parameters",
                     "reserved countdown parameter",
                 ));
             }
-            if !matches!(value, Value::String(_) | Value::Number(_))
-                || value.is_number() && !value.as_f64().is_some_and(f64::is_finite)
+            if let CountdownParameter::Number(number) = value
+                && number.as_f64().is_none()
             {
                 return Err(Error::invalid(
                     "notice.parameters",
@@ -205,40 +188,32 @@ impl Countdown {
                 ));
             }
         }
-        let mut chars = self.template.chars().peekable();
-        while let Some(character) = chars.next() {
-            if character == '{' {
-                if chars.peek() == Some(&'{') {
-                    chars.next();
-                    continue;
-                }
-                let mut name = String::new();
-                loop {
-                    match chars.next() {
-                        Some('}') => break,
-                        Some(character) => name.push(character),
-                        None => {
-                            return Err(Error::invalid(
-                                "notice.template",
-                                "unclosed countdown placeholder",
-                            ));
-                        }
-                    }
-                }
-                if !identifier_name(&name)
-                    || !["remaining", "minutes", "when"].contains(&name.as_str())
-                        && !self.parameters.contains_key(&name)
-                {
-                    return Err(Error::invalid(
-                        "notice.template",
-                        "unknown or invalid countdown placeholder",
-                    ));
-                }
-            } else if character == '}' && chars.next() != Some('}') {
-                return Err(Error::invalid("notice.template", "unmatched closing brace"));
+        let mut rest = self.template.as_str();
+        while let Some(index) = rest.find(['{', '}']) {
+            let (literal, tail) = rest.split_at(index);
+            if tail.starts_with("{{") || tail.starts_with("}}") {
+                emit(&rest[..=index], None)?;
+                rest = &tail[2..];
+                continue;
             }
+            let Some(field) = tail.strip_prefix('{') else {
+                return Err(Error::invalid("notice.template", "unmatched closing brace"));
+            };
+            let (name, next) = field.split_once('}').ok_or_else(|| {
+                Error::invalid("notice.template", "unclosed countdown placeholder")
+            })?;
+            if !identifier_name(name)
+                || !reserved.contains(&name) && !self.parameters.contains_key(name)
+            {
+                return Err(Error::invalid(
+                    "notice.template",
+                    "unknown or invalid countdown placeholder",
+                ));
+            }
+            emit(literal, Some(name))?;
+            rest = next;
         }
-        Ok(())
+        emit(rest, None)
     }
 }
 
@@ -274,13 +249,13 @@ pub struct MethodDescription {
 
 // One registry generates the enum and the metadata used by dispatch/discovery.
 macro_rules! requests {
-    ($($variant:ident { $($field:ident: $kind:ty $(= $default:expr)?),* $(,)? }
+    ($($variant:ident { $($(#[$attr:meta])* $field:ident: $kind:ty $(= $default:expr)?),* $(,)? }
         $(require_any($label:literal, $message:literal; $($alternative:ident),+))?
         => ($name:literal, $mutation:expr, $scopes:expr, $timeout:expr)),* $(,)?) => {
         #[derive(Debug, Clone, PartialEq, Serialize)]
         #[serde(tag = "method", content = "arguments")]
         pub enum Request {
-            $(#[serde(rename = $name)] $variant { $( $field: $kind ),* }),*
+            $(#[serde(rename = $name)] $variant { $($(#[$attr])* $field: $kind),* }),*
         }
 
         #[repr(usize)]
@@ -300,32 +275,31 @@ macro_rules! requests {
             alternatives: &[$($(stringify!($alternative)),+)?],
         }),*];
 
-        impl<'de> Deserialize<'de> for Request {
-            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-                let mut wire = WireRequest::deserialize(deserializer)?;
+        impl Request {
+            /// Decode a method's arguments and defaults. The envelope validates values and scope.
+            pub fn from_arguments(method: &str, mut arguments: Value) -> serde_json::Result<Self> {
+                use serde::de::Error as _;
+
                 // Decode the payload directly to retain arbitrary-precision JSON numbers.
-                match wire.method.as_str() {
+                match method {
                     $($name => {
                         #[derive(Deserialize)]
                         #[serde(deny_unknown_fields)]
                         struct Arguments { $($field: $kind),* }
-                        METHODS[MethodIndex::$variant as usize].apply_defaults(&mut wire.arguments)
-                            .map_err(serde::de::Error::custom)?;
-                        let Arguments { $($field),* } = serde_json::from_value(wire.arguments)
-                            .map_err(serde::de::Error::custom)?;
+                        METHODS[MethodIndex::$variant as usize].apply_defaults(&mut arguments)
+                            .map_err(serde_json::Error::custom)?;
+                        let Arguments { $($field),* } = serde_json::from_value(arguments)?;
                         Ok(Self::$variant { $($field),* })
                     }),*
-                    _ => Err(serde::de::Error::custom("unknown request method")),
+                    _ => Err(serde_json::Error::custom("unknown request method")),
                 }
             }
-        }
 
-        impl Request {
             pub fn metadata(&self) -> Method {
                 match self { $(Self::$variant { .. } => METHODS[MethodIndex::$variant as usize]),* }
             }
 
-            pub fn validate(&self) -> Result<()> {
+            fn validate_fields(&self) -> Result<()> {
                 match self {
                     $(Self::$variant { $($field),* } => {
                         $(if !($(schema::Supplied::supplied($alternative))||+) {
@@ -336,8 +310,20 @@ macro_rules! requests {
                     }),*
                 }
             }
+
+            pub fn userid(&self) -> Option<&str> {
+                match self {
+                    $(Self::$variant { $($field),* } => {
+                        let _ = ($($field,)*);
+                        requests!(@userid $(($field, $field)),*)
+                    }),*
+                }
+            }
         }
     };
+    (@userid (userid, $val:ident) $(, $rest:tt)*) => { Some($val.as_str()) };
+    (@userid ($other:ident, $_val:ident) $(, $rest:tt)*) => { requests!(@userid $($rest),*) };
+    (@userid) => { None };
     (@default $kind:ty, $default:expr) => { Some(|| {
         let value: $kind = $default;
         json!(value)
@@ -345,12 +331,22 @@ macro_rules! requests {
     (@default $kind:ty) => { None };
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WireRequest {
-    method: String,
-    #[serde(default = "empty_arguments")]
-    arguments: Value,
+crate::validation::object! {
+    #[derive(Serialize)]
+    struct WireRequest {
+        method: String,
+        #[serde(default = "empty_arguments")]
+        arguments: Value,
+    }
+}
+
+impl<'de> Deserialize<'de> for Request {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let wire = WireRequest::deserialize(deserializer)?;
+        Self::from_arguments(&wire.method, wire.arguments).map_err(serde::de::Error::custom)
+    }
 }
 
 fn empty_arguments() -> Value {
@@ -362,44 +358,53 @@ requests! {
     Start {} => ("start", true, ROOM, START_TIMEOUT),
     Stop { notice: Option<Countdown> = shutdown_notice() }
         => ("stop", true, ROOM, 230.0),
+    GentlemanShutdown {
+        message: String = gentleman_message(),
+        interval: f64 = gentleman_interval(),
+        delay: f64 = gentleman_delay(),
+    } => ("gentleman_shutdown", true, ROOM, 295.0),
     Restart { notice: Option<Countdown> = restart_notice() }
         => ("restart", true, ROOM, RESTART_TIMEOUT),
     Kill {} => ("kill", true, ROOM, STOP_TIMEOUT + OUTPUT_DRAIN_TIMEOUT),
     UpdateMods {
-        restart: bool = Default::default(),
+        restart: bool = false,
         notice: Option<Countdown> = mod_notice(),
     } => ("update_mods", true, ROOM, 7210.0),
     ReadConfiguration {} => ("read_configuration", false, ROOM, COMMAND_TIMEOUT),
-    Configure { configuration: Value, replace_permissions: bool = Default::default() }
-        => ("configure", true, ROOM, COMMAND_TIMEOUT),
+    Configure {
+        #[serde(serialize_with = "crate::settings::ClusterConfig::serialize_editable")]
+        configuration: Box<crate::settings::ClusterConfig>,
+        replace_permissions: bool = false,
+    } => ("configure", true, ROOM, COMMAND_TIMEOUT),
     EditConfiguration {
         changes: Vec<(String, Value)> = Default::default(),
         unset: Vec<String> = Default::default(),
     } require_any("changes", "provide changes or unset fields"; changes, unset)
         => ("edit_configuration", true, ROOM, COMMAND_TIMEOUT),
-    SetPolicy { policy: Value } => ("set_policy", true, ROOM, COMMAND_TIMEOUT),
+    SetPolicy { policy: crate::policy::Policy } => ("set_policy", true, ROOM, COMMAND_TIMEOUT),
     Execute { source: String } => ("execute", true, SHARD, COMMAND_TIMEOUT),
     ExecuteJson { source: String } => ("execute_json", true, SHARD, COMMAND_TIMEOUT),
     Evaluate { source: String } => ("evaluate", true, SHARD, COMMAND_TIMEOUT),
     ExecuteAll { source: String } => ("execute_all", true, ROOM, COMMAND_TIMEOUT),
     Announce {
         message: String,
-        count: u64 = one(),
+        count: u64 = 1,
         interval: f64 = notice_interval(),
     } => ("announce", true, ROOM, COMMAND_TIMEOUT),
     Save {} => ("save", true, ROOM, COMMAND_TIMEOUT),
+    SaveMapSnapshot {} => ("save_map_snapshot", true, ROOM, COMMAND_TIMEOUT),
     Pause { paused: bool } => ("pause", true, BOTH, COMMAND_TIMEOUT),
     Reset {} => ("reset", true, ROOM, RELOAD_TIMEOUT),
-    Rollback { count: u64 = one() }
+    Rollback { count: u64 = 1 }
         => ("rollback", true, ROOM, RELOAD_TIMEOUT),
     Regenerate {
         expected_session_id: Option<String>,
         require_empty: Option<bool>,
     } => ("regenerate", true, ROOM, RELOAD_TIMEOUT),
-    RegenerateShard { preserve_settings: bool = yes() }
+    RegenerateShard { preserve_settings: bool = true }
         => ("regenerate_shard", true, SHARD, RELOAD_TIMEOUT),
     Snapshots {
-        limit: u64 = hundred(),
+        limit: u64 = 100,
         before: Option<u64>,
     } => ("list_snapshots", false, BOTH, COMMAND_TIMEOUT),
     RollbackToDay { day: u64 } => ("rollback_to_day", true, ROOM, RELOAD_TIMEOUT),
@@ -437,13 +442,13 @@ requests! {
     KillPlayer { userid: String } => ("kill_player", true, BOTH, COMMAND_TIMEOUT),
     Revive { userid: String } => ("revive", true, BOTH, COMMAND_TIMEOUT),
     Despawn { userid: String } => ("despawn", true, BOTH, COMMAND_TIMEOUT),
-    Migrate { userid: String, shard_id: String, portal_id: u64 = one() }
+    Migrate { userid: String, shard_id: String, portal_id: u64 = 1 }
         => ("migrate", true, BOTH, COMMAND_TIMEOUT),
     Teleport { userid: String, x: f64, y: f64, z: f64 }
         => ("teleport", true, BOTH, COMMAND_TIMEOUT),
-    Give { userid: String, item: String, count: u64 = one() }
+    Give { userid: String, item: String, count: u64 = 1 }
         => ("give", true, BOTH, COMMAND_TIMEOUT),
-    Remove { userid: String, item: String, count: u64 = one() }
+    Remove { userid: String, item: String, count: u64 = 1 }
         => ("remove", true, BOTH, COMMAND_TIMEOUT),
     IsWhitelisted { userid: String } => ("is_whitelisted", false, ROOM, COMMAND_TIMEOUT),
     Whitelist { userid: String } => ("whitelist", true, ROOM, COMMAND_TIMEOUT),
@@ -459,11 +464,68 @@ requests! {
 }
 
 impl Request {
+    /// Give occupied rooms a two-minute countdown with reminders every ten seconds.
+    pub fn gentleman_shutdown() -> Self {
+        Self::GentlemanShutdown {
+            message: gentleman_message(),
+            interval: gentleman_interval(),
+            delay: gentleman_delay(),
+        }
+    }
+
+    pub(crate) fn gentleman_notice(&self) -> Option<Countdown> {
+        let Self::GentlemanShutdown {
+            message,
+            interval,
+            delay,
+        } = self
+        else {
+            return None;
+        };
+        Some(Countdown {
+            template: message.clone(),
+            interval: *interval,
+            delay: *delay,
+            parameters: BTreeMap::new(),
+        })
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.validate_fields()?;
+        if let Some(notice) = self.gentleman_notice() {
+            notice
+                .validate()
+                .map_err(|error| Error::invalid("message", error.message))?;
+        }
+        Ok(())
+    }
+
+    pub fn arguments(&self) -> Result<Value> {
+        self.validate()?;
+        serde_json::to_value(self)
+            .map(|mut request| request["arguments"].take())
+            .map_err(|_| Error::new(ErrorCode::Internal, "request serialization failed"))
+    }
+
     pub fn method(&self) -> &'static str {
         self.metadata().name
     }
     pub fn mutating(&self) -> bool {
         self.metadata().mutation
+    }
+
+    pub fn validate_for(&self, target: &Target) -> Result<()> {
+        target.validate()?;
+        self.validate()?;
+        if !self.metadata().scopes.contains(&target.scope()) {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "method is unavailable at the requested scope",
+            )
+            .with_details(json!({"method": self.method(), "target": target})));
+        }
+        self.completion_timeout()?;
+        Ok(())
     }
 
     pub fn completion_timeout(&self) -> Result<Duration> {
@@ -472,6 +534,7 @@ impl Request {
             Self::Announce {
                 count, interval, ..
             } => base + count.saturating_sub(1) as f64 * interval,
+            Self::GentlemanShutdown { delay, .. } => base - gentleman_delay() + delay,
             Self::Stop { notice } | Self::Restart { notice } | Self::UpdateMods { notice, .. } => {
                 base - notice_delay() - 10.0
                     + notice.as_ref().map_or(0.0, |notice| notice.delay + 10.0)
@@ -479,41 +542,6 @@ impl Request {
             _ => base,
         };
         positive_duration("completion_timeout", seconds)
-    }
-
-    pub fn arguments(&self) -> Result<Value> {
-        self.validate()?;
-        let mut value = serde_json::to_value(self)
-            .map_err(|_| Error::new(ErrorCode::Internal, "request serialization failed"))?;
-        Ok(value
-            .get_mut("arguments")
-            .map(Value::take)
-            .unwrap_or_else(|| json!({})))
-    }
-
-    pub fn userid(&self) -> Option<&str> {
-        match self {
-            Self::GetPlayer { userid }
-            | Self::Inventory { userid }
-            | Self::Kick { userid }
-            | Self::Ban { userid, .. }
-            | Self::IsBlocked { userid }
-            | Self::Unban { userid }
-            | Self::IsAdmin { userid }
-            | Self::SetAdmin { userid, .. }
-            | Self::SetVitals { userid, .. }
-            | Self::KillPlayer { userid }
-            | Self::Revive { userid }
-            | Self::Despawn { userid }
-            | Self::Migrate { userid, .. }
-            | Self::Teleport { userid, .. }
-            | Self::Give { userid, .. }
-            | Self::Remove { userid, .. }
-            | Self::IsWhitelisted { userid }
-            | Self::Whitelist { userid }
-            | Self::Unwhitelist { userid } => Some(userid),
-            _ => None,
-        }
     }
 }
 
@@ -534,13 +562,14 @@ pub struct Envelope {
     pub timeout: Option<f64>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UncheckedEnvelope {
-    target: Target,
-    request: Request,
-    #[serde(default)]
-    timeout: Option<f64>,
+crate::validation::object! {
+    #[derive(Serialize)]
+    struct UncheckedEnvelope {
+        target: Target,
+        request: Request,
+        #[serde(default)]
+        timeout: Option<f64>,
+    }
 }
 
 impl TryFrom<UncheckedEnvelope> for Envelope {
@@ -568,22 +597,10 @@ impl Envelope {
     }
 
     pub fn validate(&self) -> Result<()> {
-        self.target.validate()?;
-        self.request.validate()?;
-        if !self
-            .request
-            .metadata()
-            .scopes
-            .contains(&self.target.scope())
-        {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "method is unavailable at the requested scope",
-            )
-            .with_details(json!({"method": self.request.method(), "target": self.target})));
+        self.request.validate_for(&self.target)?;
+        if let Some(timeout) = self.timeout {
+            positive_duration("timeout", timeout)?;
         }
-        self.timeout()?;
-        self.request.completion_timeout()?;
         Ok(())
     }
 
@@ -805,7 +822,7 @@ pub struct OperationStatus {
 }
 
 impl OperationStatus {
-    pub(crate) fn complete(&mut self, result: &Result<Value>) {
+    pub(crate) fn complete<T>(&mut self, result: &Result<T>) {
         self.completed_at_ns = Some(crate::operation::timestamp());
         self.error = result.as_ref().err().map(|error| error.code);
     }

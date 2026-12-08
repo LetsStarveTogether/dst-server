@@ -8,18 +8,19 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::{
     compression_worker, configuration,
     native::{self, Kind, NativeFiles, Paths},
-    reader::Reader,
+    reader::{ArchiveFormat, Reader},
 };
 use crate::{
     configuration::{reserved_game_storage, validate_shard_name},
     files::{self, RoomLock, RoomReader},
     lua,
-    settings::{ClusterConfig, PERMISSION_FIELDS, event_game_mode},
+    maps::{MapFields, MapView, SnapshotRef},
+    saves,
+    settings::{ClusterConfig, PERMISSION_FIELDS, event_game_mode, types},
 };
 
 /// Cumulative layers applied to an existing, stopped room.
@@ -38,12 +39,12 @@ use crate::{
 )]
 #[serde(rename_all = "snake_case")]
 pub enum ImportLevel {
-    /// World and player saves only.
+    /// Replace world and player saves while keeping the destination configuration.
     Data,
-    /// Saves, Mods and world overrides.
+    /// Also replace Mod settings and world overrides.
     #[default]
     Runtime,
-    /// Also replace cluster.ini and server.ini.
+    /// Also replace cluster.ini and server.ini, including network settings and ports.
     All,
 }
 
@@ -51,6 +52,7 @@ pub enum ImportLevel {
 pub struct ImportedCluster {
     configuration: ClusterConfig,
     files: BTreeMap<PathBuf, Vec<u8>>,
+    worlds: BTreeMap<String, SnapshotRef>,
 }
 
 impl ImportedCluster {
@@ -79,85 +81,64 @@ impl ImportedCluster {
         level: ImportLevel,
     ) -> Result<ClusterConfig> {
         let room = RoomLock::try_acquire(destination)?;
-        let current = if level == ImportLevel::Data {
-            ClusterConfig::load(&room)?.as_value()
-        } else {
-            let paths = ["cluster.ini", "cluster_token.txt"]
-                .map(PathBuf::from)
-                .into_iter()
-                .chain(PERMISSION_FIELDS.map(|name| PathBuf::from(format!("{name}.txt"))))
-                .chain(
-                    room.shard_directories()?
-                        .into_iter()
-                        .map(|name| Path::new(&name).join("server.ini")),
-                );
-            let mut retained = BTreeMap::new();
-            for path in paths {
-                if let Some(bytes) = room.read_optional_bytes(&path)? {
-                    retained.insert(path, bytes);
-                }
-            }
-            ClusterConfig::read_files(&retained)?
-        };
-        let source = self.configuration.resolved();
-        if level != ImportLevel::All {
-            let from = source["settings"]["game_mode"].as_str().unwrap();
-            let to = current["settings"]["game_mode"]
-                .as_str()
-                .unwrap_or("survival");
-            ensure!(
-                event_game_mode(from) == event_game_mode(to),
-                "cannot apply {from} saves while keeping destination game mode {to}. Use level all to import the source game mode"
-            );
-        }
-        let shards = match_shards(&source, &current, level)?;
-        let imported = self.configuration.as_value();
-        let mut configuration = current;
-        if level >= ImportLevel::Runtime {
-            for field in ["mod_settings", "downloads"] {
-                configuration[field] = imported[field].clone();
-            }
-        }
-        if level == ImportLevel::All {
-            configuration["settings"] = imported["settings"].clone();
-        }
+        let source = self.configuration.data();
         let mut replaced = BTreeSet::new();
-        for (from, to) in &shards {
-            ensure!(
-                native::has_session_files(&self.files, from),
-                "shard {from} has no game saves to apply"
-            );
-            replaced.insert(Path::new(to).join("save"));
-            if level >= ImportLevel::Runtime {
-                for (field, file) in [
-                    ("mods", "modoverrides.lua"),
-                    ("world", "worldgenoverride.lua"),
-                    ("level", "leveldataoverride.lua"),
-                ] {
-                    configuration["shards"][to][field] = imported["shards"][from][field].clone();
-                    replaced.insert(Path::new(to).join(file));
+        let mut match_saves = |target: &types::ClusterConfig| -> Result<_> {
+            if level != ImportLevel::All {
+                let from = source.settings().game_mode();
+                let to = target.settings().game_mode();
+                ensure!(
+                    event_game_mode(&from) == event_game_mode(&to),
+                    "cannot apply {from} saves while keeping destination game mode {to}. Use level all to import the source game mode"
+                );
+            }
+            let shards = match_shards(source, target, level)?;
+            for (from, to) in &shards {
+                let snapshot = self
+                    .worlds
+                    .get(from)
+                    .with_context(|| format!("shard {from} has no game saves to apply"))?;
+                native::validate_world(&self.files, snapshot)?;
+                replaced.insert(Path::new(to).join("save"));
+            }
+            Ok(shards)
+        };
+        let (configuration, shards) = if level == ImportLevel::Data {
+            let target = ClusterConfig::load(&room)?;
+            let shards = match_saves(target.data())?;
+            (target, shards)
+        } else {
+            let mut target = ClusterConfig::load_base(&room)?;
+            let shards = match_saves(&target)?;
+            target.mod_settings.clone_from(&source.mod_settings);
+            target.downloads.clone_from(&source.downloads);
+            replaced.extend(["mods/modsettings.lua", crate::mods::SETUP].map(PathBuf::from));
+            if level == ImportLevel::All {
+                target.settings.clone_from(&source.settings);
+                replaced.insert(PathBuf::from("cluster.ini"));
+            }
+            for (from, to) in &shards {
+                let src = &source.shards[from];
+                let dst = target.shards.get_mut(to).expect("matched shard");
+                dst.mods.clone_from(&src.mods);
+                dst.world = Some(src.world());
+                dst.level = Some(src.level());
+                let directory = Path::new(to);
+                replaced.extend(
+                    [
+                        "modoverrides.lua",
+                        "worldgenoverride.lua",
+                        "leveldataoverride.lua",
+                    ]
+                    .map(|file| directory.join(file)),
+                );
+                if level == ImportLevel::All {
+                    dst.settings.clone_from(&src.settings);
+                    replaced.insert(directory.join("server.ini"));
                 }
             }
-            if level == ImportLevel::All {
-                configuration["shards"][to]["settings"] =
-                    imported["shards"][from]["settings"].clone();
-                replaced.insert(Path::new(to).join("server.ini"));
-            }
-        }
-        if level >= ImportLevel::Runtime {
-            replaced.extend(
-                [
-                    "mods/modsettings.lua",
-                    "mods/dedicated_server_mods_setup.lua",
-                ]
-                .map(PathBuf::from),
-            );
-        }
-        if level == ImportLevel::All {
-            replaced.insert(PathBuf::from("cluster.ini"));
-        }
-        let configuration = ClusterConfig::from_value(configuration)?;
-        let effective = configuration.resolved();
+            (ClusterConfig::from_data(target)?, shards)
+        };
         let mut changes = BTreeMap::new();
         let mut paths = Paths::default();
         for (path, bytes) in &self.files {
@@ -166,14 +147,27 @@ impl ImportedCluster {
             if let Some(name) = path.iter().next().and_then(|part| part.to_str())
                 && let Some(to) = shards.get(name)
             {
-                let encoded = effective["shards"][to]["settings"]["encode_user_path"] == true;
+                let encoded = configuration.data().shards[to].settings.encode_user_path();
                 let converted = native::player_path(path, encoded)?;
-                destination = Path::new(to).join(converted.iter().skip(1).collect::<PathBuf>());
+                let relative = converted.strip_prefix(name)?;
+                destination = Path::new(to).join(relative);
+                if relative.starts_with("save/world_presets") {
+                    if level == ImportLevel::Data {
+                        continue;
+                    }
+                    if let Some(current) = native::read_preset(&room, &destination)? {
+                        ensure!(
+                            current == *bytes,
+                            "different world preset already exists at {}",
+                            destination.display()
+                        );
+                        continue;
+                    }
+                }
                 if path == &Path::new(name).join("save/shardindex") {
                     contents = Cow::Owned(native::sanitize_shard_index(
                         lua::parse_return_table(std::str::from_utf8(bytes)?)?,
                         encoded,
-                        native::Conversion::Import,
                     )?);
                 }
             }
@@ -184,16 +178,18 @@ impl ImportedCluster {
             }
         }
         let mut state = room.read_state()?;
-        let original = state.clone();
+        let original_len = state.len();
         for key in ["agent_run", "recovery", "policy_state"] {
             state.remove(key);
         }
-        if state != original {
+        if state.len() != original_len {
             replaced.insert(PathBuf::from(files::STATE_FILE));
-            changes.insert(
-                PathBuf::from(files::STATE_FILE),
-                Cow::Owned(serde_json::to_vec(&state)?),
-            );
+            if !state.is_empty() {
+                changes.insert(
+                    PathBuf::from(files::STATE_FILE),
+                    Cow::Owned(files::encode_state(&state)?),
+                );
+            }
         }
         room.replace_import(&changes, &replaced)?;
         Ok(configuration)
@@ -201,8 +197,8 @@ impl ImportedCluster {
 }
 
 fn match_shards(
-    source: &Value,
-    target: &Value,
+    source: &types::ClusterConfig,
+    target: &types::ClusterConfig,
     level: ImportLevel,
 ) -> Result<BTreeMap<String, String>> {
     #[derive(Clone, Copy)]
@@ -211,15 +207,14 @@ fn match_shards(
         Name,
         Role,
     }
-    let source = source["shards"].as_object().unwrap();
-    let target = target["shards"].as_object().unwrap();
-    let master = |shard: &Value| shard["settings"]["is_master"].as_bool().unwrap_or(true);
+    let source = &source.shards;
+    let target = &target.shards;
     // DST always uses ID 1 for the master. An unconfigured secondary gets its ID in game.
-    let id = |shard: &Value| {
-        if master(shard) {
+    let id = |shard: &types::ShardConfig| {
+        if shard.settings.is_master() {
             Some(1)
         } else {
-            shard["settings"]["id"].as_u64()
+            shard.settings.id()
         }
     };
     ensure!(
@@ -241,16 +236,17 @@ fn match_shards(
             if matches!(by, Match::Id) && source_id.is_none() {
                 continue;
             }
+            let master = shard.settings.is_master();
             if matches!(by, Match::Name)
                 && target
                     .get(name)
-                    .is_some_and(|existing| master(shard) != master(existing))
+                    .is_some_and(|existing| master != existing.settings.is_master())
             {
                 bail!("shard {name} has a different master role in the destination");
             }
             let mut candidates = target.iter().filter(|(candidate, existing)| {
                 !matched.values().any(|used| used == *candidate)
-                    && master(shard) == master(existing)
+                    && master == existing.settings.is_master()
                     && match by {
                         Match::Name => name == *candidate,
                         Match::Id => source_id == id(existing),
@@ -290,43 +286,30 @@ pub enum ImportSource {
 /// Detect the layout, rebuild configuration and normalize saves entirely in memory.
 pub async fn import_cluster(source: ImportSource) -> Result<ImportedCluster> {
     compression_worker(move || {
-        let directory;
-        let (files, local) = match source {
+        let files = match source {
             ImportSource::Path(path) if std::fs::symlink_metadata(&path)?.is_dir() => {
                 let root = directory_root(&path)?;
-                directory = RoomReader::open(root)?;
-                (
-                    NativeFiles::read_directory(&directory, native::Conversion::Import)?,
-                    Some(&directory),
-                )
+                let directory = RoomReader::open(root)?;
+                let (files, shards) =
+                    NativeFiles::read_directory(&directory, native::Conversion::Import)?;
+                configuration::import(files, &shards, Some(&directory), |files, paths| {
+                    files.read_presets(&directory, paths)
+                })?
             }
-            ImportSource::Path(path) => {
-                let parent = RoomReader::open(
-                    path.parent()
-                        .filter(|path| !path.as_os_str().is_empty())
-                        .unwrap_or(Path::new(".")),
-                )?;
-                (
-                    read_archive(parent.open_regular(Path::new(
-                        path.file_name().context("archive path has no filename")?,
-                    ))?)?,
-                    None,
-                )
-            }
-            ImportSource::Archive(file) => (read_archive(file)?, None),
+            ImportSource::Path(path) => read_archive(open_archive_path(&path)?)?,
+            ImportSource::Archive(file) => read_archive(file)?,
         };
-        let configuration = configuration::configuration(&files)?;
-        let mut files = files.normalize(configuration, None, native::Conversion::Import, local)?;
         let configuration = files.configuration()?;
-        files.entries.extend(
-            configuration
-                .files()?
-                .into_iter()
-                .map(|(path, text)| (path, text.into_bytes())),
-        );
+        let worlds = files.worlds;
+        let mut files = files.entries;
+        // The destination's empty credentials and permission lists are never archive members.
+        for field in std::iter::once("cluster_token").chain(PERMISSION_FIELDS) {
+            files.insert(PathBuf::from(format!("{field}.txt")), Vec::new());
+        }
         Ok(ImportedCluster {
             configuration,
-            files: files.entries,
+            files,
+            worlds,
         })
     })
     .await
@@ -473,9 +456,55 @@ impl Entry {
             size,
         })
     }
+
+    fn verify_header(&self, reader: &mut Reader<'_>) -> Result<()> {
+        ensure!(
+            reader.next()?.as_ref() == Some(self),
+            "archive changed during map read"
+        );
+        Ok(())
+    }
+
+    fn check_size(&self, relative: &Path, limit: usize) -> Result<()> {
+        ensure!(
+            self.size <= limit as u64,
+            "{} exceeds {limit} bytes",
+            relative.display()
+        );
+        Ok(())
+    }
+
+    fn read_bytes(&self, reader: &mut Reader<'_>) -> Result<Vec<u8>> {
+        let mut bytes = Vec::with_capacity(self.size as usize);
+        reader.take(self.size + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 == self.size,
+            "archive entry length is inconsistent"
+        );
+        Ok(bytes)
+    }
 }
 
-fn read_archive(mut file: File) -> Result<NativeFiles> {
+fn open_archive_path(path: &Path) -> Result<File> {
+    let parent = RoomReader::open(
+        path.parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?;
+    parent.open_regular(Path::new(
+        path.file_name().context("archive path has no filename")?,
+    ))
+}
+
+struct ArchiveDirectory {
+    format: ArchiveFormat,
+    entries: Vec<Entry>,
+    paths: Paths,
+    root: PathBuf,
+    shards: BTreeSet<String>,
+}
+
+fn inspect_archive(file: &mut File) -> Result<ArchiveDirectory> {
     ensure!(
         file.metadata()?.is_file(),
         "archive stream must be a regular file"
@@ -489,47 +518,58 @@ fn read_archive(mut file: File) -> Result<NativeFiles> {
     file.read_exact(&mut magic)
         .context("read archive signature")?;
     file.rewind()?;
-    if magic == *b"7z\xbc\xaf\x27\x1c" {
-        // libarchive does not expose 7z deletion entries or Windows reparse points.
-        let archive = sevenz_rust2::Archive::read(&mut file, &sevenz_rust2::Password::empty())?;
-        ensure!(
-            archive.files.len() <= native::MAX_ENTRIES,
-            "archive has too many entries"
-        );
-        for entry in archive.files {
-            ensure!(
-                !entry.is_anti_item
-                    && (!entry.has_windows_attributes || entry.windows_attributes & 0x400 == 0),
-                "archive links and deletion entries are unsupported"
-            );
-            Entry::new(
-                &entry.name,
-                entry.is_directory,
-                entry.size,
-                entry
-                    .has_windows_attributes
-                    .then_some(entry.windows_attributes >> 16),
+    let format = ArchiveFormat::detect(&magic);
+    match format {
+        ArchiveFormat::SevenZ => {
+            // libarchive does not expose 7z deletion entries or Windows reparse points.
+            let archive = sevenz_rust2::Archive::read_with_memory_limit(
+                file,
+                &sevenz_rust2::Password::empty(),
+                128 * 1024, // KiB each for header buffers and decoder dictionaries.
             )?;
+            ensure!(
+                archive.files.len() <= native::MAX_ENTRIES,
+                "archive has too many entries"
+            );
+            for entry in archive.files {
+                ensure!(
+                    !entry.is_anti_item
+                        && (!entry.has_windows_attributes || entry.windows_attributes & 0x400 == 0),
+                    "archive links and deletion entries are unsupported"
+                );
+                Entry::new(
+                    &entry.name,
+                    entry.is_directory,
+                    entry.size,
+                    entry
+                        .has_windows_attributes
+                        .then_some(entry.windows_attributes >> 16),
+                )?;
+            }
         }
-    } else if magic.starts_with(b"PK") {
-        super::zip::preflight_directory(&mut file, native::MAX_BYTES, native::MAX_ENTRIES)?;
-    } else if magic == *b"Rar!\x1a\x07" {
-        check_rar(&mut file)?;
-    } else if magic.starts_with(&[0x1f, 0x8b]) {
-        // libarchive's gzip filter does not validate the CRC or uncompressed size.
-        let decoder = flate2::read::MultiGzDecoder::new(&mut file);
-        ensure!(
-            std::io::copy(
-                &mut decoder.take(native::MAX_BYTES + 1),
-                &mut std::io::sink()
-            )? <= native::MAX_BYTES,
-            "archive exceeds the unpacked byte limit"
-        );
+        ArchiveFormat::Zip => {
+            super::zip::preflight_directory(file, native::MAX_BYTES, native::MAX_ENTRIES)?;
+        }
+        ArchiveFormat::Rar => {
+            check_rar(file)?;
+        }
+        ArchiveFormat::GzipTar => {
+            // libarchive's gzip filter does not validate the CRC or uncompressed size.
+            let decoder = flate2::read::MultiGzDecoder::new(&mut *file);
+            ensure!(
+                std::io::copy(
+                    &mut decoder.take(native::MAX_BYTES + 1),
+                    &mut std::io::sink()
+                )? <= native::MAX_BYTES,
+                "archive exceeds the unpacked byte limit"
+            );
+        }
+        ArchiveFormat::Tar => {}
     }
     file.rewind()?;
     let mut entries = Vec::new();
     {
-        let mut reader = Reader::open(&mut file, &magic)?;
+        let mut reader = Reader::open(file, format)?;
         let mut bytes = 0;
         while let Some(entry) = reader.next()? {
             bytes += entry.size;
@@ -566,23 +606,44 @@ fn read_archive(mut file: File) -> Result<NativeFiles> {
         children.iter().map(String::as_str),
         |marker| Ok(paths.entry_type(&root.join(marker))),
     )?;
-    let mut files = NativeFiles::default();
-    for (path, directory) in paths.entries() {
+    for (path, _) in paths.entries() {
         if let Ok(relative) = path.strip_prefix(&root)
             && !relative.as_os_str().is_empty()
         {
             native::validate_path(relative)?;
-            if native::selected(relative, &shards) {
-                files.observe(relative, directory)?;
-            }
+        }
+    }
+    Ok(ArchiveDirectory {
+        format,
+        entries,
+        paths,
+        root,
+        shards,
+    })
+}
+
+fn read_archive(mut file: File) -> Result<NativeFiles> {
+    let ArchiveDirectory {
+        format,
+        entries,
+        paths,
+        root,
+        shards,
+    } = inspect_archive(&mut file)?;
+    let mut files = NativeFiles::default();
+    for (path, directory) in paths.entries() {
+        if let Ok(relative) = path.strip_prefix(&root)
+            && native::selected(relative, &shards)
+        {
+            files.observe(relative, directory)?;
         }
     }
     drop(paths);
     file.rewind()?;
-    let mut reader = Reader::open(&mut file, &magic)?;
-    for entry in entries {
+    let mut reader = Reader::open(&mut file, format)?;
+    for entry in &entries {
         ensure!(
-            reader.next()?.as_ref() == Some(&entry),
+            reader.next()?.as_ref() == Some(entry),
             "archive changed during import"
         );
         if entry.directory {
@@ -607,7 +668,172 @@ fn read_archive(mut file: File) -> Result<NativeFiles> {
         }
     }
     ensure!(reader.next()?.is_none(), "archive changed during import");
-    Ok(files)
+    drop(reader);
+    // A solid archive may store presets before their references.
+    configuration::import(files, &shards, None, |files, mut presets| {
+        if presets.is_empty() {
+            return Ok(());
+        }
+        file.rewind()?;
+        let mut reader = Reader::open(&mut file, format)?;
+        for entry in entries {
+            ensure!(
+                reader.next()?.as_ref() == Some(&entry),
+                "archive changed during import"
+            );
+            if let Ok(path) = entry.path.strip_prefix(&root)
+                && presets.remove(path)
+            {
+                ensure!(
+                    !entry.directory && entry.size <= files::MAX_FILE_BYTES as u64,
+                    "invalid world preset file {}",
+                    path.display()
+                );
+                read_file(files, path, entry.size, &mut reader)?;
+                if presets.is_empty() {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Read a single verified archive member. Solid archives may need to traverse earlier members.
+fn read_member(
+    file: &mut File,
+    archive: &ArchiveDirectory,
+    relative: &Path,
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
+    let path = archive.root.join(relative);
+    let Some(mode) = archive.paths.entry_type(&path) else {
+        return Ok(None);
+    };
+    ensure!(
+        mode == libc::S_IFREG,
+        "{} must be a regular archive file",
+        relative.display()
+    );
+    file.rewind()?;
+    let mut reader = Reader::open(file, archive.format)?;
+    for entry in &archive.entries {
+        entry.verify_header(&mut reader)?;
+        if entry.path == path {
+            entry.check_size(relative, limit)?;
+            return entry.read_bytes(&mut reader).map(Some);
+        }
+    }
+    bail!("archive changed during map read");
+}
+
+fn scan_latest(
+    file: &mut File,
+    archive: &ArchiveDirectory,
+    start: &SnapshotRef,
+    fields: &MapFields,
+) -> Result<MapView> {
+    let mut directory = start.world_file()?;
+    directory.pop();
+    let session = archive.root.join(&directory);
+    let mut selected = start.clone();
+    let mut latest: Option<(u64, Result<MapView>)> = None;
+    file.rewind()?;
+    let mut reader = Reader::open(file, archive.format)?;
+    for entry in &archive.entries {
+        entry.verify_header(&mut reader)?;
+        let Ok(path) = entry.path.strip_prefix(&session) else {
+            continue;
+        };
+        let mut parts = path.iter();
+        let Some(name) = parts.next().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(id) = saves::checked_snapshot_id(name)? else {
+            continue;
+        };
+        if id > start.snapshot || latest.as_ref().is_some_and(|(best, _)| id <= *best) {
+            continue;
+        }
+        // Archive order is arbitrary. Only a newer complete snapshot can supersede a bad one.
+        let relative = directory.join(name);
+        let result = if entry.directory || parts.next().is_some() {
+            Err(anyhow::anyhow!(
+                "{} must be a regular archive file",
+                relative.display()
+            ))
+        } else if let Err(error) = entry.check_size(&relative, dst_worldgen::MAX_SAVE_BYTES) {
+            Err(error)
+        } else {
+            selected.snapshot = id;
+            entry
+                .read_bytes(&mut reader)
+                .and_then(|bytes| selected.project_complete(&bytes, fields))
+        };
+        if let Some(result) = result.transpose() {
+            latest = Some((id, result));
+        }
+    }
+    ensure!(reader.next()?.is_none(), "archive changed during map read");
+    latest
+        .with_context(|| format!("no complete world snapshot in {}", directory.display()))?
+        .1
+}
+
+pub(crate) async fn read_map_archive(
+    path: PathBuf,
+    shard: String,
+    snapshot: Option<u64>,
+    fields: MapFields,
+) -> Result<MapView> {
+    compression_worker(move || {
+        crate::configuration::validate_configured_shard_name(&shard)?;
+        let mut file = open_archive_path(&path)?;
+        let archive = inspect_archive(&mut file)?;
+        ensure!(
+            archive.shards.contains(&shard),
+            "unknown archive shard {shard}"
+        );
+        let index = Path::new(&shard).join("save/shardindex");
+        let index = read_member(&mut file, &archive, &index, files::MAX_FILE_BYTES)?
+            .with_context(|| format!("missing {}", index.display()))?;
+        let session = lua::shard_session_id(std::str::from_utf8(&index)?)?
+            .with_context(|| format!("shard {shard} has no saved session"))?;
+        let mut incomplete = 0;
+        crate::maps::select_snapshot(
+            &shard,
+            session,
+            snapshot,
+            |directory| {
+                Ok(archive
+                    .paths
+                    .children(&archive.root.join(directory))
+                    .map(|(path, _)| path.file_name().unwrap().to_str().unwrap().to_owned())
+                    .collect())
+            },
+            |selected| {
+                // One in-progress save is common. Avoid rewinding solid archives for every older save.
+                if incomplete == 2 {
+                    return scan_latest(&mut file, &archive, selected, &fields).map(Some);
+                }
+                let Some(world) = read_member(
+                    &mut file,
+                    &archive,
+                    &selected.world_file()?,
+                    dst_worldgen::MAX_SAVE_BYTES,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let map = selected.project_complete(&world, &fields)?;
+                if map.is_none() {
+                    incomplete += 1;
+                }
+                Ok(map)
+            },
+        )
+    })
+    .await
 }
 
 fn read_file(files: &mut NativeFiles, path: &Path, size: u64, reader: &mut dyn Read) -> Result<()> {
@@ -677,9 +903,16 @@ mod tests {
 
     #[test]
     fn shard_matching_uses_ids_for_multiple_secondaries_and_rejects_ambiguity() {
-        let shard = |master, id| json!({"settings":{"is_master":master,"id":id}});
-        let mut source = json!({"shards":{"Master":shard(true, 1),"Caves":shard(false, 2),"Extra":shard(false, 3)}});
-        let mut target = json!({"shards":{"Surface":shard(true, 1),"Below":shard(false, 3),"Under":shard(false, 2)}});
+        let cluster = |master: &str, second: &str, third: &str| {
+            serde_json::from_value::<types::ClusterConfig>(json!({"shards": {
+                (master): {"settings": {}},
+                (second): {"settings": {"is_master": false, "id": 2}},
+                (third): {"settings": {"is_master": false, "id": 3}},
+            }}))
+            .unwrap()
+        };
+        let mut source = cluster("Master", "Caves", "Extra");
+        let target = cluster("Surface", "Under", "Below");
         assert_eq!(
             match_shards(&source, &target, ImportLevel::Runtime).unwrap(),
             BTreeMap::from([
@@ -688,15 +921,16 @@ mod tests {
                 ("Extra".into(), "Below".into()),
             ])
         );
-        source["shards"]["Caves"]["settings"]["id"] = Value::Null;
-        source["shards"]["Extra"]["settings"]["id"] = Value::Null;
+        let swapped = cluster("Surface", "Extra", "Caves");
+        assert_eq!(
+            match_shards(&source, &swapped, ImportLevel::All).unwrap()["Caves"],
+            "Caves"
+        );
+        for shard in source.shards.values_mut() {
+            shard.settings.id = None;
+        }
         assert!(match_shards(&source, &target, ImportLevel::Runtime).is_err());
-        let master = target["shards"]
-            .as_object_mut()
-            .unwrap()
-            .remove("Surface")
-            .unwrap();
-        target["shards"]["Caves"] = master;
+        let target = cluster("Caves", "Under", "Below");
         assert!(
             match_shards(&source, &target, ImportLevel::All)
                 .unwrap_err()

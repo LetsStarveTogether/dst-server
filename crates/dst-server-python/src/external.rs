@@ -1,13 +1,17 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
 
-use dst_server::external::{self, KleiConfig, Platform, Region, RoomQuery};
-use pyo3::{exceptions::PyValueError, prelude::*};
-use serde_json::Value;
+use dst_server::{
+    external::{self, KleiConfig, Platform, Region, RoomQuery},
+    model,
+};
+use pyo3::{exceptions::PyValueError, prelude::*, types::PyMapping};
+use pyo3_async_runtimes::tokio::future_into_py;
+use serde::{Serialize, de::DeserializeOwned};
 
-use crate::{from_python, py_error, to_python};
+use crate::{PyJson, deserialize_py, from_python, py_error};
 
-#[pyclass(name = "KleiClient", module = "dst_server._native")]
-struct KleiClient {
+#[pyclass(module = "dst_server._native")]
+pub(super) struct KleiClient {
     inner: Arc<external::KleiClient>,
 }
 
@@ -17,9 +21,12 @@ fn duration(seconds: f64, field: &str) -> PyResult<Duration> {
     })
 }
 
-fn regions(values: Option<Vec<String>>) -> PyResult<Vec<Region>> {
+fn parse_or_all<T>(values: Option<Vec<String>>, all: &[T]) -> PyResult<Vec<T>>
+where
+    T: FromStr<Err = model::Error> + Clone,
+{
     values.map_or_else(
-        || Ok(Region::ALL.to_vec()),
+        || Ok(all.to_vec()),
         |values| {
             values
                 .iter()
@@ -29,21 +36,31 @@ fn regions(values: Option<Vec<String>>) -> PyResult<Vec<Region>> {
     )
 }
 
-fn platforms(values: Option<Vec<String>>) -> PyResult<Vec<Platform>> {
-    values.map_or_else(
-        || Ok(Platform::ALL.to_vec()),
-        |values| {
-            values
-                .iter()
-                .map(|value| value.parse().map_err(py_error))
-                .collect()
-        },
-    )
+fn serialized(value: impl Serialize) -> PyResult<PyJson> {
+    PyJson::serialize_with(value, "Klei response could not be converted")
 }
 
-fn serialized(value: serde_json::Result<Value>) -> PyResult<Py<PyAny>> {
-    let value = value.map_err(|_| PyValueError::new_err("Klei response could not be converted"))?;
-    Python::attach(|py| to_python(py, value))
+fn search_filter<T: Default + DeserializeOwned>(
+    value: Option<&Bound<'_, PyMapping>>,
+) -> PyResult<T> {
+    match value {
+        Some(value) => deserialize_py(value),
+        None => Ok(T::default()),
+    }
+}
+
+/// Read the static fields in a Klei room's data string without executing Lua.
+#[pyfunction]
+pub(super) fn parse_room_data(source: &str) -> PyResult<PyJson> {
+    let fields = external::parse_room_data(source).map_err(py_error)?;
+    Ok(PyJson(fields.into()))
+}
+
+/// Decode progress from a room's data and season, including missing or invalid data.
+#[pyfunction]
+#[pyo3(signature = (data, season=None))]
+pub(super) fn parse_room_progress(data: Option<&str>, season: Option<&str>) -> PyResult<PyJson> {
+    serialized(external::parse_room_progress(data, season))
 }
 
 #[pymethods]
@@ -93,7 +110,7 @@ impl KleiClient {
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.inner.clone();
         let version_type = version_type.to_owned();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        future_into_py(py, async move {
             client
                 .get_latest_build(&version_type)
                 .await
@@ -103,18 +120,30 @@ impl KleiClient {
 
     fn get_versions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            serialized(serde_json::to_value(
-                client.get_versions().await.map_err(py_error)?,
-            ))
+        future_into_py(py, async move {
+            serialized(client.get_versions().await.map_err(py_error)?)
+        })
+    }
+
+    #[pyo3(signature = (branch="release"))]
+    fn get_version_summary<'py>(
+        &self,
+        py: Python<'py>,
+        branch: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        let branch = branch.to_owned();
+        future_into_py(py, async move {
+            serialized(client.get_version_summary(&branch).await)
         })
     }
 
     fn get_regions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            client.get_regions().await.map_err(py_error)
-        })
+        future_into_py(
+            py,
+            async move { client.get_regions().await.map_err(py_error) },
+        )
     }
 
     #[pyo3(signature = (region, platform="Steam"))]
@@ -127,10 +156,8 @@ impl KleiClient {
         let region = region.parse().map_err(py_error)?;
         let platform = platform.parse().map_err(py_error)?;
         let client = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            serialized(serde_json::to_value(
-                client.lobby(region, platform).await.map_err(py_error)?,
-            ))
+        future_into_py(py, async move {
+            serialized(client.lobby(region, platform).await.map_err(py_error)?)
         })
     }
 
@@ -142,10 +169,8 @@ impl KleiClient {
     ) -> PyResult<Bound<'py, PyAny>> {
         let region = region.parse().map_err(py_error)?;
         let client = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            serialized(serde_json::to_value(
-                client.room(&row_id, region).await.map_err(py_error)?,
-            ))
+        future_into_py(py, async move {
+            serialized(client.room(&row_id, region).await.map_err(py_error)?)
         })
     }
 
@@ -156,13 +181,11 @@ impl KleiClient {
         regions: Option<Vec<String>>,
         platforms: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let regions = self::regions(regions)?;
-        let platforms = self::platforms(platforms)?;
+        let regions = parse_or_all(regions, &Region::ALL)?;
+        let platforms = parse_or_all(platforms, &Platform::ALL)?;
         let client = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            serialized(serde_json::to_value(
-                client.get_lobbies(&regions, &platforms).await,
-            ))
+        future_into_py(py, async move {
+            serialized(client.get_lobbies(&regions, &platforms).await)
         })
     }
 
@@ -171,28 +194,70 @@ impl KleiClient {
         py: Python<'py>,
         rooms: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let value = from_python(rooms)?;
-        let rooms: Vec<RoomQuery> = serde_json::from_value(value).map_err(|_| {
-            PyValueError::new_err("rooms must contain row_id and supported region fields")
+        let rooms = from_python(rooms)?;
+        // Serde also accepts positional structs and object-encoded enum variants.
+        if rooms
+            .as_array()
+            .is_none_or(|items| items.iter().any(|room| !room["region"].is_string()))
+        {
+            return Err(PyValueError::new_err(
+                "rooms must contain mappings with a region string",
+            ));
+        }
+        let rooms: Vec<RoomQuery> = serde_json::from_value(rooms).map_err(|_| {
+            PyValueError::new_err("each room must contain only row_id and a supported region")
         })?;
         let client = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            serialized(serde_json::to_value(
-                client.get_rooms(rooms).await.map_err(py_error)?,
-            ))
+        future_into_py(py, async move {
+            serialized(client.get_rooms(rooms).await.map_err(py_error)?)
         })
     }
 
     fn discover_rooms<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            serialized(serde_json::to_value(
-                client.discover_rooms().await.map_err(py_error)?,
-            ))
+        future_into_py(py, async move {
+            serialized(client.discover_rooms().await.map_err(py_error)?)
         })
     }
-}
 
-pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<KleiClient>()
+    #[pyo3(signature = (r#where=None, *, regions=None, platforms=None))]
+    fn search_lobbies<'py>(
+        &self,
+        py: Python<'py>,
+        r#where: Option<&Bound<'_, PyMapping>>,
+        regions: Option<Vec<String>>,
+        platforms: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let regions = parse_or_all(regions, &Region::ALL)?;
+        let platforms = parse_or_all(platforms, &Platform::ALL)?;
+        let filter = search_filter(r#where)?;
+        let client = self.inner.clone();
+        future_into_py(py, async move {
+            let result = client.search_lobbies(&regions, &platforms, &filter).await;
+            serialized(result.map_err(py_error)?)
+        })
+    }
+
+    #[pyo3(signature = (r#where=None, *, regions=None, platforms=None))]
+    fn search_rooms<'py>(
+        &self,
+        py: Python<'py>,
+        r#where: Option<&Bound<'_, PyMapping>>,
+        regions: Option<Vec<String>>,
+        platforms: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let regions = parse_or_all(regions, &Region::ALL)?;
+        let platforms = parse_or_all(platforms, &Platform::ALL)?;
+        if let Some(value) = r#where
+            && value.contains("lobby")?
+        {
+            value.get_item("lobby")?.cast::<PyMapping>()?;
+        }
+        let filter = search_filter(r#where)?;
+        let client = self.inner.clone();
+        future_into_py(py, async move {
+            let result = client.search_rooms(&regions, &platforms, &filter).await;
+            serialized(result.map_err(py_error)?)
+        })
+    }
 }

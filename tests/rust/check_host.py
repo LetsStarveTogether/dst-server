@@ -1,27 +1,32 @@
 """Exercise the installed native Host with disposable rooms and service fixtures."""
 
 # All child programs and credentials below are disposable test fixtures.
-# ruff: file-ignore[suspicious-subprocess-import, subprocess-without-shell-equals-true, hardcoded-password-func-arg, hardcoded-password-string, pytest-assert-in-except]
+# ruff: file-ignore[hardcoded-password-argument, hardcoded-password-string]
 
 import asyncio
 import json
-import subprocess
 import sys
 import tempfile
+from collections import UserList, deque
 from pathlib import Path
 
-from dst_server import DstError
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _check_helpers import (
+    assert_raises,
+    run_cli,
+    write_executable,
+)
+from dst_server import DstError, Manager, RoomId
 from dst_server.host import Host
 from dst_server.logs import JournalQuery
-from dst_server.settings import Room, build_template
-
-
-def executable(directory: Path, name: str, body: str) -> Path:
-    path = directory / name
-    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
-    path.chmod(0o755)
-    return path
-
+from dst_server.management import (
+    Countdown,
+    EditOperation,
+    HostStatus,
+    RoomDefinition,
+    UnitStatus,
+)
+from dst_server.settings import ClusterSettings, Policy, Room, build_template
 
 SYSTEMCTL = """
 import pathlib, sys
@@ -35,6 +40,15 @@ if 'show' in sys.argv:
         sys.exit(1)
     print(f'Id={unit}\\nLoadState=loaded\\nActiveState=inactive\\n'
           'SubState=dead\\nJob=0\\nResult=success')
+"""
+
+COMPLETE_MODS = """
+if 'start' in sys.argv and sys.argv[-1] == 'dst-002.service':
+    import json
+    control = path.parent / 'rooms/002/.dst-server.json'
+    state = json.loads(control.read_text())
+    del state['policy_state']['mods']
+    control.write_text(json.dumps(state))
 """
 
 JOURNAL = """
@@ -104,6 +118,7 @@ async def check_offline_failure(host: Host, root: Path) -> None:
     control_path.write_text(json.dumps(control))
     offline = await host.status(1)
     assert offline["game"] is None
+    assert offline["recovery"] is not None
     assert offline["recovery"]["last_failure"] == failure
 
 
@@ -122,11 +137,144 @@ async def check_journal(host: Host, *, user: bool) -> None:
         assert record.message == "Agent stdout"
 
 
-async def check(directory: Path) -> tuple[Path, Path, Path]:  # ruff: ignore[too-many-statements]
+async def check_permissions(host: Host, root: Path) -> None:
+    assert await host.set_admin(1, "KU_test_user", enabled=True) is None
+    blocklist = root / "001/blocklist.txt"
+    native_ban = b"KU_banned\xba\xba1790989763\xba\xbaRoom \xff\xba\n"
+    blocklist.write_bytes(native_ban)
+    await host.edit_fields(1, [("/cluster/settings/cluster_name", "Updated name")])
+    assert blocklist.read_bytes() == native_ban
+    assert await host.blocklist(1) == ["KU_banned"]
+    assert await host.is_blocked(1, "KU_banned")
+    assert not await host.is_blocked(1, "KU_absent")
+    assert await host.ban(1, "KU_second") is None
+    assert await host.blocklist(1) == ["KU_banned", "KU_second"]
+    assert blocklist.read_bytes() == native_ban + b"KU_second\n"
+    assert await host.ban(1, "KU_banned") is None
+    assert blocklist.read_bytes() == native_ban + b"KU_second\n"
+    assert (await host.read_permissions(1))["adminlist"] == ["KU_test_user"]
+    assert await host.is_admin(1, "KU_test_user")
+    assert await host.set_admin(1, "KU_test_user", enabled=False) is None
+    assert not await host.is_admin(1, "KU_test_user")
+    assert await host.unban(1, "KU_banned") is None
+    assert await host.unban(1, "KU_banned") is None
+    assert not await host.is_blocked(1, "KU_banned")
+
+
+async def check_policy(host: Host) -> None:
+    for policy in ({}, frozendict(), Policy()):
+        assert await host.batch([], {"operation": "set_policy", "policy": policy}) == []
+    with assert_raises(ValueError, match="policy"):
+        await host.batch([], {"operation": "set_policy", "policy": ClusterSettings()})
+    changes = [("/policy", ClusterSettings())]
+    with assert_raises(ValueError, match="Policy"):
+        await host.edit_fields(1, changes)
+    with assert_raises(ValueError, match="Policy"):
+        await host.batch([], {"operation": "edit", "changes": changes})
+    with assert_raises(ValueError, match="Policy"):
+        await host.call(1, "edit_configuration", {"changes": changes})
+    with assert_raises(ValueError, match="ClusterConfig"):
+        await host.call(1, "configure", {"configuration": Policy()})
+    with assert_raises(ValueError, match="policy"):
+        await host.batch(
+            [],
+            {
+                "operation": "call",
+                "request": {
+                    "method": "set_policy",
+                    "arguments": {"policy": ClusterSettings()},
+                },
+            },
+        )
+    notice: Countdown = {"template": "Update", "parameters": {"policy": "scheduled"}}
+    assert await host.batch([], {"operation": "update_mods", "notice": notice}) == []
+
+
+async def check_edits(host: Host) -> None:
+    request: EditOperation = {
+        "operation": "edit",
+        "changes": deque([("/policy/timezone", "UTC")]),
+        "unset": UserList(["/template"]),
+    }
+    (entry,) = await host.batch([1], request)
+    result = entry["result"]
+    assert result["ok"]
+    assert result["value"]["template"] is None
+    assert result["value"]["policy"]["timezone"] == "UTC"
+
+    restore: EditOperation = {
+        "operation": "edit",
+        "changes": UserList([("/template", "pure_survival")]),
+        "unset": deque(["/policy/timezone"]),
+    }
+    async with Manager({"local": host}) as manager:
+        (row,) = await manager.batch([RoomId("local", 1)], restore)
+    assert row.status == "done"
+    assert row.value is not None
+    assert row.value["template"] == "pure_survival"
+    assert row.value["policy"]["timezone"] == "local"
+
+
+async def check_lifecycle(host: Host, root: Path, systemctl: Path) -> None:
+    statuses = await host.batch([2, 299, 1], {"operation": "status", "game": False})
+    assert [entry["number"] for entry in statuses] == [2, 299, 1]
+    assert [entry["result"]["ok"] for entry in statuses] == [True, False, True]
+    statuses = await host.list()
+    assert [entry["number"] for entry in statuses] == [1, 2]
+    for entry in statuses:
+        result = entry["result"]
+        assert result["ok"]
+        status = result["value"]
+        assert status.keys() == HostStatus.__required_keys__
+        assert status["active"] == "inactive"
+        (unit,) = status["units"].values()
+        assert unit.keys() == UnitStatus.__required_keys__
+        assert unit["name"] in status["units"]
+        assert unit["active"] == status["active"]
+    host.rooms.save(definition(299))
+    assert host.rooms.numbers() == [1, 2, 299]
+    statuses = await host.list()
+    assert [entry["number"] for entry in statuses] == [1, 2]
+    assert (await host.status(1))["active"] == "inactive"
+    await check_offline_failure(host, root)
+
+    trace = systemctl.with_suffix(".trace")
+    before = trace.read_bytes()
+    for numbers in ([1, 1], [300], [True]):
+        with assert_raises(ValueError, message="invalid batch was accepted"):
+            await host.batch(numbers, {"operation": "stop", "wait": False})
+    with assert_raises(DstError) as unsupported:
+        await host.batch([1, 2], {"operation": "call", "request": {"method": "world"}})
+    assert unsupported.value.code == "unsupported"
+    with assert_raises(DstError) as invalid:
+        await host.announce(1, "notice", count=1000, interval=1e18)
+    assert invalid.value.code == "invalid"
+    assert invalid.value.details == {"field": "completion_timeout"}
+    assert trace.read_bytes() == before
+
+    submitted = await host.start(1, wait=False)
+    assert submitted == {"number": 1, "action": "start", "waiting": True}
+    restarted = await host.restart(1, wait=False)
+    assert restarted["action"] == "restart"
+    stopped = await host.stop(1)
+    assert stopped["active"] == "inactive"
+    commands = trace.read_text(encoding="utf-8")
+    for action in ("start", "restart", "stop"):
+        assert f"--no-block {action} -- dst-001.service" in commands
+    notice: Countdown = {
+        "template": "Updating {count} mods",
+        "parameters": {"count": 2},
+    }
+    update = await host.update_mods(2, notice=notice)
+    assert update == {"restarted": False, "verification_pending": False}
+
+
+async def check(directory: Path) -> tuple[Path, Path, Path]:
     root, units = directory / "rooms", directory / "units"
-    systemctl = executable(directory, "systemctl", SYSTEMCTL)
-    journalctl = executable(directory, "journalctl", JOURNAL)
+    systemctl = write_executable(directory, "systemctl", SYSTEMCTL + COMPLETE_MODS)
+    journalctl = write_executable(directory, "journalctl", JOURNAL)
     async with Host(root, units, systemctl=systemctl, journalctl=journalctl) as host:
+        await check_policy(host)
         created = await host.create(definition(1))
         assert created.number == 1
         assert host.rooms.numbers() == [1]
@@ -135,7 +283,7 @@ async def check(directory: Path) -> tuple[Path, Path, Path]:  # ruff: ignore[too
         assert created.dump(secrets=True)["cluster"]["token"] == "host-fixture-token"
 
         updated = await host.edit_fields(
-            1, [("/cluster/settings/cluster_name", "Native host room")]
+            1, deque([("/cluster/settings/cluster_name", "Native host room")])
         )
         assert updated.get("/cluster/settings/cluster_name") == "Native host room"
         assert (await host.load(1)).get("/cluster/token") != "host-fixture-token"
@@ -144,89 +292,44 @@ async def check(directory: Path) -> tuple[Path, Path, Path]:  # ruff: ignore[too
         )
 
         before = (root / "001/cluster.ini").read_bytes()
-        try:
+        with assert_raises(ValueError, message="invalid configuration was accepted"):
             await host.edit_fields(1, [("/cluster/settings/max_players", 0)])
-        except ValueError:
-            pass
-        else:
-            message = "invalid configuration was accepted"
-            raise AssertionError(message)
         assert (root / "001/cluster.ini").read_bytes() == before
 
-        assert await host.set_admin(1, "KU_test_user", enabled=True) is None
-        blocklist = root / "001/blocklist.txt"
-        native_ban = b"KU_banned\xba\xba1790989763\xba\xbaRoom \xff\xba\n"
-        blocklist.write_bytes(native_ban)
-        await host.edit_fields(1, [("/cluster/settings/cluster_name", "Updated name")])
-        assert blocklist.read_bytes() == native_ban
-        assert await host.blocklist(1) == ["KU_banned"]
-        assert await host.is_blocked(1, "KU_banned")
-        assert not await host.is_blocked(1, "KU_absent")
-        assert await host.ban(1, "KU_second") is None
-        assert await host.blocklist(1) == ["KU_banned", "KU_second"]
-        assert blocklist.read_bytes() == native_ban + b"KU_second\n"
-        assert await host.ban(1, "KU_banned") is None
-        assert blocklist.read_bytes() == native_ban + b"KU_second\n"
-        assert (await host.read_permissions(1))["adminlist"] == ["KU_test_user"]
-        assert await host.is_admin(1, "KU_test_user")
-        assert await host.set_admin(1, "KU_test_user", enabled=False) is None
-        assert not await host.is_admin(1, "KU_test_user")
-        assert await host.unban(1, "KU_banned") is None
-        assert await host.unban(1, "KU_banned") is None
-        assert not await host.is_blocked(1, "KU_banned")
+        await check_edits(host)
+        await check_permissions(host, root)
 
         outcomes = await host.provision([definition(1), definition(2)])
         assert [entry["number"] for entry in outcomes] == [1, 2]
-        assert [entry["result"]["ok"] for entry in outcomes] == [False, True]
+        duplicate, provisioned = (entry["result"] for entry in outcomes)
+        assert not duplicate["ok"]
+        assert duplicate["error"] == {
+            "code": "invalid",
+            "message": "room already exists",
+        }
+        assert provisioned["ok"]
+        assert provisioned["value"].keys() == RoomDefinition.__required_keys__
+        assert provisioned["value"]["number"] == 2
         assert "host-fixture-token" not in json.dumps(outcomes)
         assert host.rooms.numbers() == [1, 2]
 
-        statuses = await host.batch([2, 299, 1], {"operation": "status", "game": False})
-        assert [entry["number"] for entry in statuses] == [2, 299, 1]
-        assert [entry["result"]["ok"] for entry in statuses] == [True, False, True]
-        statuses = await host.list()
-        assert [entry["number"] for entry in statuses] == [1, 2]
-        assert all(entry["result"]["ok"] for entry in statuses)
-        assert statuses[0]["result"]["value"]["active"] == "inactive"
-        host.rooms.save(definition(299))
-        assert host.rooms.numbers() == [1, 2, 299]
-        statuses = await host.list()
-        assert [entry["number"] for entry in statuses] == [1, 2]
-        assert (await host.status(1))["active"] == "inactive"
-        await check_offline_failure(host, root)
-
-        trace = systemctl.with_suffix(".trace")
-        before = trace.read_bytes()
-        for numbers in ([1, 1], [300], [True]):
-            try:
-                await host.batch(numbers, {"operation": "stop", "wait": False})
-            except ValueError:
-                pass
-            else:
-                message = "invalid batch was accepted"
-                raise AssertionError(message)
-        assert trace.read_bytes() == before
-
-        await host.start(1, wait=False)
-        await host.restart(1, wait=False)
-        assert (await host.stop(1))["active"] == "inactive"
-        commands = trace.read_text(encoding="utf-8")
-        for action in ("start", "restart", "stop"):
-            assert f"--no-block {action} -- dst-001.service" in commands
-
+        await check_lifecycle(host, root, systemctl)
         await check_journal(host, user=False)
         await check_journal(
             Host(root, units, journalctl=journalctl, user=True), user=True
         )
-        assert (await host.diagnose(1))["logs"]["records"]
+        report = await host.diagnose(1)
+        assert "logs" in report
+        assert report["logs"]["records"][0]["fields"]["MESSAGE"] == "Agent stdout"
 
-        try:
+        for invalid in ([], False, 0, ""):
+            with assert_raises(ValueError, match="arguments must be an object"):
+                await host.call(1, "status", invalid)  # ty: ignore[invalid-argument-type]
+        with assert_raises(
+            DstError, message="missing Agent connection succeeded"
+        ) as raised:
             await host.call(1, "status")
-        except DstError as error:
-            assert error.code
-        else:
-            message = "missing Agent connection succeeded"
-            raise AssertionError(message)
+        assert raised.value.code
 
     return root, units, systemctl
 
@@ -248,13 +351,7 @@ def main() -> None:
             "--systemctl",
             str(systemctl),
         ]
-        result = subprocess.run(
-            [*command, "status", "--room", "1,299", "--service-only"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
+        result = run_cli([*command, "status", "--room", "1,299", "--service-only"])
         assert result.returncode == 1, result.stderr
         assert [entry["result"]["ok"] for entry in json.loads(result.stdout)] == [
             True,
@@ -272,13 +369,7 @@ def main() -> None:
         assert host.is_managed(2)
         assert not host.is_managed(298)
         for arguments in (["list"], ["status", "--all", "--service-only"]):
-            result = subprocess.run(
-                [*command, *arguments],
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=30,
-            )
+            result = run_cli([*command, *arguments], check=True)
             listed = json.loads(result.stdout)
             assert [entry["number"] for entry in listed] == [1, 2]
             assert all(entry["result"]["ok"] for entry in listed)
@@ -292,13 +383,7 @@ def main() -> None:
                 == "agent_interrupted"
             )
         assert asyncio.run(host.status(2, game=False)) == damaged_status
-        result = subprocess.run(
-            [*command, "stop", "--all", "--no-wait"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
+        result = run_cli([*command, "stop", "--all", "--no-wait"])
         assert result.returncode == 1
         assert [
             (row["number"], row["result"]["ok"]) for row in json.loads(result.stdout)
@@ -309,35 +394,18 @@ def main() -> None:
         mod_config = root / "002" / "forest" / "modoverrides.lua"
         mod_config.write_text("PRIVATE_VALUE has invalid syntax")
         problem = asyncio.run(host.status(2, game=False))["configuration_error"]
+        assert problem is not None
         assert str(mod_config) in problem
         assert "PRIVATE_VALUE" not in problem
-        result = subprocess.run(
-            [*command, "stop", "--all", "--no-wait"],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=30,
-        )
+        result = run_cli([*command, "stop", "--all", "--no-wait"], check=True)
         assert [entry["number"] for entry in json.loads(result.stdout)] == [1, 2]
         trace = systemctl.with_suffix(".trace").read_bytes()
         command[command.index(str(root))] = str(root.with_name("other-rooms"))
-        result = subprocess.run(
-            [*command, "stop", "--all", "--no-wait"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
+        result = run_cli([*command, "stop", "--all", "--no-wait"])
         assert result.returncode == 1
         assert systemctl.with_suffix(".trace").read_bytes() == trace
         command[command.index(str(units))] = str(units.with_name("other-units"))
-        result = subprocess.run(
-            [*command, "stop", "--room", "1", "--no-wait"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
+        result = run_cli([*command, "stop", "--room", "1", "--no-wait"])
         assert result.returncode == 1
         assert "no managed Quadlet" in result.stdout
         assert systemctl.with_suffix(".trace").read_bytes() == trace

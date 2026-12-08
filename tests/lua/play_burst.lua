@@ -21,7 +21,10 @@ return function(entity, advance, frames)
     end
     for _, guest in ipairs(guests) do assert(guest.components.eater:Eat(food)) end
     assert(#frames == 4)
-    local function record(i) return json.decode(frames[i]:sub(10)) end
+    local function record(i)
+        assert(frames[i]:sub(1, 9) == "DST_OTEL|")
+        return json.decode(frames[i]:sub(10))
+    end
     CanEntityBecomeCorpse = function() return false end
     NotifyPlayerProgress = function() end
     local function kill(victim)

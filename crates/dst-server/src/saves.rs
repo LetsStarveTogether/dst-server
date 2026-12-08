@@ -3,14 +3,17 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
     configuration::Cluster,
+    driver::Runtime,
     files::{self, RoomReader},
     lua,
+    model::{self, Error, ErrorCode, MAX_SAFE_INTEGER},
     policy::PolicyState,
-    recovery::RecoveryState,
+    recovery::{RecoveryState, Snapshot},
 };
 
 pub(crate) fn indexed_session(index: &Value) -> Result<Option<&str>> {
@@ -26,7 +29,7 @@ pub(crate) fn indexed_session(index: &Value) -> Result<Option<&str>> {
     )
 }
 
-fn checked_session<S: AsRef<str>>(session: Option<S>) -> Result<Option<S>> {
+pub(crate) fn checked_session<S: AsRef<str>>(session: Option<S>) -> Result<Option<S>> {
     let Some(id) = session
         .as_ref()
         .map(AsRef::as_ref)
@@ -41,6 +44,91 @@ fn checked_session<S: AsRef<str>>(session: Option<S>) -> Result<Option<S>> {
         "invalid shard session ID"
     );
     Ok(session)
+}
+
+// Secondary shards receive the master's snapshot as a net_uint and ignore zero.
+pub(crate) fn valid_save_target(id: u64) -> bool {
+    (1..=u64::from(u32::MAX)).contains(&id)
+}
+
+/// Sample the master first. A coordinated save can roll back a secondary that is ahead.
+pub(crate) fn save_snapshot(
+    shard: &str,
+    session: &str,
+    runtime: &Runtime,
+    master: Option<u64>,
+) -> model::Result<u64> {
+    if runtime.session_id != session {
+        return Err(Error::new(
+            ErrorCode::StaleReference,
+            format!("world session changed on {shard} before save"),
+        ));
+    }
+    let snapshot = runtime.snapshot;
+    if master.is_none() && !valid_save_target(snapshot) {
+        return Err(Error::new(
+            ErrorCode::Protocol,
+            format!("invalid save snapshot ID {snapshot} on {shard}"),
+        ));
+    }
+    if let Some(target) = master
+        && snapshot > target
+    {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "a secondary snapshot is ahead of the master; saving could roll it backward",
+        )
+        .with_details(serde_json::json!({
+            "shard":shard,"snapshot_id":snapshot,"master_snapshot_id":target
+        })));
+    }
+    Ok(snapshot)
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct SnapshotPage {
+    pub session_id: String,
+    pub snapshots: Vec<Snapshot>,
+    pub has_more: bool,
+}
+
+impl SnapshotPage {
+    pub(crate) fn parse(
+        shard: &str,
+        reply: Value,
+        limit: u64,
+        mut before: Option<u64>,
+    ) -> model::Result<Self> {
+        let invalid = || Error::new(ErrorCode::Protocol, "invalid native snapshot catalog");
+        if !reply.is_object() {
+            return Err(invalid());
+        }
+        let page: Self = serde_json::from_value(reply).map_err(|_| invalid())?;
+        if page.snapshots.len() as u64 > limit || (page.has_more && page.snapshots.is_empty()) {
+            return Err(invalid());
+        }
+        for snapshot in &page.snapshots {
+            if snapshot.snapshot_id > MAX_SAFE_INTEGER
+                || before.is_some_and(|id| snapshot.snapshot_id >= id)
+            {
+                return Err(Error::new(
+                    ErrorCode::Protocol,
+                    "invalid native snapshot identifier",
+                ));
+            }
+            before = Some(snapshot.snapshot_id);
+            if let Some(file) = &snapshot.world_file
+                && !snapshot_file(shard, &page.session_id, file)
+                    .is_ok_and(|(id, _)| id == snapshot.snapshot_id)
+            {
+                return Err(Error::new(
+                    ErrorCode::Protocol,
+                    "native snapshot path does not match its session and ID",
+                ));
+            }
+        }
+        Ok(page)
+    }
 }
 
 pub(crate) fn checked_snapshot_id(name: &str) -> Result<Option<u64>> {
@@ -184,7 +272,7 @@ impl WorldHistory {
         latest: impl FnOnce(&Path) -> Result<u64>,
         has_children: impl FnOnce(&Path) -> Result<bool>,
         mut exists: impl FnMut(&Path) -> Result<bool>,
-    ) -> Result<()> {
+    ) -> Result<Option<u64>> {
         let save = Path::new(shard).join("save");
         let sessions = save.join("session");
         let index = self.root.join(&save).join("shardindex");
@@ -207,7 +295,7 @@ impl WorldHistory {
                     )?;
                 }
             }
-            return Ok(());
+            return Ok(Some(head));
         }
         ensure!(
             !has_children(&sessions)?,
@@ -239,7 +327,7 @@ impl WorldHistory {
             "{} selects no session for a previously recovered shard",
             index.display()
         );
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -268,4 +356,25 @@ pub(crate) fn check_worlds(room: &RoomReader, cluster: &Cluster) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[test]
+fn snapshot_page_checks_the_exclusive_cursor_and_limit_including_player_only_entries() {
+    let page = serde_json::json!({
+        "session_id":"SESSION",
+        "snapshots":[
+            {"snapshot_id":5, "world_file":null},
+            {"snapshot_id":2, "world_file":"session/SESSION/0000000002"}
+        ],
+        "has_more":true
+    });
+    for (limit, before) in [(1, None), (2, Some(5)), (2, Some(4))] {
+        let error = SnapshotPage::parse("Master", page.clone(), limit, before)
+            .err()
+            .unwrap();
+        assert_eq!(error.code, ErrorCode::Protocol);
+    }
+    let page = SnapshotPage::parse("Master", page, 2, Some(6)).unwrap();
+    assert!(page.snapshots[0].world_file.is_none());
+    assert_eq!(page.snapshots[1].snapshot_id, 2);
 }

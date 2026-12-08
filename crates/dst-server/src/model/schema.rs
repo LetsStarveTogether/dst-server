@@ -1,8 +1,9 @@
 //! Generate discovery metadata from the same field types and defaults used to decode requests.
 use super::{
     Countdown, Error, MAX_SAFE_INTEGER, MAX_SOURCE_BYTES, Method, MethodDescription, Result,
-    finite, identifier, integer, positive_duration, text,
+    finite, identifier, integer, nonnegative, positive_duration, text,
 };
+use crate::{policy::Policy, settings::ClusterConfig};
 use serde_json::{Map, Value, json};
 
 #[derive(Clone, Copy, Debug)]
@@ -96,20 +97,30 @@ fn identifier_field(field: &str) -> bool {
 }
 
 impl ArgumentType for String {
-    fn schema(_: &str, field: &str) -> Value {
-        if identifier_field(field) {
+    fn schema(method: &str, field: &str) -> Value {
+        let mut schema = if identifier_field(field) {
             json!({"type":"string","minLength":1,"maxLength":128,"not":{"pattern":r"[\u0000-\u001f\u007f-\u009f]"}})
         } else {
             json!({"type":"string","minLength":1,"maxLength":MAX_SOURCE_BYTES,"not":{"pattern":r"\u0000"},
                 "description":format!("At most {MAX_SOURCE_BYTES} UTF-8 bytes.")})
+        };
+        if method == "gentleman_shutdown" {
+            schema["pattern"] = json!(r"\S");
+            schema["description"] = json!(format!(
+                "Countdown template with {{remaining}}, {{minutes}} and {{when}}. At most {MAX_SOURCE_BYTES} UTF-8 bytes."
+            ));
         }
+        schema
     }
-    fn check(&self, _: &str, field: &str) -> Result<()> {
+    fn check(&self, method: &str, field: &str) -> Result<()> {
         if identifier_field(field) {
-            identifier(field, self)
-        } else {
-            text(field, self, MAX_SOURCE_BYTES)
+            return identifier(field, self);
         }
+        text(field, self, MAX_SOURCE_BYTES)?;
+        if method == "gentleman_shutdown" && self.trim().is_empty() {
+            return Err(Error::invalid(field, "shutdown message cannot be blank"));
+        }
+        Ok(())
     }
 }
 
@@ -143,6 +154,8 @@ impl ArgumentType for f64 {
             json!({"type":"number","minimum":0,"maximum":1})
         } else if field == "interval" {
             json!({"type":"number","exclusiveMinimum":0})
+        } else if field == "delay" {
+            json!({"type":"number","minimum":0})
         } else {
             json!({"type":"number"})
         }
@@ -156,6 +169,8 @@ impl ArgumentType for f64 {
         }
         if field == "interval" {
             positive_duration(field, *self).map(|_| ())
+        } else if field == "delay" {
+            nonnegative(field, *self)
         } else {
             finite(field, *self)
         }
@@ -170,16 +185,26 @@ impl ArgumentType for bool {
         Ok(())
     }
 }
-impl ArgumentType for Value {
+impl ArgumentType for Box<ClusterConfig> {
     fn schema(_: &str, _: &str) -> Value {
-        json!({"type":"object"})
+        json!({
+            "type":"object","title":"ClusterConfig","required":["shards"],"additionalProperties":false,
+            "properties":{
+                "shards":{"type":"object","minProperties":1,"additionalProperties":{
+                    "type":"object","required":["settings"],"additionalProperties":false,
+                    "properties":{
+                        "settings":{"type":"object"},"mods":{"type":"object"},
+                        "level":{"type":["object","null"]},"world":{"type":["object","null"]}
+                    }
+                }},
+                "settings":{"type":"object"},"downloads":{"type":"object"},"mod_settings":{"type":"object"},
+                "token":{"type":"string"},"adminlist":{"type":"string"},
+                "blocklist":{"type":"string"},"whitelist":{"type":"string"}
+            }
+        })
     }
-    fn check(&self, _: &str, field: &str) -> Result<()> {
-        if self.is_object() {
-            Ok(())
-        } else {
-            Err(Error::invalid(field, format!("{field} must be an object")))
-        }
+    fn check(&self, _: &str, _: &str) -> Result<()> {
+        Ok(())
     }
 }
 impl ArgumentType for Countdown {
@@ -200,23 +225,40 @@ impl ArgumentType for Countdown {
     }
 }
 
+impl ArgumentType for Policy {
+    fn schema(_: &str, _: &str) -> Value {
+        let defaults = Self::default();
+        let minute = json!({"type":"string","description":"HH:MM"});
+        json!({
+            "type":"object","additionalProperties":false,
+            "properties":{
+                "timezone":{"type":"string","default":defaults.timezone,"description":"local or an IANA time zone name"},
+                "schedule":{"type":"array","default":defaults.schedule,"maxItems":Self::MAX_WINDOWS,
+                    "items":{"type":"object","required":["start","end"],"additionalProperties":false,
+                        "properties":{"start":minute,"end":minute}}},
+                "mod_auto_update":{"type":"boolean","default":defaults.mod_auto_update},
+                "idle_regeneration":{"type":"boolean","default":defaults.idle_regeneration}
+            }
+        })
+    }
+    fn check(&self, _: &str, field: &str) -> Result<()> {
+        self.validate()
+            .map_err(|error| Error::invalid(field, error.to_string()))
+    }
+}
+
 fn edit_pointer() -> Value {
     json!({"type":"string","pattern":"^/(cluster|policy)(/|$)"})
 }
 
-fn check_pointers<'a>(pointers: impl Iterator<Item = &'a String>) -> Result<()> {
-    for pointer in pointers {
-        if !["/cluster", "/policy"].iter().any(|root| {
-            pointer == root
-                || pointer
-                    .strip_prefix(root)
-                    .is_some_and(|tail| tail.starts_with('/'))
-        }) {
-            return Err(Error::invalid(
-                "pointer",
-                "online edits only support cluster and policy fields; deployment and template changes require an inactive room service",
-            ));
-        }
+fn check_pointer(pointer: &str, value: &Value) -> Result<()> {
+    let parts = crate::rooms::edit_parts(pointer, value)
+        .map_err(|error| Error::invalid("pointer", error.to_string()))?;
+    if !matches!(parts[0].as_str(), "cluster" | "policy") {
+        return Err(Error::invalid(
+            "pointer",
+            "online edits only support cluster and policy fields; deployment and template changes require an inactive room service",
+        ));
     }
     Ok(())
 }
@@ -226,7 +268,8 @@ impl ArgumentType for Vec<(String, Value)> {
         json!({"type":"array","items":{"type":"array","prefixItems":[edit_pointer(),{}],"minItems":2,"maxItems":2}})
     }
     fn check(&self, _: &str, _: &str) -> Result<()> {
-        check_pointers(self.iter().map(|(path, _)| path))
+        self.iter()
+            .try_for_each(|(path, value)| check_pointer(path, value))
     }
 }
 impl ArgumentType for Vec<String> {
@@ -234,7 +277,8 @@ impl ArgumentType for Vec<String> {
         json!({"type":"array","items":edit_pointer()})
     }
     fn check(&self, _: &str, _: &str) -> Result<()> {
-        check_pointers(self.iter())
+        self.iter()
+            .try_for_each(|path| check_pointer(path, &Value::Null))
     }
 }
 

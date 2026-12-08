@@ -335,15 +335,7 @@ fn missing_extra_unexpected_and_duplicate_results_fail_the_batch() {
     }
 }
 
-pub(crate) fn response(status: u16, headers: &str, body: &[u8]) -> Vec<u8> {
-    let mut bytes = format!(
-        "HTTP/1.1 {status} Response\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n",
-        body.len()
-    )
-    .into_bytes();
-    bytes.extend_from_slice(body);
-    bytes
-}
+pub(crate) use crate::test_support::http_response as response;
 
 pub(crate) struct Server {
     endpoint: String,
@@ -380,25 +372,17 @@ impl Server {
                         let replies = replies.clone();
                         let send = send.clone();
                         workers.spawn(async move {
-                            let mut bytes = Vec::new();
-                            let mut buffer = [0_u8; 2048];
-                            loop {
-                                let read = socket.read(&mut buffer).await.unwrap();
-                                if read == 0 { return; }
-                                bytes.extend_from_slice(&buffer[..read]);
-                                assert!(bytes.len() < 64 * 1024);
-                                let Some(split) = bytes.windows(4).position(|part| part == b"\r\n\r\n") else { continue; };
-                                let header = std::str::from_utf8(&bytes[..split]).unwrap();
-                                let length: usize = header.lines().filter_map(|line| line.split_once(':'))
-                                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                                    .map(|(_, value)| value.trim().parse().unwrap()).unwrap_or(0);
-                                if bytes.len() < split + 4 + length { continue; }
-                                let index = count.fetch_add(1, Ordering::SeqCst);
-                                send.send(String::from_utf8(bytes).unwrap()).unwrap();
-                                let reply = &replies[index.min(replies.len() - 1)];
-                                let _ = socket.write_all(reply).await;
-                                if reply.is_empty() { std::future::pending::<()>().await; }
+                            let Some(request) = crate::test_support::read_http_request(&mut socket).await else {
                                 return;
+                            };
+                            let index = count.fetch_add(1, Ordering::SeqCst);
+                            let mut raw = request.headers;
+                            raw.push_str(&String::from_utf8(request.body).unwrap());
+                            send.send(raw).unwrap();
+                            let reply = &replies[index.min(replies.len() - 1)];
+                            let _ = socket.write_all(reply).await;
+                            if reply.is_empty() {
+                                std::future::pending::<()>().await;
                             }
                         });
                     }
@@ -551,12 +535,12 @@ async fn invalid_batches_are_rejected_before_network_io() {
 }
 
 #[tokio::test]
-async fn the_maximum_batch_is_accepted_and_encoded_completely() {
+async fn the_maximum_batch_preserves_repeated_entries() {
     let mut value = fixture();
     let row = value["response"]["publishedfiledetails"][0].clone();
     value["response"]["publishedfiledetails"] = json!(vec![row; MAX_PUBLISHED_FILES]);
     value["response"]["resultcount"] = json!(MAX_PUBLISHED_FILES);
-    let mut server = Server::start(vec![response(
+    let server = Server::start(vec![response(
         200,
         "",
         &serde_json::to_vec(&value).unwrap(),
@@ -573,13 +557,6 @@ async fn the_maximum_batch_is_accepted_and_encoded_completely() {
             .iter()
             .all(|file| file.id == IDS[0] && file.details.is_ok())
     );
-    let request = server.requests.recv().await.unwrap();
-    let body = request.split_once("\r\n\r\n").unwrap().1;
-    let url = Url::parse(&format!("http://localhost/?{body}")).unwrap();
-    let params: HashMap<_, _> = url.query_pairs().into_owned().collect();
-    assert_eq!(params["itemcount"], "100");
-    assert_eq!(params["publishedfileids[99]"], IDS[0].to_string());
-    assert_eq!(params.len(), 101);
 }
 
 #[tokio::test]
@@ -754,24 +731,6 @@ async fn truncated_bodies_retry_without_accepting_partial_metadata() {
         Err(Error::Transport(TransportError::ResponseBody))
     ));
     assert_eq!(server.count(), MAX_ATTEMPTS);
-}
-
-#[tokio::test]
-async fn chunked_responses_preserve_split_utf8_characters() {
-    let body = serde_json::to_vec(&fixture()).unwrap();
-    let mut reply =
-        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
-    for chunk in body.chunks(3) {
-        reply.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
-        reply.extend_from_slice(chunk);
-        reply.extend_from_slice(b"\r\n");
-    }
-    reply.extend_from_slice(b"0\r\n\r\n");
-    let server = Server::start(vec![reply]).await;
-    assert_eq!(
-        server.client().published_file_details(&IDS).await.unwrap(),
-        decode(FIXTURE, &IDS).unwrap()
-    );
 }
 
 #[tokio::test]

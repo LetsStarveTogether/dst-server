@@ -1,5 +1,6 @@
 local json = require("json")
 local state = require("dst_server.state")
+local values = require("dst_server.values")
 local wire = require("dst_server.wire")
 local rpc = {}
 local prefix = "DST_RPC|"
@@ -10,14 +11,6 @@ local maximum_reply_bytes = 1024 * 1024
 local installed
 local fields = { nonce = true, id = true, generation = true, method = true, arguments = true }
 
-local function identifier(value)
-    return type(value) == "string" and #value == 26 and value:match("^[0-7][0-9A-HJKMNP-TV-Z]+$") ~= nil
-end
-
-local function integer(value)
-    return type(value) == "number" and value >= 0 and value <= 9007199254740991 and value == math.floor(value)
-end
-
 function rpc.install(options)
     assert(installed == nil, "RPC is already installed")
     local original = ExecuteConsoleCommand
@@ -25,7 +18,7 @@ function rpc.install(options)
     local remote_print = TheSim.LuaPrintRemote
     local sim = TheSim
     assert(type(original) == "function" and type(remote_print) == "function")
-    assert(identifier(options.nonce) and integer(options.generation))
+    assert(values.is_ulid(options.nonce) and values.is_safe_integer(options.generation))
     installed = { nonce = options.nonce, generation = options.generation }
 
     local function send(record)
@@ -58,9 +51,9 @@ function rpc.install(options)
             end
             local decoded, request = pcall(wire.decode, line:sub(#prefix + 1))
             if not decoded or not wire.is_object(request) then reject("invalid_request"); return end
-            if identifier(request.id) then header.id = request.id end
-            local valid = request.nonce == installed.nonce and identifier(request.id)
-                and integer(request.generation) and type(request.method) == "string"
+            if values.is_ulid(request.id) then header.id = request.id end
+            local valid = request.nonce == installed.nonce and values.is_ulid(request.id)
+                and values.is_safe_integer(request.generation) and type(request.method) == "string"
                 and request.method:match("^[a-z_][a-z0-9_]*$") ~= nil and wire.is_object(request.arguments)
             for name in pairs(request) do if not fields[name] then valid = false end end
             if not valid then reject("invalid_request"); return end

@@ -14,7 +14,7 @@ serde_json = { version = ">=1", features = ["float_roundtrip", "arbitrary_precis
 tokio = { version = ">=1", features = ["rt", "rt-multi-thread", "macros", "process", "signal", "net", "io-util", "fs", "sync", "time"] }
 clap = { version = ">=4", features = ["derive", "env"] }
 tempfile = ">=3"
-full_moon = { version = ">=3", default-features = false }
+full_moon = { version = ">=3.2", default-features = false }
 libc = ">=0.2"
 
 # Keep full-world comparisons within the test timeout on CI runners.
