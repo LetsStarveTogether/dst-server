@@ -56,24 +56,81 @@ pub(crate) enum ClusterKey {
 /// Discovery never loads tokens, saves, world overrides or Lua programs.
 /// INI diagnostics identify a file and line without echoing configuration values.
 pub fn discover(directory: impl AsRef<Path>) -> Result<Cluster> {
-    let directory = directory.as_ref();
+    read_topology(&open_cluster(directory.as_ref())?, ClusterKey::Required)
+}
+
+pub(crate) fn lock_for_launch(directory: &Path) -> crate::model::Result<files::RoomLock> {
+    let path = std::path::absolute(directory).map_err(|error| launch_error(error.into()))?;
+    files::RoomLock::try_acquire(&path)
+        .with_context(|| format!("lock room {}", path.display()))
+        .map_err(launch_error)
+}
+
+pub(crate) fn launch_topology(room: &RoomReader) -> crate::model::Result<Cluster> {
+    let inspect = || -> Result<Cluster> {
+        ensure!(
+            room.directory().parent().is_some(),
+            "a filesystem root cannot be a room storage directory"
+        );
+        let cluster = read_topology(room, ClusterKey::Required)?;
+        room.check_game_storage_access()?;
+        crate::saves::check_worlds(room, &cluster)?;
+        Ok(cluster)
+    };
+    inspect()
+        .with_context(|| format!("inspect room {}", room.directory().display()))
+        .map_err(launch_error)
+}
+
+pub(crate) fn launch_error(error: anyhow::Error) -> crate::model::Error {
+    use std::io::ErrorKind;
+    if let Some(cause) = error.downcast_ref::<crate::model::Error>() {
+        return cause.clone();
+    }
+    let requires_repair = error.downcast_ref::<std::io::Error>().is_none_or(|cause| {
+        matches!(
+            cause.kind(),
+            ErrorKind::InvalidInput
+                | ErrorKind::PermissionDenied
+                | ErrorKind::ReadOnlyFilesystem
+                | ErrorKind::NotADirectory
+                | ErrorKind::IsADirectory
+                | ErrorKind::NotFound
+        ) || matches!(
+            cause.raw_os_error(),
+            Some(libc::ELOOP | libc::ENOEXEC | libc::ENAMETOOLONG)
+        )
+    });
+    if requires_repair {
+        crate::model::Error::configuration("cluster", format!("{error:#}"))
+    } else {
+        crate::model::Error::new(crate::model::ErrorCode::Internal, format!("{error:#}"))
+    }
+}
+
+fn open_cluster(directory: &Path) -> Result<RoomReader> {
     reject_symlink_components(directory)?;
-    ensure!(directory.is_dir(), "cluster path must be a directory");
+    ensure!(
+        directory.is_dir(),
+        "{} must be a cluster directory",
+        directory.display()
+    );
     let directory = directory
         .canonicalize()
-        .context("resolve cluster directory")?;
-    let reader = RoomReader::open(&directory)?;
-    read_topology(&reader, ClusterKey::Required)
+        .with_context(|| format!("resolve cluster directory {}", directory.display()))?;
+    RoomReader::open(&directory)
 }
 
 pub(crate) fn read_topology(reader: &RoomReader, key: ClusterKey) -> Result<Cluster> {
     let mut cluster_ini = reader.read_ini("cluster.ini")?;
     cluster_ini.retain(|section, _| section == "shard");
-    let settings = ClusterSettings::from_ini(cluster_ini).context("cluster.ini")?;
+    let settings = ClusterSettings::from_ini(cluster_ini)
+        .with_context(|| reader.directory().join("cluster.ini").display().to_string())?;
     let mut shard_settings = BTreeMap::new();
     for name in reader.shard_directories()? {
         let path = Path::new(&name).join("server.ini");
         if let Some(source) = reader.read_optional_text(&path)? {
+            let path = reader.directory().join(path);
             let mut ini = Ini::parse(&path, &source, Some(true))?.into_sections();
             ini.remove("account");
             let shard = ShardSettings::from_ini(ini).with_context(|| path.display().to_string())?;
@@ -147,6 +204,22 @@ pub(crate) fn validate_shard_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn is_game_storage_directory(name: &str) -> bool {
+    name.eq_ignore_ascii_case("trash") || name.eq_ignore_ascii_case("Agreements")
+}
+
+pub(crate) fn reserved_game_storage(name: &str) -> bool {
+    is_game_storage_directory(name) || name.eq_ignore_ascii_case("banned_mods.txt")
+}
+
+pub(crate) fn validate_configured_shard_name(name: &str) -> Result<()> {
+    ensure!(
+        !reserved_game_storage(name),
+        "{name}/server.ini defines a shard at a reserved game storage path. Choose a different shard directory"
+    );
+    validate_shard_name(name)
+}
+
 fn reject_symlink_components(path: &Path) -> Result<()> {
     let absolute = if path.is_absolute() {
         path.to_owned()
@@ -156,10 +229,12 @@ fn reject_symlink_components(path: &Path) -> Result<()> {
     let mut checked = PathBuf::new();
     for component in absolute.components() {
         checked.push(component.as_os_str());
-        let metadata = fs::symlink_metadata(&checked).context("inspect cluster path")?;
+        let metadata = fs::symlink_metadata(&checked)
+            .with_context(|| format!("inspect {}", checked.display()))?;
         ensure!(
             !metadata.file_type().is_symlink(),
-            "configuration path cannot contain a symlink"
+            "configuration path cannot contain a symlink at {}",
+            checked.display()
         );
     }
     Ok(())
@@ -350,6 +425,144 @@ mod tests {
         }
     }
 
+    fn discover_for_launch(directory: &Path) -> crate::model::Result<Cluster> {
+        let room = lock_for_launch(directory)?;
+        launch_topology(&room)
+    }
+
+    #[test]
+    fn cold_start_requires_the_index_of_an_existing_world_before_any_shard_runs() {
+        let root = cluster(2);
+        let save = root.path().join("world-1/save");
+        let index = save.join("shardindex");
+        let session = save.join("session/OLD");
+        assert!(discover_for_launch(root.path()).is_ok());
+        fs::create_dir_all(&session).unwrap();
+        fs::write(session.join("0000000001"), "existing world").unwrap();
+        for contents in [
+            None,
+            Some("broken"),
+            Some("return {server={}}"),
+            Some("return {server={},session_id='OTHER'}"),
+            Some("return {server={},session_id='../OLD'}"),
+        ] {
+            if let Some(contents) = contents {
+                fs::write(&index, contents).unwrap();
+            }
+            let error = discover_for_launch(root.path()).unwrap_err();
+            assert!(
+                error.message.contains(&index.display().to_string()),
+                "{error}"
+            );
+        }
+        fs::write(&index, "return {server={},session_id='OLD'}").unwrap();
+        fs::create_dir(save.join("session/RETIRED")).unwrap();
+        assert!(discover_for_launch(root.path()).is_ok());
+        fs::write(session.join("0000000002"), []).unwrap();
+        assert!(
+            discover_for_launch(root.path())
+                .unwrap_err()
+                .message
+                .contains("OLD/0000000002")
+        );
+        assert_eq!(
+            fs::read(session.join("0000000001")).unwrap(),
+            b"existing world"
+        );
+    }
+
+    #[test]
+    fn a_recorded_world_cannot_be_replaced_by_first_boot_after_all_saves_disappear() {
+        let root = cluster(1);
+        for field in ["closed_activity", "activity"] {
+            let mut state =
+                serde_json::json!({"policy_state": crate::policy::PolicyState::default()});
+            state["policy_state"][field] = serde_json::json!({
+                "sessions":{"Z主世界":"OLD"}, "last_active_at":"2026-01-02T00:00:00Z"
+            });
+            fs::write(
+                root.path().join(files::STATE_FILE),
+                serde_json::to_vec(&state).unwrap(),
+            )
+            .unwrap();
+            let error = discover_for_launch(root.path()).unwrap_err();
+            assert!(
+                error.message.contains("Z主世界/save/shardindex") && error.message.contains("OLD"),
+                "{field}: {error}"
+            );
+        }
+        assert!(!root.path().join("Z主世界/save").exists());
+    }
+
+    #[test]
+    fn only_still_configured_participants_require_a_world_after_recovery() {
+        let root = cluster(2);
+        let state = root.path().join(files::STATE_FILE);
+        fs::write(
+            &state,
+            r#"{"recovery":{"phase":"used","shards":["Z主世界","retired"]}}"#,
+        )
+        .unwrap();
+        let error = discover_for_launch(root.path()).unwrap_err();
+        assert!(error.message.contains("Z主世界/save/shardindex"), "{error}");
+
+        let save = root.path().join("Z主世界/save");
+        let new_session = save.join("session/REGENERATED");
+        fs::create_dir_all(&new_session).unwrap();
+        fs::write(
+            save.join("shardindex"),
+            r#"return {server={},session_id="REGENERATED"}"#,
+        )
+        .unwrap();
+        fs::write(new_session.join("0000000001"), b"new world").unwrap();
+        discover_for_launch(root.path()).unwrap();
+        assert!(!root.path().join("world-1/save").exists());
+
+        fs::remove_dir_all(save).unwrap();
+        fs::write(&state, r#"{"recovery":{"used":true}}"#).unwrap();
+        discover_for_launch(root.path()).unwrap();
+    }
+
+    #[test]
+    fn game_storage_accepts_recycled_sessions_and_rejects_misplaced_shard_configuration() {
+        let root = cluster(1);
+        for name in ["trash", "Agreements", "Trash"] {
+            let storage = root.path().join(name);
+            let recycled = storage.join("1700000000_0123456789ABCDEF");
+            fs::create_dir_all(&recycled).unwrap();
+            fs::write(recycled.join("server.ini"), "old data").unwrap();
+            assert_eq!(discover_for_launch(root.path()).unwrap().shards.len(), 1);
+            let marker = storage.join("server.ini");
+            fs::write(&marker, [0xff]).unwrap();
+            let error = discover_for_launch(root.path()).unwrap_err();
+            assert_eq!(error.code, crate::model::ErrorCode::Invalid);
+            assert!(error.message.contains(&format!("{name}/server.ini")));
+            assert_eq!(fs::read(&marker).unwrap(), [0xff]);
+            fs::remove_file(marker).unwrap();
+        }
+        let root = cluster(1);
+        fs::write(root.path().join("trash"), b"misplaced file").unwrap();
+        assert!(
+            discover_for_launch(root.path())
+                .unwrap_err()
+                .message
+                .contains("trash must be a directory")
+        );
+        let root = cluster(1);
+        let bans = root.path().join("banned_mods.txt");
+        fs::write(&bans, b"").unwrap();
+        assert_eq!(discover_for_launch(root.path()).unwrap().shards.len(), 1);
+        fs::remove_file(&bans).unwrap();
+        fs::create_dir(&bans).unwrap();
+        fs::write(bans.join("server.ini"), b"").unwrap();
+        assert!(
+            discover_for_launch(root.path())
+                .unwrap_err()
+                .message
+                .contains("banned_mods.txt/server.ini")
+        );
+    }
+
     #[test]
     fn permits_single_world_native_defaults_and_implicit_secondary_id() {
         let root = cluster(1);
@@ -521,12 +734,7 @@ mod tests {
             let moved = root.path().join(".original");
             fs::rename(&target, &moved).unwrap();
             symlink(&moved, &target).unwrap();
-            assert!(
-                discover(root.path())
-                    .unwrap_err()
-                    .to_string()
-                    .contains("symlink")
-            );
+            assert!(format!("{:#}", discover(root.path()).unwrap_err()).contains("symlink"));
         }
         let root = cluster(1);
         let links = tempfile::tempdir().unwrap();

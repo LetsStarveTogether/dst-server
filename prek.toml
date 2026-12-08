@@ -9,7 +9,7 @@ hooks = [
     {id = 'fix-byte-order-marker'},
     {id = 'check-json'},
     {id = 'check-json5'},
-    {id = 'pretty-format-json'},
+    {id = 'pretty-format-json', args = ['--no-ensure-ascii']},
     {id = 'check-toml'},
     {id = 'check-vcs-permalinks'},
     {id = 'check-yaml'},

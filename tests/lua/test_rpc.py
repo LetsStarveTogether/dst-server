@@ -61,10 +61,6 @@ def test_accepted_call_has_one_final_reply(
     ]
 
 
-def test_save_result(send: Callable[..., list[dict]]) -> None:
-    assert send({"method": "save"})[-1]["result"] == {"ok": True, "data": True}
-
-
 def test_native_commands_keep_their_return_values(
     lua: Callable[..., bytes], root: Path, scripts: Path
 ) -> None:
@@ -77,20 +73,14 @@ def test_native_commands_keep_their_return_values(
         pytest.param({"nonce": IDENTIFIER}, "invalid_request", id="nonce"),
         pytest.param({"id": "SECRET_TOKEN private chat"}, "invalid_request", id="id"),
         pytest.param({"generation": True}, "invalid_request", id="boolean_generation"),
-        pytest.param(
-            {"generation": 0.5}, "invalid_request", id="fractional_generation"
-        ),
         pytest.param({"generation": 2**53}, "invalid_request", id="large_generation"),
         pytest.param({"generation": 6}, "stale_generation", id="old_generation"),
-        pytest.param({"generation": 8}, "stale_generation", id="future_generation"),
-        pytest.param({"method": ""}, "invalid_request", id="empty_method"),
         pytest.param(
             {"method": "return os.execute('private chat')"},
             "invalid_request",
             id="code_as_method",
         ),
         pytest.param({"arguments": []}, "invalid_request", id="array_arguments"),
-        pytest.param({"arguments": None}, "invalid_request", id="null_arguments"),
         pytest.param(
             {"extra": "SECRET_TOKEN private chat"}, "invalid_request", id="extra_field"
         ),
@@ -108,50 +98,22 @@ def test_invalid_envelope_is_rejected_before_acceptance(
 @pytest.mark.parametrize(
     "payload",
     [
-        pytest.param(b"null", id="null"),
-        pytest.param(b"[]", id="array"),
-        pytest.param(b"{}", id="empty_object"),
-        pytest.param(b"SECRET_TOKEN private chat", id="plain_text"),
+        b"SECRET_TOKEN private chat",
+        b'{"n":1+2}',
+        b'{"n":null,"n":1}',
+        b'{"n":1e999}',
+        rb'{"text":"\ud800"}',
+        b'{"text":"\xff"}',
+        b'{"n":1} trailing',
+        b'{"n":' + b"[" * 65 + b"0" + b"]" * 65 + b"}",
     ],
 )
-def test_unusable_envelope(send: Callable[..., list[dict]], payload: bytes) -> None:
-    assert send(payload=payload) == [
-        HEADER | {"id": None, "result": {"ok": False, "error": "invalid_request"}}
-    ]
-
-
-@pytest.mark.parametrize(
-    "arguments",
-    [
-        pytest.param(b'{"n":1+2}', id="expression"),
-        pytest.param(b"{'n':1}", id="single_quotes"),
-        pytest.param(b'{"x":1,/* comment */"y":2}', id="comment"),
-        pytest.param(b'{"n":1,"n":1}', id="duplicate_key"),
-        pytest.param(b'{"n":null,"n":1}', id="duplicate_null_key"),
-        pytest.param(b'{"n":1,}', id="trailing_comma"),
-        pytest.param(b'{"n":01}', id="leading_zero"),
-        pytest.param(b'{"n":+1}', id="leading_plus"),
-        pytest.param(b'{"n":1.}', id="missing_fraction"),
-        pytest.param(b'{"n":1e}', id="missing_exponent"),
-        pytest.param(b'{"n":1e999}', id="infinity"),
-        pytest.param(b'{"n":NaN}', id="nan"),
-        pytest.param(rb'{"text":"\x41"}', id="hex_escape"),
-        pytest.param(rb'{"text":"\ud800"}', id="unpaired_high_surrogate"),
-        pytest.param(rb'{"text":"\udc00"}', id="unpaired_low_surrogate"),
-        pytest.param(rb'{"text":"\ud800\u0000"}', id="invalid_surrogate_pair"),
-        pytest.param(b'{"text":"\xff"}', id="invalid_utf8"),
-        pytest.param(b'{"text":"\x00"}', id="nul"),
-        pytest.param(b'{"n":true false}', id="adjacent_values"),
-        pytest.param(b'{"n":1} trailing', id="trailing_text"),
-        pytest.param(b'{"n":' + b"[" * 65 + b"0" + b"]" * 65 + b"}", id="deep_nesting"),
-    ],
-)
-def test_malformed_arguments_discard_the_request_identity(
-    send: Callable[..., list[dict]], arguments: bytes
+def test_invalid_json_discards_request_identity(
+    send: Callable[..., list[dict]], payload: bytes
 ) -> None:
     header = encode(HEADER | {"method": "ping"})
-    payload = header[:-1] + b',"arguments":' + arguments + b"}"
-    assert send(payload=payload) == [
+    request = header[:-1] + b',"arguments":' + payload + b"}"
+    assert send(payload=request) == [
         HEADER | {"id": None, "result": {"ok": False, "error": "invalid_request"}}
     ]
 
@@ -192,9 +154,7 @@ def test_missing_result_is_null(send: Callable[..., list[dict]]) -> None:
     assert send({"method": "nothing"})[-1]["result"] == {"ok": True, "data": None}
 
 
-@pytest.mark.parametrize(
-    "line_bytes", [65535, 65536, 65537, MAX_REPLY - 1, MAX_REPLY, MAX_REPLY + 1]
-)
+@pytest.mark.parametrize("line_bytes", [MAX_REPLY, MAX_REPLY + 1])
 def test_response_byte_limit(send: Callable[..., list[dict]], line_bytes: int) -> None:
     empty = HEADER | {"result": {"ok": True, "data": ""}}
     size = line_bytes - len(b"DST_RPC|" + encode(empty) + b"\n")

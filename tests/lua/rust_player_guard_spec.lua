@@ -86,7 +86,7 @@ TheNet.TruncateSnapshots = function(_, session, offset)
     assert(session == "SESSION" and offset == -9)
     truncated = true
 end
-TheNet.GetWorldSessionFile = function() return target end
+TheNet.GetWorldSessionFile = function() return "save/" .. target end
 WorldRollbackFromSim = function(count)
     assert(count == 0 and truncated)
     rolled_back = true

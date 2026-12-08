@@ -271,7 +271,7 @@ impl Room {
         let shard = Arc::new(ShardTelemetry {
             outputs: self.telemetry.clone(),
             cluster: self.cluster_name.clone(),
-            profile: self.options.lock().unwrap().profile,
+            profile: self.options.profile,
             driver: driver.clone(),
             relay_dropped: events.drop_counter(),
             coverage: Mutex::new(Coverage::default()),

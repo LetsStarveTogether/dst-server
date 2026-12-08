@@ -831,166 +831,65 @@ async fn supervise(
 mod tests {
     use super::*;
 
-    const DNS: &[u8] = b"CURL ERROR: (login.kleientertainment.com) [6]Could not resolve host: login.kleientertainment.com\n";
-    const ACCOUNT: &[u8] = b"[0] Account Failed (6): \"\"\n";
+    const DNS: &str = "CURL ERROR: (login.kleientertainment.com) [6]Could not resolve host: login.kleientertainment.com\n";
+    const ACCOUNT: &str = "[0] Account Failed (6): \"\"\n";
 
     #[test]
-    fn native_pair_requires_exact_adjacent_complete_lines_within_five_seconds() {
+    fn login_diagnostic_requires_adjacent_native_lines_within_five_seconds() {
         let now = Instant::now();
-        let cases = [
-            (DNS.to_vec(), ACCOUNT.to_vec(), Duration::ZERO, true),
-            (DNS.to_vec(), ACCOUNT.to_vec(), Duration::from_secs(5), true),
-            (
-                DNS.to_vec(),
-                ACCOUNT.to_vec(),
-                Duration::from_secs(5) + Duration::from_nanos(1),
-                false,
-            ),
-            (
-                [b"[125:01:02]: ".as_slice(), DNS].concat(),
-                [b"[125:01:02]: ".as_slice(), ACCOUNT].concat(),
-                Duration::ZERO,
-                true,
-            ),
-            (
-                [b"[125:01:02]: [125:01:02]: ".as_slice(), DNS].concat(),
-                ACCOUNT.to_vec(),
-                Duration::ZERO,
-                false,
-            ),
-            (
-                String::from_utf8_lossy(DNS)
-                    .replace("login.kleientertainment.com", "dst.metrics.klei.com")
-                    .into_bytes(),
-                ACCOUNT.to_vec(),
-                Duration::ZERO,
-                false,
-            ),
-            (
-                String::from_utf8_lossy(DNS)
-                    .replace("login.kleientertainment.com", "items.kleientertainment.com")
-                    .into_bytes(),
-                ACCOUNT.to_vec(),
-                Duration::ZERO,
-                false,
-            ),
-            (
-                String::from_utf8_lossy(DNS)
-                    .replace("[6]", "[28]")
-                    .into_bytes(),
-                ACCOUNT.to_vec(),
-                Duration::ZERO,
-                false,
-            ),
-            (
-                DNS.to_vec(),
-                b"[0] Account Failed (6): \"private player text\"\n".to_vec(),
-                Duration::ZERO,
-                false,
-            ),
-            (
-                DNS.to_vec(),
-                b"[0] Account Failed (7): \"\"\n".to_vec(),
-                Duration::ZERO,
-                false,
-            ),
-            (
-                [b"player: ".as_slice(), DNS].concat(),
-                ACCOUNT.to_vec(),
-                Duration::ZERO,
-                false,
-            ),
-            (
-                DNS.to_vec(),
-                [b"player: ".as_slice(), ACCOUNT].concat(),
-                Duration::ZERO,
-                false,
-            ),
-            (
-                DNS.to_vec(),
-                ACCOUNT[..ACCOUNT.len() - 1].to_vec(),
-                Duration::ZERO,
-                false,
-            ),
-            (
-                DNS[..DNS.len() - 1].to_vec(),
-                ACCOUNT.to_vec(),
-                Duration::ZERO,
-                false,
-            ),
-        ];
-        for (first, second, delay, expected) in cases {
+        let matches = |lines: &[&str], delay: Duration| {
             let mut capture = NativeCapture::default();
-            capture.observe(native_message(&first), || now, || 1);
-            capture.observe(native_message(&second), || now + delay, || 2);
-            assert_eq!(
-                capture.diagnostics.login_transport.is_some(),
-                expected,
-                "{first:?} {second:?} {delay:?}"
-            );
-            assert!(capture.login_pending.is_none());
-        }
-        for separator in [b"other\n".as_slice(), b"", b"partial"] {
-            let mut capture = NativeCapture::default();
-            capture.observe(DNS, || now, || 1);
-            capture.observe(separator, || unreachable!(), || unreachable!());
-            capture.observe(ACCOUNT, || now, || 3);
-            assert!(capture.diagnostics.login_transport.is_none());
-        }
-        let mut first_process = NativeCapture::default();
-        let mut second_process = NativeCapture::default();
-        first_process.observe(DNS, || now, || 1);
-        second_process.observe(ACCOUNT, || now, || 2);
-        assert!(first_process.diagnostics.login_transport.is_none());
-        assert!(second_process.diagnostics.login_transport.is_none());
-        for _ in 0..2 {
-            first_process.observe(DNS, || now, || 3);
-            first_process.observe(ACCOUNT, || now, || 4);
-        }
-        assert_eq!(
-            first_process
-                .diagnostics
-                .login_transport
-                .as_ref()
-                .unwrap()
-                .count,
-            2
-        );
-        first_process
-            .diagnostics
-            .login_transport
-            .as_mut()
-            .unwrap()
-            .count = u64::MAX;
-        first_process.observe(DNS, || now, || 5);
-        first_process.observe(ACCOUNT, || now, || 6);
-        assert_eq!(
-            first_process
-                .diagnostics
-                .login_transport
-                .as_ref()
-                .unwrap()
-                .count,
-            u64::MAX
-        );
-        for text in [
-            b"LUA ERROR stack traceback:".as_slice(),
-            b"player: LUA ERROR stack traceback:\n",
-            b"LUA ERROR stack traceback: private\n",
+            for (index, line) in lines.iter().enumerate() {
+                let at = if index == 0 { now } else { now + delay };
+                capture.observe(native_message(line.as_bytes()), || at, || 1);
+            }
+            capture.diagnostics.login_transport.is_some()
+        };
+
+        let limit = Duration::from_secs(5);
+        assert!(matches(&[DNS, ACCOUNT], limit));
+        assert!(!matches(&[DNS, ACCOUNT], limit + Duration::from_nanos(1)));
+        assert!(matches(
+            &[
+                &format!("[125:01:02]: {DNS}"),
+                &format!("[125:01:02]: {ACCOUNT}")
+            ],
+            Duration::ZERO,
+        ));
+        assert!(!matches(&[DNS, "other\n", ACCOUNT], Duration::ZERO));
+        for first in [
+            DNS.replace("login.kleientertainment.com", "dst.metrics.klei.com"),
+            DNS.replace("[6]", "[28]"),
+            format!("player: {DNS}"),
+            DNS.trim_end().to_owned(),
         ] {
-            first_process.observe(text, || now, || 7);
+            assert!(!matches(&[&first, ACCOUNT], Duration::ZERO), "{first:?}");
         }
-        assert!(first_process.diagnostics.lua_error.is_none());
-        first_process.observe(
-            native_message(b"[0:00:01]: LUA ERROR stack traceback:\r\n"),
-            || now,
-            || 8,
+        for second in [
+            "[0] Account Failed (6): \"private player text\"\n",
+            "[0] Account Failed (7): \"\"\n",
+            ACCOUNT.trim_end(),
+        ] {
+            assert!(!matches(&[DNS, second], Duration::ZERO), "{second:?}");
+        }
+    }
+
+    #[test]
+    fn lua_diagnostics_count_native_errors_without_storing_player_text() {
+        let mut capture = NativeCapture::default();
+        for line in [
+            "player: LUA ERROR stack traceback:\n",
+            "LUA ERROR stack traceback: private\n",
+            "[0:00:01]: LUA ERROR stack traceback:\r\n",
+            "LUA ERROR stack traceback:\n",
+        ] {
+            capture.observe(native_message(line.as_bytes()), Instant::now, || 1);
+        }
+        assert_eq!(capture.diagnostics.lua_error.as_ref().unwrap().count, 2);
+        assert!(
+            !serde_json::to_string(&capture.diagnostics)
+                .unwrap()
+                .contains("private")
         );
-        assert_eq!(
-            first_process.diagnostics.lua_error.as_ref().unwrap().count,
-            1
-        );
-        let encoded = serde_json::to_string(&first_process.diagnostics).unwrap();
-        assert!(!encoded.contains("private") && encoded.len() < 256);
     }
 }

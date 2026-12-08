@@ -135,6 +135,23 @@ impl<'de> Deserialize<'de> for Room {
 }
 
 impl Room {
+    pub(crate) fn read(
+        number: u16,
+        reader: &RoomReader,
+        deployment: DeploymentOptions,
+    ) -> Result<Self> {
+        let state = reader.read_state()?;
+        let room = Self {
+            number,
+            template: saved_template(&state)?,
+            cluster: ClusterConfig::load(reader)?,
+            deployment,
+            policy: Policy::from_document(&state)?,
+        };
+        room.validate()?;
+        Ok(room)
+    }
+
     pub fn new(number: u16, cluster: ClusterConfig) -> Result<Self> {
         let room = Self {
             number,
@@ -179,12 +196,7 @@ impl Room {
 
     pub fn validate(&self) -> Result<()> {
         validate_number(self.number)?;
-        ensure!(
-            self.template
-                .as_ref()
-                .is_none_or(|label| label.len() <= 256),
-            "room template label exceeds 256 UTF-8 bytes"
-        );
+        validate_template(self.template.as_deref())?;
         self.deployment.validate()?;
         self.policy.validate()?;
         Ok(())
@@ -409,10 +421,21 @@ pub struct RoomStore {
     quadlet_dir: Option<PathBuf>,
 }
 
-fn saved_template(state: &serde_json::Map<String, Value>) -> Result<Option<String>> {
-    Ok(serde_json::from_value(
-        state.get("template").cloned().unwrap_or(Value::Null),
-    )?)
+fn validate_template(template: Option<&str>) -> Result<()> {
+    ensure!(
+        template.is_none_or(|label| label.len() <= 256),
+        "room template label exceeds 256 UTF-8 bytes"
+    );
+    Ok(())
+}
+
+pub(crate) fn saved_template(state: &serde_json::Map<String, Value>) -> Result<Option<String>> {
+    let invalid = || settings::NativeFileIssue::new(files::STATE_FILE, "invalid template");
+    let template: Option<String> =
+        serde_json::from_value(state.get("template").cloned().unwrap_or(Value::Null))
+            .with_context(invalid)?;
+    validate_template(template.as_deref()).with_context(invalid)?;
+    Ok(template)
 }
 
 impl RoomStore {
@@ -465,50 +488,20 @@ impl RoomStore {
     }
 
     pub fn load(&self, number: u16) -> Result<Room> {
-        let guard = RoomLock::try_acquire(self.path(number)?)?;
-        self.load_locked(number, &guard)
+        let reader = RoomReader::open(self.path(number)?)?;
+        self.load_from(number, &reader)
     }
 
-    pub(crate) fn load_locked(&self, number: u16, guard: &RoomLock) -> Result<Room> {
-        self.load_from_state(number, guard, &guard.read_state()?)
-    }
-
-    pub(crate) fn load_from_state(
-        &self,
-        number: u16,
-        guard: &RoomLock,
-        control: &serde_json::Map<String, Value>,
-    ) -> Result<Room> {
-        self.read_room(number, guard, control, true)
-    }
-
-    pub(crate) fn load_for_edit(&self, number: u16, guard: &RoomLock) -> Result<Room> {
-        self.read_room(number, guard, &guard.read_state()?, false)
-    }
-
-    fn read_room(
-        &self,
-        number: u16,
-        guard: &RoomLock,
-        control: &serde_json::Map<String, Value>,
-        check_ports: bool,
-    ) -> Result<Room> {
-        let mut room = Room {
-            number,
-            template: saved_template(control)?,
-            cluster: ClusterConfig::load(guard)?,
-            deployment: DeploymentOptions::default(),
-            policy: serde_json::from_value(
-                control.get("policy").cloned().unwrap_or_else(|| json!({})),
-            )?,
-        };
-        if let Some(unit) = self.deployment(number, guard.directory())? {
-            if check_ports {
-                unit.check_ports(configured_ports(&room.cluster)?)?;
-            }
-            room.deployment = unit.options;
+    pub(crate) fn load_from(&self, number: u16, reader: &RoomReader) -> Result<Room> {
+        let unit = self.deployment(number, reader.directory())?;
+        let deployment = unit
+            .as_ref()
+            .map(|unit| unit.options.clone())
+            .unwrap_or_default();
+        let room = Room::read(number, reader, deployment)?;
+        if let Some(unit) = unit {
+            unit.check_ports(configured_ports(&room.cluster)?)?;
         }
-        room.validate()?;
         Ok(room)
     }
 
@@ -1022,7 +1015,12 @@ mod tests {
         let mut state = crate::policy::PolicyState::load(&guard).unwrap();
         state.queue_mod_update(false).unwrap();
         state.save(&mut guard).unwrap();
-        crate::recovery::begin_run(&mut guard, "first-run".into()).unwrap();
+        guard
+            .update_state(|state| {
+                state.insert("recovery".into(), json!({"used":true}));
+                Ok(())
+            })
+            .unwrap();
         assert!(store.save(&room).is_err());
         assert_eq!(store.numbers().unwrap(), [16]);
         drop(guard);
@@ -1059,8 +1057,7 @@ mod tests {
         assert_eq!(control["template"], "custom");
         assert_eq!(control["policy"]["mod_auto_update"], false);
         assert_eq!(crate::policy::PolicyState::load(&guard).unwrap(), state);
-        assert_eq!(control["agent_run"]["attempt_id"], "first-run");
-        assert_eq!(control["recovery"]["restarts_used"], 0);
+        assert_eq!(control["recovery"]["used"], true);
         assert!(!control.contains_key("cluster"));
         assert!(!control.contains_key("deployment"));
         drop(guard);

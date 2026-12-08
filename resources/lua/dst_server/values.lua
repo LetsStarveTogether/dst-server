@@ -13,6 +13,12 @@ function values.required_string(args, name)
     return value
 end
 
+-- The native save APIs may include or omit the save directory.
+function values.same_world_file(a, b)
+    return type(a) == "string" and type(b) == "string"
+        and a:gsub("^save/", "") == b:gsub("^save/", "")
+end
+
 function values.required_integer(args, name, minimum)
     local value = args[name]
     if not finite(value) or value ~= math.floor(value) or value < minimum then
