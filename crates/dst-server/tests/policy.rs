@@ -826,7 +826,10 @@ fn saving_policy_preserves_recovery_and_other_control_keys() {
     let directory = tempfile::tempdir().unwrap();
     let mut room = RoomLock::try_acquire(directory.path()).unwrap();
     room.update_state(|control| {
-        control.insert("recovery".into(), json!({"restarts_used": 2}));
+        control.insert(
+            "recovery".into(),
+            json!({"phase":"used","shards":["Master"]}),
+        );
         control.insert("future".into(), json!([1, 2, 3]));
         Ok(())
     })
@@ -837,7 +840,10 @@ fn saving_policy_preserves_recovery_and_other_control_keys() {
     assert_eq!(Policy::load(&room).unwrap(), expected);
     assert_eq!(PolicyState::load(&room).unwrap(), PolicyState::default());
     let control = room.read_state().unwrap();
-    assert_eq!(control["recovery"], json!({"restarts_used": 2}));
+    assert_eq!(
+        control["recovery"],
+        json!({"phase":"used","shards":["Master"]})
+    );
     assert_eq!(control["future"], json!([1, 2, 3]));
 }
 

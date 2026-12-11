@@ -294,35 +294,25 @@ impl Policy {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ClosingNotice {
     close: DateTime<Utc>,
     minutes: i64,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-struct LegacyActivity {
-    sessions: BTreeMap<String, String>,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyState {
-    // Older files kept schedule deduplication across Agent restarts.
-    #[serde(skip_serializing)]
+    #[serde(skip)]
     pub current_opening: Option<DateTime<Utc>>,
-    #[serde(skip_serializing)]
+    #[serde(skip)]
     pub last_opening: Option<DateTime<Utc>>,
-    #[serde(skip_serializing)]
+    #[serde(skip)]
     pub(crate) last_closing_notice: Option<ClosingNotice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_activity: Option<ClosedActivity>,
     #[serde(skip)]
     pub clock: IdleClock,
-    // Older Agents stored the last poll here without a final observation from the game.
-    #[serde(default, rename = "activity", skip_serializing)]
-    legacy_activity: Option<LegacyActivity>,
     #[serde(default, skip_serializing_if = "ModMaintenance::is_idle")]
     pub mods: ModMaintenance,
 }
@@ -367,12 +357,7 @@ impl PolicyState {
         self.closed_activity
             .as_ref()
             .and_then(|activity| activity.sessions.get(shard))
-            .or_else(|| self.legacy_activity.as_ref()?.sessions.get(shard))
             .map(String::as_str)
-    }
-
-    pub(crate) fn has_legacy_activity(&self) -> bool {
-        self.legacy_activity.is_some()
     }
 
     /// Invoke after startup cleanup confirms no previous updater is still writing.

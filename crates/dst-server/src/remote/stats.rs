@@ -44,6 +44,7 @@ fn validate_names(stats: &TelemetryStats) -> Result<()> {
 pub(super) fn write_stats(out: value::Builder<'_>, stats: &TelemetryStats) -> Result<()> {
     validate_names(stats)?;
     let mut public = stats.clone();
+    public.statistics_error = public.statistics_error.map(|_| REDACTED.into());
     if let Some(exporter) = &mut public.exporter
         && exporter.last_error.is_some()
     {
@@ -56,6 +57,10 @@ pub(super) fn write_stats(out: value::Builder<'_>, stats: &TelemetryStats) -> Re
 pub(super) fn read_stats(reader: value::Reader<'_>) -> Result<TelemetryStats> {
     let stats: TelemetryStats = serde_json::from_value(read_dynamic(reader, MAX_OUTCOME)?)?;
     validate_names(&stats)?;
+    ensure!(
+        matches!(stats.statistics_error.as_deref(), None | Some(REDACTED)),
+        "unexpected statistics diagnostics"
+    );
     if let Some(exporter) = &stats.exporter {
         ensure!(
             matches!(exporter.last_error.as_deref(), None | Some(REDACTED)),
@@ -82,6 +87,7 @@ mod tests {
     fn preserves_counters_and_rejection_metadata_without_sending_collector_errors() -> Result<()> {
         let secret = "private collector address";
         let mut value = TelemetryStats {
+            statistics_error: Some(secret.into()),
             rpc: crate::rpc::EventHub::default()
                 .stats()
                 .into_iter()
@@ -127,6 +133,7 @@ mod tests {
         );
         let decoded = read_stats(message.get_root_as_reader()?)?;
         let mut expected = serde_json::to_value(value)?;
+        expected["statistics_error"] = REDACTED.into();
         expected["exporter"]["last_error"] = REDACTED.into();
         assert_eq!(serde_json::to_value(decoded)?, expected);
         Ok(())
@@ -136,6 +143,7 @@ mod tests {
     fn rejects_invalid_names_counters_and_private_diagnostics() -> Result<()> {
         let mut message = TypedBuilder::<value::Owned>::new_default();
         for (field, invalid) in [
+            ("statistics_error", json!("private")),
             ("rpc", json!({"other": crate::rpc::StreamStats::default()})),
             ("processes", json!({"../Master": OutputStats::default()})),
             ("receivers", json!({"mods": {"rejections": {}}})),

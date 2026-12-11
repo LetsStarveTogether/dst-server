@@ -38,6 +38,6 @@ class RemoteHost(_HostOperations["_RemoteHost"]):
         )
         super().__init__(remote, remote.node, **defaults)
 
-    async def deploy(self, number: int) -> RoomInfo:
+    async def _deploy(self, room: int) -> RoomInfo:
         """Deploy the preset and credentials already configured on this node."""
-        return RoomInfo.from_dict(await self._host.deploy(number))
+        return RoomInfo.from_dict(await self._host.deploy(room))

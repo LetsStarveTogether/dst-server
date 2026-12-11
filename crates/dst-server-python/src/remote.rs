@@ -1,6 +1,6 @@
 //! Python access to the native remote host client.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc};
 
 use dst_server::runtime::remote;
 use pyo3::prelude::*;
@@ -8,7 +8,7 @@ use pyo3_async_runtimes::tokio::future_into_py;
 
 use crate::{
     PyJson, anyhow_error,
-    archive::{ClusterArchive, level},
+    archive::{ClusterArchive, parse_compression_level},
     bounded_int, deserialize_py,
     host::{OperationSnapshot, outcomes, room_number},
     positive_duration, py_error,
@@ -16,8 +16,7 @@ use crate::{
 
 #[pyclass(module = "dst_server._native", frozen)]
 pub(super) struct RemoteHost {
-    inner: Arc<remote::RemoteHost>,
-    connect: Duration,
+    pub(super) inner: Arc<remote::HostClient>,
 }
 
 #[pymethods]
@@ -49,14 +48,13 @@ impl RemoteHost {
         let credentials = remote::Credentials { ca, cert, key };
         let inner = py
             .detach(|| {
-                remote::RemoteHost::new(node, host, port, server_name, &credentials, connect)
+                remote::HostClient::new(node, host, port, server_name, &credentials, connect)
             })
             .map_err(anyhow_error)?
-            .with_timeouts(connect, command)
+            .with_timeout(command)
             .map_err(py_error)?;
         Ok(Self {
             inner: Arc::new(inner),
-            connect,
         })
     }
 
@@ -105,11 +103,7 @@ impl RemoteHost {
     ) -> PyResult<Bound<'py, PyAny>> {
         let query = deserialize_py(request)?;
         let host = match positive_duration(timeout, "timeout")? {
-            Some(timeout) => Arc::new(
-                self.inner
-                    .with_timeouts(self.connect, Some(timeout))
-                    .map_err(py_error)?,
-            ),
+            Some(timeout) => Arc::new(self.inner.with_timeout(Some(timeout)).map_err(py_error)?),
             None => self.inner.clone(),
         };
         future_into_py(py, async move {
@@ -117,22 +111,23 @@ impl RemoteHost {
         })
     }
 
-    #[pyo3(signature = (number, *, stopped=false, client_compatible=false, compression_level=None))]
+    #[pyo3(signature = (number, *, require_stopped=false, client_compatible=false, compression_level=None))]
     fn export<'py>(
         &self,
         py: Python<'py>,
         #[pyo3(from_py_with = room_number)] number: u16,
-        stopped: bool,
+        require_stopped: bool,
         client_compatible: bool,
         compression_level: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let compression_level = level(compression_level)?;
+        let options = dst_server::management::ExportOptions {
+            require_stopped,
+            client_compatible,
+            compression_level: parse_compression_level(compression_level)?,
+        };
         let host = self.inner.clone();
         future_into_py(py, async move {
-            let archive = host
-                .export(number, stopped, client_compatible, compression_level)
-                .await
-                .map_err(py_error)?;
+            let archive = host.export(number, options).await.map_err(py_error)?;
             Python::attach(|py| ClusterArchive::from_native(py, archive))
         })
     }

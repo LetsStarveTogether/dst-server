@@ -442,7 +442,7 @@ mod tests {
     use super::*;
     use crate::{
         model::{Error, ErrorCode, PublicError},
-        status::{ControlStatus, RecoveryDetails, TelemetryStats},
+        status::{ControlStatus, TelemetryStats},
         telemetry::ExportStats,
     };
     use capnp::message::TypedBuilder;
@@ -632,7 +632,9 @@ mod tests {
                 game.room.error = None;
                 game.agent.error = Some(String::new());
                 game.agent.telemetry.exporter = None;
-                game.agent.control.recovery.closed = Some(crate::recovery::ClosedReason::Disk);
+                game.agent.control.recovery = crate::recovery::RecoveryState::Used {
+                    shards: ["Master".into()].into(),
+                };
             }
             write_local_game(message.init_root(), &game)?;
             let bytes = capnp::serialize::write_message_to_words(message.borrow_inner());
@@ -657,7 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn local_status_rejects_legacy_recovery_and_mismatched_diagnostics() -> Result<()> {
+    fn local_status_rejects_invalid_recovery_and_mismatched_diagnostics() -> Result<()> {
         let mut game = status()?.game.unwrap();
         let mut message = TypedBuilder::<wire::local_game_status::Owned>::new_default();
         write_local_game(message.init_root(), &game)?;
@@ -667,7 +669,7 @@ mod tests {
             .get_agent()?
             .get_control()?
             .get_recovery()?
-            .set_legacy(());
+            .init_observed(0);
         assert!(read_local_game(message.get_root_as_reader()?).is_err());
 
         write_local_game(message.init_root(), &game)?;
@@ -686,11 +688,9 @@ mod tests {
             .set_has_error(false);
         assert!(read_local_game(message.get_root_as_reader()?).is_err());
 
-        game.agent.control.recovery.details = RecoveryDetails::Withheld {};
-        assert!(write_local_game(message.init_root(), &game).is_err());
-        let old = json!({"recovery":{"restarts_used":2}});
-        game.agent.control =
-            ControlStatus::from_document(old.as_object().unwrap(), chrono::Utc::now())?;
+        game.agent.control.recovery = crate::recovery::RecoveryState::Used {
+            shards: Default::default(),
+        };
         assert!(write_local_game(message.init_root(), &game).is_err());
         Ok(())
     }

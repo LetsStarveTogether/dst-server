@@ -6,6 +6,7 @@ use std::{
     sync::atomic::Ordering,
 };
 
+use futures::{StreamExt, stream};
 use tokio::{
     sync::{Mutex, OnceCell, OwnedMutexGuard},
     time::Instant,
@@ -82,6 +83,20 @@ impl Queue {
         guards
     }
 
+    pub(super) async fn list(&self, node: &Node) -> Result<Vec<RoomOutcome<HostStatus>>> {
+        let _pending = self.jobs.token();
+        let numbers = self
+            .locks
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|id| id.node == node.node())
+            .map(|id| id.number)
+            .collect();
+        let _held = self.lock_rooms(node.node(), &numbers).await;
+        node.list().await
+    }
+
     async fn submit<T: Send + 'static>(
         &self,
         job: impl Future<Output = Result<T>> + Send + 'static,
@@ -92,7 +107,7 @@ impl Queue {
             .map_err(|_| Error::new(ErrorCode::Unknown, "host task ended without a result"))?
     }
 
-    async fn run<T: Send + 'static>(
+    pub(super) async fn run<T: Send + 'static>(
         &self,
         room_id: &RoomId,
         job: impl Future<Output = Result<T>> + Send + 'static,
@@ -157,14 +172,14 @@ impl Manager {
             .ok_or_else(|| Error::invalid("node", "unregistered node"))
     }
 
-    fn room(&self, id: &RoomId) -> Result<&Node> {
+    fn host_for(&self, id: &RoomId) -> Result<&Node> {
         id.validate()?;
         self.node(&id.node)
     }
 
-    fn local(&self, id: &RoomId) -> Result<LocalHost> {
-        match self.room(id)? {
-            Node::Local(host) => Ok(host.clone()),
+    fn local(&self, id: &RoomId) -> Result<Arc<Host>> {
+        match self.host_for(id)? {
+            Node::Local(host) => Ok(host.inner.clone()),
             Node::Remote(_) => Err(Error::new(
                 ErrorCode::Unsupported,
                 "local room operation only",
@@ -173,7 +188,7 @@ impl Manager {
     }
 
     pub async fn operate<O: Operation>(&self, room_id: &RoomId, operation: O) -> Result<O::Output> {
-        let node = self.room(room_id)?.clone();
+        let node = self.host_for(room_id)?.clone();
         let request = node.prepare(&operation, self.defaults)?;
         let number = room_id.number;
         O::decode(
@@ -222,7 +237,7 @@ impl Manager {
         let mut unique = BTreeSet::new();
         let mut requests = BTreeMap::new();
         for id in targets {
-            let node = self.room(id)?;
+            let node = self.host_for(id)?;
             if !unique.insert(id) {
                 return Err(Error::invalid("targets", "duplicate room in batch"));
             }
@@ -282,29 +297,23 @@ impl Manager {
     ) -> Result<BTreeMap<String, Result<Vec<RoomOutcome<HostStatus>>>>> {
         let _pending = self.queue.jobs.token();
         let (concurrency, _) = self.defaults.batch.resolve(false)?;
-        let queries = self.nodes.iter().map(|(name, node)| async move {
-            let numbers = {
-                let rooms = self.queue.locks.lock().unwrap();
-                rooms
-                    .keys()
-                    .filter(|id| &id.node == name)
-                    .map(|id| id.number)
-                    .collect()
-            };
-            let _held = self.queue.lock_rooms(name, &numbers).await;
-            (name.clone(), node.list().await)
-        });
-        Ok(crate::batch::collect(queries, concurrency)
-            .await
-            .into_iter()
-            .collect())
+        let queries = self
+            .nodes
+            .iter()
+            .map(|(name, node)| async move { (name.clone(), self.queue.list(node).await) });
+        Ok(stream::iter(queries)
+            .buffer_unordered(concurrency.get())
+            .collect()
+            .await)
     }
 
     pub async fn get_config(&self, room_id: &RoomId) -> Result<ClusterConfig> {
         let host = self.local(room_id)?;
         let number = room_id.number;
         self.queue
-            .run(room_id, async move { host.get_config(number).await })
+            .run(room_id, async move {
+                Ok(host.load(number).await?.cluster.into())
+            })
             .await
     }
 
@@ -317,10 +326,9 @@ impl Manager {
         let number = room_id.number;
         let config = source.cluster_config()?;
         self.queue
-            .run(
-                room_id,
-                async move { host.replace_config(number, config).await },
-            )
+            .run(room_id, async move {
+                Ok(host.replace_config(number, config).await?.into())
+            })
             .await
     }
 
@@ -330,7 +338,7 @@ impl Manager {
         let settings = settings.clone();
         self.queue
             .run(room_id, async move {
-                host.patch_config(number, &settings).await
+                Ok(host.patch_settings(number, &settings).await?)
             })
             .await
     }
@@ -341,21 +349,22 @@ impl Manager {
 
     pub async fn create(&self, room_id: &RoomId, source: impl RoomSource) -> Result<RoomSpec> {
         let host = self.local(room_id)?;
-        let number = room_id.number;
-        let spec = source.room_spec()?;
+        let definition = source.room_spec()?.into_room(room_id.number)?;
         self.queue
-            .run(room_id, async move { host.create(number, spec).await })
+            .run(room_id, async move {
+                Ok(host.create(&definition).await?.into())
+            })
             .await
     }
 
     pub async fn deploy(&self, room_id: &RoomId) -> Result<RoomInfo> {
-        let node = self.room(room_id)?.clone();
+        let node = self.host_for(room_id)?.clone();
         let number = room_id.number;
         self.queue
             .run(room_id, async move {
                 match node {
-                    Node::Local(host) => host.deploy(number).await,
-                    Node::Remote(host) => host.deploy(number).await,
+                    Node::Local(host) => host.deploy_inner(number).await,
+                    Node::Remote(host) => host.inner.deploy(number).await,
                 }
             })
             .await
@@ -386,7 +395,7 @@ impl Manager {
         let options = host.defaults.batch(self.defaults.batch(options));
         let batch = Batch::new(start, options, true)?;
         let definitions = definitions(rooms)?;
-        let host = host.host.clone();
+        let host = host.inner.clone();
         let (numbers, ports) = host.validate_provision(&definitions)?;
         let _pending = self.queue.jobs.token();
         let guards = tokio::select! {
@@ -415,6 +424,96 @@ impl Manager {
             .collect())
     }
 
+    pub async fn get_player_stats(&self, survivor_id: &str) -> Result<PlayerReport> {
+        self.get_player_stats_with(survivor_id, StatsOptions::default())
+            .await
+    }
+
+    pub async fn get_player_stats_with(
+        &self,
+        survivor_id: &str,
+        options: StatsOptions<RoomId>,
+    ) -> Result<PlayerReport> {
+        let mut groups = BTreeMap::<&str, Option<Vec<u16>>>::new();
+        if let Some(rooms) = &options.rooms {
+            if rooms.is_empty() {
+                return Err(Error::invalid("rooms", "empty room selection"));
+            }
+            for id in rooms {
+                self.host_for(id)?;
+                groups
+                    .entry(&id.node)
+                    .or_default()
+                    .get_or_insert_with(Vec::new)
+                    .push(id.number);
+            }
+        } else {
+            groups.extend(self.nodes.keys().map(|name| (name.as_str(), None)));
+        }
+        let base = StatsQuery {
+            survivor_id: survivor_id.to_owned(),
+            rooms: None,
+            since: options.since,
+            until: options.until,
+            as_of: chrono::Utc::now(),
+        };
+        base.validate()?;
+        let mut requests = Vec::new();
+        for (name, rooms) in groups {
+            let query = StatsQuery {
+                rooms,
+                ..base.clone()
+            };
+            query.validate()?;
+            let node = self.node(name)?;
+            requests.push(async move {
+                let result = match node {
+                    Node::Local(h) => h.inner.player_stats(query).await,
+                    Node::Remote(h) => h.inner.player_stats(query).await,
+                };
+                (name.to_owned(), result)
+            });
+        }
+        PlayerReport::merge(base.survivor_id, futures::future::join_all(requests).await)
+    }
+    pub async fn read_activity(&self, room: &RoomId) -> Result<ActivityPage> {
+        self.read_activity_with(room, ActivityOptions::default())
+            .await
+    }
+    pub async fn read_activity_with(
+        &self,
+        room: &RoomId,
+        options: ActivityOptions,
+    ) -> Result<ActivityPage> {
+        let host = self.host_for(room)?;
+        let _pending = self.queue.jobs.token();
+        let _held = self.queue.lock(room).await;
+        match host {
+            Node::Local(h) => h.inner.activity_page(room.number, options).await,
+            Node::Remote(h) => h.inner.activity_page(room.number, options).await,
+        }
+    }
+    pub async fn backup_activity(
+        &self,
+        room: &RoomId,
+        destination: impl AsRef<Path>,
+    ) -> Result<()> {
+        let host = self.host_for(room)?.clone();
+        let number = room.number;
+        let path = destination.as_ref().to_owned();
+        self.queue
+            .run(room, async move {
+                let archive = match host {
+                    Node::Local(h) => h.inner.backup_activity(number).await?,
+                    Node::Remote(h) => h.inner.backup_activity(number).await?,
+                };
+                tokio::task::spawn_blocking(move || archive.save(path))
+                    .await
+                    .map_err(Error::internal)?
+            })
+            .await
+    }
+
     pub async fn export(&self, room_id: &RoomId) -> Result<ClusterArchive> {
         self.export_with(room_id, ExportOptions::default()).await
     }
@@ -424,7 +523,7 @@ impl Manager {
         room_id: &RoomId,
         options: ExportOptions,
     ) -> Result<ClusterArchive> {
-        let host = self.room(room_id)?.clone();
+        let host = self.host_for(room_id)?.clone();
         let number = room_id.number;
         self.queue
             .run(room_id, async move { host.export(number, options).await })

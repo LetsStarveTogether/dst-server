@@ -1,5 +1,5 @@
 use super::*;
-use crate::{files::ProcessFileLock, test_support::paused_before_exec};
+use crate::test_support::paused_before_exec;
 use serde_json::json;
 
 fn cluster(count: usize) -> ClusterConfig {
@@ -14,19 +14,13 @@ fn allocation_unlocks_before_an_unrelated_child_executes() {
     let configuration = cluster(1);
     let allocation =
         PortAllocation::reserve(units.path(), 0, &configuration, &[], 43000..=43100).unwrap();
-    let (lock_fd, owner_pid) = allocation._lock.raw_parts();
+    // An empty mapping list avoids deallocation after fork.
+    let mut inherited = Some(PortAllocation {
+        _lock: allocation._lock.clone_for_child(),
+        mappings: Vec::new(),
+    });
     let resume = paused_before_exec(move || {
-        // SAFETY: the parent retains the original descriptor until the child signals.
-        let lock_fd = unsafe { libc::dup(lock_fd) };
-        if lock_fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // An empty mapping list avoids allocation after fork.
-        drop(PortAllocation {
-            // SAFETY: dup returned a newly owned descriptor.
-            _lock: unsafe { ProcessFileLock::from_raw_parts(lock_fd, owner_pid) },
-            mappings: Vec::new(),
-        });
+        drop(inherited.take());
         Ok(())
     });
     let parent_lock_intact =
@@ -156,7 +150,7 @@ fn allocation_reads_dropin_ports_and_releases_unpublished_claims() {
 fn partial_explicit_mappings_take_priority_before_allocating_or_reusing_ports() {
     let root = tempfile::tempdir().unwrap();
     let units = tempfile::tempdir().unwrap();
-    let mut config = cluster(1).as_value();
+    let mut config = cluster(1).to_value();
     // Only the shard's effective master_port is occupied.
     config["settings"]["master_port"] = json!(11000);
     config["shards"]["Shard0"]["settings"]["master_port"] = json!(12010);
@@ -434,7 +428,7 @@ fn native_quadlet_roundtrip_conflicts_and_literal_expansions() {
     )
     .unwrap();
     let mut updated = unit.clone();
-    updated.options.image = "example/image:v2".into();
+    updated.options.image = "example/image:updated".into();
     assert!(updated.validate_update(units.path()).is_err());
     assert!(updated.save(units.path()).is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), rendered);

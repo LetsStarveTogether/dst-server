@@ -37,7 +37,7 @@ mod tls;
 use crate::{
     archive::ClusterArchive,
     history::{HistoryPage, HistoryQuery},
-    host::{HostOperation, HostReply, RoomOutcome},
+    host::{ExportOptions, HostOperation, HostReply, RoomOutcome},
     model::{self, Error, ErrorCode, PublicError},
     rooms::{MAX_ROOM_SLOT, RoomInfo},
 };
@@ -45,12 +45,13 @@ use anyhow::{Result, ensure};
 use std::time::Duration;
 use tokio::sync::{Mutex, MutexGuard};
 
-pub use client::RemoteHost;
+pub use client::HostClient;
 pub use server::HostServer;
+pub(crate) use service::OPERATIONS;
 pub use service::{Deployment, Service};
 pub use tls::Credentials;
 
-const VERSION: u16 = 4;
+const VERSION: u16 = 1;
 const MAX_REPLY: usize = 32 * 1024 * 1024;
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const QUEUE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -76,6 +77,16 @@ pub(crate) fn room(number: u16) -> Result<u16> {
 }
 
 enum Command {
+    Stats {
+        query: crate::activity::StatsQuery,
+    },
+    Activity {
+        number: u16,
+        options: Box<crate::activity::ActivityOptions>,
+    },
+    BackupActivity {
+        number: u16,
+    },
     List,
     Operate {
         number: u16,
@@ -89,13 +100,13 @@ enum Command {
     },
     Export {
         number: u16,
-        stopped: bool,
-        client_compatible: bool,
-        compression_level: u32,
+        options: ExportOptions,
     },
 }
 
 enum Response<A = ClusterArchive> {
+    Stats(crate::activity::HostStats),
+    Activity(crate::activity::ActivityPage),
     List(Vec<RoomOutcome>),
     Operation(HostReply),
     Deployed(RoomInfo),
@@ -147,9 +158,10 @@ mod tests {
         )?;
         let export = || Command::Export {
             number: 7,
-            stopped: false,
-            client_compatible: false,
-            compression_level: 1,
+            options: ExportOptions {
+                compression_level: 1,
+                ..Default::default()
+            },
         };
         let download = service.dispatch(export()).await?;
         assert!(matches!(download, Response::Archive(..)));

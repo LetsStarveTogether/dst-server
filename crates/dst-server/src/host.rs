@@ -6,12 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use crate::{
     AgentClient,
-    archive::{self, ClusterArchive, ExportOptions},
+    archive::{self, ClusterArchive},
     deployment::{ContainerUnit, PortAllocation, ServiceCheck},
     files::{self, PermissionFiles, RoomLock, RoomReader},
     history::{HistoryPage, HistoryQuery},
@@ -20,7 +20,7 @@ use crate::{
     permissions::OfflinePermission,
     policy::{ModMaintenance, ModPhase, Policy},
     room::RoomReply,
-    rooms::{Room, RoomEdit, RoomStore, edit_parts, pointer_within},
+    rooms::{Room, RoomEdit, RoomStore, edit_path, pointer_within},
     settings::ClusterConfig,
 };
 
@@ -36,6 +36,24 @@ pub use status::{Diagnosis, HostStatus, ModUpdate};
 use systemd::systemd_error;
 pub use systemd::{LifecycleAction, Systemd, UnitStatus};
 
+#[derive(Clone, Copy, Debug)]
+pub struct ExportOptions {
+    /// Require an inactive service and hold its lock while reading the files.
+    pub require_stopped: bool,
+    pub client_compatible: bool,
+    pub compression_level: u32,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            require_stopped: false,
+            client_compatible: false,
+            compression_level: archive::DEFAULT_COMPRESSION_LEVEL,
+        }
+    }
+}
+
 pub const DEFAULT_LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(model::START_TIMEOUT as u64);
 
 fn validate_edits(changes: &[(String, Value)], unset: &[String]) -> Result<()> {
@@ -44,10 +62,10 @@ fn validate_edits(changes: &[(String, Value)], unset: &[String]) -> Result<()> {
         "provide changes or unset fields"
     );
     for (pointer, value) in changes {
-        edit_parts(pointer, value)?;
+        edit_path(pointer, Some(value))?;
     }
     for pointer in unset {
-        edit_parts(pointer, &Value::Null)?;
+        edit_path(pointer, None)?;
     }
     Ok(())
 }
@@ -193,6 +211,16 @@ impl Host {
 
     /// Discover managed services even when their native room files need repair.
     pub fn managed_numbers(&self) -> Result<Vec<u16>> {
+        let mut managed = Vec::new();
+        for number in self.unit_numbers()? {
+            if self.is_managed(number)? {
+                managed.push(number);
+            }
+        }
+        Ok(managed)
+    }
+
+    pub(crate) fn unit_numbers(&self) -> Result<Vec<u16>> {
         if !self.quadlet_dir.try_exists()? {
             return Ok(Vec::new());
         }
@@ -211,7 +239,7 @@ impl Host {
                 continue;
             }
             let number: u16 = digits.parse()?;
-            if number <= crate::rooms::MAX_ROOM_SLOT && self.is_managed(number)? {
+            if number <= crate::rooms::MAX_ROOM_SLOT {
                 numbers.push(number);
             }
         }
@@ -275,28 +303,21 @@ impl Host {
         self.load_online(number, &self.managed_unit(number)?).await
     }
 
-    /// Capture the current files. With `stopped`, require an inactive managed
-    /// service and hold its room lock until the files are in memory.
-    pub async fn export(
-        &self,
-        number: u16,
-        stopped: bool,
-        client_compatible: bool,
-        compression_level: u32,
-    ) -> Result<ClusterArchive> {
-        let options = ExportOptions {
-            client_compatible,
+    pub async fn export(&self, number: u16, options: ExportOptions) -> Result<ClusterArchive> {
+        let archive = archive::ExportOptions {
+            client_compatible: options.client_compatible,
+            compression_level: options.compression_level,
             ..Default::default()
         };
-        if !stopped {
-            return archive::export_room(&self.rooms, number, options, compression_level).await;
+        if !options.require_stopped {
+            return archive::export_room(&self.rooms, number, archive).await;
         }
-        let compressor = archive::Compressor::reserve(compression_level).await?;
+        let compressor = archive::Compressor::reserve(options.compression_level).await?;
         let room = self.lock_inactive(number).await?;
         compressor
             .capture(move || {
                 room.check_binding()?;
-                archive::prepare(&room.lock, number, &options)
+                archive::prepare(&room.lock, number, &archive)
             })
             .await
     }
@@ -498,12 +519,11 @@ impl Host {
         number: u16,
         settings: &crate::config::ClusterSettings,
     ) -> Result<()> {
-        let Some(Request::EditConfiguration { changes, unset }) =
-            crate::client::config_patch(settings)?
-        else {
+        let changes = settings.edits()?;
+        if changes.is_empty() {
             return Ok(());
-        };
-        self.edit_fields(number, &changes, &unset).await
+        }
+        self.edit_fields(number, &changes, &[]).await
     }
 
     pub async fn edit_fields(
@@ -715,6 +735,20 @@ impl Host {
         self.gentleman_shutdown_tracked(number, message, interval, delay, &AtomicBool::default())
             .await
     }
+    // A queued restart can leave the previous Agent answering requests.
+    async fn maintenance_status(&self, number: u16, action: &str) -> Result<UnitStatus> {
+        let state = self.systemd.status(&Self::unit(number)).await?;
+        ensure!(
+            state.idle(),
+            JobStage::Preparing.unconfirmed(
+                number,
+                action,
+                &model::Error::new(ErrorCode::Busy, "room service is changing state"),
+            )
+        );
+        Ok(state)
+    }
+
     async fn gentleman_shutdown_tracked(
         &self,
         number: u16,
@@ -732,17 +766,8 @@ impl Host {
             },
         )?;
         self.check_service(number, ServiceCheck::Binding)?;
-        let state = self.systemd.status(&Self::unit(number)).await?;
         let action = envelope.request.method();
-        // A queued restart can leave the previous Agent answering requests.
-        ensure!(
-            state.idle(),
-            JobStage::Preparing.unconfirmed(
-                number,
-                action,
-                &model::Error::new(ErrorCode::Busy, "room service is changing state"),
-            )
-        );
+        let state = self.maintenance_status(number, action).await?;
         let (initial, stage) = if state.running() {
             self.call_agent(number, envelope).await?;
             submitted.store(true, Ordering::Release);
@@ -839,10 +864,8 @@ impl Host {
         let action = request.method();
         let mut stage = JobStage::Preparing;
         timeout(request.completion_timeout()?, async {
-            let unit = Self::unit(number);
-            let state = self.systemd.status(&unit).await?;
+            let state = self.maintenance_status(number, action).await?;
             if state.running() {
-                state.require_startable()?;
                 stage = JobStage::Submitting;
                 self.call(number, request).await?;
                 submitted.store(true, Ordering::Release);
@@ -858,7 +881,7 @@ impl Host {
                 stage = JobStage::Submitted;
                 self.reload_after_write(number).await?;
                 self.systemd
-                    .submit(LifecycleAction::Start, &unit)
+                    .submit(LifecycleAction::Start, &Self::unit(number))
                     .await
                     .map_err(|e| applied_error(number, "start", e))?;
             }

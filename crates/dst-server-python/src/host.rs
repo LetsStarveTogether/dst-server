@@ -1,6 +1,7 @@
 //! Async Python access to the shared native host API.
 
 use std::{
+    num::NonZeroUsize,
     path::PathBuf,
     sync::{
         Arc,
@@ -119,7 +120,7 @@ impl OperationSnapshot {
         concurrency: Option<usize>,
         stop_on_error: Option<bool>,
         timeout: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<(usize, bool)> {
+    ) -> PyResult<(NonZeroUsize, bool)> {
         batch_options(concurrency, stop_on_error, timeout)?
             .resolve(mutating)
             .map_err(py_error)
@@ -236,22 +237,23 @@ impl Host {
         })
     }
 
-    #[pyo3(signature = (number, *, stopped=false, client_compatible=false, compression_level=None))]
+    #[pyo3(signature = (number, *, require_stopped=false, client_compatible=false, compression_level=None))]
     fn export<'py>(
         &self,
         py: Python<'py>,
         #[pyo3(from_py_with = room_number)] number: u16,
-        stopped: bool,
+        require_stopped: bool,
         client_compatible: bool,
         compression_level: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let compression_level = archive::level(compression_level)?;
+        let options = dst_server::management::ExportOptions {
+            require_stopped,
+            client_compatible,
+            compression_level: archive::parse_compression_level(compression_level)?,
+        };
         let host = self.inner.clone();
         future_into_py(py, async move {
-            let archive = host
-                .export(number, stopped, client_compatible, compression_level)
-                .await
-                .map_err(error)?;
+            let archive = host.export(number, options).await.map_err(error)?;
             Python::attach(|py| archive::ClusterArchive::from_native(py, archive))
         })
     }

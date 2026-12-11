@@ -36,7 +36,10 @@ case "$action" in
         printf 'Id=%s\nLoadState=loaded\nActiveState=inactive\nJob=0\nResult=success\n' "$unit"
         ;;
 esac
-if [ "$unit" = dst-002.service ] && [ -f "$base/$unit.submitted" ] && [ -f "$base/hold-$action" ]; then
+if [ "$action" != daemon-reload ]; then
+    [ "$unit" = dst-002.service ] && [ -f "$base/$unit.submitted" ] || exit 0
+fi
+if [ -f "$base/hold-$action" ]; then
     : > "$base/pending"
     while [ -f "$base/hold-$action" ]; do sleep 0.01; done
 fi
@@ -59,6 +62,42 @@ fi
 
 fn id(number: u16) -> RoomId {
     RoomId::new("local", number).unwrap()
+}
+
+async fn wait_for_pending(path: &Path) {
+    while !path.exists() {
+        sleep(Duration::from_millis(2)).await;
+    }
+}
+
+#[tokio::test]
+async fn cancelled_create_retains_the_room_until_reload_finishes() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let host = local(root.path());
+    let hold = root.path().join("hold-daemon-reload");
+    fs::write(&hold, "")?;
+    let task = tokio::spawn({
+        let host = host.clone();
+        async move { host.create(7, RoomSpec::default()).await }
+    });
+    timeout(
+        Duration::from_secs(3),
+        wait_for_pending(&root.path().join("pending")),
+    )
+    .await?;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let short = Duration::from_millis(10);
+    assert!(timeout(short, host.wait()).await.is_err());
+    assert!(timeout(short, host.get_config(7)).await.is_err());
+    let now = chrono::Utc::now();
+    let selection =
+        dst_server::history::HistorySelection::new([7], now - Duration::from_secs(60), now);
+    assert!(timeout(short, host.read_history(selection)).await.is_err());
+    fs::remove_file(hold)?;
+    timeout(Duration::from_secs(3), host.wait()).await?;
+    host.get_config(7).await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -155,7 +194,7 @@ async fn ordered_changes_stop_after_failure_and_read_failures_stay_per_room() ->
     let rows: Vec<RoomOutcome<HostStatus>> = local
         .batch_with(
             &[6, 5],
-            GetStatus,
+            GetStatus::default(),
             BatchOptions {
                 stop_on_error: Some(false),
                 ..Default::default()
@@ -179,6 +218,31 @@ async fn ordered_changes_stop_after_failure_and_read_failures_stay_per_room() ->
         )
         .await?;
     assert!(matches!(submission, LifecycleResult::Submitted(job) if job.number == 7));
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_rooms_keeps_other_nodes_after_a_failed_query() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let broken_root = tempfile::tempdir()?;
+    let host = local(root.path());
+    host.create(7, RoomSpec::default()).await?;
+    let broken = local(broken_root.path()).with_node("broken")?;
+    fs::write(broken_root.path().join("units"), "")?;
+    let mut manager = Manager::new([host.into(), broken.into()])?;
+    manager.defaults.batch.concurrency = Some(1);
+    let listings = manager.list_rooms().await?;
+    assert!(listings["broken"].is_err());
+    let rows = listings["local"].as_ref().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].room_id, id(7));
+    assert!(rows[0].result.is_ok());
+
+    manager.defaults.batch.concurrency = Some(0);
+    assert_eq!(
+        manager.list_rooms().await.unwrap_err().code,
+        ErrorCode::Invalid
+    );
     Ok(())
 }
 
@@ -320,11 +384,7 @@ async fn cancellation_retains_receipts_and_in_flight_jobs_hold_their_room() -> a
             let waiting = waiting.clone();
             async move {
                 let targets: Vec<_> = (1..=121).map(id).collect();
-                let cancel = async {
-                    while !waiting.exists() {
-                        sleep(Duration::from_millis(2)).await;
-                    }
-                };
+                let cancel = wait_for_pending(&waiting);
                 manager
                     .batch_cancellable(&targets, Stop, BatchOptions::default(), cancel)
                     .await
@@ -346,7 +406,7 @@ async fn cancellation_retains_receipts_and_in_flight_jobs_hold_their_room() -> a
         let queued = manager
             .batch_with(
                 &[id(2)],
-                GetStatus,
+                GetStatus::default(),
                 BatchOptions {
                     timeout: Some(Duration::from_millis(15)),
                     ..Default::default()

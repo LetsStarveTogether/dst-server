@@ -133,26 +133,37 @@ class ModCheck(Record):
 class RecordedLoad(Record):
     session_id: str
     world_file: str
-    sha256: str | None = None
+    sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class SavedShard(Record):
+    session_id: str
+    snapshot_id: int
+    world_file: str
+
+
+@dataclass(frozen=True, slots=True)
+class ShardPlan(Record):
+    original: SavedShard
+    target: SavedShard
+    before: str
+    after: str
+
+
+@dataclass(frozen=True, slots=True)
+class FixedTarget(Record):
+    snapshot_id: int
+    shards: dict[str, ShardPlan]
 
 
 @dataclass(frozen=True, slots=True)
 class Recovery(Record):
-    """Includes legacy recovery records while an older Agent owns the room."""
-
-    closed: str | None
-    phase: Literal["clear", "observed", "confirmed", "pinned", "used"] | None = None
+    phase: Literal["clear", "observed", "confirmed", "pinned", "used"]
     files: dict[str, RecordedLoad] | None = None
     rollback_before: int | None = None
     shards: list[str] | None = None
-    target: object | None = None
-    restarts_used: int | None = None
-    last_open_window_ms: int | None = None
-    retry: object | None = None
-    last_failure: object | None = None
-    failed: dict[str, RecordedLoad] | None = None
-    confirmed: bool | None = None
-    used: bool | None = None
+    target: FixedTarget | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +266,7 @@ class TelemetryStats(Record):
     processes: dict[str, OutputStats]
     receivers: dict[str, ReceiverStats]
     exporter: ExportStats | None
+    statistics_error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -425,7 +437,9 @@ class Operation[T]:
     def _decode(cls, raw: Any) -> T:
         return cast("T", cls._output.from_dict(raw) if cls._output else raw)
 
-    def prepare(self, *, remote: bool, lifecycle_timeout: float | None) -> _Prepared[T]:
+    def _prepare(
+        self, *, remote: bool, lifecycle_timeout: float | None
+    ) -> _Prepared[T]:
         arguments = self._arguments()
         if lifecycle_timeout is not None and isinstance(self, (_Lifecycle, WaitReady)):
             arguments.setdefault("timeout", lifecycle_timeout)
@@ -463,7 +477,9 @@ class GetPolicy(Operation["Policy"]):
         return Policy.from_dict(raw["policy"])
 
 
-class CheckMods(Operation[ModCheck]):
+class GetModCheck(Operation[ModCheck]):
+    """Read the most recent Workshop comparison from the Agent."""
+
     _name = "status"
 
     @classmethod
@@ -583,7 +599,7 @@ class _Operations[R](ABC):
     """Hosts address rooms by number and managers by RoomId."""
 
     @abstractmethod
-    async def operate[T](self, room: R, /, request: Operation[T]) -> T: ...
+    async def operate[T](self, room: R, operation: Operation[T]) -> T: ...
 
     async def call(
         self, room: R, method: str, arguments: Mapping[str, object] | None = None
@@ -602,8 +618,8 @@ class _Operations[R](ABC):
     async def set_policy(self, room: R, policy: Policy) -> None:
         await self.operate(room, SetPolicy(policy))
 
-    async def check_mods(self, room: R) -> ModCheck:
-        return await self.operate(room, CheckMods())
+    async def get_mod_check(self, room: R) -> ModCheck:
+        return await self.operate(room, GetModCheck())
 
     async def update_mods(
         self, room: R, *, restart: bool = False, notice: Countdown | None = None

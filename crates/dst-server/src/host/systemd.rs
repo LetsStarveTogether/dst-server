@@ -3,16 +3,18 @@
 use std::collections::BTreeMap;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::process::{Output, Stdio};
+use std::process::Output;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use rustix::process::Signal;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 
 use crate::model::{self, ErrorCode};
+use crate::process::ProcessGroup;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -90,17 +92,6 @@ impl Default for Systemd {
     }
 }
 
-struct KillGroupOnDrop<'a>(&'a mut Child);
-
-impl Drop for KillGroupOnDrop<'_> {
-    fn drop(&mut self) {
-        // Tokio clears the PID after reaping the leader, when the ID can be reused.
-        if let Some(pid) = self.0.id() {
-            let _ = crate::process::signal_group(pid, libc::SIGKILL);
-        }
-    }
-}
-
 async fn read_output(child: &mut Child) -> std::io::Result<Output> {
     let out = child.stdout.as_mut().expect("stdout is piped");
     let err = child.stderr.as_mut().expect("stderr is piped");
@@ -130,20 +121,13 @@ impl Systemd {
             "systemd command timeout must be positive"
         );
         let mut command = Command::new(&self.executable);
-        command
-            .process_group(0)
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env("LC_ALL", "C")
-            .arg("--no-pager");
+        command.env("LC_ALL", "C").arg("--no-pager");
         if self.user {
             command.arg("--user");
         }
-        let mut child = command.args(arguments).spawn()?;
-        let group = KillGroupOnDrop(&mut child);
-        let error = match timeout(self.command_timeout, read_output(group.0)).await {
+        command.args(arguments);
+        let mut group = ProcessGroup::spawn(command)?;
+        let error = match timeout(self.command_timeout, read_output(&mut group.child)).await {
             Ok(Ok(output)) => {
                 if let Some(signal) = output.status.signal() {
                     return Err(model::Error::new(
@@ -157,8 +141,8 @@ impl Systemd {
             Ok(Err(error)) => model::Error::new(ErrorCode::Transport, error.to_string()),
             Err(_) => model::Error::new(ErrorCode::Timeout, "systemd command timed out"),
         };
-        drop(group);
-        let _ = child.kill().await;
+        group.signal(Signal::KILL);
+        let _ = group.child.kill().await;
         Err(error.into())
     }
 

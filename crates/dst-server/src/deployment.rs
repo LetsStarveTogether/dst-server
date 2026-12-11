@@ -76,7 +76,7 @@ impl std::fmt::Debug for DeploymentOptions {
 
 impl DeploymentOptions {
     /// Editable configuration, including all environment variables.
-    pub fn as_value(&self) -> serde_json::Value {
+    pub fn to_value(&self) -> serde_json::Value {
         let mut value = serde_json::json!(self);
         value["environment"] = serde_json::json!(self.environment);
         value

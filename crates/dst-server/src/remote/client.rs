@@ -17,7 +17,10 @@ use super::{
 use crate::{
     archive::ClusterArchive,
     history::{HistoryPage, HistoryQuery},
-    host::{DEFAULT_LIFECYCLE_TIMEOUT, HostOperation, HostReply, LifecycleAction, RoomOutcome},
+    host::{
+        DEFAULT_LIFECYCLE_TIMEOUT, ExportOptions, HostOperation, HostReply, LifecycleAction,
+        RoomOutcome,
+    },
     host_capnp::{self as wire, host},
     model::{self, Error, ErrorCode, PublicError},
     rooms::RoomInfo,
@@ -26,7 +29,7 @@ use crate::{
 
 /// A connection factory. Each request uses its own TLS session and is never retried.
 #[derive(Clone)]
-pub struct RemoteHost {
+pub struct HostClient {
     node: String,
     host: String,
     port: u16,
@@ -36,25 +39,23 @@ pub struct RemoteHost {
     operation_timeout: Option<Duration>,
 }
 
-fn transport(dispatched: bool, timed_out: bool) -> Error {
-    if dispatched {
-        return Error::new(
-            ErrorCode::Unknown,
-            "remote result unconfirmed, check the room before retrying",
-        );
-    }
-    let (code, message) = if timed_out {
-        (ErrorCode::Timeout, "remote host timed out")
-    } else {
-        (ErrorCode::Transport, "remote host connection failed")
-    };
-    Error::new(code, message).with_public(PublicError {
-        submitted: Some(false),
-        ..Default::default()
-    })
+fn unconfirmed() -> Error {
+    Error::new(
+        ErrorCode::Unknown,
+        "remote result unconfirmed, check the room before retrying",
+    )
 }
 
-impl RemoteHost {
+fn connection_error(code: ErrorCode) -> Error {
+    let message = if code == ErrorCode::Timeout {
+        "remote host timed out"
+    } else {
+        "remote host connection failed"
+    };
+    Error::new(code, message)
+}
+
+impl HostClient {
     pub fn new(
         node: String,
         host: String,
@@ -82,17 +83,11 @@ impl RemoteHost {
     }
 
     /// Setting an explicit operation timeout replaces the per-command response budget.
-    pub fn with_timeouts(
-        &self,
-        connect: Duration,
-        operation: Option<Duration>,
-    ) -> model::Result<Self> {
-        validate_timeout("connect_timeout", connect)?;
+    pub fn with_timeout(&self, operation: Option<Duration>) -> model::Result<Self> {
         if let Some(timeout) = operation {
             validate_timeout("timeout", timeout)?;
         }
         Ok(Self {
-            connect_timeout: connect,
             operation_timeout: operation,
             ..self.clone()
         })
@@ -112,7 +107,7 @@ impl RemoteHost {
     pub async fn deploy(&self, number: u16) -> model::Result<RoomInfo> {
         match self.exchange(Command::Deploy { number }).await? {
             Response::Deployed(info) if info.number == number => Ok(info),
-            _ => Err(transport(true, false)),
+            _ => Err(unconfirmed()),
         }
     }
 
@@ -125,7 +120,39 @@ impl RemoteHost {
             .await?;
         match outcome {
             Response::Operation(value) if matches_operation(number, request, &value) => Ok(value),
-            _ if request.mutating() => Err(transport(true, false)),
+            _ if request.mutating() => Err(unconfirmed()),
+            _ => Err(protocol()),
+        }
+    }
+
+    pub(crate) async fn player_stats(
+        &self,
+        query: crate::activity::StatsQuery,
+    ) -> model::Result<crate::activity::HostStats> {
+        match self.exchange(Command::Stats { query }).await? {
+            Response::Stats(stats) => Ok(stats),
+            _ => Err(protocol()),
+        }
+    }
+    pub async fn activity_page(
+        &self,
+        number: u16,
+        options: crate::activity::ActivityOptions,
+    ) -> model::Result<crate::activity::ActivityPage> {
+        match self
+            .exchange(Command::Activity {
+                number,
+                options: Box::new(options),
+            })
+            .await?
+        {
+            Response::Activity(page) => Ok(page),
+            _ => Err(protocol()),
+        }
+    }
+    pub async fn backup_activity(&self, number: u16) -> model::Result<ClusterArchive> {
+        match self.exchange(Command::BackupActivity { number }).await? {
+            Response::Archive(archive) => Ok(archive),
             _ => Err(protocol()),
         }
     }
@@ -145,25 +172,15 @@ impl RemoteHost {
     pub async fn export(
         &self,
         number: u16,
-        stopped: bool,
-        client_compatible: bool,
-        compression_level: u32,
+        options: ExportOptions,
     ) -> model::Result<ClusterArchive> {
-        if !(1..=9).contains(&compression_level) {
+        if !(1..=9).contains(&options.compression_level) {
             return Err(Error::invalid(
                 "compression_level",
                 "compression level must be in 1-9",
             ));
         }
-        match self
-            .exchange(Command::Export {
-                number,
-                stopped,
-                client_compatible,
-                compression_level,
-            })
-            .await?
-        {
+        match self.exchange(Command::Export { number, options }).await? {
             Response::Archive(archive) => Ok(archive),
             _ => Err(protocol()),
         }
@@ -187,6 +204,12 @@ impl RemoteHost {
             .ok_or_else(|| {
                 Error::invalid("connect_timeout", "connection timeout is out of range")
             })?;
+        let before_send = |code| {
+            connection_error(code).with_public(PublicError {
+                submitted: Some(false),
+                ..Default::default()
+            })
+        };
         let (endpoint, _running, verified) = timeout_at(connect_deadline, async {
             let socket = TcpStream::connect((self.host.as_str(), self.port)).await?;
             let stream = self.connector.connect(self.server_name, socket).await?;
@@ -200,8 +223,8 @@ impl RemoteHost {
             Ok::<_, anyhow::Error>((endpoint, running, verified))
         })
         .await
-        .map_err(|_| transport(false, true))?
-        .map_err(|_| transport(false, false))?;
+        .map_err(|_| before_send(ErrorCode::Timeout))?
+        .map_err(|_| before_send(ErrorCode::Transport))?;
         if !verified {
             return Err(Error::new(
                 ErrorCode::Protocol,
@@ -228,8 +251,17 @@ impl RemoteHost {
             reply::read(&command, reply, archive).await
         })
         .await
-        .map_err(|_| transport(true, true))?
-        .map_err(|_| transport(true, false))?
+        .map_err(|_| command.response_error(ErrorCode::Timeout))?
+        .map_err(|error| {
+            let disconnected = error
+                .downcast_ref::<capnp::Error>()
+                .is_some_and(|e| e.kind == capnp::ErrorKind::Disconnected);
+            command.response_error(if disconnected {
+                ErrorCode::Transport
+            } else {
+                ErrorCode::Protocol
+            })
+        })?
     }
 }
 
@@ -248,14 +280,31 @@ fn validate_timeout(field: &str, duration: Duration) -> model::Result<()> {
 }
 
 impl Command {
+    fn response_error(&self, code: ErrorCode) -> Error {
+        let mutating = match self {
+            Self::Deploy { .. } => true,
+            Self::Operate { request, .. } => request.mutating(),
+            _ => false,
+        };
+        if mutating {
+            unconfirmed()
+        } else if code == ErrorCode::Protocol {
+            protocol()
+        } else {
+            connection_error(code)
+        }
+    }
+
     fn response_budget(&self) -> model::Result<Duration> {
         let ordinary = Duration::from_secs_f64(model::COMMAND_TIMEOUT);
         // Give the node time to report its own deadline and acceptance evidence.
         let work = match self {
-            Self::List => ordinary,
+            Self::List | Self::Stats { .. } | Self::Activity { .. } => ordinary,
             Self::History { .. } => crate::logs::DEFAULT_TIMEOUT,
             Self::Deploy { .. } => QUEUE_TIMEOUT + ordinary,
-            Self::Export { .. } => return Ok(QUEUE_TIMEOUT + ordinary + server::DOWNLOAD_TIMEOUT),
+            Self::Export { .. } | Self::BackupActivity { .. } => {
+                return Ok(QUEUE_TIMEOUT + ordinary + server::DOWNLOAD_TIMEOUT);
+            }
             Self::Operate { request, .. } => {
                 let wait = match request.as_ref() {
                     HostOperation::Start(options)
@@ -354,17 +403,6 @@ mod tests {
     }
 
     #[test]
-    fn lost_confirmation_does_not_claim_the_change_was_never_submitted() {
-        for timed_out in [true, false] {
-            let error = transport(true, timed_out);
-            assert_eq!(error.code, ErrorCode::Unknown);
-            assert!(error.context.is_empty());
-            let failed = transport(false, timed_out);
-            assert_eq!(failed.public().unwrap().submitted, Some(false));
-        }
-    }
-
-    #[test]
     fn lifecycle_replies_require_the_requested_terminal_state() {
         use crate::{
             host::{HostOperation::*, LifecycleOptions, test_status},
@@ -392,7 +430,7 @@ mod tests {
             (true, false, false),
             (false, true, false),
         ] {
-            let status = test_status(ModPhase::Idle, open, true, running, false);
+            let status = test_status(ModPhase::Idle, open, true, running);
             let reply = HostReply::Status(Box::new(status));
             for request in [Start(wait), Restart(wait), WaitReady { timeout: 10.0 }] {
                 assert_eq!(matches_operation(1, &request, &reply), ready);
@@ -407,7 +445,7 @@ mod tests {
             ("inactive", "exit-code", 0, false),
             ("inactive", "success", 0, true),
         ] {
-            let mut status = test_status(ModPhase::Idle, false, false, false, false);
+            let mut status = test_status(ModPhase::Idle, false, false, false);
             status.service.active = active.into();
             status.service.result = result.into();
             status.service.job_id = job;

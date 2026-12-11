@@ -3,7 +3,7 @@ use capnp::message::TypedBuilder;
 
 use super::{Command, history, optional_text, room, text};
 use crate::{
-    host::{HostOperation, LifecycleOptions},
+    host::{ExportOptions, HostOperation, LifecycleOptions},
     host_capnp as wire,
     model::{self, Error, MAX_REQUEST_BYTES},
     rpc::{
@@ -44,6 +44,17 @@ pub(super) fn checked_reader(
 pub(super) fn write(mut out: wire::command::Builder<'_>, value: &Command) -> Result<()> {
     match value {
         Command::List => out.set_list(()),
+        Command::Stats { query } => {
+            query.validate()?;
+            out.set_stats(&serde_json::to_vec(query)?);
+        }
+        Command::Activity { number, options } => {
+            options.validate()?;
+            let mut a = out.init_activity();
+            a.set_number(room(*number)?);
+            a.set_options(&serde_json::to_vec(options)?);
+        }
+        Command::BackupActivity { number } => out.set_backup_activity(room(*number)?),
         Command::Operate { number, request } => {
             let mut operation = out.init_operate();
             operation.set_number(room(*number)?);
@@ -51,17 +62,12 @@ pub(super) fn write(mut out: wire::command::Builder<'_>, value: &Command) -> Res
         }
         Command::Deploy { number } => out.set_deploy(room(*number)?),
         Command::History { query } => history::write_query(out.init_history(), query)?,
-        Command::Export {
-            number,
-            stopped,
-            client_compatible,
-            compression_level,
-        } => {
+        Command::Export { number, options } => {
             let mut export = out.init_export();
             export.set_number(room(*number)?);
-            export.set_stopped(*stopped);
-            export.set_client_compatible(*client_compatible);
-            export.set_compression_level(*compression_level);
+            export.set_stopped(options.require_stopped);
+            export.set_client_compatible(options.client_compatible);
+            export.set_compression_level(options.compression_level);
         }
     }
     Ok(())
@@ -121,6 +127,23 @@ pub(super) fn read(input: wire::command::Reader<'_>) -> Result<Command> {
                 request: Box::new(read_operation(operation)?),
             }
         }
+        Which::Stats(data) if input.has_stats() => {
+            let query: crate::activity::StatsQuery = model::parse_json(data?)?;
+            query.validate()?;
+            Command::Stats { query }
+        }
+        Which::Activity(a) if input.has_activity() => {
+            let a = a?;
+            let options: crate::activity::ActivityOptions = model::parse_json(a.get_options()?)?;
+            options.validate()?;
+            Command::Activity {
+                number: room(a.get_number())?,
+                options: Box::new(options),
+            }
+        }
+        Which::BackupActivity(number) => Command::BackupActivity {
+            number: room(number)?,
+        },
         Which::Deploy(number) => Command::Deploy {
             number: room(number)?,
         },
@@ -131,9 +154,11 @@ pub(super) fn read(input: wire::command::Reader<'_>) -> Result<Command> {
             let export = export?;
             Command::Export {
                 number: room(export.get_number())?,
-                stopped: export.get_stopped(),
-                client_compatible: export.get_client_compatible(),
-                compression_level: export.get_compression_level(),
+                options: ExportOptions {
+                    require_stopped: export.get_stopped(),
+                    client_compatible: export.get_client_compatible(),
+                    compression_level: export.get_compression_level(),
+                },
             }
         }
         _ => bail!("invalid or incomplete host command"),

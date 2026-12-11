@@ -74,6 +74,7 @@ struct Serve {
     #[arg(
         long,
         required = true,
+        value_parser = clap::builder::PossibleValuesParser::new(crate::remote::OPERATIONS.iter().copied()),
         value_delimiter = ',',
         requires_if("deploy", "token_file")
     )]

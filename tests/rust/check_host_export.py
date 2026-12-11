@@ -35,17 +35,17 @@ async def check(directory: Path) -> None:
             assert imported.read_file(f"forest/{WORLD}") == SAVED_WORLD
         assert archive.stream.closed
         with assert_raises(DstError):
-            await host.export(1, stopped=True)
+            await host.export(1, require_stopped=True)
     with assert_raises(DstError):
-        await unavailable.export(1, stopped=True)
+        await unavailable.export(1, require_stopped=True)
     for level in (0, 10, True):
         with assert_raises(DstError, match="compression_level"):
-            await host.export(1, stopped=True, compression_level=level)
+            await host.export(1, require_stopped=True, compression_level=level)
     assert not trace.exists()
 
     with (
         await host.export(
-            1, stopped=True, client_compatible=True, compression_level=1
+            1, require_stopped=True, client_compatible=True, compression_level=1
         ) as archive,
         lock_path.open("rb") as lock,
     ):
@@ -57,10 +57,12 @@ async def check(directory: Path) -> None:
     other = directory / "other"
     (other / "001").mkdir(parents=True)
     with assert_raises(DstError, match="must mount the selected room"):
-        await LocalHost(other, units, systemctl=systemctl).export(1, stopped=True)
+        await LocalHost(other, units, systemctl=systemctl).export(
+            1, require_stopped=True
+        )
     write_executable(directory, "systemctl", SYSTEMCTL.replace("inactive", "active"))
     with assert_raises(DstError, match="inactive room service"):
-        await host.export(1, stopped=True)
+        await host.export(1, require_stopped=True)
     assert all(" show " in command for command in trace.read_text().splitlines())
 
 

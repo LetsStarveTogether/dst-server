@@ -459,7 +459,7 @@ mod tests {
                 "tests/lua/event_contract.lua",
                 ".",
                 "dst-scripts/scripts",
-                "play",
+                "both",
             ])
             .output()?;
         assert!(
@@ -586,7 +586,7 @@ mod tests {
         coverage["event_name"] = COVERAGE.into();
         coverage["resource"] = json!({"service.instance.id":"agent"});
         coverage["body"] = json!({
-            "requested_profile":"play", "profile":"play", "telemetry_status":"degraded",
+            "recording":{"statistics":true,"game_logs":true}, "telemetry_status":"degraded",
             "capabilities":{"chat":"unsupported"}, "faults":{"chat":"callback_failed"},
             "revision":u64::MAX, "errors":1, "play_queue_dropped":3,
             "last_error":{"stage":"chat","message":"callback_failed","count":1,"revision":2},

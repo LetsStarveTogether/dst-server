@@ -2,6 +2,7 @@
 
 use std::{
     future::pending,
+    num::NonZeroUsize,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -17,7 +18,10 @@ use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use super::HostReply;
-use crate::model::{self, Error, ErrorCode, PublicError};
+use crate::{
+    batch::{checked_concurrency, collect_in_order},
+    model::{self, Error, ErrorCode, PublicError},
+};
 
 #[derive(Clone, Copy, Debug, Default, clap::Args)]
 pub struct BatchOptions {
@@ -37,14 +41,9 @@ fn batch_timeout(value: &str) -> Result<Duration> {
 }
 
 impl BatchOptions {
-    pub fn resolve(self, mutating: bool) -> model::Result<(usize, bool)> {
-        let concurrency = self.concurrency.unwrap_or(if mutating { 1 } else { 8 });
-        if concurrency == 0 {
-            return Err(Error::invalid(
-                "concurrency",
-                "concurrency must be positive",
-            ));
-        }
+    pub fn resolve(self, mutating: bool) -> model::Result<(NonZeroUsize, bool)> {
+        let concurrency =
+            checked_concurrency(self.concurrency.unwrap_or(if mutating { 1 } else { 8 }))?;
         if self
             .timeout
             .is_some_and(|d| Instant::now().checked_add(d).is_none())
@@ -158,7 +157,7 @@ pub(crate) enum Interruption {
 }
 
 pub(crate) struct Batch {
-    concurrency: usize,
+    concurrency: NonZeroUsize,
     stop_on_error: bool,
     deadline: Option<Instant>,
 }
@@ -238,7 +237,7 @@ impl Batch {
                 row
             }
         });
-        crate::batch::collect(tasks, self.concurrency).await
+        collect_in_order(tasks, self.concurrency).await
     }
 }
 

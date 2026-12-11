@@ -9,6 +9,7 @@ import socket
 import sys
 from collections.abc import AsyncGenerator, Awaitable
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from functools import partial
 from pathlib import Path
 from secrets import token_hex
@@ -34,6 +35,7 @@ from dst_server import (
     RoomId,
     RoomSpec,
 )
+from dst_server.activity import PlayerReport, PlayInterval, Production
 from dst_server.archive import import_cluster
 from dst_server.history import HistorySelection
 from dst_server.management import GetPublicInfo, GetStatus, Submission
@@ -134,7 +136,7 @@ async def check_access(directory: Path, connect: partial[RemoteHost]) -> RemoteH
     remote: RemoteHost = connect()
     assert await remote.list_rooms() == []
     await expect_error(remote.get_status(8))
-    await expect_error(remote.export(8, stopped=True))
+    await expect_error(remote.export(8, require_stopped=True))
     await expect_error(remote.read_history(HistorySelection((7, 8), START, END)))
     assert not (directory / "journal.args").exists()
     assert trace.read_bytes() == before
@@ -177,10 +179,133 @@ async def check_access(directory: Path, connect: partial[RemoteHost]) -> RemoteH
         connect(command_timeout=1).stop(7, wait=False), "unknown"
     )
     assert "submitted" not in (error.details or {})
+    read = await expect_error(
+        connect(command_timeout=0.1).get_status(7, game=False), "timeout"
+    )
+    assert read.submitted is None
     status = await remote.get_status(7, game=False)
     assert status.active == "inactive"
     assert trace.read_text().count("--no-block stop -- dst-007.service") == 1
     return remote
+
+
+async def capture_activity(
+    directory: Path, executable: Path, local: LocalHost
+) -> tuple[PlayerReport, Path]:
+    # Stream fixture events through a real Agent, with game logging disabled.
+    room = directory / "rooms/008"
+    (room / ".dst-server.json").write_text('{"policy":{"mod_auto_update":false}}')
+    hold_exit = next(room.glob("*/server.ini")).with_name("hold-shard-left")
+    hold_exit.touch()
+    fixture = Path(__file__).parents[2] / "crates/dst-server/tests/fixtures/game.py"
+    game = write_executable(directory, "game", fixture.read_text())
+    process = await asyncio.create_subprocess_exec(
+        str(executable),
+        "agent",
+        "--cluster",
+        str(room),
+        "--executable",
+        str(game),
+        "--game-logs=false",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+        env={"PATH": os.environ["PATH"], "OTEL_SDK_DISABLED": "true"},
+    )
+    backup = directory / "copy.turso"
+    duration = timedelta(milliseconds=20)
+    try:
+        async with asyncio.timeout(15):
+            while True:
+                assert process.returncode is None, process.returncode
+                report = await local.get_player_stats("KU_test", rooms=[8])
+                if report.total.playtime:
+                    break
+                # The Agent caps game time at receipt time, even for buffered frames.
+                await asyncio.sleep(duration.total_seconds())
+                if report.total.products:
+                    hold_exit.unlink(missing_ok=True)
+            async with await local.connect(8) as client:
+                # The game fixture starts in a separate process.
+                while (await client.get_status()).phase != "running":  # ruff: ignore[async-busy-wait]
+                    await asyncio.sleep(0.05)
+                await local.backup_activity(8, backup)
+                await client.stop(notice=None)
+            await process.wait()
+    finally:
+        hold_exit.unlink(missing_ok=True)
+        if process.returncode is None:
+            process.terminate()
+        log, _ = await asyncio.wait_for(process.communicate(), 15)
+    assert process.returncode == 0, log
+    assert b"dst.player.crafted" not in log
+    assert report.total.products == {"rope": 2}, (report, log)
+    assert not report.incomplete, report
+    assert report.total.playtime == duration
+    return report, backup
+
+
+async def check_activity(
+    directory: Path, executable: Path, local: LocalHost, remote: RemoteHost
+) -> None:
+    report, backup = await capture_activity(directory, executable, local)
+    await expect_error(remote.read_activity(8))
+    await expect_error(remote.backup_activity(8, directory / "denied.turso"))
+    await local.restore_activity(7, backup)
+    east = RoomId("east", 7)
+    await expect_error(remote.read_activity(7, shards="Master"), "invalid")
+    await expect_error(remote.read_activity(7, shards=["../Master"]), "invalid")
+    with assert_raises(TypeError):
+        await remote.read_activity(7, kinds=iter(["play"]))
+    async with Manager([local, remote]) as manager:
+        first = await manager.read_activity(east, page_size=1)
+        assert first.has_more
+        assert (first.items[0].survivor_id, first.items[0].related_survivor_id) == (
+            "KU_test",
+            None,
+        )
+        assert isinstance(first.items[0].data, Production)
+        assert first.items[0].data.products == {"rope": 2}
+        second = await remote.read_activity(
+            7, after=first.next, kinds=("play",), survivor_id="KU_test"
+        )
+        assert not second.has_more
+        assert isinstance(second.items[0].data, PlayInterval)
+        empty = await manager.read_activity(east, survivor_id="KU_absent")
+        assert not empty.items
+        assert empty.next == second.next
+        bad_unit = directory / "units/dst-009.container"
+        bad_unit.mkdir()
+        stats = await remote.get_player_stats(survivor_id="KU_test")
+        assert stats.survivor_id == "KU_test"
+        local_stats = await local.get_player_stats("KU_test")
+        bad_unit.rmdir()
+        assert 9 in {failure.number for failure in local_stats.failures}
+        assert local_stats.total.playtime == report.total.playtime
+        assert stats.total == report.total, stats
+        assert list(stats.rooms) == [east]
+        assert stats.incomplete
+        assert stats.rooms[east].stats == stats.total
+        assert stats.rooms[east].gaps
+        partial = await remote.get_player_stats("KU_test", rooms=[7, 8])
+        assert partial.rooms == stats.rooms
+        assert partial.total == stats.total
+        (denied,) = partial.failures
+        assert denied.number == 8
+        assert denied.error.code == "unsupported"
+        combined = await manager.get_player_stats(
+            "KU_test", rooms=[east, RoomId("local", 8)]
+        )
+        assert combined.total.playtime == stats.total.playtime
+        assert combined.total.products == {"rope": 4}
+        assert not combined.failures
+        assert PlayerReport.from_dict(combined.to_dict()) == combined
+        copy = directory / "remote.turso"
+        await manager.backup_activity(east, copy)
+        await local.restore_activity(7, copy)
+        await expect_error(
+            remote.read_activity(7, after=second.next), "stale_reference"
+        )
+        assert (await remote.get_player_stats("KU_test")).total == report.total
 
 
 async def check_history_and_export(remote: RemoteHost, directory: Path) -> None:
@@ -196,16 +321,18 @@ async def check_history_and_export(remote: RemoteHost, directory: Path) -> None:
 
     add_saved_world(directory / "rooms/007")
     with patch.dict(os.environ, TMPDIR="/dev/null"):
-        failure = await expect_error(remote.export(7, stopped=True), "internal")
+        failure = await expect_error(remote.export(7, require_stopped=True), "internal")
     assert failure.details is None
-    with await remote.export(7, stopped=True) as archive:
+    with await remote.export(7, require_stopped=True) as archive:
         imported = await import_cluster(archive)
         world = "forest/save/session/0123456789ABCDEF/0000000001"
         assert imported.read_file(world) == SAVED_WORLD
         assert imported.config().resolve().token == ""
 
 
-async def check_accept_recovery(remote: RemoteHost, directory: Path, pid: int) -> None:
+async def check_accept_recovery(
+    remote: RemoteHost, observer: RemoteHost, directory: Path, pid: int
+) -> None:
     # Exhaust descriptors only on the disposable listener during an accepted job.
     trace = directory / "systemctl.trace"
     command = "--no-block stop -- dst-007.service"
@@ -218,7 +345,7 @@ async def check_accept_recovery(remote: RemoteHost, directory: Path, pid: int) -
         limits = resource.prlimit(pid, resource.RLIMIT_NOFILE)
         resource.prlimit(pid, resource.RLIMIT_NOFILE, (0, limits[1]))
         try:
-            listing = group.create_task(remote.list_rooms())
+            listing = group.create_task(observer.list_rooms())
             await asyncio.sleep(0.2)
         finally:
             resource.prlimit(pid, resource.RLIMIT_NOFILE, limits)
@@ -348,8 +475,10 @@ async def check(directory: Path, executable: Path) -> None:
         "--ca=ca.pem",
         "--cert=server.pem",
         "--key=server.key",
-        "--allow=list,public_info,status,deploy,export,call.save,history,stop,gentleman_shutdown",
+        "--allow=list,public_info,status,deploy,export,call.save,history,stop,gentleman_shutdown,player_stats,activity,backup_activity",
     ]
+    help_text = run_cli([str(executable), "host", "serve", "--help"])
+    assert "backup_activity" in help_text.stdout
     credentials = "--token-file=token"
     catalog = "--catalog=catalog.json"
     for options, expected in (
@@ -373,8 +502,9 @@ async def check(directory: Path, executable: Path) -> None:
         pid,
     ):
         remote = await check_access(directory, connect)
-        await check_accept_recovery(remote, directory, pid)
+        await check_accept_recovery(remote, connect(), directory, pid)
         assert "OTEL_" not in (units / "dst-007.container").read_text()
+        await check_activity(directory, executable, local, remote)
         await check_history_and_export(remote, directory)
         await check_manager(remote, directory)
         await check_diagnostics(remote, directory)

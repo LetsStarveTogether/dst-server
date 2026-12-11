@@ -1,20 +1,23 @@
-# ruff: file-ignore[async-function-with-timeout, private-member-access]
+# ruff: file-ignore[async-function-with-timeout, private-member-access, too-many-public-methods]
 """Route operations to named hosts and serialize work on each room."""
 
 import asyncio
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping
 from contextlib import AsyncExitStack, contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from functools import partial
 from itertools import islice
 from types import MappingProxyType
-from typing import Any, Self
+from typing import Any, Self, Unpack
+lazy from datetime import datetime
+lazy from os import PathLike
 
 from ._cleanup import finish
 from ._operations import _Operations
 from ._records import Failure, error
 from .identity import RoomId, validate_node
+lazy from . import _native
 lazy from ._native import DstError, _OperationSnapshot
 lazy from ._operations import (
     Diagnose,
@@ -25,12 +28,13 @@ lazy from ._operations import (
     _Prepared,
     outcomes,
 )
+lazy from .activity import ActivityOptions, ActivityPage, PlayerReport, _query, _window
 lazy from .archive import ClusterArchive
 lazy from .config import ClusterConfig, ClusterSettings, ConfigSource, _cluster
 lazy from .history import HistoryCheckpoint, HistoryPage, HistorySelection
 lazy from .host import LocalHost, RoomSource, definition
 lazy from .remote import RemoteHost
-lazy from .rooms import RoomInfo, RoomSpec
+lazy from .rooms import Room, RoomInfo, RoomSpec
 
 _MAX_BATCH = 1024
 
@@ -82,7 +86,7 @@ class BatchCancelled(asyncio.CancelledError):
 
 
 class Manager(_Operations[RoomId]):
-    """Serialize calls per RoomId. In-flight jobs retain their locks on cancellation."""
+    """Serialize room operations per RoomId. Player statistics read independently."""
 
     def __init__(
         self,
@@ -92,6 +96,8 @@ class Manager(_Operations[RoomId]):
         stop_on_error: bool | None = None,
         batch_timeout: float | None = None,
         lifecycle_timeout: float | None = None,
+        history_page_size: int | None = None,
+        history_timeout: float | None = None,
     ) -> None:
         registered: dict[str, LocalHost | RemoteHost] = {}
         for host in nodes:
@@ -104,6 +110,8 @@ class Manager(_Operations[RoomId]):
         self._stop_on_error = stop_on_error
         self._batch_timeout = batch_timeout
         self._lifecycle_timeout = lifecycle_timeout
+        self._history_page_size = history_page_size
+        self._history_timeout = history_timeout
         only = next(iter(registered.values())) if len(registered) == 1 else None
         limit, _, _ = self._options(False, only)
         self._slots = asyncio.Semaphore(limit)
@@ -160,9 +168,9 @@ class Manager(_Operations[RoomId]):
             )
         return host
 
-    def _prepare[T](self, node: str, request: Operation[T]) -> _Prepared[T]:
+    def _prepare[T](self, node: str, operation: Operation[T]) -> _Prepared[T]:
         host = self._node(node)
-        return request.prepare(
+        return operation._prepare(
             remote=isinstance(host, RemoteHost),
             lifecycle_timeout=_first(self._lifecycle_timeout, host.lifecycle_timeout),
         )
@@ -226,60 +234,104 @@ class Manager(_Operations[RoomId]):
     async def __aexit__(self, exc_type: object, *_: object) -> None:
         await finish(self.wait(), propagating=exc_type is not None)
 
-    async def operate[T](self, room_id: RoomId, request: Operation[T]) -> T:
-        prepared = self._prepare(room_id.node, request)
-        host = self.nodes[room_id.node]
-        return await self._run(room_id, lambda: host.operate(room_id.number, prepared))
+    async def operate[T](self, room: RoomId, operation: Operation[T]) -> T:
+        prepared = self._prepare(room.node, operation)
+        host = self.nodes[room.node]
+        return await self._run(room, lambda: host._dispatch(room.number, prepared))
 
-    async def diagnose(self, room_id: RoomId) -> Diagnosis:
-        return await self.operate(room_id, Diagnose())
+    async def diagnose(self, room: RoomId) -> Diagnosis:
+        return await self.operate(room, Diagnose())
 
-    async def deploy(self, room_id: RoomId) -> RoomInfo:
-        host = self._node(room_id.node)
-        return await self._run(room_id, lambda: host.deploy(room_id.number))
+    async def deploy(self, room: RoomId) -> RoomInfo:
+        host = self._node(room.node)
+        return await self._run(room, lambda: host._deploy(room.number))
 
-    async def create(self, room_id: RoomId, source: RoomSource) -> RoomSpec:
-        host = self._local(room_id.node)._host
-        room = await definition(room_id.number, source)
-        return RoomSpec.from_room(await self._run(room_id, lambda: host.create(room)))
-
-    async def get_config(self, room_id: RoomId) -> ClusterConfig:
-        host = self._local(room_id.node)
-        return await self._run(room_id, lambda: host.get_config(room_id.number))
-
-    async def replace_config(
-        self, room_id: RoomId, source: ConfigSource
-    ) -> ClusterConfig:
-        host = self._local(room_id.node)._host
-        config = (await _cluster(source))._native
-        return await self._run(
-            room_id, lambda: host.replace_config(room_id.number, config)
+    async def create(self, room: RoomId, source: RoomSource) -> RoomSpec:
+        host = self._local(room.node)._host
+        configured = await definition(room.number, source)
+        return RoomSpec.from_room(
+            await self._run(room, lambda: host.create(configured))
         )
 
-    async def patch_config(self, room_id: RoomId, settings: ClusterSettings) -> None:
-        host = self._local(room_id.node)._host
+    async def get_room(self, room: RoomId) -> Room:
+        host = self._local(room.node)._host
+        return await self._run(room, lambda: host.load(room.number))
+
+    async def get_config(self, room: RoomId) -> ClusterConfig:
+        return (await self.get_room(room)).cluster
+
+    async def replace_config(self, room: RoomId, source: ConfigSource) -> ClusterConfig:
+        host = self._local(room.node)._host
+        config = (await _cluster(source))._native
+        return await self._run(room, lambda: host.replace_config(room.number, config))
+
+    async def patch_config(self, room: RoomId, settings: ClusterSettings) -> None:
+        host = self._local(room.node)._host
         patch = settings._native
-        await self._run(room_id, lambda: host.patch_config(room_id.number, patch))
+        await self._run(room, lambda: host.patch_config(room.number, patch))
 
     async def export(
         self,
-        room_id: RoomId,
+        room: RoomId,
         *,
-        stopped: bool = False,
+        require_stopped: bool = False,
         client_compatible: bool = False,
         compression_level: int | None = None,
     ) -> ClusterArchive:
         """Capture under the room lock. The caller owns the returned archive."""
-        host = self._node(room_id.node)
+        host = self._node(room.node)
         return await self._run(
-            room_id,
-            lambda: host.export(
-                room_id.number,
-                stopped=stopped,
+            room,
+            lambda: host._export(
+                room.number,
+                require_stopped=require_stopped,
                 client_compatible=client_compatible,
                 compression_level=compression_level,
             ),
             discard=lambda archive: archive.close(),
+        )
+
+    async def get_player_stats(
+        self,
+        survivor_id: str,
+        *,
+        rooms: Iterable[RoomId] | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> PlayerReport:
+        """Count overlapping play intervals once, including across different hosts."""
+        ids = (
+            None if rooms is None else [room.to_dict() for room in self._targets(rooms)]
+        )
+        raw = await _native.get_player_stats(
+            [(name, host._host) for name, host in self.nodes.items()],
+            survivor_id,
+            {"rooms": ids, **_window(since, until)},
+        )
+        return PlayerReport.from_dict(raw)
+
+    async def read_activity(
+        self, room: RoomId, **options: Unpack[ActivityOptions]
+    ) -> ActivityPage:
+        host = self._node(room.node)._host
+        query = _query(options)
+        raw = await self._run(
+            room, lambda: _native.read_activity(host, room.number, query)
+        )
+        return ActivityPage.from_dict(raw)
+
+    async def backup_activity(
+        self, room: RoomId, destination: str | PathLike[str]
+    ) -> None:
+        host = self._node(room.node)._host
+        await self._run(
+            room, lambda: _native.backup_activity(host, room.number, destination)
+        )
+
+    async def restore_activity(self, room: RoomId, source: str | PathLike[str]) -> None:
+        host = self._local(room.node)._host
+        await self._run(
+            room, lambda: _native.restore_activity(host, room.number, source)
         )
 
     async def read_history(
@@ -292,15 +344,25 @@ class Manager(_Operations[RoomId]):
         timeout: float | None = None,
     ) -> HistoryPage:
         host = self._node(node)
-        return await self._run(
-            (RoomId(node, number) for number in selection.rooms),
-            lambda: host.read_history(
-                selection, page_size=page_size, checkpoint=checkpoint, timeout=timeout
+        query = {
+            "selection": selection.to_native(),
+            "page_size": _first(
+                page_size,
+                self._history_page_size,
+                host.history_page_size,
+                _native.DEFAULT_HISTORY_PAGE_SIZE,
             ),
+            "checkpoint": asdict(checkpoint) if checkpoint else None,
+        }
+        timeout = _first(timeout, self._history_timeout, host.history_timeout)
+        raw = await self._run(
+            (RoomId(node, number) for number in selection.rooms),
+            lambda: host._host.history_page(query, timeout),
         )
+        return HistoryPage.from_native(raw)
 
-    def _targets(self, room_ids: Iterable[RoomId]) -> tuple[RoomId, ...]:
-        targets = tuple(islice(room_ids, _MAX_BATCH + 1))
+    def _targets(self, rooms: Iterable[RoomId]) -> tuple[RoomId, ...]:
+        targets = tuple(islice(rooms, _MAX_BATCH + 1))
         if len(targets) > _MAX_BATCH:
             raise error(
                 code="invalid", message=f"at most {_MAX_BATCH} rooms are allowed"
@@ -317,8 +379,8 @@ class Manager(_Operations[RoomId]):
 
     async def batch[T](
         self,
-        room_ids: Iterable[RoomId],
-        request: Operation[T],
+        rooms: Iterable[RoomId],
+        operation: Operation[T],
         *,
         concurrency: int | None = None,
         stop_on_error: bool | None = None,
@@ -326,15 +388,15 @@ class Manager(_Operations[RoomId]):
     ) -> list[RoomOutcome[T]]:
         """Preflight the whole batch, then return one outcome per input in order."""
         start = asyncio.get_running_loop().time()
-        targets = self._targets(room_ids)
+        targets = self._targets(rooms)
         by_node = {
-            node: self._prepare(node, request)
+            node: self._prepare(node, operation)
             for node in dict.fromkeys(room.node for room in targets)
         }
         first = (
             next(iter(by_node.values()))
             if by_node
-            else request.prepare(
+            else operation._prepare(
                 remote=False,
                 lifecycle_timeout=self._lifecycle_timeout,
             )
@@ -377,7 +439,7 @@ class Manager(_Operations[RoomId]):
 
     async def _execute[T](self, room: RoomId, request: _Prepared[T]) -> RoomOutcome[T]:
         try:
-            value = await self.nodes[room.node].operate(room.number, request)
+            value = await self.nodes[room.node]._dispatch(room.number, request)
         except Exception as cause:
             return _failure(room, cause, accepted=request.snapshot.submitted)
         return RoomOutcome(room, "done", True, value)
@@ -487,6 +549,10 @@ class Manager(_Operations[RoomId]):
             return _failure(row.room_id, cause)
         return row if info.template == template else None
 
+    async def _list_rooms(self, node: str) -> list[RoomOutcome[HostStatus]]:
+        known = (RoomId(n, k) for n, k in self._locks if n == node)
+        return await self._run(known, self.nodes[node]._list_rooms)
+
     async def list_rooms(
         self,
         *,
@@ -505,8 +571,7 @@ class Manager(_Operations[RoomId]):
 
         async def collect(node: str) -> list[RoomOutcome[HostStatus]] | DstError:
             try:
-                known = (RoomId(n, k) for n, k in self._locks if n == node)
-                rows = await self._run(known, self.nodes[node].list_rooms)
+                rows = await self._list_rooms(node)
             except DstError as cause:
                 return cause
             results = [

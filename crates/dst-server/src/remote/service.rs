@@ -34,7 +34,7 @@ pub struct Service {
     deployment: Option<Deployment>,
 }
 
-const OPERATIONS: &[&str] = &[
+pub(crate) const OPERATIONS: &[&str] = &[
     "list",
     "status",
     "public_info",
@@ -47,6 +47,9 @@ const OPERATIONS: &[&str] = &[
     "set_policy",
     "deploy",
     "history",
+    "player_stats",
+    "activity",
+    "backup_activity",
     "export",
     "call.save",
     "call.rollback",
@@ -268,6 +271,38 @@ impl Service {
                 let room = self.host.create(&room).await.map_err(host_error)?;
                 Response::Deployed(room.public_info(None).map_err(host_error)?)
             }
+            Command::Stats { query } => {
+                self.require("player_stats")?;
+                let mut stats = self
+                    .host
+                    .player_stats_for(query, |n| self.room(n).map(|_| ()))
+                    .await
+                    .map_err(host_error)?;
+                stats.redact();
+                Response::Stats(stats)
+            }
+            Command::Activity { number, options } => {
+                self.require("activity")?;
+                self.room(number)?;
+                Response::Activity(
+                    self.host
+                        .activity_page(number, *options)
+                        .await
+                        .map_err(host_error)?,
+                )
+            }
+            Command::BackupActivity { number } => {
+                self.require("backup_activity")?;
+                self.room(number)?;
+                let slot = super::transfer_slot()?;
+                Response::Archive((
+                    self.host
+                        .backup_activity(number)
+                        .await
+                        .map_err(host_error)?,
+                    slot,
+                ))
+            }
             Command::History { query } => {
                 self.require("history")?;
                 for &number in &query.selection.rooms {
@@ -280,18 +315,13 @@ impl Service {
                 }
                 Response::History(Box::new(page))
             }
-            Command::Export {
-                number,
-                stopped,
-                client_compatible,
-                compression_level,
-            } => {
+            Command::Export { number, options } => {
                 self.require("export")?;
                 let _guard = self.lock(number).await?;
                 let transfer = super::transfer_slot()?;
                 let archive = self
                     .host
-                    .export(number, stopped, client_compatible, compression_level)
+                    .export(number, options)
                     .await
                     .map_err(host_error)?;
                 Response::Archive((archive, transfer))
@@ -459,9 +489,7 @@ mod tests {
             },
             Command::Export {
                 number: 2,
-                stopped: false,
-                client_compatible: false,
-                compression_level: 1,
+                options: Default::default(),
             },
         ] {
             assert_eq!(

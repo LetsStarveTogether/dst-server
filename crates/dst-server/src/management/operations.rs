@@ -97,17 +97,17 @@ lifecycle! {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct GetStatusOptions {
+pub struct GetStatus {
     pub game: bool,
 }
 
-impl Default for GetStatusOptions {
+impl Default for GetStatus {
     fn default() -> Self {
         Self { game: true }
     }
 }
 
-impl Operation for GetStatusOptions {
+impl Operation for GetStatus {
     reply!(HostStatus, HostReply::Status(status) => *status);
 
     fn request(&self, _: Duration) -> HostOperation {
@@ -116,11 +116,11 @@ impl Operation for GetStatusOptions {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct GetPublicInfoOptions {
+pub struct GetPublicInfo {
     pub address: Option<String>,
 }
 
-impl Operation for GetPublicInfoOptions {
+impl Operation for GetPublicInfo {
     reply!(RoomInfo, HostReply::PublicInfo(info) => info);
 
     fn request(&self, _: Duration) -> HostOperation {
@@ -131,11 +131,11 @@ impl Operation for GetPublicInfoOptions {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct WaitReadyOptions {
+pub struct WaitReady {
     pub timeout: Option<Duration>,
 }
 
-impl Operation for WaitReadyOptions {
+impl Operation for WaitReady {
     reply!(HostStatus, HostReply::Status(status) => *status);
 
     fn request(&self, timeout: Duration) -> HostOperation {
@@ -146,38 +146,44 @@ impl Operation for WaitReadyOptions {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct GentlemanShutdownOptions {
+pub struct GentlemanShutdown {
     pub message: Option<String>,
     pub interval: Option<Duration>,
     pub delay: Option<Duration>,
 }
 
-impl Operation for GentlemanShutdownOptions {
+impl GentlemanShutdown {
+    pub(crate) fn resolve(self) -> (String, f64, f64) {
+        (
+            self.message.unwrap_or_else(model::gentleman_message),
+            self.interval
+                .map_or_else(model::gentleman_interval, |d| d.as_secs_f64()),
+            self.delay
+                .map_or_else(model::gentleman_delay, |d| d.as_secs_f64()),
+        )
+    }
+}
+
+impl Operation for GentlemanShutdown {
     reply!(HostStatus, HostReply::Status(status) => *status);
 
     fn request(&self, _: Duration) -> HostOperation {
+        let (message, interval, delay) = self.clone().resolve();
         HostOperation::GentlemanShutdown {
-            message: self
-                .message
-                .clone()
-                .unwrap_or_else(model::gentleman_message),
-            interval: self
-                .interval
-                .map_or_else(model::gentleman_interval, |d| d.as_secs_f64()),
-            delay: self
-                .delay
-                .map_or_else(model::gentleman_delay, |d| d.as_secs_f64()),
+            message,
+            interval,
+            delay,
         }
     }
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct UpdateModsOptions {
+pub struct UpdateMods {
     pub restart: bool,
     pub notice: Option<Countdown>,
 }
 
-impl Operation for UpdateModsOptions {
+impl Operation for UpdateMods {
     reply!(ModUpdate, HostReply::Mods(mods) => mods);
 
     fn request(&self, _: Duration) -> HostOperation {
@@ -186,31 +192,6 @@ impl Operation for UpdateModsOptions {
             notice: self.notice.clone(),
         }
     }
-}
-
-macro_rules! default_operation {
-    ($($name:ident, $options:ident);+ $(;)?) => {$(
-        #[derive(Clone, Copy, Debug, Default)]
-        pub struct $name;
-
-        impl Operation for $name {
-            type Output = <$options as Operation>::Output;
-            fn request(&self, timeout: Duration) -> HostOperation {
-                $options::default().request(timeout)
-            }
-            fn decode(reply: HostReply) -> Result<Self::Output> {
-                $options::decode(reply)
-            }
-        }
-    )+};
-}
-
-default_operation! {
-    GetStatus, GetStatusOptions;
-    GetPublicInfo, GetPublicInfoOptions;
-    WaitReady, WaitReadyOptions;
-    GentlemanShutdown, GentlemanShutdownOptions;
-    UpdateMods, UpdateModsOptions;
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -255,9 +236,9 @@ impl Operation for SetPolicy {
 
 /// The latest Workshop comparison published by the Agent's Mod monitor.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct CheckMods;
+pub struct GetModCheck;
 
-impl Operation for CheckMods {
+impl Operation for GetModCheck {
     type Output = ModCheck;
     fn request(&self, _: Duration) -> HostOperation {
         HostOperation::Status { game: true }
@@ -275,7 +256,7 @@ macro_rules! methods {
         impl $host {
             $(
                 pub async fn $name(&self, $id: $target) -> Result<<$op as Operation>::Output> {
-                    self.operate($id, $op).await
+                    self.operate::<$op>($id, Default::default()).await
                 }
 
                 pub async fn $with(&self, $id: $target, options: $options) -> Result<<$options as Operation>::Output> {
@@ -291,8 +272,8 @@ macro_rules! methods {
                 self.operate($id, SetPolicy(policy)).await
             }
 
-            pub async fn check_mods(&self, $id: $target) -> Result<ModCheck> {
-                self.operate($id, CheckMods).await
+            pub async fn get_mod_check(&self, $id: $target) -> Result<ModCheck> {
+                self.operate($id, GetModCheck).await
             }
         }
     }
@@ -302,16 +283,16 @@ macro_rules! common_methods {
     ($host:ident, $id:ident: $target:ty) => {
         methods! {
             $host, $id: $target,
-            get_status, get_status_with, GetStatus, GetStatusOptions;
-            get_public_info, get_public_info_with, GetPublicInfo, GetPublicInfoOptions;
+            get_status, get_status_with, GetStatus, GetStatus;
+            get_public_info, get_public_info_with, GetPublicInfo, GetPublicInfo;
             start, start_with, Start, StartOptions;
             stop, stop_with, Stop, StopOptions;
             restart, restart_with, Restart, RestartOptions;
-            wait_ready, wait_ready_with, WaitReady, WaitReadyOptions;
-            gentleman_shutdown, gentleman_shutdown_with, GentlemanShutdown, GentlemanShutdownOptions;
-            update_mods, update_mods_with, UpdateMods, UpdateModsOptions;
+            wait_ready, wait_ready_with, WaitReady, WaitReady;
+            gentleman_shutdown, gentleman_shutdown_with, GentlemanShutdown, GentlemanShutdown;
+            update_mods, update_mods_with, UpdateMods, UpdateMods;
         }
-    }
+    };
 }
 
 common_methods!(LocalHost, number: u16);

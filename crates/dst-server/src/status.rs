@@ -9,7 +9,7 @@ use crate::{
     model::{Phase, RoomStatus},
     mods::monitor::Check,
     policy::{ModMaintenance, Policy, PolicyState, ScheduleState},
-    recovery::{self, ClosedReason, RecoveryState},
+    recovery::{self, RecoveryState},
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -17,55 +17,24 @@ pub struct ControlStatus {
     pub policy: Policy,
     pub schedule: ScheduleState,
     pub maintenance: ModMaintenance,
-    pub recovery: RecoveryStatus,
+    #[serde(deserialize_with = "read_recovery")]
+    pub recovery: RecoveryState,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RecoveryStatus {
-    pub closed: Option<ClosedReason>,
-    #[serde(flatten)]
-    pub details: RecoveryDetails,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged, try_from = "RecoveryState")]
-pub enum RecoveryDetails {
-    State(RecoveryState),
-    /// Only a Host reading an older room from disk can produce this variant.
-    Legacy(Box<recovery::LegacyRecovery>),
-    Withheld {},
-}
-
-impl TryFrom<RecoveryState> for RecoveryDetails {
-    type Error = anyhow::Error;
-
-    fn try_from(state: RecoveryState) -> Result<Self> {
-        state.validate()?;
-        Ok(Self::State(state))
-    }
+fn read_recovery<'de, D: serde::Deserializer<'de>>(input: D) -> Result<RecoveryState, D::Error> {
+    let state = RecoveryState::deserialize(input)?;
+    state.validate().map_err(serde::de::Error::custom)?;
+    Ok(state)
 }
 
 impl ControlStatus {
     pub fn from_document(document: &Map<String, Value>, now: DateTime<Utc>) -> Result<Self> {
         let policy = Policy::from_document(document)?;
-        let recovery = match document.get("recovery") {
-            Some(old) if old.get("phase").is_none() => {
-                let (closed, record) = recovery::legacy_status(old)?;
-                RecoveryStatus {
-                    closed,
-                    details: RecoveryDetails::Legacy(Box::new(record)),
-                }
-            }
-            _ => RecoveryStatus {
-                closed: None,
-                details: RecoveryDetails::State(recovery::decode(document)?),
-            },
-        };
         Ok(Self {
             schedule: policy.schedule_at(now)?,
             policy,
             maintenance: PolicyState::from_document(document)?.mods,
-            recovery,
+            recovery: recovery::decode(document)?,
         })
     }
 }
@@ -109,7 +78,9 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn agent_status_rejects_malformed_recovery_instead_of_treating_it_as_legacy() {
+    fn agent_status_rejects_malformed_recovery() {
+        let control = ControlStatus::from_document(&Map::new(), Utc::now()).unwrap();
+        let mut status = serde_json::to_value(control).unwrap();
         for malformed in [
             json!({"phase":"pinned"}),
             json!({"phase":"unknown"}),
@@ -118,12 +89,13 @@ mod tests {
                 "session_id":"SESSION","world_file":"session/SESSION/0000000002","sha256":"bad"
             }}}),
             json!({"phase":"confirmed","rollback_before":3,"files":{"Master":{
-                "session_id":"SESSION","world_file":"session/SESSION/0000000002"
+                "session_id":"SESSION","world_file":"session/SESSION/0000000002","sha256":"ab".repeat(32)
             }}}),
             json!({"phase":"clear","target":{}}),
-            json!({"restarts_used":1}),
+            json!({"phase":"used","shards":[]}),
         ] {
-            assert!(serde_json::from_value::<RecoveryStatus>(malformed).is_err());
+            status["recovery"] = malformed;
+            assert!(ControlStatus::deserialize(&status).is_err());
         }
     }
 

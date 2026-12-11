@@ -2,6 +2,7 @@ use super::HostOperation::{Restart, Start, Stop};
 use super::*;
 use crate::{policy::PolicyState, test_support::write_executable};
 use chrono::Timelike;
+use serde_json::json;
 use std::collections::BTreeMap;
 
 const WAIT: LifecycleOptions = LifecycleOptions {
@@ -234,21 +235,28 @@ async fn lifecycle_uses_the_terminal_service_sample_for_its_result() {
 }
 
 #[tokio::test]
-async fn gentleman_shutdown_rejects_service_transitions_before_connecting() {
+async fn maintenance_rejects_service_transitions_before_connecting() {
     let (temporary, host) = offline_host().await;
     trace_jobs(&host);
     let socket = host.rooms.path(1).unwrap().join(files::AGENT_SOCKET);
     let agent = std::os::unix::net::UnixListener::bind(socket).unwrap();
     agent.set_nonblocking(true).unwrap();
-    let operation = HostOperation::gentleman_shutdown();
     for mode in ["queued-restart", "activating", "deactivating"] {
         std::fs::write(temporary.path().join("mode"), mode).unwrap();
-        let result = timeout(Duration::from_secs(2), host.operate(1, &operation))
-            .await
-            .unwrap();
-        let error = result.unwrap_err().downcast::<model::Error>().unwrap();
-        assert_eq!(error.code, ErrorCode::Busy);
-        assert_eq!(error.public().unwrap().submitted, Some(false));
+        for operation in [
+            HostOperation::gentleman_shutdown(),
+            HostOperation::UpdateMods {
+                restart: true,
+                notice: None,
+            },
+        ] {
+            let result = timeout(Duration::from_secs(2), host.operate(1, &operation))
+                .await
+                .unwrap();
+            let error = result.unwrap_err().downcast::<model::Error>().unwrap();
+            assert_eq!(error.code, ErrorCode::Busy);
+            assert_eq!(error.submitted(), Some(false));
+        }
     }
     assert_eq!(
         agent.accept().unwrap_err().kind(),
@@ -256,7 +264,7 @@ async fn gentleman_shutdown_rejects_service_transitions_before_connecting() {
     );
     assert_eq!(
         std::fs::read_to_string(temporary.path().join("calls")).unwrap(),
-        "show\nshow\nshow\n"
+        "show\n".repeat(6)
     );
 }
 
@@ -542,9 +550,9 @@ async fn offline_edits_keep_each_shards_game_and_query_host_ports() -> Result<()
         (game_field.to_owned(), json!(27016)),
         (query_field.to_owned(), json!(10999)),
     ];
-    let swapped = room.edit_many(&swap, &[])?;
+    let swapped = room.edit_fields(&swap, &[])?;
     assert!(host.rooms.save(&swapped).is_err());
-    let change_deployment = room.edit("/deployment/start_on_boot", json!(false), false)?;
+    let change_deployment = room.with_field("/deployment/start_on_boot", json!(false))?;
     assert!(host.rooms.save(&change_deployment).is_err());
     assert_eq!(host.load(1).await?.get(game_field)?, 10999);
 
@@ -568,12 +576,18 @@ async fn offline_edits_keep_each_shards_game_and_query_host_ports() -> Result<()
         [("forest".into(), fixed)].into()
     );
 
-    let replacement = json!({"shards":{"forest":{"settings":{}}}});
-    host.edit_fields(1, &[("/cluster".into(), replacement)], &[])
-        .await?;
+    let changes = [
+        (
+            "/cluster".into(),
+            json!({"shards":{"forest":{"settings":{}}}}),
+        ),
+        ("/cluster/downloads/items/-".into(), json!(42)),
+    ];
+    host.edit_fields(1, &changes, &[]).await?;
     let saved = host.load(1).await?;
+    assert_eq!(saved.get("/cluster/downloads/items")?, json!([42]));
     assert_eq!((port(&saved, 19388), port(&saved, 10999)), (fixed, query));
-    assert_eq!(saved.cluster.as_value()["token"], "token");
+    assert_eq!(saved.cluster.to_value()["token"], "token");
     host.managed_unit(1)?.check_native_ports()?;
     Ok(())
 }
@@ -616,7 +630,7 @@ async fn settings_edits_leave_shard_paths_and_dynamic_worlds_alone() -> Result<(
 
     let (_temporary, host) = offline_host().await;
     let room = host.rooms.path(1)?;
-    let replacement = host.rooms.load(1)?.as_value()["cluster"].take();
+    let replacement = host.rooms.load(1)?.to_value()["cluster"].take();
     let shard = room.join("forest");
     fs::create_dir_all(shard.join("save"))?;
     fs::write(
@@ -706,7 +720,7 @@ async fn native_port_drift_blocks_start_and_both_offline_edits_can_repair_it() -
     let initial = host.managed_unit(1)?.published_game_ports;
     for (port, restore_definition) in [(19388, false), (19389, true)] {
         let before = host.load(1).await?;
-        let changed = native.load(1)?.edit(field, json!(port), false)?;
+        let changed = native.load(1)?.with_field(field, json!(port))?;
         native.save(&changed)?;
         let status = host.status(1, false).await?;
         assert!(status.configuration_error.unwrap().contains("host edit"));
@@ -746,7 +760,7 @@ async fn native_port_drift_blocks_start_and_both_offline_edits_can_repair_it() -
         (cave.into(), before.get(forest)?),
         (forest.into(), before.get(cave)?),
     ];
-    let changed = native.load(1)?.edit_many(&changes, &[])?;
+    let changed = native.load(1)?.edit_fields(&changes, &[])?;
     native.save(&changed)?;
     assert!(host.status(1, false).await?.configuration_error.is_some());
     assert!(host.operate(1, &Start(NO_WAIT)).await.is_err());
@@ -836,7 +850,7 @@ async fn offline_edit_and_store_save_cancel_only_applied_mod_participants() -> R
     drop(lock);
     for (index, shard) in shards.iter().enumerate() {
         let field = format!("/cluster/shards/{shard}/mods");
-        let room = host.rooms.load(1)?.edit(&field, json!({}), false)?;
+        let room = host.rooms.load(1)?.with_field(&field, json!({}))?;
         if index == 0 {
             host.replace_config(1, room.cluster.into()).await?;
         } else {
@@ -1312,7 +1326,10 @@ async fn host_start_and_restart_preserve_the_rollback_budget_for_every_schedule(
     let directory = host.rooms.path(1).unwrap();
     let mut lock = RoomLock::try_acquire(&directory).unwrap();
     lock.update_state(|document| {
-        document.insert("recovery".into(), json!({"used":true}));
+        document.insert(
+            "recovery".into(),
+            json!({"phase":"used","shards":["forest","cave"]}),
+        );
         Ok(())
     })
     .unwrap();
@@ -1333,8 +1350,8 @@ async fn host_start_and_restart_preserve_the_rollback_budget_for_every_schedule(
                 before
             );
             assert_eq!(
-                json!(host.status(1, false).await.unwrap())["recovery"]["used"],
-                true
+                json!(host.status(1, false).await.unwrap())["recovery"]["phase"],
+                "used"
             );
         }
     }
@@ -1402,10 +1419,13 @@ async fn offline_mod_updates_persist_intent_and_require_the_requested_agent() {
     let targets = json!({"42":{"version":"2","shards":["Master"]}});
     maintenance.mods.targets = serde_json::from_value(targets.clone()).unwrap();
     maintenance.save(&mut lock).unwrap();
-    let legacy = json!({"sessions":{"forest":"SURFACE","cave":"CAVES"},"last_active_at":70});
+    let activity = json!({"sessions":{"forest":"SURFACE","cave":"CAVES"},"last_active_at":"2026-01-02T00:00:00Z"});
     lock.update_state(|document| {
-        document.insert("recovery".into(), json!({"used":true}));
-        document.get_mut("policy_state").unwrap()["activity"] = legacy.clone();
+        document.insert(
+            "recovery".into(),
+            json!({"phase":"used","shards":["forest","cave"]}),
+        );
+        document.get_mut("policy_state").unwrap()["closed_activity"] = activity.clone();
         Ok(())
     })
     .unwrap();
@@ -1448,8 +1468,11 @@ if 'show' in sys.argv:
         json!({"number":1, "stage":"daemon_reload", "applied":true})
     );
     let state: Value = serde_json::from_slice(&std::fs::read(&control).unwrap()).unwrap();
-    assert_eq!(state["policy_state"]["activity"], legacy);
-    assert_eq!(state["recovery"], json!({"used":true}));
+    assert_eq!(state["policy_state"]["closed_activity"], activity);
+    assert_eq!(
+        state["recovery"],
+        json!({"phase":"used","shards":["forest","cave"]})
+    );
     let pending = &state["policy_state"]["mods"];
     assert!(pending["origin"]["operation_id"].is_string());
     assert_eq!(pending["origin"]["source"], "manual");
@@ -1538,8 +1561,8 @@ async fn native_permission_metadata_survives_configuration_and_targeted_edits() 
         },
     )?;
     let definition = definition
-        .edit("/cluster", definition.as_value()["cluster"].take(), false)?
-        .edit("/cluster/settings/max_players", json!(10), false)?;
+        .with_field("/cluster", definition.to_value()["cluster"].take())?
+        .with_field("/cluster/settings/max_players", json!(10))?;
     host.create(&definition).await?;
     let room = host.rooms.path(1)?;
     let blocklist = room.join("blocklist.txt");
@@ -1604,7 +1627,7 @@ async fn provisioning_retries_a_rejected_quadlet_and_initializes_permission_list
     let mut cluster = crate::rooms::Catalog::lst()
         .validated_template("pure_survival", 2, Some("token"), None, None)
         .unwrap()
-        .into_value();
+        .to_value();
     cluster["adminlist"] = json!("KU_owner\n");
     cluster["blocklist"] = json!("");
     cluster.as_object_mut().unwrap().remove("whitelist");

@@ -6,39 +6,19 @@ use anyhow::{Context, Result, ensure};
 use capnp::{struct_list, text_list};
 use chrono::{DateTime, Utc};
 
-use super::{REDACTED, optional_text, text};
+use super::{REDACTED, text};
 use crate::{
     host_control_capnp as wire,
     mods::{UpdateTarget, UpdateTargets, validate_targets},
     policy::{ModMaintenance, ModOrigin, ModPhase, ModSource, ScheduleState},
     recovery::{
-        ClosedReason, FailedFiles, FailedLoad, FixedTarget, RecordedLoad, RecoveryState,
-        SavedShard, ShardPlan,
+        FailedFiles, FailedLoad, FixedTarget, RecordedLoad, RecoveryState, SavedShard, ShardPlan,
     },
     rpc::policy::{read_policy, write_policy},
-    status::{ControlStatus, RecoveryDetails, RecoveryStatus},
+    status::ControlStatus,
 };
 
 wire_enum!(ModSource, wire::mod_origin::Source, Rpc, Manual, ModAuto);
-wire_enum!(
-    ClosedReason,
-    wire::ClosedReason,
-    Disk,
-    Permission,
-    Configuration,
-    Mods,
-    UnknownFailure,
-    UnprovenSnapshots,
-    SessionChanged,
-    SnapshotGapExceeded,
-    CurrentSaveChanged,
-    UnprovenLoadFailure,
-    CurrentRetriesExhausted,
-    RollbackAlreadyUsed,
-    NoPreviousCompleteSnapshot,
-    RecoveryTargetFailed
-);
-
 pub(super) fn write_timestamp(mut out: wire::timestamp::Builder<'_>, value: DateTime<Utc>) {
     out.set_unix_seconds(value.timestamp());
     out.set_nanoseconds(value.timestamp_subsec_nanos());
@@ -192,9 +172,7 @@ fn write_files(mut out: struct_list::Builder<'_, wire::recorded_load::Owned>, fi
         item.set_shard(name.as_str());
         item.set_session_id(record.file.session_id.as_str());
         item.set_world_file(record.file.world_file.as_str());
-        if let Some(hash) = &record.sha256 {
-            item.set_sha256(hash.as_str());
-        }
+        item.set_sha256(record.sha256.as_str());
     }
 }
 
@@ -206,7 +184,7 @@ fn read_files(reader: struct_list::Reader<'_, wire::recorded_load::Owned>) -> Re
                 session_id: text(item.get_session_id())?,
                 world_file: text(item.get_world_file())?,
             },
-            sha256: optional_text(item.has_sha256(), item.get_sha256())?,
+            sha256: text(item.get_sha256())?,
         };
         ensure!(
             files.insert(text(item.get_shard())?, record).is_none(),
@@ -230,17 +208,7 @@ fn read_saved(reader: wire::saved_shard::Reader<'_>) -> Result<SavedShard> {
     })
 }
 
-fn write_recovery(
-    mut out: wire::recovery_status::Builder<'_>,
-    value: &RecoveryStatus,
-) -> Result<()> {
-    if let Some(reason) = value.closed {
-        out.reborrow().init_closed().set_reason(reason.into());
-    }
-    let RecoveryDetails::State(state) = &value.details else {
-        out.set_legacy(());
-        return Ok(());
-    };
+fn write_recovery(mut out: wire::recovery_state::Builder<'_>, state: &RecoveryState) -> Result<()> {
     state.validate()?;
     match state {
         RecoveryState::Clear {} => out.set_clear(()),
@@ -252,9 +220,7 @@ fn write_recovery(
             rollback_before,
         } => {
             let mut item = out.init_confirmed();
-            if let Some(id) = rollback_before {
-                item.reborrow().init_rollback_before().set_value(*id);
-            }
+            item.set_rollback_before(*rollback_before);
             write_files(item.init_files(files.len().try_into()?), files);
         }
         RecoveryState::Pinned { target } => {
@@ -277,13 +243,8 @@ fn write_recovery(
     Ok(())
 }
 
-fn read_recovery(reader: wire::recovery_status::Reader<'_>) -> Result<RecoveryStatus> {
-    use wire::recovery_status::Which;
-    let closed = if reader.has_closed() {
-        Some(reader.get_closed()?.get_reason()?.into())
-    } else {
-        None
-    };
+fn read_recovery(reader: wire::recovery_state::Reader<'_>) -> Result<RecoveryState> {
+    use wire::recovery_state::Which;
     let state = match reader.which()? {
         Which::Clear(()) => RecoveryState::Clear {},
         Which::Observed(files) => RecoveryState::Observed {
@@ -291,9 +252,7 @@ fn read_recovery(reader: wire::recovery_status::Reader<'_>) -> Result<RecoverySt
         },
         Which::Confirmed(item) => RecoveryState::Confirmed {
             files: read_files(item.get_files()?)?,
-            rollback_before: item
-                .has_rollback_before()
-                .then_some(item.get_rollback_before()?.get_value()),
+            rollback_before: item.get_rollback_before(),
         },
         Which::Pinned(pinned) => {
             let mut shards = BTreeMap::new();
@@ -322,18 +281,9 @@ fn read_recovery(reader: wire::recovery_status::Reader<'_>) -> Result<RecoverySt
                 shards: read_shards(shards?)?,
             }
         }
-        Which::Legacy(()) => {
-            return Ok(RecoveryStatus {
-                closed,
-                details: RecoveryDetails::Withheld {},
-            });
-        }
     };
     state.validate()?;
-    Ok(RecoveryStatus {
-        closed,
-        details: RecoveryDetails::State(state),
-    })
+    Ok(state)
 }
 
 pub(super) fn write_control(
@@ -399,7 +349,7 @@ mod tests {
                     "next_notice":"1969-12-31T23:59:59.123456789Z"
                 },
                 "attempts":1, "manual":true, "resume_game":false,
-                "targets":{"22":{"version":"v2","shards":["Master","Caves"]}},
+                "targets":{"22":{"version":"v1","shards":["Master","Caves"]}},
                 "origin":{"operation_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","source":"rpc"}
             }},
             "recovery":{"phase":"confirmed","rollback_before":52,"files":{"Master":{
@@ -417,12 +367,8 @@ mod tests {
     }
 
     #[test]
-    fn host_withholds_legacy_details_and_maintenance_diagnostics() -> Result<()> {
-        let document = json!({"recovery":{
-            "restarts_used":2, "closed":"disk", "last_failure":{"message":"private rollback data"}
-        }});
-        let mut status =
-            ControlStatus::from_document(document.as_object().unwrap(), DateTime::UNIX_EPOCH)?;
+    fn host_withholds_maintenance_diagnostics() -> Result<()> {
+        let mut status = ControlStatus::from_document(&Default::default(), DateTime::UNIX_EPOCH)?;
         status.maintenance.error = Some("private download logs".into());
         let mut message = Builder::new_default();
         write_control(message.init_root(), &status)?;
@@ -430,10 +376,6 @@ mod tests {
         assert!(!String::from_utf8_lossy(&bytes).contains("private"));
         let remote = read_control(message.get_root_as_reader()?)?;
         assert_eq!(remote.maintenance.error.as_deref(), Some(REDACTED));
-        assert_eq!(
-            serde_json::to_value(remote.recovery)?,
-            json!({"closed":"disk"})
-        );
         Ok(())
     }
 

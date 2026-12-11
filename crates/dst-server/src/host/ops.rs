@@ -20,7 +20,7 @@ use crate::{
     model::{self, Countdown, Envelope, Request, Target, positive_duration},
     policy::Policy,
     room::RoomReply,
-    rooms::{Room, RoomInfo, pointer_within},
+    rooms::{Room, RoomInfo, online_field},
 };
 
 fn yes() -> bool {
@@ -180,9 +180,8 @@ impl HostOperation {
             }),
             Self::Edit { changes, unset } => {
                 let mut paths = changes.iter().map(|(path, _)| path).chain(unset);
-                let online = paths.all(|path| {
-                    pointer_within(path, "/cluster") || pointer_within(path, "/policy")
-                });
+                let online =
+                    paths.all(|path| jsonptr::Pointer::parse(path).is_ok_and(online_field));
                 online.then(|| Request::EditConfiguration {
                     changes: changes.clone(),
                     unset: unset.clone(),
@@ -521,6 +520,14 @@ mod tests {
         assert!(matches!(operation.agent_request(),
             Some(Request::EditConfiguration { changes, .. }) if changes[0].1 == "fixture-token"
         ));
+        let deployment = HostOperation::Edit {
+            changes: vec![(
+                "/deployment/environment/API_KEY".into(),
+                json!("fixture-secret"),
+            )],
+            unset: vec![],
+        };
+        assert!(!json!(deployment).to_string().contains("fixture-secret"));
     }
 
     #[test]

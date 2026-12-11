@@ -7,7 +7,6 @@ use crate::{
     model::Error,
     room_capnp,
     rpc::{MAX_OUTCOME, codec::Budget, failure},
-    status::RecoveryDetails,
 };
 
 fn validate_shard(shard: &ShardStatus) -> Result<()> {
@@ -21,13 +20,6 @@ fn validate_shard(shard: &ShardStatus) -> Result<()> {
 }
 
 fn validate_game(game: &GameStatus) -> Result<()> {
-    ensure!(
-        matches!(
-            game.agent.control.recovery.details,
-            RecoveryDetails::State(_)
-        ),
-        "invalid Agent recovery status"
-    );
     let room = &game.room;
     validate_shard_name(&room.master)?;
     let mut names = BTreeSet::new();
@@ -103,6 +95,9 @@ pub(crate) fn write_local_game(
         .and_then(|s| s.last_error.as_deref())
     {
         out.set_exporter_error(error);
+    }
+    if let Some(error) = &agent.telemetry.statistics_error {
+        out.set_statistics_error(error.as_str());
     }
     let unavailable = &agent.mod_check.unavailable;
     let mut entries = out.init_unavailable(unavailable.len().try_into()?);
@@ -195,6 +190,11 @@ pub(crate) fn read_local_game(reader: wire::local_game_status::Reader<'_>) -> Re
     } else {
         ensure!(!reader.has_exporter_error(), "unexpected exporter error");
     }
+    restore_text(
+        &mut agent.telemetry.statistics_error,
+        reader.has_statistics_error(),
+        reader.get_statistics_error(),
+    )?;
     let reasons = reader.get_unavailable()?;
     let unavailable = &mut agent.mod_check.unavailable;
     ensure!(

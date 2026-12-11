@@ -12,6 +12,7 @@ use serde::Serialize;
 
 use crate::{
     Error, ErrorCode, Result,
+    activity::{ActivityOptions, ActivityPage, PlayerReport, StatsOptions, StatsQuery},
     archive::ClusterArchive,
     client::AgentClient,
     config::{ClusterConfig, ClusterSettings},
@@ -29,8 +30,9 @@ pub use crate::{
     deployment::DeploymentOptions,
     history::HistoryOptions,
     host::{
-        BatchOptions, Diagnosis, HostOperation, HostReply, HostStatus, LifecycleAction,
-        LifecycleOptions, ModUpdate, OutcomeState, Submission, Systemd, UnitStatus,
+        BatchOptions, Diagnosis, ExportOptions, HostOperation, HostReply, HostStatus,
+        LifecycleAction, LifecycleOptions, ModUpdate, OutcomeState, Submission, Systemd,
+        UnitStatus,
     },
     mods::monitor::Check as ModCheck,
     remote::{Credentials, Deployment, HostServer, Service},
@@ -42,7 +44,8 @@ mod operations;
 pub use manager::{Manager, RoomOutcome};
 pub use operations::*;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RoomId {
     pub node: String,
     pub number: u16,
@@ -78,7 +81,7 @@ pub struct RoomSpec {
 }
 
 impl RoomSpec {
-    pub(crate) fn definition(self, number: u16) -> Result<Room> {
+    pub fn into_room(self, number: u16) -> Result<Room> {
         let room = Room {
             number,
             cluster: self.cluster.validated()?,
@@ -120,7 +123,7 @@ impl Serialize for RoomSpec {
     ) -> std::result::Result<S::Ok, S::Error> {
         crate::settings::redact(serde_json::json!({
             "cluster": rooms::without_permissions(self.cluster.to_value()),
-            "deployment": self.deployment.as_value(),
+            "deployment": self.deployment.to_value(),
             "policy": self.policy,
             "template": self.template,
         }))
@@ -221,23 +224,6 @@ impl Defaults {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct ExportOptions {
-    pub stopped: bool,
-    pub client_compatible: bool,
-    pub compression_level: u32,
-}
-
-impl Default for ExportOptions {
-    fn default() -> Self {
-        Self {
-            stopped: false,
-            client_compatible: false,
-            compression_level: 9,
-        }
-    }
-}
-
 #[derive(Default)]
 pub struct LocalHostOptions {
     pub node: Option<String>,
@@ -266,18 +252,18 @@ pub fn default_quadlet_dir(user: bool) -> Result<PathBuf> {
 #[derive(Clone)]
 pub struct LocalHost {
     node: String,
-    host: Arc<Host>,
+    inner: Arc<Host>,
     queue: manager::Queue,
     deployment: Option<Arc<Deployment>>,
     pub defaults: Defaults,
 }
 
 impl From<Arc<Host>> for LocalHost {
-    fn from(host: Arc<Host>) -> Self {
+    fn from(inner: Arc<Host>) -> Self {
         Self {
             node: "local".into(),
             queue: manager::Queue::default(),
-            host,
+            inner,
             deployment: None,
             defaults: Defaults::default(),
         }
@@ -285,6 +271,24 @@ impl From<Arc<Host>> for LocalHost {
 }
 
 impl LocalHost {
+    /// Replace statistics only while the room Agent is stopped.
+    pub async fn restore_activity(&self, number: u16, source: impl AsRef<Path>) -> Result<()> {
+        let host = self.inner.clone();
+        let source = source.as_ref().to_owned();
+        self.queue
+            .run(&self.room_id(number)?, async move {
+                host.restore_activity(number, source).await
+            })
+            .await
+    }
+
+    pub fn with_node(mut self, node: impl Into<String>) -> Result<Self> {
+        let node = node.into();
+        remote::validate_node(&node)?;
+        self.node = node;
+        Ok(self)
+    }
+
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Arc::new(Host::new(root, SYSTEM_QUADLET_DIR)).into()
     }
@@ -308,8 +312,7 @@ impl LocalHost {
         host.journals = options.journals;
         let mut local = Self::from(Arc::new(host));
         if let Some(node) = options.node {
-            remote::validate_node(&node)?;
-            local.node = node;
+            local = local.with_node(node)?;
         }
         local.defaults = options.defaults;
         local.deployment = options.deployment.map(Arc::new);
@@ -321,11 +324,11 @@ impl LocalHost {
     }
 
     pub async fn connect(&self, number: u16) -> Result<AgentClient> {
-        Ok(self.host.connect(number).await?)
+        Ok(self.inner.connect(number).await?)
     }
 
     pub async fn get_config(&self, number: u16) -> Result<ClusterConfig> {
-        Ok(self.host.load(number).await?.cluster.into())
+        self.manager().get_config(&self.room_id(number)?).await
     }
 
     pub async fn replace_config(
@@ -333,24 +336,23 @@ impl LocalHost {
         number: u16,
         source: impl ConfigSource,
     ) -> Result<ClusterConfig> {
-        Ok(self
-            .host
-            .replace_config(number, source.cluster_config()?)
-            .await?
-            .into())
+        self.manager()
+            .replace_config(&self.room_id(number)?, source)
+            .await
     }
 
     /// Patch only explicit cluster INI fields, leaving unrelated native files intact.
     pub async fn patch_config(&self, number: u16, settings: &ClusterSettings) -> Result<()> {
-        Ok(self.host.patch_settings(number, settings).await?)
+        self.manager()
+            .patch_config(&self.room_id(number)?, settings)
+            .await
     }
 
     pub async fn create(&self, number: u16, source: impl RoomSource) -> Result<RoomSpec> {
-        let definition = source.room_spec()?.definition(number)?;
-        Ok(self.host.create(&definition).await?.into())
+        self.manager().create(&self.room_id(number)?, source).await
     }
 
-    pub async fn deploy(&self, number: u16) -> Result<RoomInfo> {
+    async fn deploy_inner(&self, number: u16) -> Result<RoomInfo> {
         let deployment = self.deployment.as_ref().ok_or_else(|| {
             Error::invalid("deployment", "no deployment configured for this node")
         })?;
@@ -359,7 +361,7 @@ impl LocalHost {
             Some(&deployment.token),
             deployment.cluster_key.as_deref(),
         )?;
-        self.host.create(&definition).await?.public_info(None)
+        self.inner.create(&definition).await?.public_info(None)
     }
 
     pub async fn provision<S: RoomSource + Clone>(
@@ -383,7 +385,7 @@ impl LocalHost {
 fn definitions<S: RoomSource + Clone>(rooms: &[(u16, S)]) -> Result<Vec<Room>> {
     rooms
         .iter()
-        .map(|(number, source)| source.clone().room_spec()?.definition(*number))
+        .map(|(number, source)| source.clone().room_spec()?.into_room(*number))
         .collect()
 }
 
@@ -393,16 +395,25 @@ pub struct RemoteHostOptions {
     /// Establish TCP, TLS and the peer identity before starting the response timer.
     pub connect_timeout: Option<Duration>,
     /// Override the automatic response budget, including the peer's queue and send time.
-    pub timeout: Option<Duration>,
+    pub command_timeout: Option<Duration>,
     pub defaults: Defaults,
 }
 
 #[derive(Clone)]
 pub struct RemoteHost {
-    host: remote::RemoteHost,
+    inner: remote::HostClient,
     queue: manager::Queue,
-    connect_timeout: Duration,
     pub defaults: Defaults,
+}
+
+impl From<remote::HostClient> for RemoteHost {
+    fn from(inner: remote::HostClient) -> Self {
+        Self {
+            inner,
+            queue: manager::Queue::default(),
+            defaults: Defaults::default(),
+        }
+    }
 }
 
 impl RemoteHost {
@@ -425,7 +436,7 @@ impl RemoteHost {
         let connect_timeout = options
             .connect_timeout
             .unwrap_or(remote::DEFAULT_CONNECT_TIMEOUT);
-        let client = remote::RemoteHost::new(
+        let client = remote::HostClient::new(
             node.into(),
             host.into(),
             port,
@@ -433,21 +444,15 @@ impl RemoteHost {
             credentials,
             connect_timeout,
         )?
-        .with_timeouts(connect_timeout, options.timeout)?;
+        .with_timeout(options.command_timeout)?;
         Ok(Self {
-            host: client,
-            queue: manager::Queue::default(),
-            connect_timeout,
             defaults: options.defaults,
+            ..client.into()
         })
     }
 
     pub fn node(&self) -> &str {
-        self.host.node()
-    }
-
-    pub async fn deploy(&self, number: u16) -> Result<RoomInfo> {
-        self.host.deploy(number).await
+        self.inner.node()
     }
 }
 
@@ -494,17 +499,17 @@ impl Node {
     ) -> Result<HostReply> {
         match self {
             Self::Local(host) => Ok(host
-                .host
+                .inner
                 .dispatch(number, request, reload, submitted)
                 .await?),
-            Self::Remote(host) => host.host.operate(number, request).await,
+            Self::Remote(host) => host.inner.operate(number, request).await,
         }
     }
 
     async fn list(&self) -> Result<Vec<RoomOutcome<HostStatus>>> {
         let rows = match self {
-            Self::Local(host) => host.host.list().await?,
-            Self::Remote(host) => host.host.list().await?,
+            Self::Local(host) => host.inner.list().await?,
+            Self::Remote(host) => host.inner.list().await?,
         };
         Ok(rows
             .into_iter()
@@ -513,21 +518,9 @@ impl Node {
     }
 
     async fn export(&self, number: u16, options: ExportOptions) -> Result<ClusterArchive> {
-        let ExportOptions {
-            stopped,
-            client_compatible,
-            compression_level,
-        } = options;
         match self {
-            Self::Local(host) => Ok(host
-                .host
-                .export(number, stopped, client_compatible, compression_level)
-                .await?),
-            Self::Remote(host) => {
-                host.host
-                    .export(number, stopped, client_compatible, compression_level)
-                    .await
-            }
+            Self::Local(host) => Ok(host.inner.export(number, options).await?),
+            Self::Remote(host) => host.inner.export(number, options).await,
         }
     }
 
@@ -545,17 +538,17 @@ impl Node {
         let timeout = options.timeout.or(defaults.history_timeout);
         match self {
             Self::Local(host) => match timeout {
-                Some(timeout) => Ok(host.host.history_page_with(query, timeout).await?),
-                None => Ok(host.host.history_page(query).await?),
+                Some(timeout) => Ok(host.inner.history_page_with(query, timeout).await?),
+                None => Ok(host.inner.history_page(query).await?),
             },
             Self::Remote(host) => match timeout {
                 Some(timeout) => {
-                    host.host
-                        .with_timeouts(host.connect_timeout, Some(timeout))?
+                    host.inner
+                        .with_timeout(Some(timeout))?
                         .history_page(query)
                         .await
                 }
-                None => host.host.history_page(query).await,
+                None => host.inner.history_page(query).await,
             },
         }
     }
@@ -578,18 +571,30 @@ macro_rules! single_host {
                 self.queue.wait().await;
             }
 
+            fn room_id(&self, number: u16) -> Result<RoomId> {
+                RoomId::new(self.node(), number)
+            }
+
+            pub async fn deploy(&self, number: u16) -> Result<RoomInfo> {
+                self.manager().deploy(&self.room_id(number)?).await
+            }
+
             pub async fn operate<O: Operation>(
                 &self,
                 number: u16,
                 operation: O,
             ) -> Result<O::Output> {
                 self.manager()
-                    .operate(&RoomId::new(self.node(), number)?, operation)
+                    .operate(&self.room_id(number)?, operation)
                     .await
             }
 
             pub async fn list_rooms(&self) -> Result<Vec<RoomOutcome<HostStatus>>> {
-                Node::from(self.clone()).list().await
+                self.queue.list(&Node::from(self.clone())).await
+            }
+
+            fn room_ids(&self, numbers: &[u16]) -> Result<Vec<RoomId>> {
+                numbers.iter().map(|&n| self.room_id(n)).collect()
             }
 
             pub async fn batch<O: Operation>(
@@ -618,12 +623,54 @@ macro_rules! single_host {
                 options: BatchOptions,
                 cancel: impl Future<Output = ()>,
             ) -> Result<Vec<RoomOutcome<O::Output>>> {
-                let ids = numbers
-                    .iter()
-                    .map(|n| RoomId::new(self.node(), *n))
-                    .collect::<Result<Vec<_>>>()?;
+                let ids = self.room_ids(numbers)?;
                 self.manager()
                     .batch_cancellable(&ids, operation, options, cancel)
+                    .await
+            }
+
+            pub async fn get_player_stats(&self, survivor_id: &str) -> Result<PlayerReport> {
+                self.get_player_stats_with(survivor_id, StatsOptions::default())
+                    .await
+            }
+            pub async fn get_player_stats_with(
+                &self,
+                survivor_id: &str,
+                options: StatsOptions<u16>,
+            ) -> Result<PlayerReport> {
+                let options = StatsOptions {
+                    rooms: options
+                        .rooms
+                        .as_deref()
+                        .map(|n| self.room_ids(n))
+                        .transpose()?,
+                    since: options.since,
+                    until: options.until,
+                };
+                self.manager()
+                    .get_player_stats_with(survivor_id, options)
+                    .await
+            }
+            pub async fn read_activity(&self, number: u16) -> Result<ActivityPage> {
+                self.read_activity_with(number, ActivityOptions::default())
+                    .await
+            }
+            pub async fn read_activity_with(
+                &self,
+                number: u16,
+                options: ActivityOptions,
+            ) -> Result<ActivityPage> {
+                self.manager()
+                    .read_activity_with(&self.room_id(number)?, options)
+                    .await
+            }
+            pub async fn backup_activity(
+                &self,
+                number: u16,
+                destination: impl AsRef<Path>,
+            ) -> Result<()> {
+                self.manager()
+                    .backup_activity(&self.room_id(number)?, destination)
                     .await
             }
 
@@ -636,7 +683,9 @@ macro_rules! single_host {
                 number: u16,
                 options: ExportOptions,
             ) -> Result<ClusterArchive> {
-                Node::from(self.clone()).export(number, options).await
+                self.manager()
+                    .export_with(&self.room_id(number)?, options)
+                    .await
             }
 
             pub async fn read_history(&self, selection: HistorySelection) -> Result<HistoryPage> {
@@ -649,7 +698,9 @@ macro_rules! single_host {
                 selection: HistorySelection,
                 options: HistoryOptions,
             ) -> Result<HistoryPage> {
-                Node::from(self.clone()).history(selection, options).await
+                self.manager()
+                    .read_history_with(self.node(), selection, options)
+                    .await
             }
         }
     };

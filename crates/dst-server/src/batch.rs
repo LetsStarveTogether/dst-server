@@ -1,23 +1,31 @@
-use futures::{StreamExt, stream::FuturesUnordered};
+use std::num::NonZeroUsize;
+
+use futures::{StreamExt, stream};
+
+use crate::{Error, Result};
+
+pub(crate) fn checked_concurrency(value: usize) -> Result<NonZeroUsize> {
+    NonZeroUsize::new(value)
+        .ok_or_else(|| Error::invalid("concurrency", "concurrency must be positive"))
+}
+
+fn indexed<T>(
+    tasks: impl Iterator<Item = impl Future<Output = T>>,
+) -> impl Iterator<Item = impl Future<Output = (usize, T)>> {
+    tasks
+        .enumerate()
+        .map(|(index, task)| async move { (index, task.await) })
+}
 
 /// Refill concurrency slots as work finishes, then return results in input order.
-pub(crate) async fn collect<F: Future>(
-    tasks: impl Iterator<Item = F>,
-    concurrency: usize,
-) -> Vec<F::Output> {
-    assert!(concurrency > 0);
-    let mut tasks = tasks.enumerate().fuse();
-    let mut active = FuturesUnordered::new();
-    let mut results = Vec::new();
-    loop {
-        for (index, task) in tasks.by_ref().take(concurrency - active.len()) {
-            active.push(async move { (index, task.await) });
-        }
-        let Some(result) = active.next().await else {
-            break;
-        };
-        results.push(result);
-    }
+pub(crate) async fn collect_in_order<T>(
+    tasks: impl Iterator<Item = impl Future<Output = T>>,
+    concurrency: NonZeroUsize,
+) -> Vec<T> {
+    let mut results = stream::iter(indexed(tasks))
+        .buffer_unordered(concurrency.get())
+        .collect::<Vec<_>>()
+        .await;
     results.sort_unstable_by_key(|(index, _)| *index);
     results.into_iter().map(|(_, result)| result).collect()
 }
@@ -46,7 +54,7 @@ mod tests {
                     index
                 }
             });
-            let task = tokio::spawn(collect(tasks, 2));
+            let task = tokio::spawn(collect_in_order(tasks, NonZeroUsize::new(2).unwrap()));
             let mut admitted = [starts.recv().await.unwrap(), starts.recv().await.unwrap()];
             admitted.sort_unstable();
             assert_eq!(admitted, [0, 1]);

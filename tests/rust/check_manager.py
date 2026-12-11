@@ -91,12 +91,12 @@ async def check_nodes() -> None:
     nodes.clear()
     assert manager.nodes["south"] is remote
     info = Catalog.lst().fleet_room(7).public_info()
-    local.deploy.return_value = info
+    local._deploy.return_value = info
     assert await manager.deploy(NORTH) == info
-    remote.deploy.return_value = info
+    remote._deploy.return_value = info
     assert await manager.deploy(SOUTH) == info
-    remote.deploy.assert_awaited_once_with(7)
-    remote.operate.return_value = True
+    remote._deploy.assert_awaited_once_with(7)
+    remote._dispatch.return_value = True
     assert await manager.call(SOUTH, "announce", {"message": "hello"}) is True
 
     with assert_raises(DstError) as unsupported:
@@ -104,18 +104,18 @@ async def check_nodes() -> None:
     assert unsupported.value.code == "unsupported"
     local.create.assert_not_awaited()
     failed = Failure("invalid", "broken configuration")
-    local.list_rooms.return_value = [
+    local._list_rooms.return_value = [
         active(NORTH),
         RoomOutcome(NEXT, "done", True, status(8)),
         RoomOutcome(LAST, "failed", None, error=failed),
     ]
-    remote.list_rooms.side_effect = DstError("unreachable")
+    remote._list_rooms.side_effect = DstError("unreachable")
     result = await manager.list_rooms()
     assert isinstance(result["south"], DstError)
     assert isinstance(result["north"], list)
     assert [row.room_id for row in result["north"]] == [NORTH, NEXT, LAST]
-    local.operate.assert_not_awaited()
-    local.operate.return_value = info
+    local._dispatch.assert_not_awaited()
+    local._dispatch.return_value = info
     selected = await manager.list_rooms(
         nodes=["north"], active="active", template=info.template
     )
@@ -126,9 +126,9 @@ async def check_nodes() -> None:
     assert first.value.active == "active"
     assert last.room_id == LAST
     assert last.error == failed
-    local.operate.assert_awaited_once_with(7, ANY)
-    remote.list_rooms.assert_awaited_once()
-    local.operate.side_effect = ValueError("broken configuration")
+    local._dispatch.assert_awaited_once_with(7, ANY)
+    remote._list_rooms.assert_awaited_once()
+    local._dispatch.side_effect = ValueError("broken configuration")
     selected = await manager.list_rooms(nodes=["north"], numbers=[8], template="custom")
     assert isinstance(selected["north"], list)
     (only,) = selected["north"]
@@ -165,16 +165,16 @@ async def check_remote_validation() -> None:
     with assert_raises(DstError) as raised:
         await manager.operate(SOUTH, edit)
     assert raised.value.code == "unsupported"
-    local.operate.assert_not_awaited()
-    remote.operate.assert_not_awaited()
+    local._dispatch.assert_not_awaited()
+    remote._dispatch.assert_not_awaited()
     (row,) = await manager.batch([NORTH], edit)
     assert row.state == "done"
-    local.operate.assert_awaited_once_with(7, ANY)
+    local._dispatch.assert_awaited_once_with(7, ANY)
     await manager.restart(SOUTH, timeout=300)
-    remote.operate.assert_awaited_once_with(7, ANY)
+    remote._dispatch.assert_awaited_once_with(7, ANY)
 
-    local.operate.side_effect = ValueError("broken configuration")
-    remote.operate.return_value = status(7)
+    local._dispatch.side_effect = ValueError("broken configuration")
+    remote._dispatch.return_value = status(7)
     first, last = await manager.batch(
         [NORTH, SOUTH], GentlemanShutdown(), stop_on_error=False
     )
@@ -187,7 +187,7 @@ async def check_remote_validation() -> None:
 
 async def check_templates(*, cancel: bool) -> None:
     host = mock_host()
-    host.list_rooms.return_value = [
+    host._list_rooms.return_value = [
         active(RoomId("north", number)) for number in (9, 8, 7, 10)
     ]
     started, release = asyncio.Event(), asyncio.Event()
@@ -202,12 +202,12 @@ async def check_templates(*, cancel: bool) -> None:
             await asyncio.sleep(0)
         return Mock(template="custom" if number != 10 else "other")
 
-    host.operate.side_effect = info
+    host._dispatch.side_effect = info
     async with Manager([host], concurrency=2) as manager:
         task = asyncio.create_task(manager.list_rooms(template="custom"))
         try:
             await started.wait()
-            assert host.operate.await_count == 2
+            assert host._dispatch.await_count == 2
             if cancel:
                 task.cancel()
                 with assert_raises(asyncio.CancelledError):
@@ -218,7 +218,7 @@ async def check_templates(*, cancel: bool) -> None:
             release.set()
         if cancel:
             await waiter
-            assert host.operate.await_count == 2
+            assert host._dispatch.await_count == 2
         else:
             rows = (await task)["north"]
             assert isinstance(rows, list)
@@ -257,7 +257,7 @@ async def check_ordered() -> None:
             assert row.state == "not_started"
             assert row.error
             assert row.error.code == "timeout"
-    host.operate.assert_not_awaited()
+    host._dispatch.assert_not_awaited()
 
     for code, state, details, submitted in (
         ("lua", "failed", {"submitted": "data"}, None),
@@ -269,7 +269,7 @@ async def check_ordered() -> None:
         error.details = details
         if submitted is not None:
             error.submitted = submitted
-        host.operate.side_effect = [None, error]
+        host._dispatch.side_effect = [None, error]
         rows = await manager.batch([NORTH, NEXT, LAST], REQUEST)
         assert [row.state for row in rows] == ["done", state, "not_started"]
         assert rows[0].value is None
@@ -277,10 +277,10 @@ async def check_ordered() -> None:
         assert rows[2].error
         assert rows[2].error.code == "not_ready"
         assert [row.submitted for row in rows] == [True, submitted, False]
-        assert host.operate.await_count == 2
+        assert host._dispatch.await_count == 2
         host.reset_mock()
 
-    host.operate.side_effect = [ValueError(), OSError(), TimeoutError()]
+    host._dispatch.side_effect = [ValueError(), OSError(), TimeoutError()]
     rows = await manager.batch([NORTH, NEXT, LAST], REQUEST, stop_on_error=False)
     assert [row.state for row in rows] == ["failed", "failed", "unknown"]
     assert [row.error and row.error.code for row in rows] == [
@@ -301,7 +301,7 @@ async def check_queue() -> None:
     async def hold(*_: object) -> None:
         await release.wait()
 
-    host.operate.side_effect = hold
+    host._dispatch.side_effect = hold
     async with Manager([host]) as manager:
         with assert_raises(DstError, match="duplicate"):
             await manager.batch([NORTH, alias], REQUEST)
@@ -326,12 +326,12 @@ async def check_queue() -> None:
             batch = asyncio.create_task(
                 manager.batch([NORTH, NEXT], request), eager_start=True
             )
-            host.operate.assert_awaited_once_with(7, ANY)
+            host._dispatch.assert_awaited_once_with(7, ANY)
             arguments.clear()
         finally:
             release.set()
         await asyncio.gather(locked, single, batch)
-    assert [call.args[0] for call in host.operate.await_args_list] == [7, 7, 7, 8]
+    assert [call.args[0] for call in host._dispatch.await_args_list] == [7, 7, 7, 8]
 
 
 async def check_wait(*, batch: bool) -> None:
@@ -345,7 +345,7 @@ async def check_wait(*, batch: bool) -> None:
             second.set()
             await finish.wait()
 
-    host.operate.side_effect = operate
+    host._dispatch.side_effect = operate
     async with Manager([host], concurrency=1) as manager:
         requests = (
             [manager.batch([NORTH, NEXT], REQUEST)]
@@ -369,13 +369,13 @@ async def check_parallel() -> None:
 
     async def operate(_: int, __: object) -> int:
         await release.wait()
-        return north.operate.await_count
+        return north._dispatch.await_count
 
     def fail(*_: object) -> None:
         completed.set()
         raise ValueError
 
-    north.operate.side_effect, south.operate.side_effect = operate, fail
+    north._dispatch.side_effect, south._dispatch.side_effect = operate, fail
     async with Manager([north, south], concurrency=2) as manager:
         batch = asyncio.create_task(
             manager.batch([NORTH, SOUTH], REQUEST, concurrency=2, stop_on_error=False)
@@ -388,7 +388,7 @@ async def check_parallel() -> None:
             third = asyncio.create_task(
                 manager.batch([NORTH], Start()), eager_start=True
             )
-            assert north.operate.await_count == 1
+            assert north._dispatch.await_count == 1
         finally:
             release.set()
         first, other = await batch
@@ -412,7 +412,7 @@ async def check_stop_while_queued() -> None:
             await asyncio.sleep(0)
             raise ValueError
 
-    host.operate.side_effect = operate
+    host._dispatch.side_effect = operate
     async with Manager([host]) as manager:
         held = asyncio.create_task(manager.get_status(NEXT), eager_start=True)
         try:
@@ -423,7 +423,7 @@ async def check_stop_while_queued() -> None:
             assert first.state == "failed"
             assert blocked.state == "not_started"
             assert skipped.state == "not_started"
-            assert host.operate.await_count == 2
+            assert host._dispatch.await_count == 2
         finally:
             release.set()
             await held
@@ -440,7 +440,7 @@ async def check_interrupted(*, cancel: bool) -> None:
             finished.set()
         return number
 
-    host.operate.side_effect = operate
+    host._dispatch.side_effect = operate
     manager = Manager([host], concurrency=1)
     rooms = [RoomId("north", n) for n in range(7, 128)]
     batch = manager.batch(rooms, REQUEST, timeout=None if cancel else 0.05)
@@ -470,7 +470,7 @@ async def check_interrupted(*, cancel: bool) -> None:
         "unknown",
         *(["not_started"] * 119),
     ]
-    assert host.operate.await_count == 2
+    assert host._dispatch.await_count == 2
 
 
 async def check_cancel_on_release() -> None:
@@ -482,7 +482,7 @@ async def check_cancel_on_release() -> None:
         asyncio.get_running_loop().call_soon(task.cancel)
         return number
 
-    host.operate.side_effect = operate
+    host._dispatch.side_effect = operate
     async with Manager([host], concurrency=1) as manager:
         task = asyncio.create_task(
             manager.batch([NORTH, NEXT], REQUEST, stop_on_error=False), eager_start=True
@@ -491,7 +491,7 @@ async def check_cancel_on_release() -> None:
         with assert_raises(BatchCancelled) as raised:
             await task
         assert [row.state for row in raised.value.results] == ["done", "not_started"]
-        host.operate.assert_awaited_once()
+        host._dispatch.assert_awaited_once()
 
 
 async def check_exit() -> None:
@@ -508,7 +508,7 @@ async def check_exit() -> None:
             finally:
                 leaving.set()
 
-    host.operate.side_effect = operate
+    host._dispatch.side_effect = operate
     task = asyncio.create_task(run(), eager_start=True)
     task.cancel("first")
     await leaving.wait()
@@ -530,11 +530,11 @@ async def check_export() -> None:
         await release.wait()
         return archive
 
-    host.export.side_effect = capture
-    host.operate.return_value = status(7)
+    host._export.side_effect = capture
+    host._dispatch.return_value = status(7)
     async with Manager([host], concurrency=2) as manager:
         task = asyncio.create_task(
-            manager.export(NORTH, stopped=True), eager_start=True
+            manager.export(NORTH, require_stopped=True), eager_start=True
         )
         task.cancel()
         with assert_raises(asyncio.CancelledError):
@@ -542,13 +542,13 @@ async def check_export() -> None:
         after = asyncio.create_task(manager.get_status(NORTH), eager_start=True)
         try:
             assert (await manager.get_status(NEXT)).active == "inactive"
-            host.operate.assert_awaited_once_with(8, ANY)
+            host._dispatch.assert_awaited_once_with(8, ANY)
         finally:
             release.set()
         assert (await after).active == "inactive"
     assert archive.stream.closed
-    host.export.assert_awaited_once_with(
-        7, stopped=True, client_compatible=False, compression_level=None
+    host._export.assert_awaited_once_with(
+        7, require_stopped=True, client_compatible=False, compression_level=None
     )
 
 
@@ -565,14 +565,14 @@ async def check_defaults() -> None:
     for limit, expected in ((None, 8), (12, 12)):
         host = mock_host()
         host.concurrency = limit
-        host.operate.side_effect = read
+        host._dispatch.side_effect = read
         release.clear()
         async with Manager([host, mock_host("south")]) as manager:
             task = asyncio.create_task(
                 manager.batch(rooms, GetStatus()), eager_start=True
             )
             try:
-                assert host.operate.await_count == expected
+                assert host._dispatch.await_count == expected
             finally:
                 release.set()
             rows = await task
@@ -584,15 +584,15 @@ async def check_defaults() -> None:
 
     host = mock_host()
     async with Manager([host]) as manager:
-        host.operate.side_effect = ValueError
+        host._dispatch.side_effect = ValueError
         first, last = await manager.batch([LAST, NORTH], Restart())
-        host.operate.assert_awaited_once_with(9, ANY)
+        host._dispatch.assert_awaited_once_with(9, ANY)
         assert first.state == "failed"
         assert last.state == "not_started"
         host.reset_mock()
         rows = await manager.batch(rooms, GetStatus())
         assert all(row.state == "failed" for row in rows)
-        assert host.operate.await_count == len(rooms)
+        assert host._dispatch.await_count == len(rooms)
 
 
 async def main() -> None:

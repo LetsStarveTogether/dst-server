@@ -25,10 +25,12 @@ fn list_number(number: u16, seen: &mut BTreeSet<u16>) -> Result<u16> {
 }
 
 pub(super) fn write(
-    out: wire::reply::Builder<'_>,
+    mut out: wire::reply::Builder<'_>,
     value: ServerResponse,
 ) -> Result<Option<wire::archive::Client>> {
     match value {
+        Response::Stats(stats) => out.set_stats(&serde_json::to_vec(&stats)?),
+        Response::Activity(page) => out.set_activity(&serde_json::to_vec(&page)?),
         Response::List(rows) => {
             let mut seen = BTreeSet::new();
             let mut list = out.init_list(rows.len().try_into()?);
@@ -99,7 +101,23 @@ pub(super) async fn read(
             page.after = query.checkpoint.as_ref().and_then(|c| c.cursor.clone());
             Response::History(Box::new(page))
         }
-        (Command::Export { .. }, Which::Download(download), Some(cap)) if input.has_download() => {
+        (Command::Stats { query }, Which::Stats(value), None) if input.has_stats() => {
+            let stats: crate::activity::HostStats = model::parse_unique_json(value?)?;
+            stats.validate(query)?;
+            Response::Stats(stats)
+        }
+        (Command::Activity { options, .. }, Which::Activity(value), None)
+            if input.has_activity() =>
+        {
+            let page: crate::activity::ActivityPage = model::parse_unique_json(value?)?;
+            page.validate(options)?;
+            Response::Activity(page)
+        }
+        (
+            Command::Export { .. } | Command::BackupActivity { .. },
+            Which::Download(download),
+            Some(cap),
+        ) if input.has_download() => {
             match archive::receive(download?, cap).await {
                 Ok(value) => Response::Archive(value),
                 // Cap'n Proto wraps connection failures in capnp::Error.
@@ -257,9 +275,11 @@ mod tests {
         let archive: wire::archive::Client = capnp_rpc::new_client(Archive(read_chunk.clone()));
         let export = Command::Export {
             number: 7,
-            client_compatible: false,
-            stopped: true,
-            compression_level: 1,
+            options: crate::host::ExportOptions {
+                require_stopped: true,
+                compression_level: 1,
+                ..Default::default()
+            },
         };
 
         let mut message = TypedBuilder::<wire::reply::Owned>::new_default();

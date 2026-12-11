@@ -201,15 +201,12 @@ impl Host {
                 Ok(Err(error)) => status.error = Some(error.to_string()),
                 Err(_) => status.error = Some("Agent status timed out".into()),
             }
-        } else if let Some(control) = &status.saved {
-            if let Some(reason) = control.recovery.closed {
-                status.error = Some(format!(
-                    "room recovery is exhausted or unsafe: {}",
-                    json!(reason)
-                ));
-            } else if control.maintenance.phase == ModPhase::Failed {
-                status.error = Some("Mod maintenance exhausted three attempts".into());
-            }
+        } else if status
+            .saved
+            .as_ref()
+            .is_some_and(|control| control.maintenance.phase == ModPhase::Failed)
+        {
+            status.error = Some("Mod maintenance exhausted three attempts".into());
         }
         if !directory.is_dir() {
             status.configuration_error = Some(format!(
@@ -260,9 +257,6 @@ impl HostStatus {
             bail!("{error}");
         }
         self.check_failures()?;
-        if let Some(reason) = self.control().and_then(|c| c.recovery.closed) {
-            bail!("room recovery is exhausted or unsafe: {}", json!(reason));
-        }
         ensure!(
             self.service.active == "active",
             "room Agent service is stopped"
@@ -300,16 +294,8 @@ impl HostStatus {
             }
             _ => return Ok(None),
         };
-        if restart && control.schedule.open {
-            if let Some(reason) = control.recovery.closed {
-                bail!(
-                    "room recovery remains closed after Mod maintenance: {}",
-                    json!(reason)
-                );
-            }
-            if pending && running {
-                return Ok(None);
-            }
+        if restart && control.schedule.open && pending && running {
+            return Ok(None);
         }
         let restarted = if running {
             if !restart
@@ -337,7 +323,6 @@ pub(super) mod tests {
     use super::*;
     use crate::{
         model::{Readiness, RoomStatus, ShardStatus},
-        recovery::ClosedReason,
         status::AgentStatus,
     };
 
@@ -346,13 +331,11 @@ pub(super) mod tests {
         open: bool,
         agent: bool,
         games: bool,
-        closed: bool,
     ) -> HostStatus {
         let mut control =
             ControlStatus::from_document(&Default::default(), chrono::Utc::now()).unwrap();
         control.schedule.open = open;
         control.maintenance.phase = maintenance;
-        control.recovery.closed = closed.then_some(ClosedReason::UnknownFailure);
         let phase = if games {
             Phase::Running
         } else {
@@ -409,7 +392,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_ready_agent_cannot_confirm_a_restart_until_systemd_finishes() {
-        let mut status = status(ModPhase::Idle, true, true, true, false);
+        let mut status = status(ModPhase::Idle, true, true, true);
         for (active, job_id, ready) in [
             ("active", 1, false),
             ("deactivating", 0, false),
@@ -440,7 +423,7 @@ pub(super) mod tests {
             (Verifying, false, false, true, false, None),
             (Updating, false, false, false, false, None),
         ] {
-            let status = status(phase, open, agent, games, false);
+            let status = status(phase, open, agent, games);
             assert_eq!(
                 status.completed_mod_update(restart).unwrap(),
                 expected.map(|(restarted, verification_pending)| ModUpdate {
@@ -460,7 +443,7 @@ pub(super) mod tests {
             },
             ModPhase::Verifying,
         ] {
-            let mut status = status(phase, true, false, false, false);
+            let mut status = status(phase, true, false, false);
             let error = status.completed_mod_update(true).unwrap_err();
             assert!(error.to_string().contains("service stopped"));
             status.service.job_id = 1;
@@ -469,38 +452,6 @@ pub(super) mod tests {
             status.service.active = "activating".into();
             status.service.sub = "auto-restart".into();
             assert!(status.completed_mod_update(true).unwrap().is_none());
-        }
-    }
-
-    #[test]
-    fn completed_maintenance_reports_closed_recovery_before_waiting_for_verification() {
-        for phase in [
-            ModPhase::Idle,
-            ModPhase::Verifying,
-            ModPhase::Updating,
-            ModPhase::Retry {
-                not_before: chrono::Utc::now(),
-            },
-        ] {
-            for restart in [false, true] {
-                for open in [false, true] {
-                    let result = status(phase.clone(), open, true, false, true)
-                        .completed_mod_update(restart);
-                    let closed =
-                        matches!(phase, ModPhase::Idle | ModPhase::Verifying) && restart && open;
-                    assert_eq!(
-                        result.is_err(),
-                        closed,
-                        "{phase:?} restart={restart} open={open}"
-                    );
-                    if closed {
-                        assert!(result.unwrap_err().to_string().contains("unknown_failure"));
-                        let stopped = status(phase.clone(), open, false, false, true);
-                        let error = stopped.completed_mod_update(restart).unwrap_err();
-                        assert!(error.to_string().contains("unknown_failure"));
-                    }
-                }
-            }
         }
     }
 }
