@@ -183,6 +183,15 @@ impl MapView {
                 });
             result.fields.insert(layer.as_str().into(), difference);
         }
+        // A comparison defaults to terrain. Only expand explicitly chosen layers.
+        let selected = fields.layers.as_ref().map(|_| fields.for_view());
+        let fields = selected.as_deref().unwrap_or(fields);
+        if selected.is_some() && fields.want_hermit_island() {
+            result.fields.insert(
+                "hermit_island".into(),
+                equality(&self.hermit_island, &other.hermit_island),
+            );
+        }
         if fields.roads {
             result.fields.insert(
                 "roads".into(),

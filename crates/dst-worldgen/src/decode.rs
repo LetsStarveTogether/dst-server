@@ -23,6 +23,8 @@ pub use world::{GeneratedWorld, WorldTable, WorldValue};
 /// Limit for one native world file, including its entity groups and encoded rasters.
 pub const MAX_SAVE_BYTES: usize = 128 * 1024 * 1024;
 
+pub(crate) const HERMIT_ISLAND: &str = "StaticLayoutIsland:HermitcrabIsland";
+
 pub(crate) fn record_tile_name(tile_names: &mut BTreeMap<u16, String>, id: u16, name: &str) {
     tile_names
         .entry(id)
@@ -372,7 +374,8 @@ fn tile_names(map: &lua::Fields<'_>, budget: &mut usize) -> Result<BTreeMap<u16,
     Ok(tile_names)
 }
 
-fn project(bytes: &[u8], fields: &MapFields, mut budget: usize) -> Result<MapView> {
+fn project(bytes: &[u8], requested: &MapFields, mut budget: usize) -> Result<MapView> {
+    let fields = requested.for_view();
     let sections = sections(bytes, Some(&fields.prefabs), &mut budget)
         .context("read native world envelope")?;
     let map = lua::named_table(
@@ -392,10 +395,12 @@ fn project(bytes: &[u8], fields: &MapFields, mut budget: usize) -> Result<MapVie
         .with_context(|| format!("map.{name}"))?;
         view.grids.insert(layer, contents);
     }
-    view.roads = selected(fields.roads, map.get("roads").copied(), |raw| {
-        roads(raw, &mut budget)
-    })
-    .context("map.roads")?;
+    let road_data = map
+        .get("roads")
+        .copied()
+        .filter(|raw| !matches!(*raw, b"nil" | b"false"));
+    view.roads =
+        selected(fields.roads, road_data, |raw| roads(raw, &mut budget)).context("map.roads")?;
     view.topology = selected(fields.topology, map.get("topology").copied(), |raw| {
         lua::json_table(raw, &mut budget)
     })
@@ -439,7 +444,75 @@ fn project(bytes: &[u8], fields: &MapFields, mut budget: usize) -> Result<MapVie
         let meta = lua::named_table(meta, &mut budget).context("world metadata")?;
         view.origin = origin(meta, &mut budget)?;
     }
+    if fields.want_hermit_island() {
+        view.hermit_island = match &view.topology {
+            Layer::Present(topology) => hermit_island(topology),
+            _ => map
+                .get("topology")
+                .and_then(|raw| read_hermit_island(raw, view.grid_node_ids.as_ref(), &mut budget)),
+        };
+    }
     Ok(view)
+}
+
+fn hermit_index(ids: &Value) -> Option<usize> {
+    if let Some(ids) = ids.as_array() {
+        return Some(ids.iter().position(|id| id == HERMIT_ISLAND)? + 1);
+    }
+    let (key, _) = ids
+        .as_object()?
+        .iter()
+        .find(|(_, id)| *id == HERMIT_ISLAND)?;
+    key.parse().ok()
+}
+
+fn hermit_island(topology: &Value) -> Option<[f64; 2]> {
+    let index = hermit_index(&topology["ids"])?;
+    let nodes = &topology["nodes"];
+    let node = if nodes.is_array() {
+        nodes.get(index.checked_sub(1)?)?
+    } else {
+        nodes.get(index.to_string())?
+    };
+    Some([node["x"].as_f64()?, node["y"].as_f64()?])
+}
+
+// A marker alone must not require a well-formed or fully decoded topology.
+fn read_hermit_island(
+    raw: &[u8],
+    grid_ids: Option<&Value>,
+    budget: &mut usize,
+) -> Option<[f64; 2]> {
+    let mut island = match grid_ids {
+        Some(ids) => Some(WorldKey::Index(hermit_index(ids)?.try_into().ok()?)),
+        None => None,
+    };
+    let [ids, nodes] = lua::fields(raw, ["ids", "nodes"], budget).ok()?;
+    if island.is_none() {
+        lua::projected(ids?, budget, |key, raw, _| {
+            if matches!(key, WorldKey::Index(1..))
+                && lua::string(raw).is_ok_and(|id| id == HERMIT_ISLAND)
+            {
+                ensure!(island.replace(key).is_none(), "duplicate island ID");
+            }
+            Ok(())
+        })
+        .ok()?;
+    }
+    let island = island?;
+    let mut node = None;
+    lua::projected(nodes?, budget, |key, raw, _| {
+        if key == island {
+            ensure!(node.replace(raw).is_none(), "duplicate island node");
+        }
+        Ok(())
+    })
+    .ok()?;
+    let [x, y] = lua::fields(node?, ["x", "y"], budget).ok()?;
+    Some([
+        lua::number(x?).ok()?.as_f64().ok()?,
+        lua::number(y?).ok()?.as_f64().ok()?,
+    ])
 }
 
 fn selected<S, T>(
@@ -562,6 +635,7 @@ fn entities_in(raw: &[u8], budget: &mut usize) -> Result<Vec<MapEntity>> {
         ensure!(index > 0, "invalid prefab instance index");
         let [x, z, id, mut target] = lua::fields(record, ["x", "z", "id", "data"], budget)?;
         for name in ["teleporter", "target"] {
+            target = target.filter(|v| *v != b"nil");
             if let Some(table) = target {
                 [target] = lua::fields(table, [name], budget)?;
             }

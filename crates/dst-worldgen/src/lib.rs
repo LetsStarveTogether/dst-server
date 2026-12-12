@@ -9,6 +9,7 @@ use serde_json::Value;
 mod codec;
 mod decode;
 mod diff;
+mod layers;
 mod render;
 pub mod vanilla;
 
@@ -18,11 +19,16 @@ pub use decode::{
     compare_generated, decode as decode_world, validate_save,
 };
 pub use diff::{CellDifference, FieldDifference, MapDifference, TerrainRegion};
-pub use render::{ImageFormat, ImageOrigin, PatchTiles, RenderOptions, TilePatch};
+pub use layers::MapLayer;
+pub use render::{
+    ImageFormat, ImageOrigin, PatchTiles, RenderOptions, TilePatch, validate_render_options,
+};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MapFields {
+    /// Layers to retain for later rendering. Omit for all built-in layers, use an empty set for terrain.
+    pub layers: Option<BTreeSet<MapLayer>>,
     pub roads: bool,
     pub grids: BTreeSet<GridLayer>,
     pub topology: bool,
@@ -114,9 +120,11 @@ pub struct MapOrigin {
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Road {
     pub weight: f64,
+    /// Control points in world (x, z) coordinates.
     pub points: Vec<[f64; 2]>,
 }
 
+/// A prefab instance at its saved world position.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct MapEntity {
     pub x: f64,
@@ -127,13 +135,18 @@ pub struct MapEntity {
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MapView {
+    /// Native terrain width in tiles.
     pub width: u32,
+    /// Native terrain height in tiles.
     pub height: u32,
     #[serde(with = "codec::cells")]
     pub tiles: Vec<u16>,
     #[serde(deserialize_with = "codec::unique_map")]
     pub tile_names: BTreeMap<u16, String>,
     pub origin: MapOrigin,
+    /// Original Hermit Island in world coordinates, independent of Pearl's current home.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hermit_island: Option<[f64; 2]>,
     #[serde(deserialize_with = "codec::roads")]
     pub roads: Layer<BTreeMap<u32, Road>>,
     #[serde(with = "codec::grids")]
@@ -154,13 +167,6 @@ pub struct MapView {
 }
 
 impl MapView {
-    pub fn world_to_image(&self, x: f64, z: f64) -> [f64; 2] {
-        [
-            x / 4.0 + f64::from(self.width) / 2.0,
-            z / 4.0 + f64::from(self.height) / 2.0,
-        ]
-    }
-
     fn validate_terrain(&self) -> Result<()> {
         ensure!(
             self.width > 0 && self.height > 0,

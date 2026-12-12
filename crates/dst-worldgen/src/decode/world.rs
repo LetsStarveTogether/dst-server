@@ -384,32 +384,6 @@ fn quoted_with_suffix(out: &mut String, text: &str, suffix: &'static str) -> Res
 }
 
 #[inline]
-pub(crate) fn push_u64(out: &mut String, mut value: u64) {
-    let mut buf = [0_u8; 20];
-    let mut pos = buf.len();
-    loop {
-        pos -= 1;
-        buf[pos] = b'0' + (value % 10) as u8;
-        value /= 10;
-        if value == 0 {
-            break;
-        }
-    }
-    // SAFETY: `buf[pos..]` contains only ASCII digits.
-    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[pos..]) });
-}
-
-#[inline]
-pub(crate) fn push_i64(out: &mut String, value: i64) {
-    if value < 0 {
-        out.push('-');
-        push_u64(out, value.unsigned_abs());
-    } else {
-        push_u64(out, value as u64);
-    }
-}
-
-#[inline]
 pub(crate) fn take_budget(budget: &mut usize, n: usize) -> Result<()> {
     *budget = budget
         .checked_sub(n)
@@ -424,190 +398,18 @@ fn exact_hundredths(value: f64) -> Option<u32> {
     (f64::from(scaled) / 100.0 == mag).then_some(scaled)
 }
 
-struct StackBuf {
-    buf: [u8; 32],
-    len: usize,
-}
-
-impl StackBuf {
-    fn format_sci14(value: f64) -> std::result::Result<Self, std::fmt::Error> {
-        let mut tmp = Self {
-            buf: [0; 32],
-            len: 0,
-        };
-        write!(&mut tmp, "{value:.13e}")?;
-        Ok(tmp)
-    }
-
-    fn as_bytes(&self) -> &[u8] {
-        &self.buf[..self.len]
-    }
-}
-
-impl Write for StackBuf {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let bytes = s.as_bytes();
-        let end = self.len + bytes.len();
-        if end > self.buf.len() {
-            return Err(std::fmt::Error);
-        }
-        self.buf[self.len..end].copy_from_slice(bytes);
-        self.len = end;
-        Ok(())
-    }
-}
-
 // Lua 5.1 writes nonintegral generation fields to its DataDumper records at 14 significant digits.
 #[inline]
 pub(crate) fn saved_f64(value: f64) -> f64 {
     if exact_hundredths(value).is_some() || (value.abs() < 1e14 && value.fract() == 0.0) {
         value
     } else {
-        let tmp = StackBuf::format_sci14(value).expect("finite native field");
-        std::str::from_utf8(tmp.as_bytes())
-            .expect("ascii scientific")
-            .parse()
-            .expect("finite native field")
+        format!("{value:.13e}").parse().expect("formatted number")
     }
 }
 
-#[inline]
 pub(crate) fn write_saved_f64(out: &mut String, value: f64) -> Result<()> {
-    write_decimal::<true>(out, value)
-}
-
-#[inline(never)]
-fn write_saved_f64_14(out: &mut String, value: f64) -> Result<()> {
-    let tmp = StackBuf::format_sci14(value)?;
-    let bytes = tmp.as_bytes();
-    let (neg, rest) = match bytes.strip_prefix(b"-") {
-        Some(rest) => (true, rest),
-        None => (false, bytes),
-    };
-    if let Some(e_pos) = rest.iter().position(|&b| b == b'e')
-        && e_pos == 15
-        && rest[1] == b'.'
-        && let Ok(exp_str) = std::str::from_utf8(&rest[e_pos + 1..])
-        && let Ok(exp) = exp_str.parse::<i32>()
-        // Larger decimals can round to a different integer when read back as a Lua double.
-        && (-20..=14).contains(&exp)
-    {
-        let mut digits = [0_u8; 14];
-        digits[0] = rest[0];
-        digits[1..14].copy_from_slice(&rest[2..15]);
-        let mut sig = 14usize;
-        while sig > 1 && digits[sig - 1] == b'0' {
-            sig -= 1;
-        }
-        if neg {
-            out.push('-');
-        }
-        let sig_str = std::str::from_utf8(&digits[..sig]).expect("ascii digits");
-        if exp >= 0 {
-            let int_digits = exp as usize + 1;
-            if sig <= int_digits {
-                out.push_str(sig_str);
-                for _ in sig..int_digits {
-                    out.push('0');
-                }
-            } else {
-                out.push_str(&sig_str[..int_digits]);
-                out.push('.');
-                out.push_str(&sig_str[int_digits..]);
-            }
-        } else {
-            out.push_str("0.");
-            for _ in 0..(-exp - 1) as usize {
-                out.push('0');
-            }
-            out.push_str(sig_str);
-        }
-        return Ok(());
-    }
-    let text = std::str::from_utf8(bytes)?;
-    let rounded: f64 = text.parse().context("finite native field")?;
-    WorldValue::Number(rounded).write_numeric(out)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn encode_base64_avx2(bytes: &[u8], out: &mut String) {
-    use std::arch::x86_64::*;
-
-    let len = bytes.len();
-    let full_blocks = len.saturating_sub(4) / 24;
-    if full_blocks == 0 {
-        STANDARD.encode_string(bytes, out);
-        return;
-    }
-
-    let shuf = _mm256_setr_epi8(
-        1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10, 1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10,
-        9, 11, 10,
-    );
-    let mask0 = _mm256_set1_epi32(0x0fc0_fc00_u32 as i32);
-    let mul0 = _mm256_set1_epi32(0x0400_0040_u32 as i32);
-    let mask1 = _mm256_set1_epi32(0x003f_03f0_u32 as i32);
-    let mul1 = _mm256_set1_epi32(0x0100_0010_u32 as i32);
-    let sub51 = _mm256_set1_epi8(51);
-    let cmp26 = _mm256_set1_epi8(26);
-    let idx13 = _mm256_set1_epi8(13);
-    let lut = _mm256_setr_epi8(
-        71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -19, -16, 65, 0, 0, 71, -4, -4, -4, -4, -4, -4,
-        -4, -4, -4, -4, -19, -16, 65, 0, 0,
-    );
-
-    let end_in = full_blocks * 24;
-    // SAFETY: All emitted bytes are standard Base64 ASCII characters ('A'-'Z', 'a'-'z', '0'-'9',
-    // '+', '/'), `in_off + 28 <= end_in + 4 <= len`, and `dst` reserves enough space for all
-    // output bytes before writing.
-    unsafe {
-        let dst = out.as_mut_vec();
-        let start_len = dst.len();
-        dst.reserve(len.div_ceil(3) * 4);
-        let mut out_ptr = dst.as_mut_ptr().add(start_len);
-        let src_ptr = bytes.as_ptr();
-
-        let mut in_off = 0usize;
-        while in_off < end_in {
-            let lo = _mm_loadu_si128(src_ptr.add(in_off).cast());
-            let hi = _mm_loadu_si128(src_ptr.add(in_off + 12).cast());
-            let v = _mm256_set_m128i(hi, lo);
-            let v = _mm256_shuffle_epi8(v, shuf);
-            let t0 = _mm256_and_si256(v, mask0);
-            let t1 = _mm256_mulhi_epu16(t0, mul0);
-            let t2 = _mm256_and_si256(v, mask1);
-            let t3 = _mm256_mullo_epi16(t2, mul1);
-            let indices = _mm256_or_si256(t1, t3);
-
-            let lut_idx = _mm256_subs_epu8(indices, sub51);
-            let is_upper = _mm256_cmpgt_epi8(cmp26, indices);
-            let lut_idx = _mm256_or_si256(lut_idx, _mm256_and_si256(is_upper, idx13));
-            let offsets = _mm256_shuffle_epi8(lut, lut_idx);
-            let ascii = _mm256_add_epi8(indices, offsets);
-            _mm256_storeu_si256(out_ptr.cast(), ascii);
-
-            in_off += 24;
-            out_ptr = out_ptr.add(32);
-        }
-        dst.set_len(start_len + full_blocks * 32);
-    }
-    STANDARD.encode_string(&bytes[end_in..], out);
-}
-
-#[inline]
-fn encode_base64_into(bytes: &[u8], out: &mut String) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if bytes.len() >= 28 && std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 availability was just checked.
-            unsafe {
-                encode_base64_avx2(bytes, out);
-            }
-            return;
-        }
-    }
-    STANDARD.encode_string(bytes, out);
+    WorldValue::Number(saved_f64(value)).write_numeric(out)
 }
 
 pub(crate) fn write_grid_unchecked(out: &mut String, values: &[u16]) -> Result<()> {
@@ -624,40 +426,15 @@ pub(crate) fn write_grid_unchecked(out: &mut String, values: &[u16]) -> Result<(
     debug_assert_eq!(STANDARD.encode(GRID_HEADER), GRID_HEADER_B64);
     out.push('"');
     out.push_str(GRID_HEADER_B64);
-    encode_base64_into(&crate::grid_bytes(values), out);
+    STANDARD.encode_string(crate::grid_bytes(values), out);
     out.push('"');
     Ok(())
 }
 
 #[inline]
 pub(crate) fn write_number(out: &mut String, n: f64) -> Result<()> {
-    write_decimal::<false>(out, n)
-}
-
-// Most entity coordinates and centroids are exact hundredths. Only bypass formatting
-// if converting back to f64 gives exactly the original value.
-#[inline]
-fn write_decimal<const ROUND: bool>(out: &mut String, n: f64) -> Result<()> {
     ensure!(n.is_finite(), "native numbers must be finite");
-    if let Some(scaled) = exact_hundredths(n) {
-        if n.is_sign_negative() {
-            out.push('-');
-        }
-        push_u64(out, u64::from(scaled / 100));
-        let frac = (scaled % 100) as u8;
-        if frac != 0 {
-            out.push('.');
-            out.push((b'0' + frac / 10) as char);
-            let ones = frac % 10;
-            if ones != 0 {
-                out.push((b'0' + ones) as char);
-            }
-        }
-    } else if ROUND {
-        return write_saved_f64_14(out, n);
-    } else {
-        write!(out, "{n}")?;
-    }
+    write!(out, "{n}")?;
     Ok(())
 }
 
@@ -748,9 +525,7 @@ pub(crate) fn write_value(
                         implicit += 1;
                     }
                     Key::Index(n) => {
-                        out.push('[');
-                        push_i64(out, *n);
-                        out.push_str("]=");
+                        write!(out, "[{n}]=")?;
                     }
                 }
                 write_value(out, value, depth + 1, budget)?;
@@ -912,125 +687,22 @@ mod number_tests {
     }
 
     #[test]
-    fn fast_number_formatting_matches_display() {
-        let mut cases = vec![
-            0.0,
-            -0.0,
-            1.0,
-            -1.0,
-            0.05,
-            -0.05,
-            0.1,
-            -0.1,
-            123.45,
-            -987.6,
-            1e9,
-            -1e9,
-            1e14,
-            1e-7,
-            f64::from(i32::MAX),
-            f64::from(i32::MIN),
-            std::f64::consts::PI,
-        ];
-        for k in -20_000..=20_000 {
-            cases.push(f64::from(k) / 100.0);
+    fn saved_numbers_match_lua_precision_and_integer_limits() -> Result<()> {
+        for (value, expected) in [
+            (-0.0, "-0"),
+            (0.07, "0.07"),
+            (std::f64::consts::PI, "3.1415926535898"),
+            (0.999999999999999, "1"),
+            (-1e-20, "-0.00000000000000000001"),
+            (1.2345678901234e14, "123456789012340"),
+        ] {
+            let mut out = String::new();
+            write_saved_f64(&mut out, value)?;
+            assert_eq!(out, expected);
         }
-        for n in cases {
-            let mut got = String::new();
-            write_number(&mut got, n).unwrap();
-            let integer = n as i32;
-            let expected = if integer != 0 && f64::from(integer) == n {
-                format!("{integer}")
-            } else {
-                format!("{n}")
-            };
-            assert_eq!(got, expected, "mismatch for {n:?} ({:016x})", n.to_bits());
+        for value in [1e25, f64::INFINITY, f64::NAN] {
+            assert!(write_saved_f64(&mut String::new(), value).is_err());
         }
-    }
-
-    #[test]
-    fn fast_saved_f64_matches_reference() {
-        let mut cases = vec![
-            0.0,
-            -0.0,
-            1.0,
-            -1.0,
-            std::f64::consts::PI,
-            -std::f64::consts::E,
-            1e-25,
-            -1e-25,
-            1e-20,
-            -1e-20,
-            1e-5,
-            0.999999999999999,
-            -0.999999999999999,
-            1.2345678901234e14,
-            1.2345678901234e20,
-            -1.2345678901234e20,
-            1.2345678901234e25,
-            f64::MIN_POSITIVE,
-            f64::from_bits(1),
-            1e-300,
-            1e300,
-        ];
-        for n in [0.07, 4.56, 99.99, 999.99, f64::from(u32::MAX) / 100.0, 1e12] {
-            for value in [n, -n] {
-                cases.extend([value.next_down(), value, value.next_up()]);
-            }
-        }
-        for exp in -22..=22 {
-            let scale = 10_f64.powi(exp);
-            for m in [
-                1.0,
-                1.00000000000001,
-                1.234567890123456,
-                5.5,
-                9.99999999999999,
-            ] {
-                cases.push(m * scale);
-                cases.push(-m * scale);
-            }
-        }
-        for denom in 1..=2000_u32 {
-            let v = 1.0 / f64::from(denom);
-            cases.push(v);
-            cases.push(-v);
-            cases.push(f64::from(denom) / 7.0);
-            cases.push(f64::from(denom) / 300.0);
-        }
-        for value in cases {
-            let mut got = String::new();
-            let saved = write_saved_f64(&mut got, value);
-            let rounded: f64 = format!("{value:.13e}").parse().unwrap();
-            assert_eq!(saved_f64(value).to_bits(), rounded.to_bits(), "{value:?}");
-            let mut expected = String::new();
-            let record = WorldValue::Number(rounded).write_numeric(&mut expected);
-            assert_eq!(saved.is_ok(), record.is_ok(), "numeric range of {value:?}");
-            assert_eq!(
-                got,
-                expected,
-                "saved_f64 mismatch for {value:?} ({:016x})",
-                value.to_bits()
-            );
-        }
-    }
-
-    #[test]
-    fn fast_base64_matches_standard() {
-        for len in 0..=256 {
-            let input: Vec<u8> = (0..len).map(|i| ((i * 131 + 17) & 0xff) as u8).collect();
-            let mut got = String::from("prefix:");
-            encode_base64_into(&input, &mut got);
-            let mut expected = String::from("prefix:");
-            STANDARD.encode_string(&input, &mut expected);
-            assert_eq!(got, expected, "base64 mismatch at len={len}");
-        }
-        // Full 425 x 425 u16 raster exercising all byte values and SIMD loop tail.
-        let big: Vec<u8> = (0_usize..(425 * 425 * 2))
-            .map(|i| ((i.wrapping_mul(251) ^ (i >> 7)) & 0xff) as u8)
-            .collect();
-        let mut got = String::new();
-        encode_base64_into(&big, &mut got);
-        assert_eq!(got, STANDARD.encode(&big));
+        Ok(())
     }
 }

@@ -53,6 +53,12 @@ impl MapView {
 
     fn validate_document(&self) -> Result<()> {
         self.validate_terrain()?;
+        if let Some(point) = self.hermit_island {
+            ensure!(
+                point.into_iter().all(f64::is_finite),
+                "non-finite island coordinate"
+            );
+        }
         for (name, layer) in &self.grids {
             if let Layer::Present(cells) = layer {
                 ensure!(
