@@ -78,7 +78,6 @@ pub(super) fn png_image(image: &RgbImage, description: String) -> Result<Vec<u8>
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(png::Compression::Fast);
-    encoder.set_filter(png::Filter::Adaptive);
     encoder.add_itxt_chunk(DESCRIPTION.into(), description)?;
     let mut writer = encoder.write_header()?;
     writer.write_image_data(image)?;

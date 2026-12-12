@@ -6,11 +6,18 @@ use anyhow::{Context, Result, bail, ensure};
 use image::{Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 
-use crate::{Layer, MapView};
+use crate::{MapLayer, MapView};
 
 mod metadata;
 mod origin;
+mod overlays;
 pub use origin::ImageOrigin;
+
+/// World units along one edge of a DST terrain tile.
+const TILE_SCALE: u32 = 4;
+const MAX_PIXELS: u64 = 64 * 1024 * 1024;
+// Even a single tile must fit the bitmap budget.
+const MAX_SCALE: u32 = MAX_PIXELS.isqrt() as u32 / TILE_SCALE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -37,11 +44,36 @@ impl FromStr for ImageFormat {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RenderOptions {
-    pub roads: bool,
+    /// Pixels per world unit for PNG and JPEG. Defaults to 1, the minimum.
+    pub scale: Option<u32>,
+    /// Omit for the default preset. An empty set draws just the terrain and named prefabs.
+    pub layers: Option<BTreeSet<MapLayer>>,
+    pub exclude: BTreeSet<MapLayer>,
     pub prefabs: BTreeSet<String>,
     pub patch: Option<TilePatch>,
     /// Include the source view as CBOR in an SVG preview.
     pub embed_map: bool,
+}
+
+/// Check output settings before reading or generating a map.
+pub fn validate_render_options(format: ImageFormat, options: &RenderOptions) -> Result<()> {
+    ensure!(
+        !options.exclude.contains(&MapLayer::Terrain),
+        "terrain is the base layer"
+    );
+    ensure!(
+        !options.embed_map || format == ImageFormat::Svg,
+        "map embedding requires SVG output"
+    );
+    if let Some(scale) = options.scale {
+        ensure!(
+            format != ImageFormat::Svg,
+            "scale requires PNG or JPEG output"
+        );
+        ensure!(scale > 0, "scale must be a positive integer");
+        ensure!(scale <= MAX_SCALE, "image scale is too large");
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -183,58 +215,49 @@ fn color(name: Option<&str>) -> [u8; 3] {
     }
 }
 
-fn project(view: &MapView, point: &[f64; 2]) -> Result<[f64; 2]> {
-    ensure!(
-        point.iter().all(|v| v.is_finite()),
-        "non-finite map coordinate"
-    );
-    Ok(view.world_to_image(point[0], point[1]))
-}
-
 trait Overlay {
-    fn road(&mut self, points: &[[f64; 2]], major: bool);
-    fn marker(&mut self, point: [f64; 2]);
+    fn scale(&self) -> u32 {
+        1
+    }
+    fn begin_layer(&mut self, _layer: MapLayer) {}
+    fn begin_prefab(&mut self, _name: &str) {}
+    fn end_group(&mut self) {}
+    fn line(&mut self, points: &[[f64; 2]], color: [u8; 3]);
+    fn square(&mut self, point: [f64; 2], size: u32, color: [u8; 3]);
 }
 
 impl MapView {
-    fn overlays(&self, options: &RenderOptions, output: &mut impl Overlay) -> Result<()> {
-        if options.roads {
-            let Layer::Present(roads) = &self.roads else {
-                bail!("roads are unavailable in this map view")
-            };
-            for road in roads.values() {
-                let points = road
-                    .points
-                    .iter()
-                    .map(|p| project(self, p))
-                    .collect::<Result<Vec<_>>>()?;
-                output.road(&points, road.weight == 3.0);
-            }
-        }
-        for prefab in &options.prefabs {
-            let Some(Layer::Present(entities)) = self.entities.get(prefab) else {
-                bail!("prefab {prefab:?} is unavailable in this map view")
-            };
-            for entity in entities {
-                output.marker(project(self, &[entity.x, entity.z])?);
-            }
-        }
-        Ok(())
+    /// Continuous coordinates from the top left at 1 pixel per world unit, with +z up.
+    pub fn world_to_image(&self, x: f64, z: f64) -> [f64; 2] {
+        // Native tile indices locate centers, half a tile inside the image edges.
+        let half = f64::from(TILE_SCALE) / 2.0;
+        [
+            (f64::from(self.width) + 1.0) * half + x,
+            (f64::from(self.height) - 1.0) * half - z,
+        ]
     }
 
     pub fn render(&self, format: ImageFormat, options: &RenderOptions) -> Result<Vec<u8>> {
-        ensure!(
-            !options.embed_map || format == ImageFormat::Svg,
-            "map embedding requires SVG output"
-        );
+        validate_render_options(format, options)?;
         self.validate_terrain()?;
+        let scale = options.scale.unwrap_or(1);
+        let tile_size = TILE_SCALE * scale;
+        let width = self
+            .width
+            .checked_mul(tile_size)
+            .context("scaled image is too wide")?;
+        let height = self
+            .height
+            .checked_mul(tile_size)
+            .context("scaled image is too tall")?;
         let patch = options
             .patch
             .as_ref()
             .map(|p| p.resolve(self))
             .transpose()?;
         let description = ImageOrigin::describe(&self.origin, patch.is_some())?;
-        let tile = |x: u32, y: u32| {
+        let tile = |x: u32, row: u32| {
+            let y = self.height - 1 - row;
             patch
                 .as_ref()
                 .and_then(|p| p.tile(x, y))
@@ -256,8 +279,7 @@ impl MapView {
                 }
             }
             let mut svg = format!(
-                r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}" viewBox="0 0 {} {}">"#,
-                self.width, self.height, self.width, self.height
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">"#
             );
             write!(
                 svg,
@@ -267,6 +289,7 @@ impl MapView {
             if options.embed_map {
                 metadata::write(&mut svg, self)?;
             }
+            write!(svg, r#"<g id="terrain" transform="scale({TILE_SCALE})">"#)?;
             for (id, path) in paths {
                 let [r, g, b] = color(self.tile_names.get(&id).map(String::as_str));
                 write!(
@@ -274,6 +297,7 @@ impl MapView {
                     r##"<path data-tile-id="{id}" fill="#{r:02x}{g:02x}{b:02x}" d="{path}"/>"##
                 )?;
             }
+            svg.push_str("</g>");
             self.overlays(options, &mut svg)?;
             svg.push_str("</svg>");
             ensure!(
@@ -283,27 +307,32 @@ impl MapView {
             return Ok(svg.into_bytes());
         }
 
-        let unknown = color(None);
-        let length = self
-            .tile_names
-            .last_key_value()
-            .map_or(0, |(&id, _)| usize::from(id) + 1);
-        let mut palette = vec![unknown; length];
+        ensure!(
+            u64::from(width) * u64::from(height) <= MAX_PIXELS,
+            "scaled image exceeds 64 megapixels"
+        );
+        let mut palette = vec![color(None); usize::from(u16::MAX) + 1];
         for (&id, name) in &self.tile_names {
             palette[usize::from(id)] = color(Some(name));
         }
-        let rgb = |id: u16| palette.get(usize::from(id)).copied().unwrap_or(unknown);
-        let mut image = RgbImage::from_fn(self.width, self.height, |x, y| Rgb(rgb(tile(x, y))));
-        self.overlays(options, &mut image)?;
+        let mut image = RgbImage::new(width, height);
+        let (pixels, _) = image.as_chunks_mut::<3>();
+        for (y, row) in pixels.chunks_exact_mut(width as usize).enumerate() {
+            let row_index = y as u32 / tile_size;
+            for (x, span) in row.chunks_exact_mut(tile_size as usize).enumerate() {
+                span.fill(palette[usize::from(tile(x as u32, row_index))]);
+            }
+        }
+        let mut raster = Raster { image, scale };
+        self.overlays(options, &mut raster)?;
         match format {
-            ImageFormat::Png => origin::png_image(&image, description),
-            ImageFormat::Jpeg => origin::jpeg_image(&image, &description),
+            ImageFormat::Png => origin::png_image(&raster.image, description),
+            ImageFormat::Jpeg => origin::jpeg_image(&raster.image, &description),
             ImageFormat::Svg => unreachable!(),
         }
     }
 }
 
-const MARKER: [u8; 3] = [221, 62, 46];
 fn road_color(major: bool) -> [u8; 3] {
     if major {
         [215, 189, 139]
@@ -313,11 +342,24 @@ fn road_color(major: bool) -> [u8; 3] {
 }
 
 impl Overlay for String {
-    fn road(&mut self, points: &[[f64; 2]], major: bool) {
+    fn begin_layer(&mut self, layer: MapLayer) {
+        write!(self, "<g id={}>", serde_json::to_string(&layer).unwrap()).unwrap();
+    }
+
+    fn begin_prefab(&mut self, name: &str) {
+        let name = quick_xml::escape::escape(name);
+        write!(self, r#"<g data-prefab="{name}"><title>{name}</title>"#).unwrap();
+    }
+
+    fn end_group(&mut self) {
+        self.push_str("</g>");
+    }
+
+    fn line(&mut self, points: &[[f64; 2]], color: [u8; 3]) {
         if points.len() < 2 {
             return;
         }
-        let [r, g, b] = road_color(major);
+        let [r, g, b] = color;
         write!(
             self,
             r##"<polyline fill="none" stroke="#{r:02x}{g:02x}{b:02x}" points=""##
@@ -328,18 +370,44 @@ impl Overlay for String {
         }
         self.push_str("\"/>");
     }
-    fn marker(&mut self, [x, y]: [f64; 2]) {
-        let [r, g, b] = MARKER;
+    fn square(&mut self, [x, y]: [f64; 2], size: u32, color: [u8; 3]) {
+        let [r, g, b] = color;
+        let half = f64::from(size) / 2.0;
+        let (x, y) = (x - half, y - half);
         write!(
             self,
-            r##"<rect x="{x}" y="{y}" width="1" height="1" fill="#{r:02x}{g:02x}{b:02x}"/>"##
+            r##"<rect x="{x}" y="{y}" width="{size}" height="{size}" fill="#{r:02x}{g:02x}{b:02x}"/>"##
         )
         .unwrap();
     }
 }
 
-impl Overlay for RgbImage {
-    fn road(&mut self, points: &[[f64; 2]], major: bool) {
+struct Raster {
+    image: RgbImage,
+    scale: u32,
+}
+
+impl Raster {
+    // Round toward +x and +z on pixel boundaries to preserve native tile ownership.
+    fn paint(&mut self, x: f64, y: f64, [width, height]: [u32; 2], color: [u8; 3]) {
+        let left = (x - f64::from(width - 1) / 2.0).floor();
+        let top = (y - f64::from(height - 1) / 2.0).ceil() - 1.0;
+        let right = ((left + f64::from(width)) as u32).min(self.image.width());
+        let bottom = ((top + f64::from(height)) as u32).min(self.image.height());
+        for row in top as u32..bottom {
+            for col in left as u32..right {
+                self.image.put_pixel(col, row, Rgb(color));
+            }
+        }
+    }
+}
+
+impl Overlay for Raster {
+    fn scale(&self) -> u32 {
+        self.scale
+    }
+
+    fn line(&mut self, points: &[[f64; 2]], color: [u8; 3]) {
         for &[mut a, mut b] in points.array_windows() {
             // Iterate only the visible part of the dominant axis, even for Mod coordinates far outside the map.
             let vertical = (b[1] - a[1]).abs() > (b[0] - a[0]).abs();
@@ -348,42 +416,27 @@ impl Overlay for RgbImage {
             if a[axis] > b[axis] {
                 std::mem::swap(&mut a, &mut b);
             }
-            let limit = if vertical {
-                self.height()
+            let (limit, brush) = if vertical {
+                (self.image.height(), [self.scale, 1])
             } else {
-                self.width()
+                (self.image.width(), [1, self.scale])
             };
-            let first = a[axis].floor().max(0.0);
-            let last = b[axis].floor().min(f64::from(limit - 1));
-            if first > last {
-                continue;
+            // Pixel centers alone can miss the tile containing a diagonal endpoint.
+            for [x, y] in [a, b] {
+                self.paint(x, y, brush, color);
             }
-            let delta = b[axis] - a[axis];
-            for i in first as u32..=last as u32 {
-                let t = if delta == 0.0 {
-                    0.0
-                } else {
-                    ((f64::from(i) + 0.5 - a[axis]) / delta).clamp(0.0, 1.0)
-                };
-                let j = a[other] * (1.0 - t) + b[other] * t;
-                let (x, y) = if vertical {
-                    (j, f64::from(i))
-                } else {
-                    (f64::from(i), j)
-                };
-                if x >= 0.0
-                    && y >= 0.0
-                    && x < f64::from(self.width())
-                    && y < f64::from(self.height())
-                {
-                    self.put_pixel(x as u32, y as u32, Rgb(road_color(major)));
-                }
+            let first = (a[axis] - 0.5).ceil() as u32;
+            let end = (b[axis] - 0.5).ceil() as u32;
+            for i in first..end.min(limit) {
+                let center = f64::from(i) + 0.5;
+                let t = (center - a[axis]) / (b[axis] - a[axis]);
+                let j = a[other] + (b[other] - a[other]) * t;
+                let (x, y) = if vertical { (j, center) } else { (center, j) };
+                self.paint(x, y, brush, color);
             }
         }
     }
-    fn marker(&mut self, [x, y]: [f64; 2]) {
-        if x >= 0.0 && y >= 0.0 && x < f64::from(self.width()) && y < f64::from(self.height()) {
-            self.put_pixel(x as u32, y as u32, Rgb(MARKER));
-        }
+    fn square(&mut self, [x, y]: [f64; 2], size: u32, color: [u8; 3]) {
+        self.paint(x, y, [self.scale * size; 2], color);
     }
 }
