@@ -42,16 +42,22 @@ local function configure(encoded)
     assert(wire.is_object(value))
     recovery_requested = wire.is_object(value.control) and value.control.recovery ~= nil
     assert(values.is_ulid(value.nonce))
-    assert(value.profile == "off" or value.profile == "timeline" or value.profile == "play")
+    assert(wire.is_object(value.recording) and type(value.recording.statistics) == "boolean"
+        and type(value.recording.game_logs) == "boolean")
     for key in pairs(value) do
-        assert(key == "nonce" or key == "profile" or key == "control")
+        assert(key == "nonce" or key == "recording" or key == "control")
     end
     local generation = TheSim:GetNumLaunches()
     assert(values.is_safe_integer(generation))
     if value.control ~= nil then
         assert(wire.is_object(value.control))
         for key in pairs(value.control) do
-            assert(key == "recovery" or (key == "capture_generation" and value.control[key] == true))
+            assert(key == "recovery" or key == "regenerate" or (key == "capture_generation" and value.control[key] == true))
+        end
+        local next_world = value.control.regenerate
+        if next_world ~= nil then
+            assert(wire.is_object(next_world) and values.is_safe_integer(next_world.generation))
+            values.required_integer(next_world, "seed", 0, 4294967295)
         end
         if value.control.recovery ~= nil then
             assert(wire.is_object(value.control.recovery))
@@ -60,10 +66,23 @@ local function configure(encoded)
     end
     return {
         nonce = value.nonce,
-        profile = value.profile,
+        recording = value.recording,
         generation = generation,
         control = value.control,
     }
+end
+
+-- Keep the original JSON byte-for-byte after the worldgen VM consumes the seed.
+function bootstrap.encode_worldgen(data)
+    local encoded = json.encode(data)
+    local control = options and options.control
+    local next_world = control and control.regenerate
+    if next_world and next_world.generation == options.generation then
+        assert(encoded:sub(1, 1) == "{")
+        control.regenerate = nil
+        return '{"_dst_seed":' .. tostring(next_world.seed) .. ',' .. encoded:sub(2)
+    end
+    return encoded
 end
 
 local function announce()

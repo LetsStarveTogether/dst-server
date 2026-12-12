@@ -4,7 +4,7 @@
 # ruff: file-ignore[async-function-with-timeout]
 
 from dataclasses import dataclass
-from typing import Any, overload
+from typing import Any, TypedDict, overload
 lazy from collections.abc import Mapping, Sequence
 lazy from os import PathLike
 lazy from typing import Literal, Self
@@ -22,7 +22,7 @@ lazy from ._operations import (
     ShardStatus,
 )
 lazy from .config import ClusterConfig, ClusterSettings, ConfigSource, Policy, _cluster
-lazy from .events import Subscription
+lazy from .events import Capability, Fault, Recording, Subscription, TelemetryStatus
 
 __all__ = [
     "AgentClient",
@@ -30,6 +30,8 @@ __all__ = [
     "ConnectedShard",
     "Container",
     "Countdown",
+    "Description",
+    "Entity",
     "Evaluation",
     "ExitSummary",
     "GameStatus",
@@ -40,12 +42,15 @@ __all__ = [
     "LuaError",
     "LuaValue",
     "Meter",
+    "MethodDescription",
     "Mod",
     "Permissions",
     "Player",
     "PlayerAge",
+    "PlayerDetails",
     "PlayerLocation",
     "PlayerState",
+    "PlayerVitals",
     "Position",
     "Presence",
     "QueuedUpdate",
@@ -53,6 +58,7 @@ __all__ = [
     "Room",
     "Runtime",
     "SaveReceipt",
+    "Scope",
     "SessionIdentity",
     "ShardExit",
     "ShardStatus",
@@ -71,6 +77,21 @@ __all__ = [
 ]
 
 _DEFAULT = sentinel("_DEFAULT")
+
+type Scope = Literal["room", "shard"]
+
+
+class MethodDescription(TypedDict, closed=True):
+    name: str
+    mutation: bool
+    scopes: list[Scope]
+    default_timeout: float
+    arguments_schema: dict[str, Any]
+
+
+class Description(TypedDict, closed=True):
+    room: list[MethodDescription]
+    shard: list[MethodDescription]
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,21 +201,21 @@ class ConfigChanges(Record):
 class Health(Record):
     generation: int
     control_ready: bool
-    profile: str
-    telemetry_status: str
+    recording: Recording
+    telemetry_status: TelemetryStatus
     events_emitted: int
     errors: int
     play_queue_dropped: int
     revision: int
-    capabilities: dict[str, str]
-    faults: dict[str, str]
+    capabilities: dict[str, Capability]
+    faults: dict[str, Fault]
     last_error: HealthError | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class HealthError(Record):
     stage: str
-    message: str
+    message: Fault
     count: int
     revision: int
 
@@ -224,9 +245,10 @@ class Runtime(Record):
     level_id: str
     branch: str
     app_version: str
+    seeded_regeneration: bool
     seed: int | None = None
-    save_version: int | None = None
-    generated_on_save_version: int | None = None
+    save_version: float | None = None
+    generated_on_save_version: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,8 +353,36 @@ class Player(Record):
     is_ghost: bool | None = None
     position: Position | None = None
     age: PlayerAge | None = None
-    vitals: dict[str, Meter | None] | None = None
-    state: dict[str, Any] | None = None
+    vitals: PlayerVitals | None = None
+    state: PlayerDetails | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Entity(Record):
+    prefab: str
+    guid: int
+
+
+@dataclass(frozen=True, slots=True)
+class PlayerDetails(Record):
+    network_score: int | None
+    combat_target: Entity | None
+    weapon: Entity | None
+    mount: Entity | None
+    follower_count: int
+    followers: list[Entity]
+    skill_xp: int | None
+    available_skill_points: int | None
+    activated_skills: list[str] | None
+
+
+@dataclass(frozen=True, slots=True)
+class PlayerVitals(Record):
+    health: Meter | None
+    hunger: Meter | None
+    sanity: Meter | None
+    temperature: Meter | None
+    moisture: Meter | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -492,7 +542,7 @@ class AgentClient:  # ruff: ignore[too-many-public-methods]
             return {row["shard"]: decode(model, row["result"]["value"]) for row in data}
         return decode(model, data)
 
-    async def describe(self) -> dict[str, Any]:
+    async def describe(self) -> Description:
         return await self._client.describe()
 
     def subscribe(self, kind: Literal["logs", "lifecycle", "events"]) -> Subscription:
@@ -594,11 +644,12 @@ class AgentClient:  # ruff: ignore[too-many-public-methods]
 
     async def patch_config(
         self, settings: ClusterSettings, *, timeout: float | None = None
-    ) -> None:
-        await self._client.patch_config(
+    ) -> ConfigChanges:
+        changes = await self._client.patch_config(
             settings._native,  # ruff: ignore[private-member-access]
             timeout=self._timeout(timeout),
         )
+        return ConfigChanges.from_dict(changes)
 
     async def edit_fields(
         self,
@@ -706,14 +757,22 @@ class AgentClient:  # ruff: ignore[too-many-public-methods]
     async def regenerate(
         self,
         *,
+        seeds: Mapping[str, int] | None = None,
         expected_session_id: str | None = None,
         require_empty: bool | None = None,
         timeout: float | None = None,
     ) -> bool:
-        """Return False if an occupied room prevented regeneration."""
+        """Regenerate the room with optional one-time seeds keyed by shard directory.
+
+        Omitted shards choose their own seeds.
+
+        Returns:
+            False if an occupied room prevented regeneration, otherwise True.
+        """
         result = await self._request(
             "regenerate",
             timeout,
+            seeds=dict(seeds) if seeds is not None else None,
             expected_session_id=expected_session_id,
             require_empty=require_empty,
         )
@@ -723,13 +782,16 @@ class AgentClient:  # ruff: ignore[too-many-public-methods]
         self,
         *,
         shard: str,
+        seed: int | None = None,
         preserve_settings: bool | None = None,
         timeout: float | None = None,
     ) -> None:
+        """Regenerate only this shard, optionally choosing its next seed."""
         await self._request(
             "regenerate_shard",
             timeout,
             shard=shard,
+            seed=seed,
             preserve_settings=preserve_settings,
         )
 

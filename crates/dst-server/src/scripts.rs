@@ -2,33 +2,31 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{File, OpenOptions},
-    io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    fs::File,
+    io::Write,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
+use dst_assets::scripts::{
+    GENERATION_HOOKS, WORLDGEN, digest, is_sdk_owned, source_digest, strip_generation_hook,
+};
 use include_dir::{Dir, include_dir};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-pub const ENTRYPOINT: &str = "scripts/globalvariableoverrides.lua";
-pub const MANIFEST: &str = "scripts/dst_server_bundle.json";
-pub const ORIGINAL_ENTRYPOINT: &[u8] = b"-- Intentionally blank\n";
-pub const BOOTSTRAP: &[u8] = b"require(\"dst_server.bootstrap\").start()\n";
+pub use dst_assets::scripts::{
+    ENTRYPOINT, MANIFEST, ORIGINAL_ENTRYPOINT, SDK_BOOTSTRAP as BOOTSTRAP,
+};
 const MAIN: &str = "scripts/main.lua";
 pub(crate) const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ENTRIES: usize = 20_000;
-const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
 static LUA: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../../resources/lua");
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptBundle {
     pub path: PathBuf,
-    pub sdk_version: String,
     pub source_digest: String,
     pub native_files: usize,
     pub sdk_files: usize,
@@ -38,7 +36,6 @@ pub struct ScriptBundle {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
-    sdk_version: String,
     source_digest: String,
     files: BTreeMap<String, String>,
     sdk_files: Vec<String>,
@@ -47,23 +44,8 @@ struct Manifest {
 struct Inspected {
     names: Vec<String>,
     native: BTreeMap<String, String>,
+    generation: BTreeMap<&'static str, String>,
     manifest: Option<Manifest>,
-}
-
-fn digest(bytes: &[u8]) -> String {
-    crate::hex_lower(&Sha256::digest(bytes))
-}
-
-fn source_digest(files: &BTreeMap<String, String>) -> Result<String> {
-    Ok(digest(&serde_json::to_vec(files)?))
-}
-
-fn owned(name: &str) -> bool {
-    name.starts_with("scripts/dst_server/")
-        || matches!(
-            name,
-            "scripts/dst_server.lua" | "scripts/components/dst_server_runtime.lua"
-        )
 }
 
 fn payload() -> Result<BTreeMap<String, Vec<u8>>> {
@@ -88,7 +70,7 @@ fn payload() -> Result<BTreeMap<String, Vec<u8>>> {
 
 fn validate_payload(files: &BTreeMap<String, Vec<u8>>) -> Result<()> {
     ensure!(
-        files.keys().all(|name| owned(name)),
+        files.keys().all(|name| is_sdk_owned(name)),
         "SDK Lua resources are outside the bundle namespace"
     );
     for required in [
@@ -115,34 +97,19 @@ fn valid_name(name: &str) -> bool {
 }
 
 fn open_archive(path: &Path) -> Result<ZipArchive<File>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .with_context(|| format!("open script archive {}", path.display()))?;
-    ensure!(
-        file.metadata()?.is_file(),
-        "script archive must be a regular file"
-    );
-    crate::archive::zip::open(file, MAX_ARCHIVE_BYTES, MAX_ENTRIES)
+    Ok(dst_assets::io::open_zip_file(
+        path,
+        MAX_ARCHIVE_BYTES,
+        MAX_ENTRIES,
+    )?)
 }
 
 fn read_entry(archive: &mut ZipArchive<File>, name: &str) -> Result<Vec<u8>> {
-    let mut file = archive.by_name(name)?;
-    let size = file.size();
-    ensure!(
-        size <= MAX_ENTRY_BYTES,
-        "script archive entry exceeds the size limit"
-    );
-    let mut content = Vec::new();
-    (&mut file)
-        .take(MAX_ENTRY_BYTES + 1)
-        .read_to_end(&mut content)?;
-    ensure!(
-        content.len() as u64 == size,
-        "script archive entry length is inconsistent"
-    );
-    Ok(content)
+    Ok(dst_assets::io::read_zip_entry(
+        archive,
+        name,
+        MAX_ENTRY_BYTES,
+    )?)
 }
 
 fn check_startup(source: &[u8]) -> Result<()> {
@@ -160,7 +127,7 @@ fn check_startup(source: &[u8]) -> Result<()> {
 
 fn inspect(
     archive: &mut ZipArchive<File>,
-    expected: Option<(&BTreeMap<String, Vec<u8>>, &str)>,
+    expected: Option<&BTreeMap<String, Vec<u8>>>,
 ) -> Result<Inspected> {
     let mut names = Vec::new();
     let mut seen = BTreeSet::new();
@@ -171,6 +138,7 @@ fn inspect(
         ensure!(
             valid_name(&name)
                 && seen.insert(name.clone())
+                && (!file.is_dir() || file.size() == 0)
                 && !file.is_symlink()
                 && !file.encrypted()
                 && matches!(
@@ -195,15 +163,35 @@ fn inspect(
     check_startup(&read_entry(archive, MAIN)?)?;
     let manifest = if seen.contains(MANIFEST) {
         Some(
-            serde_json::from_slice::<Manifest>(&read_entry(archive, MANIFEST)?)
+            crate::model::parse_unique_json::<Manifest>(&read_entry(archive, MANIFEST)?)
                 .context("invalid script bundle manifest")?,
         )
     } else {
         None
     };
     let mut files = BTreeMap::new();
-    for name in names.iter().filter(|name| name.as_str() != MANIFEST) {
+    for name in names
+        .iter()
+        .filter(|name| name.as_str() != MANIFEST && !name.ends_with('/'))
+    {
         files.insert(name.clone(), digest(&read_entry(archive, name)?));
+    }
+    let mut generation = BTreeMap::new();
+    for (name, anchor, _) in GENERATION_HOOKS {
+        if files.contains_key(name) {
+            let raw = read_entry(archive, name)?;
+            let original = if manifest.is_some() {
+                strip_generation_hook(name, &raw).context("missing SDK generation hook")?
+            } else {
+                raw
+            };
+            let source = String::from_utf8(original)?;
+            ensure!(
+                source.matches(anchor).count() == 1,
+                "native generation entry changed in {name}"
+            );
+            generation.insert(name, source);
+        }
     }
     let Some(manifest) = manifest else {
         ensure!(
@@ -211,17 +199,22 @@ fn inspect(
             "native globalvariableoverrides.lua entrypoint has changed"
         );
         ensure!(
-            !files.keys().any(|name| owned(name)),
+            !files.keys().any(|name| is_sdk_owned(name)),
             "unmanaged archive contains files in the SDK namespace"
         );
         return Ok(Inspected {
             names,
             native: files,
+            generation,
             manifest: None,
         });
     };
     let declared: BTreeSet<_> = manifest.sdk_files.iter().cloned().collect();
-    let actual: BTreeSet<_> = files.keys().filter(|name| owned(name)).cloned().collect();
+    let actual: BTreeSet<_> = files
+        .keys()
+        .filter(|name| is_sdk_owned(name))
+        .cloned()
+        .collect();
     ensure!(
         manifest.files == files
             && declared.len() == manifest.sdk_files.len()
@@ -231,28 +224,35 @@ fn inspect(
     );
     let mut native: BTreeMap<_, _> = files
         .iter()
-        .filter(|(name, _)| !owned(name))
+        .filter(|(name, _)| !is_sdk_owned(name))
         .map(|(name, hash)| (name.clone(), hash.clone()))
         .collect();
     native.insert(ENTRYPOINT.to_owned(), digest(ORIGINAL_ENTRYPOINT));
+    for (&name, source) in &generation {
+        native.insert(name.to_owned(), digest(source.as_bytes()));
+    }
     ensure!(
         source_digest(&native)? == manifest.source_digest,
         "managed script bundle native contents do not match its source digest"
     );
-    if let Some((payload, version)) = expected {
+    if let Some(payload) = expected {
         let expected: BTreeMap<_, _> = payload
             .iter()
             .map(|(name, bytes)| (name.clone(), digest(bytes)))
             .collect();
-        let actual: BTreeMap<_, _> = files.into_iter().filter(|(name, _)| owned(name)).collect();
+        let actual: BTreeMap<_, _> = files
+            .into_iter()
+            .filter(|(name, _)| is_sdk_owned(name))
+            .collect();
         ensure!(
-            actual == expected && manifest.sdk_version == version,
+            actual == expected,
             "managed script bundle does not match the installed SDK"
         );
     }
     Ok(Inspected {
         names,
         native,
+        generation,
         manifest: Some(manifest),
     })
 }
@@ -260,16 +260,15 @@ fn inspect(
 /// Verify all content and the embedded SDK. Supply a trusted native source to
 /// verify provenance; an archive's own manifest only detects corruption.
 pub fn verify_bundle(path: impl AsRef<Path>, source: Option<&Path>) -> Result<ScriptBundle> {
-    verify_with_payload(path.as_ref(), source, &payload()?, SDK_VERSION)
+    verify_with_payload(path.as_ref(), source, &payload()?)
 }
 
 fn verify_with_payload(
     path: &Path,
     source: Option<&Path>,
     payload: &BTreeMap<String, Vec<u8>>,
-    version: &str,
 ) -> Result<ScriptBundle> {
-    let inspected = inspect(&mut open_archive(path)?, Some((payload, version)))?;
+    let inspected = inspect(&mut open_archive(path)?, Some(payload))?;
     let manifest = inspected
         .manifest
         .context("script archive has not been built with the SDK")?;
@@ -282,7 +281,6 @@ fn verify_with_payload(
     }
     Ok(ScriptBundle {
         path: std::path::absolute(path)?,
-        sdk_version: manifest.sdk_version,
         source_digest: manifest.source_digest,
         native_files: inspected.native.len(),
         sdk_files: manifest.sdk_files.len(),
@@ -290,19 +288,10 @@ fn verify_with_payload(
     })
 }
 
-/// Atomically build, rebuild or upgrade a bundle. Run while the game is stopped.
+/// Atomically build or rebuild a bundle while the game is stopped.
 /// Source and output may name the same file.
 pub fn build_bundle(source: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<ScriptBundle> {
-    build_with_payload(source.as_ref(), output.as_ref(), &payload()?, SDK_VERSION)
-}
-
-fn build_with_payload(
-    source: &Path,
-    output: &Path,
-    payload: &BTreeMap<String, Vec<u8>>,
-    version: &str,
-) -> Result<ScriptBundle> {
-    BundleSource::open(source)?.write(output, None, payload, version)
+    BundleSource::open(source.as_ref())?.for_seed(output.as_ref(), None)
 }
 
 /// The frozen source file can be read concurrently, with one inspection for all its derivatives.
@@ -324,7 +313,7 @@ impl BundleSource {
     }
 
     pub(crate) fn for_seed(&self, output: &Path, seed: Option<u32>) -> Result<ScriptBundle> {
-        self.write(output, seed, &payload()?, SDK_VERSION)
+        self.write(output, seed, &payload()?)
     }
 
     fn write(
@@ -332,25 +321,27 @@ impl BundleSource {
         output: &Path,
         seed: Option<u32>,
         payload: &BTreeMap<String, Vec<u8>>,
-        version: &str,
     ) -> Result<ScriptBundle> {
         validate_payload(payload)?;
         let path = std::path::absolute(output)?;
         path.to_str().context("bundle path must be valid UTF-8")?;
         let original = &mut open_archive(&self.source)?;
-        let worldgen = "scripts/worldgen_main.lua";
-        let seeded = seed
-            .map(|seed| -> Result<_> {
-                let mut bytes = format!("SEED = {seed}\n").into_bytes();
-                bytes.extend(read_entry(original, worldgen)?);
-                Ok(bytes)
-            })
-            .transpose()?;
         let mut files = self.inspected.native.clone();
-        if let Some(bytes) = &seeded {
-            files.insert(worldgen.into(), digest(bytes));
+        let mut generation = self.inspected.generation.clone();
+        if let Some(seed) = seed {
+            let main = generation
+                .get_mut(WORLDGEN)
+                .context("missing worldgen_main.lua")?;
+            main.insert_str(0, &format!("SEED = {seed}\n"));
+            files.insert(WORLDGEN.into(), digest(main.as_bytes()));
         }
         let native_digest = source_digest(&files)?;
+        for (name, anchor, hook) in GENERATION_HOOKS {
+            if let Some(source) = generation.get_mut(name) {
+                *source = source.replacen(anchor, hook, 1);
+                files.insert(name.into(), digest(source.as_bytes()));
+            }
+        }
         files.insert(ENTRYPOINT.to_owned(), digest(BOOTSTRAP));
         files.extend(
             payload
@@ -358,7 +349,6 @@ impl BundleSource {
                 .map(|(name, bytes)| (name.clone(), digest(bytes))),
         );
         let manifest = Manifest {
-            sdk_version: version.to_owned(),
             source_digest: native_digest,
             files,
             sdk_files: payload.keys().cloned().collect(),
@@ -382,13 +372,15 @@ impl BundleSource {
                 .inspected
                 .names
                 .iter()
-                .filter(|name| name.as_str() != MANIFEST && !owned(name))
+                .filter(|name| name.as_str() != MANIFEST && !is_sdk_owned(name))
             {
                 let file = original.by_name(name)?;
                 let replacement = if name == ENTRYPOINT {
                     Some(BOOTSTRAP)
                 } else {
-                    seeded.as_deref().filter(|_| name == worldgen)
+                    generation
+                        .get(name.as_str())
+                        .map(|source| source.as_bytes())
                 };
                 if let Some(bytes) = replacement {
                     let options = file
@@ -417,7 +409,7 @@ impl BundleSource {
             .as_file()
             .set_permissions(self.permissions.clone())?;
         temporary.as_file().sync_all()?;
-        let mut result = verify_with_payload(temporary.path(), None, payload, version)?;
+        let mut result = verify_with_payload(temporary.path(), None, payload)?;
         temporary.persist(output).map_err(|error| error.error)?;
         File::open(parent)?.sync_all()?;
         result.path = path;

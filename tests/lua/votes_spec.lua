@@ -2,7 +2,7 @@ local root, scripts, scenario = assert(arg[1]), assert(arg[2]), assert(arg[3])
 dofile(root .. "/tests/lua/setup.lua")(root, scripts)
 local state = require("dst_server.state")
 state.nonce, state.generation = "01ARZ3NDEKTSV4RRFFQ69G5FAV", 4
-state.requested_profile, state.telemetry_active = "timeline", true
+state.recording.game_logs, state.telemetry_active = true, true
 GetTick = function() return 10 end
 GetTimeReal = function() return 20 end
 local update

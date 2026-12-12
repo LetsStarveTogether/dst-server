@@ -187,7 +187,7 @@ pub struct Room {
     cluster_name: String,
     executable: PathBuf,
     shard_executables: BTreeMap<String, PathBuf>,
-    runtime: Mutex<Option<tokio::runtime::Handle>>,
+    runtime: tokio::runtime::Handle,
     reader: RoomReader,
     lock: Mutex<Option<RoomLock>>,
     cluster: Mutex<Cluster>,
@@ -211,7 +211,8 @@ pub struct Room {
 }
 
 impl Room {
-    pub fn open(
+    /// Open the room on the current Tokio runtime and initialize its activity recorder.
+    pub async fn open(
         directory: impl AsRef<Path>,
         executable: impl AsRef<Path>,
         options: DriverOptions,
@@ -237,13 +238,14 @@ impl Room {
             cluster.shards.iter().map(|shard| shard.name.as_str()),
         )
         .map_err(Error::requiring_repair)?;
-        let telemetry = Arc::new(RoomTelemetry::new(telemetry, events));
+        let recorder = crate::activity::Recorder::start(&lock, options.recording.statistics).await;
+        let telemetry = Arc::new(RoomTelemetry::new(telemetry, events, recorder));
         Ok(Arc::new(Self {
             cluster_name,
             directory: cluster.directory.clone(),
             executable: executable.as_ref().to_owned(),
             shard_executables: BTreeMap::new(),
-            runtime: Mutex::new(tokio::runtime::Handle::try_current().ok()),
+            runtime: tokio::runtime::Handle::current(),
             reader: RoomReader::try_clone(&lock).map_err(configuration::launch_error)?,
             lock: Mutex::new(Some(lock)),
             cluster: Mutex::new(cluster),
@@ -685,6 +687,7 @@ impl Room {
         context: &OperationContext,
     ) -> Result<bool> {
         let request = Request::Regenerate {
+            seeds: Default::default(),
             expected_session_id: expected_sessions.get(&self.master()).cloned(),
             require_empty: Some(true),
         };
@@ -1002,7 +1005,6 @@ impl Room {
                 .map_err(configuration::launch_error)
                 .map_err(Into::into)
         })?;
-        *self.runtime.lock().unwrap() = Some(tokio::runtime::Handle::current());
         *self.attempt.lock().unwrap() = Some(RunAttempt {
             id: attempt_id,
             startup_complete: false,
@@ -1066,7 +1068,9 @@ impl Room {
             if self.ensure_open().is_err() {
                 return Ok(StartOutcome::Cancelled);
             }
-            let (sender, events) = DriverEvents::channel();
+            let (mut sender, events) = DriverEvents::channel();
+            sender.recorder = self.telemetry.recorder.clone();
+            sender.game_logs = self.options.recording.game_logs;
             let driver = Driver::spawn(
                 self.reader(),
                 &cluster,

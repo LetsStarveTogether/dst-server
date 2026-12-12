@@ -23,7 +23,9 @@ function Runtime:Initialize()
         telemetry.install("voting", function() return require("dst_server.voting").install() end)
         state.control_ready = self.connections_ready and state.capabilities.voting ~= "failed"
         if state.telemetry_active then
-            telemetry.install("votes", function() return require("dst_server.vote_events").install() end)
+            if state.recording.game_logs then
+                telemetry.install("votes", function() return require("dst_server.vote_events").install() end)
+            end
             telemetry.install("presence", function()
                 self.presence_task = connections.start(self.inst)
                 return self.presence_task ~= nil

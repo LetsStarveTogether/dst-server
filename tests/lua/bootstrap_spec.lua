@@ -2,9 +2,11 @@ local root, scripts, scenario = assert(arg[1]), assert(arg[2]), assert(arg[3])
 dofile(root .. "/tests/lua/setup.lua")(root, scripts)
 require("class")
 
-local profile = scenario == "optional_failure" and "timeline" or "off"
+local enabled = scenario == "optional_failure"
+local function heal() return true end
+if enabled then ACTIONS = {HEAL = {fn = heal}} end
 local nonce = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
-local configuration = json.encode({driver = { nonce = nonce, profile = profile }})
+local configuration = json.encode({driver = { nonce = nonce, recording = {statistics = enabled, game_logs = enabled} }})
 local configure, records, ready_writes = nil, {}, 0
 TheSim = {
     GetNumLaunches = function() return 7 end,
@@ -98,10 +100,14 @@ if scenario == "write_before" or scenario == "write_after" then
     assert(result.error == "publication_failed")
 else
     local health = assert(result.health)
-    assert(health.generation == 7 and health.profile == profile and health.protocol == nil)
+    assert(health.generation == 7 and health.recording.game_logs == enabled and health.protocol == nil)
     assert(health.control_ready == (scenario ~= "connections_install_failure"))
-    assert(health.telemetry_status == (profile == "off" and "disabled" or "degraded"))
-    assert(timers == (profile == "off" and 0 or 1))
+    assert(health.telemetry_status == (not enabled and "disabled" or "degraded"))
+    if enabled then
+        assert(health.capabilities.world == "active" and health.capabilities.world_logs == "failed")
+        assert(ACTIONS.HEAL.fn ~= heal and health.capabilities.actions ~= "active")
+    end
+    assert(timers == (not enabled and 0 or 1))
     if scenario == "off" then assert(listeners.master_worldvoterupdate, "vote control still observes native state") end
     runtime:OnRemoveFromEntity()
     assert(timers == 0)

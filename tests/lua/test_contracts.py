@@ -17,6 +17,7 @@ import pytest
     [
         "bootstrap_transport",
         "driver",
+        "messages",
         "rust_recovery",
         "rust_load",
         "rust_player_guard",
@@ -66,17 +67,17 @@ def test_bootstrap(
     assert output.strip() == b"ok"
 
 
-@pytest.mark.parametrize("fixture", ["event_contract", "messages_spec"])
-@pytest.mark.parametrize("profile", ["off", "timeline", "play"])
-def test_event_profiles(
-    lua: Callable[..., bytes], root: Path, scripts: Path, fixture: str, profile: str
+@pytest.mark.parametrize("mode", ["off", "statistics", "logs"])
+def test_event_modes(
+    lua: Callable[..., bytes], root: Path, scripts: Path, mode: str
 ) -> None:
-    lua(root / f"tests/lua/{fixture}.lua", root, scripts, profile)
+    frames = lua(root / "tests/lua/event_contract.lua", root, scripts, mode)
+    assert bool(frames) == (mode != "off")
 
 
 def test_gameplay_burst(lua: Callable[..., bytes], root: Path, scripts: Path) -> None:
     assert (
-        lua(root / "tests/lua/event_contract.lua", root, scripts, "play", "burst")
+        lua(root / "tests/lua/event_contract.lua", root, scripts, "both", "burst")
         == b"ok\n"
     )
 
@@ -99,28 +100,6 @@ def test_vine_rescue(lua: Callable[..., bytes], root: Path, scripts: Path) -> No
     assert lua(root / "tests/lua/lifecycle_contract.lua", root, scripts) == b"ok\n"
 
 
-# Compared with the release menu packaged in the typed SDK.
-BETA_758848_MISSING = {
-    "forest": {
-        "buzzard_setting",
-        "ghosts",
-        "lightninggoat_setting",
-        "lunarthrall_plants",
-        "tallbirds_setting",
-    },
-    "cave": {
-        "cave_vent_mite",
-        "gelblobs",
-        "ghosts",
-        "ink_blights",
-        "rabbits_setting",
-        "shadowthrall_centipede",
-        "shadowthrall_parasites",
-        "tallbirds_setting",
-    },
-}
-
-
 def test_settings_match_native_customization(
     lua: Callable[..., bytes], root: Path, scripts: Path, binary: Path
 ) -> None:
@@ -128,22 +107,34 @@ def test_settings_match_native_customization(
 
     def validate(model: str, values: dict, *, valid: bool = True) -> dict:
         result = subprocess.run(
-            [str(binary), "config", "validate", model, "-", "--resolved"],
+            [str(binary), "--json", "config", "validate", model, "-", "--resolved"],
             input=json.dumps(values).encode(),
             capture_output=True,
             check=False,
             timeout=30,
         )
-        assert (result.returncode == 0) is valid, (model, values, result.stderr)
-        return json.loads(result.stdout) if valid else {}
+        if valid:
+            assert result.returncode == 0, (model, values, result.stderr)
+            return json.loads(result.stdout)
+        assert result.returncode == 1
+        failure = json.loads(result.stderr)["error"]
+        (field,) = values
+        assert failure["code"] == "invalid", failure
+        assert field in failure["message"], failure
+        return {}
 
-    old_beta = os.getenv("DST_IMAGE_TAG") == "beta-758848"
+    beta = os.getenv("DST_IMAGE_CHANNEL") == "beta"
     for location, model in [("forest", "ForestOverrides"), ("cave", "CaveOverrides")]:
         defaults = validate(model, {})
         validate(model, defaults)
         options = contract["options"][location]
-        missing = BETA_758848_MISSING[location] if old_beta else set()
-        assert options.keys() | contract["misc"].keys() == defaults.keys() - missing
+        misc = contract["misc"]
+        native_fields = options.keys() | misc.keys()
+        # Klei's beta branch can lag the release menu used by the SDK.
+        if beta:
+            assert native_fields <= defaults.keys()
+        else:
+            assert native_fields == defaults.keys()
         for name, native in options.items():
             assert defaults[name] == native["default"], (location, name)
         validate(model, {"day": "__unsupported__"}, valid=False)
@@ -153,14 +144,17 @@ def test_settings_match_native_customization(
                 name: native["values"][index % len(native["values"])]
                 for name, native in options.items()
             }
-            if old_beta and values.get("walrus") in {"rare", "uncommon"}:
+            # Beta exposes two camp frequencies outside the release preset.
+            if beta and values.get("walrus") in {"rare", "uncommon"}:
                 custom = {"walrus": values.pop("walrus")}
                 assert validate("CustomWorldOverrides", custom) == custom
             assert validate(model, values) == defaults | values
-        for name, native in contract["misc"].items():
-            assert defaults[name] == native[location]["default"], (location, name)
-            validate(model, {name: native["forest"]["default"]})
-            validate(model, {name: None}, valid=native[location]["kind"] == "nil")
+        other = "cave" if location == "forest" else "forest"
+        alternate = {name: entry["forest"] for name, entry in misc.items()}
+        alternate["layout_mode"] = misc["layout_mode"][other]
+        assert validate(model, alternate) == defaults | alternate
+        for name, entry in misc.items():
+            assert defaults[name] == entry[location], (location, name)
+            if entry[location] is not None:
+                validate(model, {name: None}, valid=False)
             validate(model, {name: {"unexpected": True}}, valid=False)
-        for native in contract["misc"]["layout_mode"].values():
-            validate(model, {"layout_mode": native["default"]})

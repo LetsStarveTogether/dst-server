@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{
-    driver::{DriverEventKind, TelemetryProfile, TelemetryRejection},
+    driver::{DriverEventKind, TelemetryRejection},
     events::{
         RejectionReason,
         coverage::{CoverageBody, RoomLoss, ShardLoss},
@@ -46,6 +46,8 @@ pub struct TelemetryClose {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TelemetryStats {
+    #[serde(default)]
+    pub statistics_error: Option<String>,
     pub streams: StreamLoss,
     pub rpc: BTreeMap<String, StreamStats>,
     pub local_output: LocalOutputStats,
@@ -76,6 +78,7 @@ struct LossCounters {
 }
 
 pub(super) struct RoomTelemetry {
+    pub(super) recorder: Option<crate::activity::Recorder>,
     pub(super) muted: bool,
     losses: LossCounters,
     first_relay_error: OnceLock<String>,
@@ -85,7 +88,11 @@ pub(super) struct RoomTelemetry {
 }
 
 impl RoomTelemetry {
-    pub(super) fn new(mut config: TelemetryConfig, events: EventHub) -> Self {
+    pub(super) fn new(
+        mut config: TelemetryConfig,
+        events: EventHub,
+        recorder: Option<crate::activity::Recorder>,
+    ) -> Self {
         let local = LocalLog {
             events,
             resource: Arc::new(config.resource.clone()),
@@ -106,6 +113,7 @@ impl RoomTelemetry {
             crate::observability::Observability::for_room(&config, local.clone(), exporter.clone())
                 .map(Arc::new);
         Self {
+            recorder,
             muted: false,
             losses: LossCounters::default(),
             first_relay_error: OnceLock::new(),
@@ -135,7 +143,6 @@ impl RoomTelemetry {
 struct ShardTelemetry {
     outputs: Arc<RoomTelemetry>,
     cluster: String,
-    profile: TelemetryProfile,
     driver: Driver,
     relay_dropped: Arc<AtomicU64>,
     coverage: Mutex<Coverage>,
@@ -223,7 +230,6 @@ impl ShardTelemetry {
         let mut log = LogEvent::new(
             "dst.telemetry.coverage",
             json!(CoverageBody {
-                requested_profile: self.profile,
                 health: health.clone(),
                 shard_loss: point.shard_loss,
                 room_loss: point.room_loss,
@@ -259,6 +265,7 @@ impl RoomTelemetry {
         }
         let losses = &self.losses;
         TelemetryStats {
+            statistics_error: self.recorder.as_ref().and_then(|r| r.error()),
             streams: StreamLoss {
                 source_gaps: losses.source_gaps.load(Ordering::Relaxed),
                 relay_dropped: losses.relay_dropped.load(Ordering::Relaxed),
@@ -281,8 +288,11 @@ impl RoomTelemetry {
 
 impl Room {
     #[cfg(test)]
-    pub(crate) fn local_log(&self) -> &LocalLog {
-        &self.telemetry.local
+    pub(crate) fn lifecycle_events(&self) -> crate::rpc::TestEvents {
+        self.telemetry
+            .local
+            .events
+            .subscribe_for_test(StreamKind::Lifecycle)
     }
 
     pub fn telemetry_stats(&self) -> TelemetryStats {
@@ -312,6 +322,7 @@ impl Room {
                     std::mem::take(&mut *self.relays.lock().unwrap()),
                     self.telemetry.clone(),
                     drivers.clone(),
+                    None,
                 ));
             }
             close.as_ref().unwrap().clone()
@@ -335,7 +346,6 @@ impl Room {
         let shard = Arc::new(ShardTelemetry {
             outputs: self.telemetry.clone(),
             cluster: self.cluster_name.clone(),
-            profile: self.options.profile,
             driver: driver.clone(),
             relay_dropped: events.drop_counter(),
             coverage: Mutex::new(Coverage::default()),
@@ -431,37 +441,30 @@ impl Room {
 
 impl Drop for Room {
     fn drop(&mut self) {
+        let closing = self.telemetry_close.get_mut().unwrap().take();
+        if closing.as_ref().is_some_and(|rx| rx.borrow().is_some()) {
+            return;
+        }
         let drivers = std::mem::take(self.drivers.get_mut().unwrap());
         for driver in drivers.values() {
             driver.request_kill();
         }
-        let lock = self
-            .lock
-            .get_mut()
-            .unwrap()
-            .take_if(|_| !drivers.is_empty());
         let telemetry = self.telemetry.clone();
         let relays = std::mem::take(self.relays.get_mut().unwrap());
-        let closing = self.telemetry_close.get_mut().unwrap().take();
-        if let Some(runtime) = self
-            .runtime
-            .get_mut()
-            .unwrap()
-            .take()
-            .or_else(|| tokio::runtime::Handle::try_current().ok())
-        {
-            let finish = FinishOutput(telemetry.local.output.clone());
-            runtime.spawn(async move {
-                let _finish = finish;
-                join_all(drivers.values().map(Driver::wait)).await;
-                drop(lock);
-                let mut completion =
-                    closing.unwrap_or_else(|| start_telemetry_close(relays, telemetry, drivers));
-                let _ = completion.wait_for(Option::is_some).await;
-            });
-        } else {
-            telemetry.local.output.finish();
+        // A cancelled Agent that never attached a driver has no room writes to drain.
+        let mut lock = self.lock.get_mut().unwrap().take();
+        if drivers.is_empty() && relays.is_empty() && closing.is_none() {
+            lock = None;
         }
+        let finish = FinishOutput(telemetry.local.output.clone());
+        self.runtime.spawn(async move {
+            let _finish = finish;
+            join_all(drivers.values().map(Driver::wait)).await;
+            let mut completion = closing
+                .unwrap_or_else(|| start_telemetry_close(relays, telemetry, drivers, lock.take()));
+            let _ = completion.wait_for(Option::is_some).await;
+            drop(lock);
+        });
     }
 }
 
@@ -469,6 +472,7 @@ fn start_telemetry_close(
     relays: Vec<tokio::task::JoinHandle<()>>,
     telemetry: Arc<RoomTelemetry>,
     drivers: BTreeMap<String, Driver>,
+    lock: Option<RoomLock>,
 ) -> watch::Receiver<Option<Result<TelemetryClose>>> {
     let (sender, receiver) = watch::channel(None);
     let finish = FinishOutput(telemetry.local.output.clone());
@@ -493,6 +497,10 @@ fn start_telemetry_close(
                 .into_iter()
                 .filter_map(|result| result.err().map(|error| error.to_string())),
         );
+        if let Some(recorder) = &telemetry.recorder {
+            recorder.finish().await;
+        }
+        drop(lock);
         // Settle log delivery before the SDK's final metric collection.
         let export_error = if let Some(exporter) = &telemetry.exporter {
             exporter.close().await.err().map(|error| error.to_string())
@@ -514,6 +522,7 @@ fn start_telemetry_close(
         };
         let failed = !report.relays_drained
             || !report.output_drained
+            || report.stats.statistics_error.is_some()
             || report.export_error.is_some()
             || report.observability_error.is_some();
         sender.send_replace(Some(if failed {
@@ -533,7 +542,7 @@ mod tests {
     use super::*;
     use tokio::sync::oneshot;
 
-    fn stopped_room() -> (tempfile::TempDir, Arc<Room>) {
+    async fn stopped_room() -> (tempfile::TempDir, Arc<Room>) {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("cluster.ini"), "").unwrap();
         std::fs::create_dir(directory.path().join("Master")).unwrap();
@@ -555,20 +564,26 @@ mod tests {
                 ..Default::default()
             },
         )
+        .await
         .unwrap();
         (directory, room)
     }
 
     #[tokio::test]
+    async fn embedded_room_opens_its_own_activity_database() {
+        let (directory, room) = stopped_room().await;
+        let stats = room.close_telemetry().await.unwrap().stats;
+        assert!(stats.statistics_error.is_none());
+        assert!(directory.path().join(crate::files::ACTIVITY_FILE).is_file());
+    }
+
+    #[tokio::test]
     async fn broken_stdout_counts_one_output_loss_and_preserves_the_rpc_record() {
-        let (_directory, mut room) = stopped_room();
+        let (_directory, mut room) = stopped_room().await;
         let telemetry = &mut Arc::get_mut(&mut room).unwrap().telemetry;
         Arc::get_mut(telemetry).unwrap().local.output =
             LocalOutput::with_writer(1, 4096, |_| Err(std::io::ErrorKind::BrokenPipe.into()));
-        let mut events = room
-            .local_log()
-            .events
-            .subscribe_for_test(StreamKind::Lifecycle);
+        let mut events = room.lifecycle_events();
         let log = LogEvent::new("dst.server.ready", json!({}), "INFO");
         room.telemetry.publish(&log, StreamKind::Lifecycle);
 
@@ -605,7 +620,7 @@ mod tests {
 
     #[tokio::test]
     async fn coverage_delivers_once_per_observation_and_keeps_shard_and_room_loss_separate() {
-        let (directory, room) = stopped_room();
+        let (directory, room) = stopped_room().await;
         let driver = test_driver(directory.path());
         let exit = driver.wait().await.unwrap();
         let mut state = driver.snapshot();
@@ -614,22 +629,17 @@ mod tests {
         state.generation = Some(1);
         state.health = crate::driver::Health::parse(&json!({
             "generation":1, "control_ready":true,
-            "profile":"off", "telemetry_status":"disabled", "revision":0, "errors":0,
+            "recording":{"statistics":false,"game_logs":false}, "telemetry_status":"disabled", "revision":0, "errors":0,
             "play_queue_dropped":0, "capabilities":{}, "faults":{}, "last_error":null,
         }));
         let shard = ShardTelemetry {
             outputs: room.telemetry.clone(),
             cluster: room.cluster_name.clone(),
-            profile: TelemetryProfile::Off,
             driver,
             relay_dropped: Arc::new(AtomicU64::new(0)),
             coverage: Mutex::new(Coverage::default()),
         };
-        let mut records = room
-            .telemetry
-            .local
-            .events
-            .subscribe_for_test(StreamKind::Lifecycle);
+        let mut records = room.lifecycle_events();
         shard.record_coverage(&state);
         assert_eq!(records.drain().len(), 1);
 
@@ -675,7 +685,10 @@ mod tests {
             panic!("expected one final coverage record")
         };
         assert_eq!(log["attributes"]["dst.cluster.name"], "shared-room");
-        assert_eq!(room.local_log().resource["dst.cluster.name"], "shared-room");
+        assert_eq!(
+            room.telemetry.local.resource["dst.cluster.name"],
+            "shared-room"
+        );
         assert_eq!(log["severity_text"], "WARN");
         assert_eq!(log["body"]["play_queue_dropped"], 3);
         assert_eq!(
@@ -687,7 +700,7 @@ mod tests {
 
     #[tokio::test]
     async fn kill_distinguishes_request_saturation_from_shutdown() {
-        let (_directory, room) = stopped_room();
+        let (_directory, room) = stopped_room().await;
         let slots = room.requests.try_acquire_many(64).unwrap();
         assert_eq!(room.kill().await.unwrap_err().code, ErrorCode::Busy);
         drop(slots);
@@ -702,9 +715,9 @@ mod tests {
     async fn telemetry_close_retains_relays_across_cancellation_and_drop_releases_local_output() {
         let mut instances = BTreeSet::new();
         for drop_room in [false, true] {
-            let (directory, room) = stopped_room();
+            let (directory, room) = stopped_room().await;
             let weak = Arc::downgrade(&room);
-            let local = room.local_log().clone();
+            let local = room.telemetry.local.clone();
             let instance = local.resource["service.instance.id"]
                 .as_str()
                 .unwrap()
@@ -724,10 +737,12 @@ mod tests {
             if drop_room {
                 drop(room);
                 assert!(weak.upgrade().is_none());
-                let _lock = RoomLock::try_acquire(directory.path()).unwrap();
+                assert!(RoomLock::try_acquire(directory.path()).is_err());
                 release.send(()).unwrap();
                 timeout(Duration::from_secs(2), async {
-                    while !local.output.stats().closed {
+                    while !local.output.stats().closed
+                        || RoomLock::try_acquire(directory.path()).is_err()
+                    {
                         tokio::task::yield_now().await;
                     }
                 })
@@ -762,7 +777,7 @@ mod tests {
 
     #[tokio::test]
     async fn telemetry_shutdown_reports_relay_panic_after_registering_another_monitor() {
-        let (directory, room) = stopped_room();
+        let (directory, room) = stopped_room().await;
         let driver = test_driver(directory.path());
         driver.wait().await.unwrap();
         let relay = tokio::spawn(async { panic!("first relay failed") });
@@ -786,7 +801,7 @@ mod tests {
     #[tokio::test]
     async fn telemetry_shutdown_reports_failed_relays_and_allows_counted_drops() {
         for failed_relay in [true, false] {
-            let (_directory, room) = stopped_room();
+            let (_directory, room) = stopped_room().await;
             room.telemetry
                 .losses
                 .relay_dropped

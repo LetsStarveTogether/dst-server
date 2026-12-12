@@ -13,6 +13,7 @@ function queries.runtime()
         save_version = meta.saveversion,
         generated_on_save_version = meta.generated_on_saveversion,
         seed = meta.seed,
+        seeded_regeneration = true,
         level_id = tostring(meta.level_id),
         branch = tostring(BRANCH),
         app_version = tostring(APP_VERSION),

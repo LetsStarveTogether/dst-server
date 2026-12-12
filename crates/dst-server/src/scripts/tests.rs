@@ -64,9 +64,11 @@ fn rewrite(path: &Path, changes: &[(&str, &[u8])]) {
 fn per_shard_seed_precedes_native_seeding_and_leaves_source_reusable() -> Result<()> {
     let root = tempfile::tempdir()?;
     let native = native(root.path());
-    let entry = "scripts/worldgen_main.lua";
-    let original = b"SEED = SetWorldGenSeed(SEED)\n";
-    rewrite(&native, &[(entry, original)]);
+    let original =
+        b"function SetWorldGenSeed(seed) return seed end\nSEED = SetWorldGenSeed(SEED)\n";
+    let screen = "scripts/screens/worldgenscreen.lua";
+    let encode = b"self.genparam = json.encode(world_gen_data)\n";
+    rewrite(&native, &[(WORLDGEN, original), (screen, encode)]);
     let scripts = BundleSource::open(&native)?;
     let base = source_digest(&scripts.inspected.native)?;
     for seed in [Some(12346), Some(12347), None] {
@@ -74,10 +76,17 @@ fn per_shard_seed_precedes_native_seeding_and_leaves_source_reusable() -> Result
         let built = scripts.for_seed(&output, seed)?;
         let mut expected = seed.map_or_else(Vec::new, |s| format!("SEED = {s}\n").into_bytes());
         expected.extend(original);
-        assert_eq!(read_entry(&mut open_archive(&output)?, entry)?, expected);
+        let mut bundled = open_archive(&output)?;
+        for (name, source) in [(WORLDGEN, expected.as_slice()), (screen, encode.as_slice())] {
+            assert_eq!(
+                strip_generation_hook(name, &read_entry(&mut bundled, name)?).unwrap(),
+                source
+            );
+        }
+        assert_eq!(build_bundle(&output, &output)?, built);
         assert_eq!(base == built.source_digest, seed.is_none());
     }
-    assert_eq!(read_entry(&mut open_archive(&native)?, entry)?, original);
+    assert_eq!(read_entry(&mut open_archive(&native)?, WORLDGEN)?, original);
     Ok(())
 }
 
@@ -164,20 +173,22 @@ fn native_bytes_metadata_provenance_and_repeatability_survive() {
 }
 
 #[test]
-fn managed_upgrade_removes_obsolete_resources() {
+fn rebuilding_replaces_the_embedded_scripts() {
     let directory = tempfile::tempdir().unwrap();
     let source = native(directory.path());
     let output = directory.path().join("managed.zip");
-    let mut old = payload().unwrap();
-    old.insert(
+    let mut scripts = payload().unwrap();
+    scripts.insert(
         "scripts/dst_server/obsolete.lua".to_owned(),
         b"return {}\n".to_vec(),
     );
-    let before = build_with_payload(&source, &output, &old, "old").unwrap();
+    let before = BundleSource::open(&source)
+        .unwrap()
+        .write(&output, None, &scripts)
+        .unwrap();
     assert!(verify_bundle(&output, None).is_err());
     let after = build_bundle(&output, &output).unwrap();
     assert_eq!(after.source_digest, before.source_digest);
-    assert_eq!(after.sdk_version, SDK_VERSION);
     assert_eq!(verify_bundle(&output, Some(&source)).unwrap(), after);
     assert!(
         open_archive(&output)
@@ -206,6 +217,7 @@ fn invalid_receipt_path_preserves_the_previous_bundle() -> Result<()> {
 fn unsafe_or_changed_sources_leave_output_untouched() {
     for (name, content) in [
         (ENTRYPOINT, b"-- upstream changed\n".as_slice()),
+        (WORLDGEN, b"-- seed entry point moved\n"),
         (MAIN, b"return {}\n"),
         (MAIN, b"-- require('globalvariableoverrides')\n"),
         (
@@ -228,6 +240,25 @@ fn unsafe_or_changed_sources_leave_output_untouched() {
         assert_eq!(fs::read(output).unwrap(), b"existing output");
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
     }
+}
+
+#[test]
+fn duplicate_manifest_paths_are_rejected_before_rebuilding() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let bundle = root.path().join("managed.zip");
+    build_bundle(native(root.path()), &bundle)?;
+    let manifest = String::from_utf8(read_entry(&mut open_archive(&bundle)?, MANIFEST)?)?;
+    let duplicate = manifest.replacen(
+        r#""files":{"#,
+        r#""files":{"scripts/components/native.lua":"wrong","#,
+        1,
+    );
+    rewrite(&bundle, &[(MANIFEST, duplicate.as_bytes())]);
+    let before = fs::read(&bundle)?;
+    assert!(verify_bundle(&bundle, None).is_err());
+    assert!(build_bundle(&bundle, &bundle).is_err());
+    assert_eq!(fs::read(&bundle)?, before);
+    Ok(())
 }
 
 #[test]
@@ -299,10 +330,13 @@ fn directory_limits_and_duplicate_records_are_checked_before_zip_indexing() {
     excessive[end + 8..end + 10].copy_from_slice(&count);
     excessive[end + 10..end + 12].copy_from_slice(&count);
     fs::write(&source, excessive).unwrap();
-    assert!(
+    assert!(matches!(
         open_archive(&source)
             .unwrap_err()
-            .to_string()
-            .contains("too many")
-    );
+            .downcast_ref::<dst_assets::Error>(),
+        Some(dst_assets::Error::LimitExceeded {
+            resource: "zip entries",
+            ..
+        })
+    ));
 }

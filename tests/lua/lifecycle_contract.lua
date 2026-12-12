@@ -27,7 +27,7 @@ AllPlayers = { player }
 local state = require("dst_server.state")
 state.nonce = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 state.generation = 1
-state.requested_profile, state.telemetry_active = "timeline", true
+state.recording.game_logs, state.telemetry_active = true, true
 local world_events = require("dst_server.world_events")
 local extensions = require("prefabs/player_common_extensions")
 world_events.install_players()

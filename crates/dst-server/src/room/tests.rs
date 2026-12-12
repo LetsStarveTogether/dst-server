@@ -48,6 +48,7 @@ raise SystemExit(7)
         EventHub::default(),
         Default::default(),
     )
+    .await
     .unwrap();
     let error = room
         .start_for(Duration::from_millis(150), None)
@@ -64,7 +65,6 @@ raise SystemExit(7)
         let exit = record.shards["Master"].exit.as_ref().unwrap();
         assert_eq!(exit.returncode, Some(7));
         assert!(!exit.forced && exit.output_drained);
-        assert!(!lock.read_state()?.contains_key("agent_run"));
         Ok(())
     })
     .unwrap();

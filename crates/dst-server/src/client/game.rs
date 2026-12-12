@@ -1,11 +1,11 @@
 //! Native gameplay results. Mods can extend the underlying Lua documents.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::{PlayerState, SessionIdentity, StopResult};
+use crate::events::coverage::CaptureHealth;
 
 #[derive(Debug, Serialize)]
 pub struct RestartResult {
@@ -19,7 +19,7 @@ pub struct QueuedUpdate {
     pub restart: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct ConfigChanges {
     pub changed: Vec<PathBuf>,
     pub policy_changed: bool,
@@ -29,23 +29,9 @@ pub struct ConfigChanges {
 pub struct Health {
     pub generation: u64,
     pub control_ready: bool,
-    pub profile: String,
-    pub telemetry_status: String,
-    pub last_error: Option<HealthError>,
     pub events_emitted: u64,
-    pub errors: u64,
-    pub play_queue_dropped: u64,
-    pub revision: u64,
-    pub capabilities: BTreeMap<String, String>,
-    pub faults: BTreeMap<String, String>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-pub struct HealthError {
-    pub stage: String,
-    pub message: String,
-    pub count: u64,
-    pub revision: u64,
+    #[serde(flatten)]
+    pub capture: CaptureHealth,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -70,9 +56,11 @@ pub struct Runtime {
     pub is_master_shard: bool,
     pub is_cave: bool,
     pub seed: Option<i64>,
+    #[serde(default)]
+    pub seeded_regeneration: bool,
     pub build_version: String,
-    pub save_version: Option<u64>,
-    pub generated_on_save_version: Option<u64>,
+    pub save_version: Option<f64>,
+    pub generated_on_save_version: Option<f64>,
     pub level_id: String,
     pub branch: String,
     pub app_version: String,
@@ -181,8 +169,36 @@ pub struct Player {
     pub position: Option<Position>,
     pub age: Option<PlayerAge>,
     /// Detailed queries include component and character data when loaded.
-    pub vitals: Option<BTreeMap<String, Option<Meter>>>,
-    pub state: Option<BTreeMap<String, Value>>,
+    pub vitals: Option<PlayerVitals>,
+    pub state: Option<PlayerDetails>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Entity {
+    pub prefab: String,
+    pub guid: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PlayerDetails {
+    pub network_score: Option<i64>,
+    pub combat_target: Option<Entity>,
+    pub weapon: Option<Entity>,
+    pub mount: Option<Entity>,
+    pub follower_count: u64,
+    pub followers: Vec<Entity>,
+    pub skill_xp: Option<u64>,
+    pub available_skill_points: Option<i64>,
+    pub activated_skills: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PlayerVitals {
+    pub health: Option<Meter>,
+    pub hunger: Option<Meter>,
+    pub sanity: Option<Meter>,
+    pub temperature: Option<Meter>,
+    pub moisture: Option<Meter>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

@@ -14,6 +14,10 @@ fn valid_shard_id(id: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Runtime {
     pub session_id: String,
+    pub seed: Option<i64>,
+    pub app_version: Option<String>,
+    #[serde(default)]
+    pub seeded_regeneration: bool,
     pub snapshot: u64,
     pub shard_id: String,
     pub is_master_shard: bool,

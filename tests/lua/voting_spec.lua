@@ -110,7 +110,7 @@ native:OnPostInit()
 local voting = require("dst_server.voting")
 assert(voting.install())
 local state = require("dst_server.state")
-state.installed, state.requested_profile = true, "off"
+state.installed = true
 local driver = require("dst_server")
 local function start(name, starter, target)
     return driver.call("start_vote", { command = name, starter_userid = starter, target_userid = target })

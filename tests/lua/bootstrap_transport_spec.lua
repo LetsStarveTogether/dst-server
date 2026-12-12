@@ -4,7 +4,7 @@ local capture = dofile(root .. "/tests/lua/capture_remote.lua")
 local wire = require("dst_server.wire")
 local output, replies = {}, {}
 local nonce = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
-local health = { generation = 7, control_ready = true, profile = "off", faults = wire.object({ r2 = "" }) }
+local health = { generation = 7, control_ready = true, recording = { statistics = false, game_logs = false }, faults = wire.object({ r2 = "" }) }
 package.loaded.dst_server = { health = function() return health end }
 package.loaded["dst_server.rpc"] = { install = function() end }
 local control
@@ -16,7 +16,7 @@ Ents = {}
 TheSim = {
     GetNumLaunches = function() return 7 end,
     GetPersistentString = function(_, _, callback)
-        callback(true, json.encode({driver = {nonce = nonce, profile = "off"}}))
+        callback(true, json.encode({driver = {nonce = nonce, recording = { statistics = false, game_logs = false }}}))
     end,
     LuaPrintRemote = function(_, line)
         if line:sub(1, 11) == "DST_DRIVER|" then

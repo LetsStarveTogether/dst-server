@@ -84,11 +84,8 @@ for name, forest_default in pairs(locations.forest.overrides) do
     then
         local cave_default = locations.cave.overrides[name]
         result.misc[name] = {
-            forest = { kind = type(forest_default), default = forest_default },
-            cave = {
-                kind = type(cave_default),
-                default = cave_default == nil and json.null or cave_default,
-            },
+            forest = forest_default,
+            cave = cave_default == nil and json.null or cave_default,
         }
     end
 end

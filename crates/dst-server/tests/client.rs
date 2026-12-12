@@ -3,7 +3,10 @@ use std::time::Duration;
 
 use dst_server::{
     AgentClient, ErrorCode, Outcome,
-    client::{Request, RoomReply, ShardResult, SnapshotList, Target, Vitals},
+    client::{
+        GentlemanShutdown, RegenerateOptions, Request, RoomReply, ShardResult, SnapshotList,
+        StopResult, Target, Vitals,
+    },
     config::ClusterSettings,
     runtime::rpc::{self, EventHub, Incoming},
 };
@@ -71,8 +74,23 @@ async fn room_and_shard_controls_preserve_scope_defaults_and_outcomes() {
                 } if target == caves => RoomReply::Bool(true),
                 Request::Regenerate {
                     require_empty: Some(true),
+                    seeds,
                     ..
-                } if target == Target::Room => RoomReply::Bool(false),
+                } if target == Target::Room && seeds.get("Caves") == Some(&0) => {
+                    RoomReply::Bool(false)
+                }
+                Request::GentlemanShutdown {
+                    message,
+                    interval,
+                    delay,
+                } => {
+                    assert_eq!(message, "Maintenance in {remaining}s");
+                    assert_eq!((interval, delay), (10.0, 120.0));
+                    RoomReply::Stopped(StopResult {
+                        force_requested: false,
+                        shards: vec![],
+                    })
+                }
                 Request::EditConfiguration { changes, unset } => {
                     assert!(unset.is_empty());
                     assert_eq!(changes, [("/cluster/settings/pvp".into(), json!(false))]);
@@ -128,13 +146,35 @@ async fn room_and_shard_controls_preserve_scope_defaults_and_outcomes() {
                 .await
                 .unwrap()
         );
-        assert!(!game.regenerate_with(None, Some(true)).await.unwrap());
-        game.patch_config(&ClusterSettings {
-            pvp: Some(false),
+        assert!(
+            !game
+                .regenerate_with(RegenerateOptions {
+                    seeds: [("Caves".into(), 0)].into(),
+                    require_empty: Some(true),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+        );
+        game.gentleman_shutdown_with(GentlemanShutdown {
+            message: Some("Maintenance in {remaining}s".into()),
             ..Default::default()
         })
         .await
         .unwrap();
+        let changes = game
+            .patch_config(&ClusterSettings {
+                pvp: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(changes.changed, [std::path::Path::new("cluster.ini")]);
+        let unchanged = game
+            .patch_config(&ClusterSettings::default())
+            .await
+            .unwrap();
+        assert!(unchanged.changed.is_empty());
         let invalid = ClusterSettings {
             max_players: Some(0),
             ..Default::default()

@@ -1,15 +1,16 @@
 """Check typed Agent calls against both scopes of the installed RPC registry."""
 
 import asyncio
-from unittest import TestCase
+import sys
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _check_helpers import assert_raises
 from dst_server import AgentClient, ClusterConfig, DstError, RoomSpec
-from dst_server.client import VoteStatus, describe
+from dst_server.client import ConfigChanges, VoteStatus, describe
 from dst_server.config import ClusterSettings, Policy, ShardSettings
 from dst_server.events import Subscription, SubscriptionBatch
-
-assert_raises = TestCase().assertRaises
 
 
 async def check_scopes(client: AgentClient) -> None:
@@ -55,7 +56,7 @@ async def check_scopes(client: AgentClient) -> None:
     }
     with assert_raises(DstError) as invalid:
         await closed.save()
-    assert invalid.exception.code == "invalid"
+    assert invalid.value.code == "invalid"
     for scope in ("room", "shard"):
         for method in describe(scope):
             name, schema = method["name"], method["arguments_schema"]
@@ -69,7 +70,7 @@ async def check_scopes(client: AgentClient) -> None:
                 args["shard"] = "Caves"
             with assert_raises(DstError) as raised:
                 await getattr(closed, names.get(name, name))(**args, timeout=2)
-            assert raised.exception.code == "transport", (scope, name, raised.exception)
+            assert raised.value.code == "transport", (scope, name, raised.value)
             sent = native.call.call_args
             assert sent.args[0] == name
             assert sent.kwargs == {
@@ -82,42 +83,46 @@ async def check_scopes(client: AgentClient) -> None:
     closed.snapshot_limit = 0
     with assert_raises(DstError) as invalid:
         await closed.list_snapshots(shard="Caves")
-    assert invalid.exception.code == "invalid"
+    assert invalid.value.code == "invalid"
     with assert_raises(DstError) as valid:
         await closed.list_snapshots(shard="Caves", limit=1, before=0)
-    assert valid.exception.code == "transport"
+    assert valid.value.code == "transport"
 
 
 async def check_rpc(client: AgentClient) -> None:
     [player] = (await client.list_players())["Caves"]
     assert player.position is not None
     assert player.position.z == 3
+    assert player.state is player.vitals is None
     with assert_raises(DstError) as player_error:
         await client.list_players(shard="Caves")
-    assert player_error.exception.code == "protocol"
+    assert player_error.value.code == "protocol"
     assert (await client.call("get_vote"))["extension"] == 7
     with assert_raises(DstError) as read:
         await client.get_vote()
-    assert read.exception.code == "protocol"
+    assert read.value.code == "protocol"
     with assert_raises(DstError) as mutation:
         await client.start_vote("kick", starter_userid="KU_1", target_userid="KU_2")
-    assert mutation.exception.code == "unknown"
+    assert mutation.value.code == "unknown"
     assert await client.start_vote("rollback", starter_userid="KU_1") == VoteStatus(
         enabled=False, current=None
     )
     with assert_raises(DstError) as timeout:
         await client.get_vote(timeout=True)
-    assert timeout.exception.code == "invalid"
+    assert timeout.value.code == "invalid"
     async with client.subscribe("events") as stream:
         with assert_raises(DstError) as negative:
             await stream.next(-1)
-        assert negative.exception.code == "invalid"
+        assert negative.value.code == "invalid"
         for wrong in (ShardSettings(cluster_key="test"), Policy()):
             with assert_raises(DstError) as model:
                 await client.patch_config(wrong)  # ty: ignore[invalid-argument-type]
-            assert model.exception.code == "invalid"
-        await client.patch_config(ClusterSettings(cluster_name=None, pvp=False))
-        [request] = (await stream.next()).events
+            assert model.value.code == "invalid"
+        changes = await client.patch_config(
+            ClusterSettings(cluster_name=None, pvp=False)
+        )
+        assert changes == ConfigChanges([], False)
+        [request] = (await stream.next()).records
         assert request["method"] == "edit_configuration"
         assert not request["arguments"]["unset"]
         assert dict(request["arguments"]["changes"]) == {
@@ -165,10 +170,10 @@ async def check_iteration() -> None:
 
 if __name__ == "__main__":
     settings = {"settings": {"cluster_password": "test"}}
-    room = RoomSpec.from_dict({"cluster": settings}).room(7)
+    room = RoomSpec.from_dict({"cluster": settings}).to_room(7)
     assert room.public_info().password_required
     with assert_raises(DstError) as typo:
         RoomSpec.from_dict({"cluser": settings})
-    assert typo.exception.code == "invalid"
-    assert "cluser" in typo.exception.message
+    assert typo.value.code == "invalid"
+    assert "cluser" in typo.value.message
     asyncio.run(check_iteration())

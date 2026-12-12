@@ -2,6 +2,26 @@
 use super::*;
 use crate::{driver::Runtime, policy::Presence, recovery::Snapshot, saves::SnapshotPage};
 
+// The game reads its driver options again before loading the next Lua world.
+// Restore them even if a later shard fails preparation or dispatch is cancelled.
+struct SeededReload<'a> {
+    room: &'a Room,
+    restore: Vec<(String, Vec<u8>)>,
+}
+
+impl Drop for SeededReload<'_> {
+    fn drop(&mut self) {
+        for (name, options) in &self.restore {
+            if let Err(error) = self
+                .room
+                .with_lock(|lock| lock.write_driver_options(name, options))
+            {
+                self.room.record_operation_failure(&error, None);
+            }
+        }
+    }
+}
+
 pub(super) fn presence_reply(mut value: Value) -> Result<(Presence, Option<u64>)> {
     // Serde flatten buffers Lua's 17-digit decimals as maps under arbitrary_precision.
     let fields = value
@@ -373,6 +393,73 @@ impl Room {
         }
     }
 
+    async fn check_seeds(
+        &self,
+        seeds: &BTreeMap<String, u32>,
+        initial: &BTreeMap<String, SessionIdentity>,
+    ) -> Result<()> {
+        let build = crate::worldgen::vanilla::GAME_BUILD.to_string();
+        let mut vanilla = BTreeMap::new();
+        for (name, &seed) in seeds {
+            if !initial.contains_key(name) {
+                return Err(Error::invalid(
+                    "seeds",
+                    format!("unknown seed shard {name:?}"),
+                ));
+            }
+            let runtime = self.driver(name)?.snapshot().runtime
+                .filter(|runtime| runtime.seeded_regeneration)
+                .ok_or_else(|| Error::new(
+                    ErrorCode::Unsupported,
+                    format!("rebuild the SDK script bundle on {name} before regenerating with a seed"),
+                ))?;
+            if runtime.app_version.as_ref() == Some(&build) {
+                vanilla.insert(name.clone(), seed);
+            }
+        }
+        if !vanilla.is_empty() {
+            let directory = self.directory.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::worldgen::check_regeneration(&directory, &vanilla)
+            })
+            .await
+            .map_err(Error::internal)??;
+        }
+        Ok(())
+    }
+
+    fn prepare_seeds(
+        &self,
+        seeds: &BTreeMap<String, u32>,
+        initial: &BTreeMap<String, SessionIdentity>,
+    ) -> Result<SeededReload<'_>> {
+        let mut pending = SeededReload {
+            room: self,
+            restore: Vec::new(),
+        };
+        for (name, &seed) in seeds {
+            let world = &initial[name];
+            let state = self.driver(name)?.snapshot();
+            if identity(&state)? != *world {
+                return Err(Error::new(
+                    ErrorCode::StaleReference,
+                    "world changed before command dispatch",
+                ));
+            }
+            let original = self
+                .options
+                .encode(&state.nonce, None)
+                .map_err(file_error)?;
+            let next = self
+                .options
+                .encode(&state.nonce, Some((world.generation + 1, seed)))
+                .map_err(file_error)?;
+            self.with_lock(|lock| lock.write_driver_options(name, &next))?;
+            pending.restore.push((name.clone(), original));
+        }
+        Ok(pending)
+    }
+
     pub(super) async fn reload(
         &self,
         target: &Target,
@@ -384,6 +471,16 @@ impl Room {
             (Request::RegenerateShard { .. }, Target::Shard(name)) => name.clone(),
             _ => self.master(),
         };
+        let seeds = match request {
+            Request::Regenerate { seeds, .. } => seeds.clone(),
+            Request::RegenerateShard {
+                seed: Some(seed), ..
+            } => BTreeMap::from([(shard.clone(), *seed)]),
+            _ => BTreeMap::new(),
+        };
+        if !seeds.is_empty() {
+            self.check_seeds(&seeds, &initial).await?;
+        }
         let selected = match request {
             Request::Reset {} => Some(self.select_snapshot(0, None, &initial).await?),
             Request::Rollback { count } => {
@@ -435,7 +532,7 @@ impl Room {
             self.require_current_worlds(&initial)?;
         }
         let deadline = Instant::now() + Duration::from_secs_f64(RELOAD_TIMEOUT);
-        let (method, args) = if let Some(id) = snapshot_id {
+        let (method, mut args) = if let Some(id) = snapshot_id {
             (
                 "rollback_to_snapshot",
                 json!({"session_id":initial[&shard].session_id,"snapshot_id":id}),
@@ -443,6 +540,11 @@ impl Room {
         } else {
             (request.method(), request.arguments()?)
         };
+        if let Some(fields) = args.as_object_mut() {
+            fields.remove("seeds");
+            fields.remove("seed");
+        }
+        let _pending = self.prepare_seeds(&seeds, &initial)?;
         let reply = self
             .driver(&shard)?
             .submit_now(method, native_arguments(args), COMMAND)
@@ -461,7 +563,7 @@ impl Room {
             Err(error) => return Err(driver_error(error)),
         };
         self.set_phase(Phase::Starting, None);
-        self.confirm_reload(request, &shard, &initial, snapshot_id, deadline)
+        self.confirm_reload(request, &shard, &initial, &seeds, snapshot_id, deadline)
             .await
             .map_err(|cause| {
                 self.record_operation_failure(&cause, None);
@@ -476,6 +578,7 @@ impl Room {
         request: &Request,
         shard: &str,
         initial: &BTreeMap<String, SessionIdentity>,
+        seeds: &BTreeMap<String, u32>,
         snapshot_id: Option<u64>,
         deadline: Instant,
     ) -> Result<()> {
@@ -501,6 +604,14 @@ impl Room {
                 return Err(context(Error::new(
                     ErrorCode::StaleReference,
                     "reloaded world has an unexpected session identity",
+                )));
+            }
+            if let Some(&seed) = seeds.get(&name)
+                && state.runtime.as_ref().and_then(|runtime| runtime.seed) != Some(i64::from(seed))
+            {
+                return Err(context(Error::new(
+                    ErrorCode::Conflict,
+                    format!("regenerated world did not confirm seed {seed}"),
                 )));
             }
             if let Some(id) = snapshot_id

@@ -2,7 +2,7 @@ use super::*;
 use crate::test_support::{GAME_FIXTURE, wait_for, write_executable, write_marker};
 use std::fs;
 
-fn fixture() -> (tempfile::TempDir, Arc<Room>) {
+async fn fixture() -> (tempfile::TempDir, Arc<Room>) {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().join("cluster");
     fs::create_dir(&root).unwrap();
@@ -20,6 +20,7 @@ fn fixture() -> (tempfile::TempDir, Arc<Room>) {
         EventHub::default(),
         Default::default(),
     )
+    .await
     .unwrap();
     (temporary, room)
 }
@@ -36,10 +37,10 @@ fn context() -> OperationContext {
 
 #[tokio::test]
 async fn running_save_publishes_completion_and_drop_drains_the_native_tail() {
-    let (_temporary, room) = fixture();
+    let (_temporary, room) = fixture().await;
     start(&room).await;
     assert_eq!(room.status().phase, Phase::Running);
-    let local = room.local_log().clone();
+    let local = room.telemetry.local.clone();
     let mut records = local.events.subscribe_for_test(StreamKind::Lifecycle);
     let saved = room
         .invoke(Envelope::new(Target::Room, Request::Save {}).unwrap())
@@ -71,12 +72,12 @@ async fn running_save_publishes_completion_and_drop_drains_the_native_tail() {
     let weak = Arc::downgrade(&room);
     drop(room);
     assert!(weak.upgrade().is_none());
-    wait_for(|| local.output.stats().closed).await;
+    wait_for(|| RoomLock::try_acquire(&root).is_ok()).await;
+    assert!(local.output.stats().closed);
     assert!(local.output.close().await);
     let stats = local.output.stats();
     assert_eq!(stats.written, stats.accepted);
     assert_eq!(stats.dropped, 0);
-    let _lock = RoomLock::try_acquire(&root).unwrap();
 
     let tail = records.drain();
     let master = || {
@@ -130,7 +131,7 @@ fn shortened_gentleman_shutdown_keeps_reminders_aligned_with_first_confirmation(
 
 #[tokio::test]
 async fn stop_reservation_transfers_notice_facts_and_child_cleanup_ownership() {
-    let (_temporary, room) = fixture();
+    let (_temporary, room) = fixture().await;
     let parent = OperationContext::new(Source::Rpc, Layer::Request, None);
     let child = parent.child(Layer::Room);
     let planned = Some(notice(0.15));
@@ -171,7 +172,7 @@ async fn stop_reservation_transfers_notice_facts_and_child_cleanup_ownership() {
 #[tokio::test]
 async fn rejected_stop_handoffs_release_permits_and_preserve_the_current_owner() {
     for scenario in ["wrong_parent", "interrupted", "service", "replaced"] {
-        let (_temporary, room) = fixture();
+        let (_temporary, room) = fixture().await;
         let parent = OperationContext::new(Source::Rpc, Layer::Request, None);
         let other = context();
         let mut reservation = room
@@ -223,7 +224,7 @@ async fn rejected_stop_handoffs_release_permits_and_preserve_the_current_owner()
 #[tokio::test]
 async fn late_sibling_failure_is_not_hidden_by_cleanup() {
     for mode in ["generation-exit", "clean", "forced"] {
-        let (_temporary, room) = fixture();
+        let (_temporary, room) = fixture().await;
         start(&room).await;
         let permit = room.mutation.clone().acquire_owned().await.unwrap();
         write_marker(&room.directory.join("Master/fault-mode"), "decode");
@@ -280,12 +281,9 @@ async fn late_sibling_failure_is_not_hidden_by_cleanup() {
 #[tokio::test]
 async fn failure_write_retries_the_same_observation_without_counting_it_twice() {
     for published in [false, true] {
-        let (_temporary, room) = fixture();
+        let (_temporary, room) = fixture().await;
         start(&room).await;
-        let mut events = room
-            .local_log()
-            .events
-            .subscribe_for_test(StreamKind::Lifecycle);
+        let mut events = room.lifecycle_events();
         fs::write(
             room.directory
                 .join("Master/save/session/S_Master/0000000005"),
@@ -334,7 +332,7 @@ async fn failure_write_retries_the_same_observation_without_counting_it_twice() 
 #[tokio::test]
 async fn failed_evidence_write_stays_conservative_after_cancellation() {
     for cancel in [false, true] {
-        let (_temporary, room) = fixture();
+        let (_temporary, room) = fixture().await;
         start(&room).await;
         let permit = room.mutation.clone().acquire_owned().await.unwrap();
         write_marker(&room.directory.join("Master/fault-mode"), "decode");
@@ -381,7 +379,7 @@ async fn failed_evidence_write_stays_conservative_after_cancellation() {
 
 #[tokio::test]
 async fn initial_failure_write_error_cannot_become_agent_interruption() {
-    let (_temporary, room) = fixture();
+    let (_temporary, room) = fixture().await;
     start(&room).await;
     let permit = room.mutation.clone().acquire_owned().await.unwrap();
     let blocked_write = room.directory.join(".dst-config-write.tmp");
@@ -408,7 +406,7 @@ async fn initial_failure_write_error_cannot_become_agent_interruption() {
 #[tokio::test]
 async fn service_shortens_an_inflight_or_sleeping_notice_without_restarting_it() {
     for sending in [true, false] {
-        let (_temporary, room) = fixture();
+        let (_temporary, room) = fixture().await;
         start(&room).await;
         let hold = room.directory.join("Master/hold-announce");
         if sending {
@@ -476,7 +474,7 @@ async fn service_shortens_an_inflight_or_sleeping_notice_without_restarting_it()
 #[tokio::test]
 async fn planned_and_explicit_stop_notices_keep_their_original_boundary() {
     for (delay, planned, expected_count) in [(0.12, 3600.0, 2), (60.0, 0.12, 2), (60.0, 0.0, 1)] {
-        let (_temporary, room) = fixture();
+        let (_temporary, room) = fixture().await;
         start(&room).await;
         let context = context();
         let at = Instant::now();
@@ -510,7 +508,7 @@ async fn planned_and_explicit_stop_notices_keep_their_original_boundary() {
             restart: true,
         },
     ] {
-        let (_temporary, room) = fixture();
+        let (_temporary, room) = fixture().await;
         if !matches!(request, Request::Start {}) {
             start(&room).await;
         }
@@ -550,7 +548,7 @@ async fn service_skips_unavailable_worlds_and_records_notice_outcomes() {
         "no_running_world",
         "master_unavailable",
     ] {
-        let (_temporary, room) = fixture();
+        let (_temporary, room) = fixture().await;
         if outcome != "no_running_world" {
             start(&room).await;
         }
@@ -571,11 +569,7 @@ async fn service_skips_unavailable_worlds_and_records_notice_outcomes() {
             )
             .unwrap();
         }
-        let mut records = room
-            .telemetry
-            .local
-            .events
-            .subscribe_for_test(StreamKind::Lifecycle);
+        let mut records = room.lifecycle_events();
         let context = context();
         let at = Instant::now();
         let deadlines = ShutdownDeadlines::new(at);
@@ -611,13 +605,9 @@ async fn service_skips_unavailable_worlds_and_records_notice_outcomes() {
 #[tokio::test]
 async fn a_fault_interrupts_the_notice_and_finishes_before_telemetry_close() {
     for persistence_failure in [false, true] {
-        let (_temporary, room) = fixture();
+        let (_temporary, room) = fixture().await;
         start(&room).await;
-        let mut records = room
-            .telemetry
-            .local
-            .events
-            .subscribe_for_test(StreamKind::Lifecycle);
+        let mut records = room.lifecycle_events();
         let context = context();
         let deadlines = ShutdownDeadlines::new(Instant::now());
         room.begin_service_shutdown(deadlines);
@@ -679,17 +669,13 @@ async fn a_fault_interrupts_the_notice_and_finishes_before_telemetry_close() {
 #[tokio::test]
 async fn notices_wait_from_confirmation_and_release_the_driver_after_five_seconds() {
     for stage in ["first", "confirmed", "reminder", "final"] {
-        let (_temporary, room) = fixture();
+        let (_temporary, room) = fixture().await;
         start(&room).await;
         let hold = room.directory.join("Master/hold-announce");
         if stage == "first" || stage == "confirmed" {
             fs::write(&hold, "").unwrap();
         }
-        let mut records = room
-            .telemetry
-            .local
-            .events
-            .subscribe_for_test(StreamKind::Lifecycle);
+        let mut records = room.lifecycle_events();
         let context = context();
         let at = Instant::now();
         let deadlines = ShutdownDeadlines::new(at);
@@ -782,7 +768,7 @@ async fn notices_wait_from_confirmation_and_release_the_driver_after_five_second
 #[tokio::test]
 async fn service_deadlines_reap_every_shard_without_waiting_for_the_room_permit() {
     for expired in [false, true] {
-        let (_temporary, room) = fixture();
+        let (_temporary, room) = fixture().await;
         fs::write(room.directory.join("ignore-term"), "").unwrap();
         fs::write(room.directory.join("hang-shutdown"), "").unwrap();
         start(&room).await;

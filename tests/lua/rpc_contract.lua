@@ -289,7 +289,7 @@ local function reply(method, args)
     end))
 end
 Networking_ModOutOfDateAnnouncement = function() end
-local options = { nonce = "01ARZ3NDEKTSV4RRFFQ69G5FAV", generation = 1, profile = "off" }
+local options = { nonce = "01ARZ3NDEKTSV4RRFFQ69G5FAV", generation = 1, recording = { statistics = false, game_logs = false } }
 driver.install(options)
 
 local calls = {

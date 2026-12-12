@@ -48,13 +48,29 @@ const RELAY_SLOTS: usize = 1024;
 const RELAY_BYTES: usize = 8 * 1024 * 1024;
 const NATIVE_BUSY_RETRY: Duration = Duration::from_millis(100);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "lowercase")]
-pub enum TelemetryProfile {
-    Off,
-    Timeline,
-    #[default]
-    Play,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Recording {
+    /// Record player activity in the room's Turso database when opened by RoomRuntime or Agent.
+    pub statistics: bool,
+    /// Publish gameplay events to the room's log outputs.
+    pub game_logs: bool,
+}
+
+impl Recording {
+    pub const OFF: Self = Self {
+        statistics: false,
+        game_logs: false,
+    };
+}
+
+impl Default for Recording {
+    fn default() -> Self {
+        Self {
+            statistics: true,
+            game_logs: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -128,7 +144,7 @@ impl RecoveryRequest {
 
 #[derive(Clone, Debug)]
 pub struct DriverOptions {
-    pub profile: TelemetryProfile,
+    pub recording: Recording,
     pub control: DriverControl,
     pub extra_args: Vec<OsString>,
 }
@@ -136,7 +152,7 @@ pub struct DriverOptions {
 impl Default for DriverOptions {
     fn default() -> Self {
         Self {
-            profile: TelemetryProfile::default(),
+            recording: Recording::default(),
             control: DriverControl::Normal,
             extra_args: vec!["-skip_update_server_mods".into()],
         }
@@ -180,14 +196,20 @@ impl DriverOptions {
         Ok(())
     }
 
-    /// The shards about to launch read the same nonce and options on every Lua reload.
-    pub fn save<'a>(
+    pub(crate) fn encode(
         &self,
-        room: &RoomLock,
-        shards: impl IntoIterator<Item = &'a str>,
-    ) -> SetupResult<String> {
-        let nonce = Ulid::generate().to_string();
-        let mut options = json!({"driver": {"nonce": nonce, "profile": self.profile}});
+        nonce: &str,
+        next_world: Option<(u64, u32)>,
+    ) -> SetupResult<Vec<u8>> {
+        let mut options = json!({"driver": {"nonce": nonce, "recording": self.recording}});
+        if let Some((generation, seed)) = next_world {
+            ensure!(
+                matches!(self.control, DriverControl::Normal),
+                "regeneration requires a live game"
+            );
+            options["driver"]["control"] =
+                json!({"regenerate": {"generation":generation, "seed":seed}});
+        }
         match &self.control {
             DriverControl::Normal => {}
             DriverControl::CaptureGeneration => {
@@ -203,6 +225,17 @@ impl DriverOptions {
             encoded.len() < MAX_PROTOCOL_LINE_BYTES,
             "driver options exceed the native size limit"
         );
+        Ok(encoded)
+    }
+
+    /// The shards about to launch read the same nonce and options on every Lua reload.
+    pub fn save<'a>(
+        &self,
+        room: &RoomLock,
+        shards: impl IntoIterator<Item = &'a str>,
+    ) -> SetupResult<String> {
+        let nonce = Ulid::generate().to_string();
+        let encoded = self.encode(&nonce, None)?;
         for shard in shards {
             room.write_driver_options(shard, &encoded)
                 .with_context(|| {
@@ -449,6 +482,8 @@ pub struct DriverEvent {
 }
 
 pub struct DriverEventSender {
+    pub(crate) recorder: Option<crate::activity::Recorder>,
+    pub(crate) game_logs: bool,
     events: bounded::Sender<DriverEvent>,
     dropped: Arc<AtomicU64>,
 }
@@ -466,6 +501,8 @@ impl DriverEvents {
         let dropped = Arc::new(AtomicU64::new(0));
         (
             DriverEventSender {
+                recorder: None,
+                game_logs: true,
                 events: tx,
                 dropped: dropped.clone(),
             },
@@ -534,6 +571,8 @@ impl Pending {
 
 struct Shared {
     state: DriverState,
+    invalid_since_frame: bool,
+    lost_generation: Option<u64>,
     generated_world: Option<GeneratedWorld>,
     // Preloaders must emit exactly one control frame across the entire process.
     received_control: bool,
@@ -744,6 +783,8 @@ impl Driver {
             process,
             shared: Mutex::new(Shared {
                 state,
+                invalid_since_frame: false,
+                lost_generation: None,
                 generated_world: None,
                 received_control: false,
                 recovery: None,
@@ -1236,8 +1277,31 @@ struct Pump {
 }
 
 impl Pump {
+    fn recorder(&self) -> Option<&crate::activity::Recorder> {
+        self.events.as_ref()?.recorder.as_ref()
+    }
+
+    fn update_health(&self, state: &mut DriverState, health: Health) {
+        if let Some(recorder) = self.recorder() {
+            recorder.health(
+                &state.shard,
+                chrono::Utc::now().timestamp_millis(),
+                state.health.as_ref().and_then(|h| h.capture.as_ref()),
+                health.capture.as_ref(),
+            );
+        }
+        state.health = Some(health);
+    }
+
+    fn frame_loss(&self, name: &str, invalid: &mut bool) {
+        if !*invalid && let Some(recorder) = self.recorder() {
+            recorder.loss(name, chrono::Utc::now().timestamp_millis());
+        }
+        *invalid = true;
+    }
+
     fn publish(&self, payload_bytes: usize, payload: impl FnOnce() -> DriverEventKind) {
-        let Some(sender) = self.events.as_ref().filter(|tx| !tx.events.is_closed()) else {
+        let Some(sender) = &self.events else {
             return;
         };
         let (shard, nonce, generation) = {
@@ -1257,6 +1321,20 @@ impl Pump {
             + event.shard.len()
             + event.nonce.len()
             + payload_bytes;
+        if let DriverEventKind::Telemetry(game) = &event.kind {
+            let log = sender.game_logs && !sender.events.is_closed();
+            if let Some(recorder) = &sender.recorder
+                && game.body.contributes_to_statistics()
+            {
+                if !log {
+                    return recorder.observe(event, bytes);
+                }
+                recorder.observe(event.clone(), bytes);
+            }
+            if !log {
+                return;
+            }
+        }
         let result = sender.events.try_send(event, bytes);
         if matches!(
             result,
@@ -1286,6 +1364,7 @@ impl Pump {
                                 RejectionReason::Length,
                                 None,
                             );
+                            self.frame_loss(&shared.state.shard, &mut shared.invalid_since_frame);
                         });
                     }
                     self.publish(32, || {
@@ -1329,6 +1408,13 @@ impl Pump {
                 shared.state.recent_request = Some(active.record);
             }
         });
+        if let Some(recorder) = self.recorder() {
+            let state = inner.snapshot();
+            let clean = state.failure.is_none()
+                && state.exit.as_ref().is_some_and(ExitSummary::is_clean)
+                && !inner.process.telemetry_tail_dropped();
+            recorder.exit(&state.shard, clean).await;
+        }
         // The remaining exit fields are bounded counters, flags, timestamps and identifiers.
         let bytes = 1024
             + report
@@ -1353,11 +1439,26 @@ fn telemetry(pump: &Pump, payload: &[u8]) {
     let inner = &pump.inner;
     let record = crate::events::parse_frame(payload);
     let mut shared = inner.shared.lock().expect("driver state lock");
-    let state = &mut shared.state;
+    let Shared {
+        state,
+        invalid_since_frame,
+        lost_generation,
+        ..
+    } = &mut *shared;
     let record = match record {
         Err(error) => Err((error.reason, error.position)),
         Ok(record) if record.nonce != state.nonce => Err((RejectionReason::Nonce, None)),
         Ok(record) if Some(record.generation.0) != state.generation => {
+            // Bootstrap can overtake queued events. Report the gap without resetting the new roster.
+            let generation = record.generation.0;
+            if state.generation.is_some_and(|current| generation < current)
+                && record.body.contributes_to_statistics()
+                && *lost_generation != Some(generation)
+                && let Some(recorder) = pump.recorder()
+            {
+                recorder.late_event(&state.shard, chrono::Utc::now().timestamp_millis());
+                *lost_generation = Some(generation);
+            }
             Err((RejectionReason::Generation, None))
         }
         Ok(record) if record.seq.0 <= state.telemetry_sequence => {
@@ -1367,12 +1468,24 @@ fn telemetry(pump: &Pump, payload: &[u8]) {
     };
     let accepted = match record {
         Ok(record) => {
-            state.telemetry_gaps += record.seq.0 - state.telemetry_sequence - 1;
+            let missed = record.seq.0 - state.telemetry_sequence - 1;
+            // An invalid frame and the following sequence jump describe the same loss.
+            if missed > 0 {
+                pump.frame_loss(&state.shard, invalid_since_frame);
+            }
+            *invalid_since_frame = false;
+            state.telemetry_gaps += missed;
             state.telemetry_sequence = record.seq.0;
             Some(record)
         }
         Err((reason, position)) => {
             state.reject_telemetry(StreamKind::Reply, Some(payload.len()), reason, position);
+            if !matches!(
+                reason,
+                RejectionReason::Generation | RejectionReason::Sequence | RejectionReason::Nonce
+            ) {
+                pump.frame_loss(&state.shard, invalid_since_frame);
+            }
             None
         }
     };
@@ -1518,28 +1631,81 @@ mod tests {
         assert!(events.recv().await.is_none());
     }
 
-    #[tokio::test]
-    async fn telemetry_sequence_updates_do_not_wake_control_watchers() {
-        let nonce = Ulid::generate().to_string();
+    async fn recording_pump(nonce: &str) -> (tempfile::TempDir, Driver, Pump, DriverEvents) {
         let driver = Driver::attach(
             ProcessSpec {
                 program: "python3".into(),
                 args: vec!["-c".into(), "import time; time.sleep(60)".into()],
                 cwd: std::env::temp_dir(),
             },
-            nonce.clone(),
+            nonce.into(),
             "Master".into(),
             None,
         )
         .unwrap();
         let inner = &driver.handle.inner;
         inner.change(|shared| shared.state.generation = Some(1));
-        let mut states = driver.watch();
-        let (sender, mut events) = DriverEvents::channel();
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("001");
+        std::fs::create_dir(&directory).unwrap();
+        let room = RoomReader::open(directory).unwrap();
+        let (mut sender, events) = DriverEvents::channel();
+        sender.recorder = crate::activity::Recorder::start(&room, true).await;
         let pump = Pump {
             inner: inner.clone(),
             events: Some(sender),
         };
+        (root, driver, pump, events)
+    }
+
+    #[tokio::test]
+    async fn reload_marks_a_gap_even_when_bootstrap_overtakes_player_events() {
+        for queued in [false, true] {
+            let nonce = Ulid::generate().to_string();
+            let (root, driver, pump, _) = recording_pump(&nonce).await;
+            let mut loaded = play(&nonce, 1, 1);
+            loaded["event"] = json!("dst.player.loaded");
+            loaded["data"] = json!({
+                "player":{"userid":"KU_test","guid":17,"prefab":"wilson"},
+                "is_ghost":false,"age_seconds":null
+            });
+            let send = || telemetry(&pump, &serde_json::to_vec(&loaded).unwrap());
+            if !queued {
+                send()
+            }
+            let bootstrap = json!({"nonce":nonce,"generation":2});
+            handle_line(
+                &pump,
+                StreamKind::Reply,
+                format!("DST_DRIVER|{bootstrap}").as_bytes(),
+            )
+            .unwrap();
+            if queued {
+                send()
+            }
+            let recorder = pump.recorder().unwrap();
+            recorder.exit("Master", true).await;
+            recorder.finish().await;
+            let page = crate::LocalHost::new(root.path())
+                .read_activity(1)
+                .await
+                .unwrap();
+            let [gap] = &page.items[..] else {
+                panic!("only the world change should interrupt the player");
+            };
+            assert!(
+                matches!(&gap.data, crate::activity::ActivityData::Gap(g) if g.reason == "generation_changed")
+            );
+            driver.kill().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn telemetry_sequence_updates_do_not_wake_control_watchers() {
+        let nonce = Ulid::generate().to_string();
+        let (root, driver, pump, mut events) = recording_pump(&nonce).await;
+        let mut states = driver.watch();
+        let recorder = pump.recorder().unwrap();
         let send = |event: &Value| telemetry(&pump, &serde_json::to_vec(event).unwrap());
         let first = play(&nonce, 1, 1);
         send(&first);
@@ -1605,6 +1771,24 @@ mod tests {
         assert!(!states.has_changed().unwrap());
         assert_eq!(json!(events.recv().await.unwrap())["data"], next);
         assert_eq!(driver.snapshot().telemetry_sequence, 4);
+        drop(events);
+        let mut caught = play(&nonce, 1, 5);
+        caught["event"] = json!("dst.player.fished");
+        caught["data"] = json!({
+            "method":"inland", "fish":"fish", "products":{"fish":1},
+            "player":{"userid":"KU_test","guid":17,"prefab":"wilson"}
+        });
+        send(&caught);
+        recorder.finish().await;
+        let page = crate::LocalHost::new(root.path())
+            .read_activity(1)
+            .await
+            .unwrap();
+        use crate::activity::ActivityKind;
+        assert_eq!(
+            page.items.iter().map(|r| r.kind()).collect::<Vec<_>>(),
+            [ActivityKind::Gap, ActivityKind::Gap, ActivityKind::Fish]
+        );
         driver.kill().await.unwrap();
     }
 }

@@ -5,7 +5,7 @@ local state = require("dst_server.state")
 local telemetry = require("dst_server.telemetry")
 local wire = require("dst_server.wire")
 state.nonce, state.generation = "01ARZ3NDEKTSV4RRFFQ69G5FAV", 1
-state.requested_profile, state.telemetry_active = "play", true
+state.recording.game_logs, state.telemetry_active = true, true
 TheWorld = { state = { cycles = 2 }, meta = { session_identifier = "SESSION" } }
 GetTick = function() return 1 end
 GetTimeReal = function() return 100 end

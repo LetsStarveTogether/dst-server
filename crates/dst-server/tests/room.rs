@@ -17,11 +17,11 @@ use tokio::time::{sleep, timeout};
 #[path = "fixtures/cluster.rs"]
 mod cluster_fixture;
 
-fn room() -> (tempfile::TempDir, Arc<Room>) {
-    room_with_shards(&[("Master", 1, 19100), ("Caves", 2, 19200)])
+async fn room() -> (tempfile::TempDir, Arc<Room>) {
+    room_with_shards(&[("Master", 1, 19100), ("Caves", 2, 19200)]).await
 }
 
-fn room_with_shards(shards: &[(&str, u16, u16)]) -> (tempfile::TempDir, Arc<Room>) {
+async fn room_with_shards(shards: &[(&str, u16, u16)]) -> (tempfile::TempDir, Arc<Room>) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("cluster");
     cluster_fixture::create_cluster(&root, "test-room-key", shards, true);
@@ -34,6 +34,7 @@ fn room_with_shards(shards: &[(&str, u16, u16)]) -> (tempfile::TempDir, Arc<Room
         EventHub::default(),
         Default::default(),
     )
+    .await
     .unwrap();
     (temp, room)
 }
@@ -64,7 +65,7 @@ async fn until(room: &Arc<Room>, condition: impl Fn() -> bool) {
 
 #[tokio::test]
 async fn repeated_start_and_restart_keep_status_history_bounded() {
-    let (_temp, room) = room();
+    let (_temp, room) = room().await;
     for _ in 0..32 {
         assert_eq!(
             invoke(&room, Request::Start {}).await.unwrap()["phase"],
@@ -88,7 +89,7 @@ async fn repeated_start_and_restart_keep_status_history_bounded() {
 #[tokio::test]
 async fn start_waits_for_native_sync_during_runtime_and_connection_checks() {
     for method in ["runtime", "connected_shards"] {
-        let (temp, room) = room();
+        let (temp, room) = room().await;
         let caves = temp.path().join("cluster/Caves");
         fs::write(caves.join(format!("reload-during-{method}")), "").unwrap();
         timeout(Duration::from_secs(5), invoke(&room, Request::Start {}))
@@ -135,7 +136,7 @@ async fn start_records_the_shard_and_check_that_failed_identity_validation() {
             ErrorCode::Conflict,
         ),
     ] {
-        let (temp, room) = room();
+        let (temp, room) = room().await;
         fs::write(
             temp.path().join("cluster/Caves").join(file),
             reply.to_string(),
@@ -184,6 +185,7 @@ async fn invalid_launch_options_fail_before_starting_games() {
             EventHub::default(),
             Default::default(),
         )
+        .await
         .err()
         .unwrap();
         assert_eq!(error.code, ErrorCode::Invalid);
@@ -195,7 +197,7 @@ async fn invalid_launch_options_fail_before_starting_games() {
 
 #[tokio::test]
 async fn preparation_failure_does_not_reuse_a_previous_driver() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     invoke(&room, Request::Start {}).await.unwrap();
     let previous_attempt = room.status().operations.last.unwrap().id;
     invoke(&room, Request::Stop { notice: None }).await.unwrap();
@@ -210,8 +212,7 @@ async fn preparation_failure_does_not_reuse_a_previous_driver() {
     .unwrap();
     assert!(invoke(&room, Request::Start {}).await.is_err());
     assert!(room.driver_states().is_empty());
-    let state = room.reader().read_state().unwrap();
-    assert!(!state.contains_key("agent_run"));
+    assert_eq!(room.reader().read_state().unwrap(), stopped);
     let record = room.last_failure().unwrap();
     assert_ne!(json!(record.attempt_id), previous_attempt);
     assert_eq!(
@@ -233,7 +234,7 @@ async fn preparation_failure_does_not_reuse_a_previous_driver() {
 
 #[tokio::test]
 async fn save_uses_master_snapshot_and_rejects_ahead_secondaries_before_writing() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     fs::write(temp.path().join("cluster/Master/initial-snapshot"), "7").unwrap();
     fs::write(temp.path().join("cluster/Caves/initial-snapshot"), "0").unwrap();
     // A Mod can fail after c_save schedules a write. The host still needs its target.
@@ -257,7 +258,7 @@ async fn save_uses_master_snapshot_and_rejects_ahead_secondaries_before_writing(
     assert_eq!(request["id"], 1);
     room.shutdown().await.unwrap();
 
-    let (temp, room) = self::room();
+    let (temp, room) = self::room().await;
     fs::write(temp.path().join("cluster/Caves/initial-snapshot"), "7").unwrap();
     invoke(&room, Request::Start {}).await.unwrap();
     let error = invoke(&room, Request::Save {}).await.unwrap_err();
@@ -269,7 +270,7 @@ async fn save_uses_master_snapshot_and_rejects_ahead_secondaries_before_writing(
 
 #[tokio::test]
 async fn save_rejects_invalid_runtime_before_writing() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     let root = temp.path().join("cluster");
     invoke(&room, Request::Start {}).await.unwrap();
     let initial = room.driver_states();
@@ -362,7 +363,7 @@ async fn probe_requires_a_coordinated_save_on_disk() {
 #[tokio::test]
 async fn interrupted_stop_finishes_cleanup_and_retains_its_exit_reports() {
     for force in [false, true] {
-        let (temp, room) = room();
+        let (temp, room) = room().await;
         invoke(&room, Request::Start {}).await.unwrap();
         if force {
             fs::write(temp.path().join("cluster/hang-shutdown"), "").unwrap();
@@ -423,7 +424,7 @@ async fn interrupted_stop_finishes_cleanup_and_retains_its_exit_reports() {
 #[tokio::test]
 async fn stop_rejects_abnormal_exits_and_retains_every_shard_report() {
     for mode in ["exit", "signal", "protocol"] {
-        let (temp, room) = room();
+        let (temp, room) = room().await;
         invoke(&room, Request::Start {}).await.unwrap();
         let pids: Vec<_> = room
             .driver_states()
@@ -476,7 +477,7 @@ async fn stop_rejects_abnormal_exits_and_retains_every_shard_report() {
 
 #[tokio::test]
 async fn pause_reports_native_booleans_and_keeps_partial_failures_per_shard() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     invoke(&room, Request::Start {}).await.unwrap();
     let pause =
         |target| room.invoke(Envelope::new(target, Request::Pause { paused: true }).unwrap());
@@ -515,7 +516,7 @@ async fn pause_reports_native_booleans_and_keeps_partial_failures_per_shard() {
 
 #[tokio::test]
 async fn repeated_announcements_complete_and_shutdown_cancels_future_notices() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     invoke(&room, Request::Start {}).await.unwrap();
     let notices = temp.path().join("cluster/announcements");
     let announce = |count| Request::Announce {
@@ -552,7 +553,7 @@ async fn failed_stop_notice_still_saves_and_reaps_every_shard() {
         json!({"ok":false,"error":"lua_error"}),
         json!({"ok":true,"data":false}),
     ] {
-        let (temp, room) = room();
+        let (temp, room) = room().await;
         invoke(&room, Request::Start {}).await.unwrap();
         let root = temp.path().join("cluster");
         fs::write(root.join("announce-response.json"), response.to_string()).unwrap();
@@ -586,7 +587,7 @@ async fn failed_stop_notice_still_saves_and_reaps_every_shard() {
 #[tokio::test]
 async fn stop_countdown_renders_parameters_and_shutdown_cancels_later_notices() {
     for delay in [0.0, 60.0] {
-        let (temp, room) = room();
+        let (temp, room) = room().await;
         invoke(&room, Request::Start {}).await.unwrap();
         let notices = temp.path().join("cluster/announcements");
         let notice = Countdown {
@@ -643,7 +644,8 @@ async fn migration_returns_native_acceptance_before_destination_entry() {
         ("Master", 1, 19100),
         ("Caves", 2, 19200),
         ("Caves2", 3, 19300),
-    ]);
+    ])
+    .await;
     let root = temp.path().join("cluster");
     invoke(&room, Request::Start {}).await.unwrap();
     let migrate = |shard_id: &str| Request::Migrate {
@@ -708,7 +710,7 @@ async fn migration_returns_native_acceptance_before_destination_entry() {
 
 #[tokio::test]
 async fn stopped_permission_edits_preserve_native_records_without_starting_games() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     let root = temp.path().join("cluster");
     let existing = b"KU_existing\xba\xba1790989763\xba\xbaRoom \xff\xba\n";
     fs::write(root.join("blocklist.txt"), existing).unwrap();
@@ -804,7 +806,7 @@ async fn stopped_permission_edits_preserve_native_records_without_starting_games
 
 #[tokio::test]
 async fn native_optionals_and_permissions_use_the_master_authority() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     invoke(&room, Request::Start {}).await.unwrap();
     assert!(
         Envelope::new(
@@ -869,7 +871,7 @@ async fn native_optionals_and_permissions_use_the_master_authority() {
 
 #[tokio::test]
 async fn native_item_counts_and_permission_edits_reject_boolean_replies() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     invoke(&room, Request::Start {}).await.unwrap();
     let respond = |request: &Request, data: Value| {
         fs::write(
@@ -907,7 +909,7 @@ async fn native_item_counts_and_permission_edits_reject_boolean_replies() {
 
 #[tokio::test]
 async fn despawn_requires_a_valid_player_observation_before_dispatch() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     let root = temp.path().join("cluster");
     invoke(&room, Request::Start {}).await.unwrap();
     let lookup = root.join("Master/locate_player-response.json");
@@ -984,7 +986,7 @@ async fn despawn_requires_a_valid_player_observation_before_dispatch() {
 
 #[tokio::test]
 async fn despawn_distinguishes_failed_routing_from_failed_confirmation() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     let root = temp.path().join("cluster");
     invoke(&room, Request::Start {}).await.unwrap();
     let despawn = || Request::Despawn {
@@ -1079,7 +1081,7 @@ async fn kick_handles_loading_and_migrating_connections_and_reports_partial_fail
         ("leaving", "departing", Some("Master")),
         ("partial", "active", Some("Master")),
     ] {
-        let (temp, room) = room();
+        let (temp, room) = room().await;
         let root = temp.path().join("cluster");
         invoke(&room, Request::Start {}).await.unwrap();
         if scenario == "lobby" {
@@ -1161,7 +1163,7 @@ async fn kick_handles_loading_and_migrating_connections_and_reports_partial_fail
 
 #[tokio::test]
 async fn vote_control_routes_to_master_and_preserves_native_rejections() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     let root = temp.path().join("cluster");
     invoke(&room, Request::Start {}).await.unwrap();
     let response = json!({"enabled": true, "current": null});
@@ -1217,7 +1219,7 @@ async fn vote_control_routes_to_master_and_preserves_native_rejections() {
 
 #[tokio::test]
 async fn configuration_field_edits_validate_all_changes_before_writing() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     let reply = room
         .invoke(Envelope::new(Target::Room, Request::ReadConfiguration {}).unwrap())
         .await
@@ -1300,7 +1302,7 @@ async fn configuration_field_edits_validate_all_changes_before_writing() {
 
 #[tokio::test]
 async fn configuration_cannot_change_published_query_ports() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     room.set_external_ports([("Master".into(), 29100), ("Caves".into(), 29200)].into())
         .unwrap();
     let path = temp.path().join("cluster/Master/server.ini");
@@ -1323,7 +1325,7 @@ async fn configuration_cannot_change_published_query_ports() {
 
 #[tokio::test]
 async fn admin_changes_preserve_native_lists_and_reload_every_shard() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     let root = temp.path().join("cluster");
     let banned = b"KU_banned\xba\xba1790989763\xba\xbaRoom \xff\xba\n";
     fs::write(root.join("blocklist.txt"), banned).unwrap();
@@ -1335,7 +1337,7 @@ async fn admin_changes_preserve_native_lists_and_reload_every_shard() {
     else {
         panic!("expected configuration")
     };
-    assert_eq!(configuration.cluster.as_value()["blocklist"], "KU_banned\n");
+    assert_eq!(configuration.cluster.to_value()["blocklist"], "KU_banned\n");
     assert_eq!(
         invoke(
             &room,
@@ -1419,7 +1421,7 @@ async fn admin_changes_preserve_native_lists_and_reload_every_shard() {
 
 #[tokio::test]
 async fn room_owns_cancelled_mutation_and_reaps_all_shards() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     invoke(&room, Request::Start {}).await.unwrap();
     assert_eq!(room.status().phase, Phase::Running);
     assert!(
@@ -1539,7 +1541,7 @@ async fn room_owns_cancelled_mutation_and_reaps_all_shards() {
 
 #[tokio::test]
 async fn save_returns_on_acceptance_and_unexpected_shard_exit_stops_the_room() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     invoke(&room, Request::Start {}).await.unwrap();
     fs::write(temp.path().join("cluster/hold-save"), "").unwrap();
     assert_eq!(
@@ -1589,7 +1591,7 @@ async fn save_returns_on_acceptance_and_unexpected_shard_exit_stops_the_room() {
 
 #[tokio::test]
 async fn stopped_guard_excludes_start_and_cancelled_kill_keeps_cleanup_owned() {
-    let (_temp, room) = room();
+    let (_temp, room) = room().await;
     let guard = room.while_stopped().await.unwrap();
     assert_eq!(
         invoke(&room, Request::Start {}).await.unwrap_err().code,
@@ -1627,7 +1629,7 @@ async fn stopped_guard_excludes_start_and_cancelled_kill_keeps_cleanup_owned() {
 
 #[tokio::test]
 async fn rollback_rejects_positional_catalogs_and_snapshot_entries_before_dispatch() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     let root = temp.path().join("cluster");
     invoke(&room, Request::Start {}).await.unwrap();
     let file = "session/S_Master/0000000004";
@@ -1655,7 +1657,7 @@ async fn rollback_rejects_positional_catalogs_and_snapshot_entries_before_dispat
 
 #[tokio::test]
 async fn rollback_uses_clock_metadata_only_to_match_days() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     let meta = |shard: &str, id: u64| {
         temp.path().join(format!(
             "cluster/{shard}/save/session/S_{shard}/{id:010}.meta"
@@ -1718,7 +1720,7 @@ async fn rollback_uses_clock_metadata_only_to_match_days() {
 
 #[tokio::test]
 async fn reload_confirms_every_generation_session_and_selected_snapshot() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     invoke(&room, Request::Start {}).await.unwrap();
     let before = room.driver_states();
     let error = invoke(
@@ -1775,9 +1777,24 @@ async fn reload_confirms_every_generation_session_and_selected_snapshot() {
         assert_eq!(state.generation, Some(2));
         assert_eq!(state.runtime.unwrap().snapshot, 4);
     }
+    let driver = temp.path().join("cluster/Caves/dst_server_driver.json");
+    let original = fs::read(&driver).unwrap();
+    let error = invoke(
+        &room,
+        Request::Regenerate {
+            seeds: [("Caves".into(), 0), ("Unknown".into(), 123)].into(),
+            expected_session_id: None,
+            require_empty: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Invalid);
+    assert_eq!(fs::read(&driver).unwrap(), original);
     invoke(
         &room,
         Request::Regenerate {
+            seeds: [("Caves".into(), 0)].into(),
             expected_session_id: before["Master"].session_id.clone(),
             require_empty: Some(true),
         },
@@ -1787,7 +1804,9 @@ async fn reload_confirms_every_generation_session_and_selected_snapshot() {
     for (name, state) in room.driver_states() {
         assert_ne!(state.session_id, before[&name].session_id);
         assert_eq!(state.generation, Some(3));
+        assert_eq!(state.runtime.unwrap().seed, (name == "Caves").then_some(0));
     }
+    assert_eq!(fs::read(driver).unwrap(), original);
     room.shutdown().await.unwrap();
 }
 
@@ -1805,6 +1824,7 @@ async fn progress_commands_recheck_every_shard_after_their_last_query() {
         (
             "presence",
             Request::Regenerate {
+                seeds: Default::default(),
                 expected_session_id: None,
                 require_empty: Some(true),
             },
@@ -1812,7 +1832,7 @@ async fn progress_commands_recheck_every_shard_after_their_last_query() {
         ),
         ("runtime", Request::Save {}, "save-request"),
     ] {
-        let (temp, room) = room();
+        let (temp, room) = room().await;
         let root = temp.path().join("cluster");
         invoke(&room, Request::Start {}).await.unwrap();
         let hold = root.join(format!("Master/hold-{query}"));
@@ -1838,8 +1858,38 @@ async fn progress_commands_recheck_every_shard_after_their_last_query() {
 }
 
 #[tokio::test]
+async fn failed_seed_preflight_does_not_dispatch_a_destructive_reset() {
+    let (temp, room) = room_with_shards(&[("Master", 1, 19100)]).await;
+    let cluster = temp.path().join("cluster");
+    fs::write(
+        cluster.join("Master/worldgenoverride.lua"),
+        r#"return {override_enabled=true, worldgen_preset="SURVIVAL_TOGETHER",
+            settings_preset="SURVIVAL_TOGETHER", overrides={world_size="small"}}"#,
+    )
+    .unwrap();
+    invoke(&room, Request::Start {}).await.unwrap();
+    // Exhausted attempts and failures during layout selection both prevent a reset.
+    for seed in [4_319_701, 972_084_948, 547_664_888] {
+        let error = invoke(
+            &room,
+            Request::Regenerate {
+                seeds: [("Master".into(), seed)].into(),
+                expected_session_id: None,
+                require_empty: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Invalid);
+        assert!(error.message.contains(&seed.to_string()));
+        assert!(!cluster.join("reload-request").exists());
+    }
+    room.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn regeneration_requires_valid_presence_from_every_shard() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     invoke(&room, Request::Start {}).await.unwrap();
     let cluster = temp.path().join("cluster");
     fs::write(
@@ -1850,6 +1900,7 @@ async fn regeneration_requires_valid_presence_from_every_shard() {
     let error = invoke(
         &room,
         Request::Regenerate {
+            seeds: Default::default(),
             expected_session_id: Some("S_Master".into()),
             require_empty: Some(true),
         },
@@ -1864,13 +1915,14 @@ async fn regeneration_requires_valid_presence_from_every_shard() {
 
 #[tokio::test]
 async fn regeneration_reports_unknown_when_the_reloaded_shards_cannot_be_confirmed() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     invoke(&room, Request::Start {}).await.unwrap();
     let cluster = temp.path().join("cluster");
     fs::write(cluster.join("Caves/connected-shards.json"), "[]").unwrap();
     let error = invoke(
         &room,
         Request::Regenerate {
+            seeds: Default::default(),
             expected_session_id: Some("S_Master".into()),
             require_empty: Some(true),
         },
@@ -1916,7 +1968,7 @@ async fn regeneration_reports_unknown_when_the_reloaded_shards_cannot_be_confirm
 
 #[tokio::test]
 async fn health_checks_each_native_self_id_and_waits_for_its_ready_peers() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     invoke(&room, Request::Start {}).await.unwrap();
     for caves_method in ["connected_shards", "health"] {
         let checks =
@@ -2071,7 +2123,7 @@ async fn health_checks_each_native_self_id_and_waits_for_its_ready_peers() {
 
 #[tokio::test]
 async fn invalid_capture_details_leave_control_ready_and_raw_health_intact() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     invoke(&room, Request::Start {}).await.unwrap();
     let query = Envelope::new(Target::Shard("Master".into()), Request::Health {}).unwrap();
     let RoomReply::Native(mut health) = room.invoke(query.clone()).await.unwrap() else {
@@ -2099,7 +2151,7 @@ async fn invalid_capture_details_leave_control_ready_and_raw_health_intact() {
 
 #[tokio::test]
 async fn required_health_failure_keeps_status_available_and_allows_recovery() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     invoke(&room, Request::Start {}).await.unwrap();
     room.refresh_health().await.unwrap();
     fs::write(temp.path().join("cluster/unhealthy"), "").unwrap();
@@ -2123,11 +2175,13 @@ async fn required_health_failure_keeps_status_available_and_allows_recovery() {
     let closed = room.close_telemetry().await.unwrap();
     assert!(closed.output_drained);
     assert!(closed.relays_drained);
+    drop(room);
+    RoomLock::try_acquire(temp.path().join("cluster")).unwrap();
 }
 
 #[tokio::test]
 async fn repeated_start_on_another_runtime_keeps_the_room_locked_until_native_reap() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     invoke(&room, Request::Start {}).await.unwrap();
     let pids: Vec<_> = room
         .driver_states()
@@ -2177,13 +2231,14 @@ async fn priority_shutdown_interrupts_pending_work_and_reaps_cleanly() {
         (
             Target::Room,
             Request::Regenerate {
+                seeds: Default::default(),
                 expected_session_id: None,
                 require_empty: None,
             },
             "connected_shards",
         ),
     ] {
-        let (temp, room) = room();
+        let (temp, room) = room().await;
         if !matches!(request, Request::Start {}) {
             invoke(&room, Request::Start {}).await.unwrap();
         }
@@ -2214,7 +2269,7 @@ async fn priority_shutdown_interrupts_pending_work_and_reaps_cleanly() {
 
 #[tokio::test]
 async fn dropping_the_priority_shutdown_waiter_still_reaps_and_reopens_admission() {
-    let (_temp, room) = room();
+    let (_temp, room) = room().await;
     invoke(&room, Request::Start {}).await.unwrap();
     let mut shutdown = Box::pin(room.shutdown_priority());
     assert!(futures::poll!(&mut shutdown).is_pending());
@@ -2225,22 +2280,19 @@ async fn dropping_the_priority_shutdown_waiter_still_reaps_and_reopens_admission
 
 #[tokio::test]
 async fn archive_export_does_not_stop_or_mutate_a_running_room() {
-    let (temp, room) = room();
+    let (temp, room) = room().await;
     invoke(&room, Request::Start {}).await.unwrap();
     let before = room.status();
     let prepared = dst_server::archive::prepare(
         &dst_server::runtime::files::RoomReader::open(temp.path().join("cluster")).unwrap(),
         1,
         &dst_server::archive::ExportOptions {
-            room_id: Some("fixture".into()),
+            archive_root: Some("fixture".into()),
             ..Default::default()
         },
     )
     .unwrap();
-    let mut archive = prepared
-        .compress(dst_server::archive::DEFAULT_COMPRESSION_LEVEL)
-        .await
-        .unwrap();
+    let mut archive = prepared.compress().await.unwrap();
     use std::io::Read;
     let mut signature = [0; 6];
     archive.file_mut().read_exact(&mut signature).unwrap();

@@ -47,7 +47,7 @@ assert(not continued, "configuration must resolve before native world loading co
 local control = (scenario == "catalog" or scenario == "recovery_observer_failure") and ',"control":{"recovery":{"mode":"catalog"}}'
     or scenario == "load" and ',"control":{}'
     or scenario == "invalid" and ',"control":{"recovery":{"mode":"apply"}}' or ""
-configuration(true, '{"driver":{"nonce":"01ARZ3NDEKTSV4RRFFQ69G5FAV","profile":"off"' .. control .. '}}')
+configuration(true, '{"driver":{"nonce":"01ARZ3NDEKTSV4RRFFQ69G5FAV","recording":{"statistics":false,"game_logs":false}' .. control .. '}}')
 assert(installs == (scenario == "invalid" and 0 or 1))
 if scenario == "catalog" then
     assert(not continued and shutdowns == 1 and #records == 1)

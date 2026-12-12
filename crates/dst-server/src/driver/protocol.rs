@@ -136,11 +136,11 @@ pub(super) fn handle_line(pump: &Pump, stream: StreamKind, line: &[u8]) -> Drive
     };
     match reply {
         Reply::Bootstrap(generation, health) => inner.change(|shared| {
-            if !advance_generation(shared, generation) {
+            if !advance_generation(pump, shared, generation) {
                 return;
             }
             if let Some(health) = health {
-                shared.state.health = Some(health);
+                pump.update_health(&mut shared.state, health);
             }
             recompute_ready(&mut shared.state);
         }),
@@ -156,7 +156,7 @@ pub(super) fn handle_line(pump: &Pump, stream: StreamKind, line: &[u8]) -> Drive
             let bytes = line.trim_ascii_end().len() - b"DST_CONTROL|".len();
             control(pump, generation, record, bytes)?;
         }
-        Reply::Command(Command::Rpc(generation, record)) => rpc(inner, generation, record)?,
+        Reply::Command(Command::Rpc(generation, record)) => rpc(pump, generation, record)?,
         Reply::Command(Command::Busy) => native_barrier(inner, true),
         Reply::Command(Command::Done) => native_barrier(inner, false),
         Reply::Other => pump.publish(bytes, || {
@@ -176,7 +176,7 @@ fn mandatory_record(nonce: &str, payload: &[u8]) -> DriverResult<Value> {
     Ok(value)
 }
 
-fn advance_generation(shared: &mut Shared, generation: u64) -> bool {
+fn advance_generation(pump: &Pump, shared: &mut Shared, generation: u64) -> bool {
     if shared
         .state
         .generation
@@ -188,6 +188,9 @@ fn advance_generation(shared: &mut Shared, generation: u64) -> bool {
         return true;
     }
     if shared.state.generation.is_some() {
+        if let Some(recorder) = pump.recorder() {
+            recorder.generation_changed(&shared.state.shard, chrono::Utc::now().timestamp_millis());
+        }
         shared.state.generation_changes += 1;
         shared.state.session_id = None;
     }
@@ -200,6 +203,7 @@ fn advance_generation(shared: &mut Shared, generation: u64) -> bool {
     shared.state.load_failure = None;
     shared.state.control_count = 0;
     shared.state.telemetry_sequence = 0;
+    shared.invalid_since_frame = false;
     shared.observation = None;
     shared.shutdown_activity = None;
     if let Some(active) = &mut shared.active
@@ -295,8 +299,8 @@ pub(crate) fn rpc_reply(
     Ok(Rpc::Failure(code, error))
 }
 
-fn rpc(inner: &Inner, generation: u64, mut response: Value) -> DriverResult<()> {
-    inner.change(|shared| {
+fn rpc(pump: &Pump, generation: u64, mut response: Value) -> DriverResult<()> {
+    pump.inner.change(|shared| {
         let Some(active) = shared
             .active
             .as_mut()
@@ -352,7 +356,7 @@ fn rpc(inner: &Inner, generation: u64, mut response: Value) -> DriverResult<()> 
                         .ok_or("invalid shard health")
                         .map(|health| {
                             if current {
-                                shared.state.health = Some(health);
+                                pump.update_health(&mut shared.state, health);
                                 recompute_ready(&mut shared.state);
                             }
                         }),
@@ -477,7 +481,7 @@ fn control(pump: &Pump, generation: u64, mut record: Value, bytes: usize) -> Dri
             }
             return false;
         }
-        if !advance_generation(shared, generation) {
+        if !advance_generation(pump, shared, generation) {
             return false;
         }
         if event == ControlEvent::GeneratedWorld && shared.generated_world.is_none() {

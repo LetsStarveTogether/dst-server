@@ -32,7 +32,7 @@ def emit(fd, prefix, record):
 def bootstrap():
     emit(4, b'DST_DRIVER|', {'nonce': nonce, 'generation': generation})
     emit(4, b'DST_DRIVER|', {'nonce': nonce, 'health': {'generation': generation,
-        'profile': 'play', 'control_ready': True,
+        'recording': {'statistics': True, 'game_logs': True}, 'control_ready': True,
         'telemetry_status': 'failed', 'capabilities': {'players': 'failed'}}})
 def ready():
     os.write(5, f'DST_SessionId|S{generation}\nDST_Master_Ready\n'.encode())

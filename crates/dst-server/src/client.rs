@@ -10,11 +10,12 @@ use serde_json::Value;
 
 use crate::{
     Error, Outcome, Result,
-    config::{ClusterSettings, Policy},
+    config::{ClusterSettings, PermissionFiles, Policy},
     management::ConfigSource,
     model,
 };
 pub use crate::{
+    management::GentlemanShutdown,
     maps::SaveReceipt,
     model::{
         Countdown, CountdownParameter, Envelope, Method, MethodDescription, PlayerState, Request,
@@ -22,7 +23,7 @@ pub use crate::{
     },
     recovery::Snapshot,
     room::{Permissions, RoomReply, SnapshotList, SnapshotRecord},
-    rpc::{AgentClient, Batch as SubscriptionBatch, Description, StreamKind, Subscription},
+    rpc::{AgentClient, Description, StreamKind, Subscription, SubscriptionBatch},
     status::GameStatus,
 };
 
@@ -43,6 +44,15 @@ pub struct Defaults {
     pub snapshot_limit: Option<u64>,
 }
 
+/// Preconditions and one-time seeds for a whole-room regeneration.
+#[derive(Clone, Debug, Default)]
+pub struct RegenerateOptions {
+    /// Keys are shard directory names. Omitted shards choose a seed in-game.
+    pub seeds: BTreeMap<String, u32>,
+    pub expected_session_id: Option<String>,
+    pub require_empty: Option<bool>,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Vitals {
     pub health: Option<f64>,
@@ -50,24 +60,6 @@ pub struct Vitals {
     pub sanity: Option<f64>,
     pub temperature: Option<f64>,
     pub moisture: Option<f64>,
-}
-
-pub(crate) fn config_patch(settings: &ClusterSettings) -> Result<Option<Request>> {
-    crate::validation::check(settings)
-        .map_err(|error| Error::invalid(&error.path, error.to_string()))?;
-    let Value::Object(fields) = settings.to_value() else {
-        return Err(Error::invalid(
-            "settings",
-            "cluster settings must be an object",
-        ));
-    };
-    Ok((!fields.is_empty()).then(|| Request::EditConfiguration {
-        changes: fields
-            .into_iter()
-            .map(|(name, value)| (format!("/cluster/settings/{name}"), value))
-            .collect(),
-        unset: Vec::new(),
-    }))
 }
 
 fn decode<T: DeserializeOwned>(value: Value, method: Method) -> Result<T> {
@@ -273,21 +265,16 @@ impl AgentClient {
     }
 
     pub async fn gentleman_shutdown(&self) -> Result<StopResult> {
-        self.run(Request::gentleman_shutdown())
-            .await?
-            .into_stopped()
+        self.gentleman_shutdown_with(GentlemanShutdown::default())
+            .await
     }
 
-    pub async fn gentleman_shutdown_with(
-        &self,
-        message: &str,
-        interval: Duration,
-        delay: Duration,
-    ) -> Result<StopResult> {
+    pub async fn gentleman_shutdown_with(&self, options: GentlemanShutdown) -> Result<StopResult> {
+        let (message, interval, delay) = options.resolve();
         self.run(Request::GentlemanShutdown {
-            message: message.into(),
-            interval: interval.as_secs_f64(),
-            delay: delay.as_secs_f64(),
+            message,
+            interval,
+            delay,
         })
         .await?
         .into_stopped()
@@ -334,26 +321,28 @@ impl AgentClient {
     }
 
     pub async fn replace_config(&self, source: impl ConfigSource) -> Result<ConfigChanges> {
-        self.replace_config_with(source, false).await
+        self.replace_config_with(source, PermissionFiles::Preserve)
+            .await
     }
 
     pub async fn replace_config_with(
         &self,
         source: impl ConfigSource,
-        replace_permissions: bool,
+        permissions: PermissionFiles,
     ) -> Result<ConfigChanges> {
         self.configure(Request::Configure {
             configuration: Box::new(source.cluster_config()?),
-            replace_permissions,
+            replace_permissions: permissions == PermissionFiles::ReplaceOffline,
         })
         .await
     }
 
-    pub async fn patch_config(&self, settings: &ClusterSettings) -> Result<()> {
-        if let Some(request) = config_patch(settings)? {
-            self.configure(request).await?;
+    pub async fn patch_config(&self, settings: &ClusterSettings) -> Result<ConfigChanges> {
+        let changes = settings.edits()?;
+        if changes.is_empty() {
+            return Ok(ConfigChanges::default());
         }
-        Ok(())
+        self.edit_fields(changes, Vec::new()).await
     }
 
     pub async fn edit_fields(
@@ -435,18 +424,15 @@ impl AgentClient {
     }
 
     pub async fn regenerate(&self) -> Result<bool> {
-        self.regenerate_with(None, None).await
+        self.regenerate_with(RegenerateOptions::default()).await
     }
 
     /// Returns false when the empty-room condition prevented regeneration.
-    pub async fn regenerate_with(
-        &self,
-        expected_session_id: Option<&str>,
-        require_empty: Option<bool>,
-    ) -> Result<bool> {
+    pub async fn regenerate_with(&self, options: RegenerateOptions) -> Result<bool> {
         let request = Request::Regenerate {
-            expected_session_id: expected_session_id.map(str::to_owned),
-            require_empty,
+            seeds: options.seeds,
+            expected_session_id: options.expected_session_id,
+            require_empty: options.require_empty,
         };
         Ok(matches!(self.run(request).await?, RoomReply::Done))
     }
@@ -648,12 +634,21 @@ impl Shard<'_> {
     }
 
     pub async fn regenerate_shard(&self) -> Result<()> {
-        self.regenerate_shard_with(model::PRESERVE_SETTINGS).await
+        self.regenerate_shard_with(model::PRESERVE_SETTINGS, None)
+            .await
     }
 
-    pub async fn regenerate_shard_with(&self, preserve_settings: bool) -> Result<()> {
-        self.run(Request::RegenerateShard { preserve_settings })
-            .await?;
+    /// Regenerate only this shard, optionally choosing its next seed.
+    pub async fn regenerate_shard_with(
+        &self,
+        preserve_settings: bool,
+        seed: Option<u32>,
+    ) -> Result<()> {
+        self.run(Request::RegenerateShard {
+            preserve_settings,
+            seed,
+        })
+        .await?;
         Ok(())
     }
 }

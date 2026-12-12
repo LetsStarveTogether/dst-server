@@ -19,13 +19,13 @@ for _, source in ipairs({
 end
 
 function driver.health()
-    local telemetry_status = state.requested_profile == "off" and "disabled"
+    local telemetry_status = not (state.recording.statistics or state.recording.game_logs) and "disabled"
         or state.telemetry_active and (next(state.faults) ~= nil and "degraded" or "active")
         or "failed"
     return {
         generation = state.generation,
         control_ready = state.control_ready,
-        profile = state.requested_profile,
+        recording = state.recording,
         telemetry_status = telemetry_status,
         last_error = state.last_error or json.null,
         events_emitted = state.sequence,
@@ -46,9 +46,9 @@ function driver.install(options)
     if not values.is_ulid(nonce) then
         error("nonce must be a canonical ULID")
     end
-    local profile = options.profile
-    if profile ~= "off" and profile ~= "timeline" and profile ~= "play" then
-        error("unknown telemetry profile")
+    local recording = options.recording
+    if type(recording) ~= "table" or type(recording.statistics) ~= "boolean" or type(recording.game_logs) ~= "boolean" then
+        error("invalid recording options")
     end
     local generation = options.generation
     if not values.is_safe_integer(generation) then
@@ -59,7 +59,7 @@ function driver.install(options)
     end
     state.nonce = nonce
     state.generation = generation
-    state.requested_profile = profile
+    state.recording = recording
 
     local original = Networking_ModOutOfDateAnnouncement
     if type(original) ~= "function" then
@@ -75,11 +75,11 @@ function driver.install(options)
         return original(...)
     end
     state.installed = true
-    for _, name in ipairs({ "connections", "voting", "players", "player_lifecycle", "world", "public_chat", "votes",
-        "presence", "picking", "cooking", "deployment", "actions", "dice" }) do
+    for _, name in ipairs({ "connections", "voting", "players", "player_lifecycle", "world", "world_logs", "public_chat", "votes",
+        "presence", "picking", "work", "cooking", "fishing", "deployment", "actions", "dice" }) do
         state.capabilities[name] = "disabled"
     end
-    if profile == "off" then return driver.health() end
+    if not (recording.statistics or recording.game_logs) then return driver.health() end
     if type(GetTick) ~= "function" or type(GetTimeReal) ~= "function" then
         telemetry.report("clocks.install", "installation_failed")
         return driver.health()
@@ -88,12 +88,15 @@ function driver.install(options)
     telemetry.install("players", function() require("dst_server.world_events").install_players() end)
     telemetry.install("player_lifecycle", function() require("dst_server.player_events").install_lifecycle() end)
     telemetry.install("world", function() require("dst_server.world_events").install_world() end)
-    telemetry.install("public_chat", function() return require("dst_server.message_events").install_public_chat() end)
-    if profile == "play" then
+    telemetry.install("picking", function() require("dst_server.gameplay_events").install_picking() end)
+    telemetry.install("work", function() require("dst_server.gameplay_events").install_work() end)
+    telemetry.install("cooking", function() require("dst_server.gameplay_events").install_cooking() end)
+    telemetry.install("fishing", function() require("dst_server.gameplay_events").install_fishing() end)
+    telemetry.install("deployment", function() require("dst_server.gameplay_events").install_deployment() end)
+    if recording.game_logs then
+        telemetry.install("world_logs", function() require("dst_server.world_events").install_logs() end)
+        telemetry.install("public_chat", function() return require("dst_server.message_events").install_public_chat() end)
         telemetry.install("dice", function() return require("dst_server.message_events").install_dice() end)
-        telemetry.install("picking", function() return require("dst_server.gameplay_events").install_picking() end)
-        telemetry.install("cooking", function() return require("dst_server.gameplay_events").install_cooking() end)
-        telemetry.install("deployment", function() require("dst_server.gameplay_events").install_deployment() end)
         telemetry.install("actions", function() return require("dst_server.gameplay_actions").install() end)
     end
     return driver.health()
