@@ -8,9 +8,9 @@ use futures::FutureExt;
 use serde_json::json;
 
 use crate::{
-    archive::{self, ClusterArchive, ExportOptions, ImportLevel, ImportSource, S3Options},
+    archive::{self, ClusterArchive, ExportOptions, ImportLevel, S3Options},
+    config::ClusterConfig,
     rooms::{self, RoomStore},
-    settings::ClusterConfig,
 };
 
 #[derive(Args)]
@@ -45,10 +45,12 @@ impl Source {
             configuration: self
                 .configuration
                 .as_deref()
-                .map(|source| ClusterConfig::from_value(super::input(source)?))
+                .map(|source| -> Result<_> {
+                    Ok(ClusterConfig::from_value(super::input(source)?)?)
+                })
                 .transpose()?,
         };
-        archive::export_room(rooms, self.number, options, self.compression_level).await
+        Ok(archive::export_with(rooms, self.number, options, self.compression_level).await?)
     }
 }
 
@@ -58,14 +60,16 @@ enum Command {
     Import {
         source: PathBuf,
         /// A new directory for the imported room.
-        #[arg(long, conflicts_with = "into")]
-        output: Option<PathBuf>,
-        /// Replace saves and reset runtime state in an existing room. Stop its Agent and games first.
         #[arg(long)]
-        into: Option<PathBuf>,
-        /// Choose how much configuration to restore along with the saves (default runtime).
-        #[arg(long, value_enum, requires = "into")]
-        level: Option<ImportLevel>,
+        output: Option<PathBuf>,
+    },
+    /// Restore an existing room. Stop its Agent and games first.
+    Restore {
+        source: PathBuf,
+        destination: PathBuf,
+        /// Every level keeps the password, Steam restrictions, token and permission lists.
+        #[arg(long, value_enum, default_value_t)]
+        level: ImportLevel,
     },
     /// Export one room to an explicit local archive path.
     Export {
@@ -90,28 +94,29 @@ enum Command {
 pub async fn run(arguments: Arguments, compact: bool) -> Result<()> {
     let rooms = RoomStore::new(arguments.root);
     match arguments.command {
-        Command::Import {
-            source,
-            output,
-            into,
-            level,
-        } => {
-            for path in output.iter().chain(into.iter()) {
+        Command::Import { source, output } => {
+            if let Some(path) = &output {
                 super::json_path(path)?;
             }
-            let imported = archive::import_cluster(ImportSource::Path(source)).await?;
-            let result = if let Some(path) = into {
-                let level = level.unwrap_or_default();
-                let configuration = imported.apply(&path, level)?;
-                let configuration = rooms::without_permissions(json!(configuration));
-                json!({"path": path, "level": level, "configuration": configuration})
-            } else {
-                if let Some(path) = &output {
-                    imported.save(path)?;
-                }
-                json!({"path": output, "configuration": imported.configuration(), "files": imported.files().keys().collect::<Vec<_>>()})
-            };
+            let imported = archive::import_cluster(source).await?;
+            if let Some(path) = &output {
+                imported.save(path)?;
+            }
+            let result = json!({"path": output, "configuration": imported.config(), "files": imported.files().keys().collect::<Vec<_>>()});
             super::emit(&result, compact)?;
+        }
+        Command::Restore {
+            source,
+            destination,
+            level,
+        } => {
+            super::json_path(&destination)?;
+            let configuration = archive::restore_with(source, &destination, level).await?;
+            let configuration = rooms::without_permissions(json!(configuration));
+            super::emit(
+                &json!({"path": destination, "level": level, "configuration": configuration}),
+                compact,
+            )?;
         }
         Command::Export { source, output } => {
             let output = super::json_path(&output)?;

@@ -1,10 +1,8 @@
-use std::{borrow::Borrow, path::PathBuf};
+use std::{borrow::Borrow, path::PathBuf, time::Duration};
 
-use dst_server::{model, rpc};
+use dst_server::{runtime::model, runtime::rpc};
 use pyo3::{
-    exceptions::{
-        PyException, PyOSError, PyRuntimeError, PyTimeoutError, PyTypeError, PyValueError,
-    },
+    exceptions::{PyException, PyTypeError},
     prelude::*,
     types::{
         PyAny, PyBool, PyDict, PyFloat, PyInt, PyList, PyMapping, PySequence, PyString, PyTuple,
@@ -22,8 +20,41 @@ mod logs;
 mod maps;
 mod remote;
 mod settings;
+mod steam;
 
 pyo3::create_exception!(_native, DstError, PyException);
+
+fn invalid_argument(message: impl Into<String>) -> PyErr {
+    py_error(model::Error::new(model::ErrorCode::Invalid, message))
+}
+
+fn duration(value: Option<&Bound<'_, PyAny>>, field: &str) -> PyResult<Option<Duration>> {
+    value
+        .map(|value| {
+            value
+                .extract::<f64>()
+                .ok()
+                .filter(|_| !value.is_instance_of::<PyBool>())
+                .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+                .ok_or_else(|| {
+                    py_error(dst_server::Error::invalid(
+                        field,
+                        "expected a finite duration in seconds",
+                    ))
+                })
+        })
+        .transpose()
+}
+
+fn positive_duration(value: Option<&Bound<'_, PyAny>>, field: &str) -> PyResult<Option<Duration>> {
+    match duration(value, field)? {
+        Some(Duration::ZERO) => Err(py_error(dst_server::Error::invalid(
+            field,
+            "duration must be positive",
+        ))),
+        timeout => Ok(timeout),
+    }
+}
 
 /// JSON value converted to Python objects directly via `IntoPyObject`.
 pub(crate) struct PyJson<T = Value>(pub T);
@@ -32,13 +63,13 @@ impl PyJson {
     pub(crate) fn serialize(value: impl Serialize) -> PyResult<Self> {
         serde_json::to_value(value)
             .map(Self)
-            .map_err(|error| PyValueError::new_err(error.to_string()))
+            .map_err(|error| invalid_argument(error.to_string()))
     }
 
     pub(crate) fn serialize_with(value: impl Serialize, message: &str) -> PyResult<Self> {
         serde_json::to_value(value)
             .map(Self)
-            .map_err(|_| PyValueError::new_err(message.to_owned()))
+            .map_err(|_| invalid_argument(message))
     }
 }
 
@@ -62,11 +93,23 @@ pub(crate) fn bounded_int<T: TryFrom<u64>>(
     max: u64,
     message: &str,
 ) -> PyResult<T> {
-    from_python(value)?
-        .as_u64()
-        .filter(|number| (min..=max).contains(number))
-        .and_then(|number| T::try_from(number).ok())
-        .ok_or_else(|| PyValueError::new_err(message.to_owned()))
+    if !value.is_instance_of::<PyBool>() {
+        match value.extract::<u64>() {
+            Ok(n) if (min..=max).contains(&n) => {
+                if let Ok(number) = T::try_from(n) {
+                    return Ok(number);
+                }
+            }
+            Err(error)
+                if !error.is_instance_of::<PyTypeError>(value.py())
+                    && !error.is_instance_of::<pyo3::exceptions::PyOverflowError>(value.py()) =>
+            {
+                return Err(error);
+            }
+            _ => {}
+        }
+    }
+    Err(invalid_argument(message))
 }
 
 pub(crate) async fn spawn_blocking<T: Send + 'static>(
@@ -74,14 +117,21 @@ pub(crate) async fn spawn_blocking<T: Send + 'static>(
 ) -> PyResult<T> {
     tokio::task::spawn_blocking(work)
         .await
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
+        .map_err(|error| {
+            py_error(model::Error::new(
+                model::ErrorCode::Internal,
+                error.to_string(),
+            ))
+        })?
         .map_err(anyhow_error)
 }
 
 pub(crate) fn py_error(error: model::Error) -> PyErr {
     Python::attach(|py| {
-        let result = DstError::new_err(error.message);
+        let result = DstError::new_err(error.message.clone());
         let instance = result.value(py);
+        let _ = instance.setattr("submitted", error.submitted());
+        let _ = instance.setattr("message", error.message);
         let code = serde_json::to_value(error.code).unwrap();
         let _ = instance.setattr("code", code.as_str().unwrap());
         if let Ok(details) = PyJson::serialize(error.context) {
@@ -91,23 +141,8 @@ pub(crate) fn py_error(error: model::Error) -> PyErr {
     })
 }
 
-pub(crate) fn anyhow_error(error: anyhow::Error) -> PyErr {
-    // A whole generation batch can share one initialization error.
-    let error = error
-        .downcast_ref::<std::sync::Arc<anyhow::Error>>()
-        .map_or(&error, std::sync::Arc::as_ref);
-    if let Some(error) = error.downcast_ref::<model::Error>() {
-        py_error(error.clone())
-    } else if error
-        .downcast_ref::<tokio::time::error::Elapsed>()
-        .is_some()
-    {
-        PyTimeoutError::new_err(error.to_string())
-    } else if let Some(io) = error.downcast_ref::<std::io::Error>() {
-        PyOSError::new_err((io.raw_os_error().unwrap_or(0), error.to_string()))
-    } else {
-        PyValueError::new_err(format!("{error:#}"))
-    }
+pub(crate) fn anyhow_error(error: impl Into<model::Error>) -> PyErr {
+    py_error(error.into())
 }
 
 pub(crate) fn from_python(value: &Bound<'_, PyAny>) -> PyResult<Value> {
@@ -135,14 +170,14 @@ impl JsonInput<'_> {
 
     fn deserialize<T: DeserializeOwned>(self, value: &Bound<'_, PyAny>) -> PyResult<T> {
         serde_json::from_value(self.read(value)?)
-            .map_err(|error| PyValueError::new_err(error.to_string()))
+            .map_err(|error| invalid_argument(error.to_string()))
     }
 }
 
 fn count_node(depth: usize, count: &mut usize, max: usize) -> PyResult<()> {
     *count += 1;
     if depth > 64 || *count > max {
-        return Err(PyValueError::new_err("value exceeds nesting or item limit"));
+        return Err(invalid_argument("value exceeds nesting or item limit"));
     }
     Ok(())
 }
@@ -168,16 +203,23 @@ fn read_json_fields(
     max: usize,
     input: JsonInput<'_>,
 ) -> PyResult<Value> {
-    if let Ok(config) = value.cast::<settings::Configuration>() {
+    let snapshot = if matches!(input, JsonInput::Model(_)) {
+        value.getattr_opt("_native")?
+    } else {
+        None
+    };
+    if let Ok(config) = snapshot
+        .as_ref()
+        .unwrap_or(value)
+        .cast::<settings::Configuration>()
+    {
         let value = input.configuration(config.get())?;
         count_configuration(&value, depth, count, max)?;
         return Ok(value);
     }
     count_node(depth, count, max)?;
     if matches!(input, JsonInput::Model("Policy")) && value.cast::<PyMapping>().is_err() {
-        return Err(PyValueError::new_err(
-            "policy must be a Policy or a mapping",
-        ));
+        return Err(invalid_argument("policy must be a Policy or a mapping"));
     }
     if value.is_none() {
         return Ok(Value::Null);
@@ -190,13 +232,13 @@ fn read_json_fields(
             .str()?
             .to_str()?
             .parse::<Number>()
-            .map_err(|_| PyValueError::new_err("invalid integer"))?;
+            .map_err(|_| invalid_argument("invalid integer"))?;
         return Ok(Value::Number(number));
     }
     if value.is_instance_of::<PyFloat>() {
         return Number::from_f64(value.extract()?)
             .map(Value::Number)
-            .ok_or_else(|| PyValueError::new_err("numbers must be finite"));
+            .ok_or_else(|| invalid_argument("numbers must be finite"));
     }
     if let Ok(text) = value.cast::<PyString>() {
         return Ok(Value::String(text.to_str()?.to_owned()));
@@ -214,7 +256,7 @@ fn read_json_fields(
                 return Err(PyTypeError::new_err("object keys must be strings"));
             };
             let serde_json::map::Entry::Vacant(entry) = result.entry(name) else {
-                return Err(PyValueError::new_err("duplicate JSON key"));
+                return Err(invalid_argument("duplicate JSON key"));
             };
             let item = object.get_item(&key)?;
             // The tag may follow its payload. Read each Python mapping entry only once.
@@ -266,7 +308,7 @@ fn to_python<'py>(py: Python<'py>, value: &Value) -> PyResult<Bound<'py, PyAny>>
             } else if value.as_str().contains(['.', 'e', 'E']) {
                 value
                     .as_f64()
-                    .ok_or_else(|| PyValueError::new_err("numbers must be finite"))?
+                    .ok_or_else(|| invalid_argument("numbers must be finite"))?
                     .into_pyobject(py)?
                     .into_any()
             } else {
@@ -286,7 +328,7 @@ fn to_python<'py>(py: Python<'py>, value: &Value) -> PyResult<Bound<'py, PyAny>>
 
 #[pyclass(module = "dst_server._native")]
 struct Client {
-    inner: rpc::Client,
+    inner: dst_server::AgentClient,
 }
 
 #[pymethods]
@@ -294,29 +336,33 @@ impl Client {
     #[staticmethod]
     fn connect(py: Python<'_>, path: PathBuf) -> PyResult<Bound<'_, PyAny>> {
         future_into_py(py, async move {
-            let inner = rpc::Client::connect(path).await.map_err(py_error)?;
+            let inner = dst_server::AgentClient::connect(path)
+                .await
+                .map_err(py_error)?;
             Ok(Client { inner })
         })
     }
 
-    #[pyo3(signature = (method, arguments=None, *, shard=None, timeout=None))]
+    #[pyo3(signature = (method, arguments=None, *, shard=None, timeout=None, typed=false))]
+    #[allow(clippy::too_many_arguments)]
     fn call<'py>(
         &self,
         py: Python<'py>,
         method: &str,
         arguments: Option<&Bound<'_, PyAny>>,
         shard: Option<String>,
-        timeout: Option<f64>,
+        timeout: Option<&Bound<'_, PyAny>>,
+        typed: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let timeout = duration(timeout, "timeout")?.map(|value| value.as_secs_f64());
         let arguments = arguments
             .map(|value| JsonInput::arguments(method).read(value))
             .transpose()?
             .unwrap_or_else(|| json!({}));
         let request = model::Request::from_arguments(method, arguments).map_err(|_| {
-            PyValueError::new_err(
-                "invalid method or arguments; use describe() for the request schema",
-            )
+            invalid_argument("invalid method or arguments, see describe() for the request schema")
         })?;
+        let method = request.metadata();
         let envelope = model::Envelope {
             target: shard.map_or(model::Target::Room, model::Target::Shard),
             request,
@@ -326,7 +372,32 @@ impl Client {
         let client = self.inner.clone();
         future_into_py(py, async move {
             let reply = client.call(envelope).await.map_err(py_error)?;
-            reply.into_value().map(PyJson).map_err(py_error)
+            let value = match reply {
+                // The editable SDK configuration is the only trusted readback.
+                dst_server::client::RoomReply::Configuration(config) if typed => json!({
+                    "cluster": config.cluster.as_value(),
+                    "template": config.template,
+                    "policy": config.policy,
+                }),
+                reply if typed => reply.into_typed_value(method).map_err(py_error)?,
+                reply => reply.into_value().map_err(py_error)?,
+            };
+            Ok(PyJson(value))
+        })
+    }
+
+    #[pyo3(signature = (settings, *, timeout=None))]
+    fn patch_config<'py>(
+        &self,
+        py: Python<'py>,
+        settings: &Bound<'_, PyAny>,
+        timeout: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let settings = JsonInput::Model("ClusterSettings").deserialize(settings)?;
+        let mut client = self.inner.clone();
+        client.defaults.command_timeout = positive_duration(timeout, "timeout")?;
+        future_into_py(py, async move {
+            client.patch_config(&settings).await.map_err(py_error)
         })
     }
 
@@ -358,10 +429,18 @@ struct Subscription {
     kind: rpc::StreamKind,
 }
 
+fn batch_size(value: &Bound<'_, PyAny>) -> PyResult<u16> {
+    bounded_int(value, 1, 512, "max_items must be in 1..=512")
+}
+
 #[pymethods]
 impl Subscription {
     #[pyo3(signature = (max_items=512))]
-    fn next<'py>(&self, py: Python<'py>, max_items: u16) -> PyResult<Bound<'py, PyAny>> {
+    fn next<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = batch_size)] max_items: u16,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let subscription = self.inner.clone();
         future_into_py(py, async move {
             let batch = subscription.next(max_items).await.map_err(py_error)?;
@@ -376,23 +455,18 @@ impl Subscription {
     fn next_history<'py>(
         &self,
         py: Python<'py>,
-        max_items: u16,
+        #[pyo3(from_py_with = batch_size)] max_items: u16,
         filter: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let lifecycle = match self.kind {
-            rpc::StreamKind::Lifecycle => true,
-            rpc::StreamKind::Events => false,
-            rpc::StreamKind::Logs => {
-                return Err(PyValueError::new_err(
-                    "history requires events or lifecycle",
-                ));
-            }
-        };
+        let kind = self.kind;
+        if matches!(kind, rpc::StreamKind::Logs) {
+            return Err(invalid_argument("history requires events or lifecycle"));
+        }
         let filter = logs::event_filter(filter)?;
         let subscription = self.inner.clone();
         future_into_py(py, async move {
             let batch = subscription.next(max_items).await.map_err(py_error)?;
-            logs::live_batch(batch, &filter, lifecycle)
+            logs::live_batch(batch, &filter, kind)
         })
     }
 
@@ -411,7 +485,7 @@ fn describe(scope: &str) -> PyResult<PyJson> {
     let scope = match scope {
         "room" => model::Scope::Room,
         "shard" => model::Scope::Shard,
-        _ => return Err(PyValueError::new_err("scope must be room or shard")),
+        _ => return Err(invalid_argument("scope must be room or shard")),
     };
     PyJson::serialize(model::describe(scope))
 }
@@ -419,25 +493,48 @@ fn describe(scope: &str) -> PyResult<PyJson> {
 #[pyfunction]
 fn inspect(py: Python<'_>, directory: PathBuf) -> PyResult<PyJson> {
     let cluster = py
-        .detach(|| dst_server::configuration::discover(directory))
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        .detach(|| dst_server::runtime::discover(directory))
+        .map_err(anyhow_error)?;
     PyJson::serialize(cluster)
 }
 
 #[pyfunction]
 fn run_cli(py: Python<'_>, arguments: Vec<std::ffi::OsString>) -> u8 {
-    py.detach(move || dst_server::cli::main(std::iter::once("dst-server".into()).chain(arguments)))
+    py.detach(move || {
+        dst_server::tools::run_cli(std::iter::once("dst-server".into()).chain(arguments))
+    })
 }
 
 #[pymodule]
 mod _native {
     #[pymodule_export]
+    const MAX_PUBLISHED_FILES: usize = dst_server::steam::MAX_PUBLISHED_FILES;
+
+    #[pymodule_export]
     const MAX_ROOM_SLOT: u16 = dst_server::rooms::MAX_ROOM_SLOT;
+
+    #[pymodule_export]
+    const DEFAULT_HISTORY_PAGE_SIZE: usize = dst_server::history::DEFAULT_PAGE_SIZE;
+
+    #[pymodule_export]
+    const NETDATA_CONCURRENCY: usize = dst_server::logs::NETDATA_CONCURRENCY;
+
+    #[pymodule_export]
+    const NETDATA_LIMIT: usize = dst_server::logs::NETDATA_LIMIT;
+
+    #[pymodule_export]
+    const LOG_RECORD_BYTES: usize = dst_server::logs::RECORD_BYTES;
+
+    #[pymodule_export]
+    const LOG_OUTPUT_BYTES: usize = dst_server::logs::OUTPUT_BYTES;
+
+    #[pymodule_export]
+    const DEFAULT_LOG_TIMEOUT: f64 = dst_server::logs::DEFAULT_TIMEOUT.as_secs_f64();
 
     #[pymodule_export]
     use super::{
         Client, DstError, Subscription,
-        archive::{ClusterArchive, ImportedCluster, Upload, export_archive, import_archive},
+        archive::{ClusterArchive, ImportedCluster, Save, Upload, export_archive, import_archive},
         describe,
         events::{event_capture, event_names, validate_coverage, validate_event},
         external::{KleiClient, parse_room_data, parse_room_progress},
@@ -445,21 +542,21 @@ mod _native {
         inspect,
         logs::{
             JournalCursorError, JournalLogs, JournalStream, LogProcessError, NetdataLogs,
-            decode_room_message, event_userid_fields, normalize_event_filter,
+            decode_room_message, event_userid_fields, normalize_event_filter, reconcile_history,
         },
         maps::{
-            GenerationBatch, Job, MapView, cave_story, choose_layouts, choose_tasks,
-            compare_generated, native_batch, read_image_origin, read_map, refresh_maps,
-            start_export, start_surface, start_vanilla, story_batch, surface_roads, surface_sites,
-            surface_story, surface_world_batch, terrain, terrain_batch, vanilla_room_batch,
+            GameEngine, GenerationBatch, Generator, MapView, cave_story, choose_layouts,
+            choose_tasks, compare_generated, read_image_origin, read_map, refresh_maps,
+            search_batch, start_export, story_batch, surface_roads, surface_sites, surface_story,
+            terrain, terrain_batch,
         },
         remote::RemoteHost,
         run_cli,
         settings::{
-            Catalog, Configuration, Room, RoomStore, build_bundle, build_template, fleet_room,
-            generate_components, generate_modutil, parse_component, parse_lua_literal,
-            parse_lua_return_table, parse_modutil, preset, preset_names, render_lua_literal,
-            room_name, room_numbers, room_schedule, template_names, verify_bundle,
+            Catalog, Configuration, Room, RoomStore, build_bundle, generate_components,
+            generate_modutil, parse_component, parse_lua_literal, parse_lua_return_table,
+            parse_modutil, render_lua_literal, verify_bundle,
         },
+        steam::SteamClient,
     };
 }

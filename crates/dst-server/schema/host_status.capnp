@@ -2,7 +2,6 @@
 
 using Room = import "room.capnp";
 using Control = import "host_control.capnp";
-using Stats = import "host_stats.capnp";
 using Failure = import "host_error.capnp".Failure;
 
 # Only HostStatus may cross the Host connection.
@@ -67,7 +66,7 @@ struct AgentStatus {
   requiresContainerRestart @2 :Bool;
   hasError @3 :Bool;
   modCheck @4 :ModCheck;
-  telemetry @5 :Stats.TelemetryStats;
+  telemetry @5 :Room.Value; # TelemetryStats with exporter diagnostics withheld.
 }
 
 struct ModCheck {

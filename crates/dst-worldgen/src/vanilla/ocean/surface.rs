@@ -1,4 +1,4 @@
-//! The standard small, roadless surface through the end of monkey island dock generation.
+//! The default forest through the end of monkey island dock generation.
 
 #[cfg(test)]
 mod tests;
@@ -12,6 +12,7 @@ use super::{
 };
 use crate::vanilla::{
     GroundEntity, PrefabSwaps, SurfaceTerrain, TerrainStage, WorldRng,
+    options::DEFAULT_SURFACE,
     story::{PopulatedRoom, with_population},
 };
 
@@ -70,7 +71,14 @@ impl OceanSurface {
 }
 
 pub fn surface_ocean(seed: u32, want_topology: bool) -> Result<OceanSurface> {
-    with_population(seed, usize::MAX, want_topology, &|| Ok(()), from_rooms)
+    with_population(
+        seed,
+        &DEFAULT_SURFACE,
+        usize::MAX,
+        want_topology,
+        &|| Ok(()),
+        from_rooms,
+    )
 }
 
 pub(in crate::vanilla) fn from_rooms(

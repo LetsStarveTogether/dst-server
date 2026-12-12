@@ -1,9 +1,9 @@
 # Manage Rooms Across Hosts
 
-`Manager` runs in the application's asyncio loop.
-It accepts local `Host` instances and clients for other machines running `dst-server host serve`.
-Local calls use the native Host directly.
-Each Host owns its directory, systemd manager, Quadlets and connections to room Agents.
+`LocalHost` manages rooms on one machine and `RemoteHost` connects to a machine running `dst-server host serve`.
+Both take a room number.
+Use `Manager` in Rust or Python to address rooms across nodes by `RoomId(node, number)`.
+Each host owns its directory, systemd manager, Quadlets and connections to room Agents.
 The Agent socket remains local even when remote management is enabled.
 
 ## Configure a Node
@@ -66,15 +66,16 @@ A journal warning is still reported so that readers can flag partial results.
 
 ## Embed the Manager
 
-Use one node name per Host.
-Register each physical Host only once, even if it can be reached through multiple addresses.
+Use one node name per host.
+Register each physical host only once, even if it can be reached through multiple addresses.
 The pair of node and integer slot identifies a managed room, independently of names in public Klei listings.
 Use the same node name for [historical observations](log-queries.md#merge-observations-across-sources).
 
 ```python
-from dst_server import Host, Manager, RemoteHost, RoomId
+from dst_server import LocalHost, Manager, RemoteHost, RoomId
+from dst_server.management import GetPublicInfo
 
-local = Host("/srv/dst", "/etc/containers/systemd")
+local = LocalHost("/srv/dst", "/etc/containers/systemd")
 east = RemoteHost(
     "east",
     "east.example.org",
@@ -84,35 +85,53 @@ east = RemoteHost(
     key="/run/secrets/operator.key",
 )
 rooms = [RoomId("local", 7), RoomId("east", 7)]
-async with Manager({"local": local, "east": east}) as manager:
-    results = await manager.batch(rooms, {"operation": "public_info"}, ordered=False)
+async with Manager([local, east]) as manager:
+    results = await manager.batch(rooms, GetPublicInfo())
     for result in results:
-        print(result.room, result.status, result.value)
+        print(result.room_id, result.state, result.value, result.error)
 ```
 
 Run snippets with `await` inside an async function.
-`manager.list()` returns room results per node or the exception for an unavailable node.
+Use `await manager.list_rooms()` to discover rooms and `await manager.get_status(room_id)` to inspect one.
+The list preserves failures per node and per room.
 Use `nodes`, `numbers`, `active` and `template` to narrow the result.
 Template filtering also requires `public_info`.
-`manager.deploy(room)` creates a remote room using the target node's plan.
-For local creation, pass `deployments={"local": factory}` to the Manager.
-The factory takes a number and returns a `dst_server.settings.Room` with that number.
+`await manager.deploy(RoomId("east", 7))` asks the east node to use its own catalog and credentials.
+For a new local room, call [`local.create(number, source)`](rooms.md#configure-a-new-room).
+The remote service accepts only the requested number for deployment.
+It rejects arbitrary configurations and Lua.
 
-Both `Host` and `RemoteHost` provide `start`, `stop`, `gentleman_shutdown`, `restart`, `wait_ready`, `announce`,
+Both `LocalHost` and `RemoteHost` provide `start`, `stop`, `gentleman_shutdown`, `restart`, `wait_ready`, `announce`,
 `update_mods` and `set_policy` with the same arguments.
 Remote permissions still apply to every call.
 
-Rust callers receive `HostStatus` from `status` and `HostReply` from `operate`.
-`Room::invoke`, `rpc::Client::call` and `Host::call` return `room::RoomReply`.
-Match the variant to access the result, such as `Stopped(StopResult)` or `Saved(SaveReceipt)`.
-An Agent reports a queued Mod update with `Queued`, while a direct room update returns `Downloaded` after completion.
-Use `Error::context` for typed failure information and `Error::details()` to render diagnostics.
-A list or batch contains a separate `RoomOutcome` for each room so one failure does not discard other results.
-Python describes Host result dictionaries with `TypedDict` types in `dst_server.management`.
-Local Agent calls to `configure` and `edit_configuration` return `changed` and `policy_changed`.
-The `configure` method only updates cluster files, so its `policy_changed` flag is always false.
+```rust
+use dst_server::{LocalHost, Manager, Result, RoomId, management::GetStatus};
+
+async fn show_status() -> Result<()> {
+    let local = LocalHost::new("/srv/dst");
+    let manager = Manager::new([local.into()])?;
+    let rooms = [RoomId::new("local", 7)?, RoomId::new("local", 8)?];
+    for row in manager.batch(&rooms, GetStatus).await? {
+        println!("{:?} {:?}", row.room_id, row.state);
+    }
+    Ok(())
+}
+```
+
+In Rust, `local.start(7).await?` returns a `HostStatus`.
+Use `start_with` and `management::StartOptions` for a custom `Duration` or to disable waiting.
+The latter form returns `LifecycleResult::Status` or `LifecycleResult::Submitted`.
+A Rust batch returns one `management::RoomOutcome<T>` per room with the individual `result`.
+In Python each `dst_server.RoomOutcome` has a `value` or `error`.
+Inspect `code`, `message` and `details` on failures.
+Use `to_dict()` when a serialized result is needed.
+
 Use `await east.start(7, wait=False)` to receive a `Submission` as soon as systemd accepts the job.
+The shared Python operations such as `start` and `get_status` take `room` as their first argument.
+Pass a number on a Host and a `RoomId` on a Manager.
 With the default wait, `await east.start(7)` returns a `HostStatus` after the readiness checks.
+The Agent's `get_status()` returns a `GameStatus` with the current shard state.
 After `restart(wait=False)`, `wait_ready()` waits for systemd to finish the job before checking the Agent.
 If a shard reports a conflicting identity, the room must pass a fresh connection check before saving or regenerating.
 
@@ -120,19 +139,21 @@ If a shard reports a conflicting identity, the room must pass a fresh connection
 
 The name honors Wilson, the [Gentleman Scientist](https://www.klei.com/games/dont-starve/).
 Use `await host.gentleman_shutdown(7)` for one room.
-For several rooms, the Manager runs independent operations under its concurrency limit.
-Results stay in input order, even when one room fails.
+For several rooms, submit `GentlemanShutdown` with `manager.batch`.
+Set `concurrency` and `stop_on_error` explicitly to run independent shutdowns in parallel.
 
 ```python
-async with Manager({"local": local, "east": east}) as manager:
-    results = await manager.gentleman_shutdown(
-        rooms,
-        "Maintenance in {remaining} seconds. Please find a safe place.",
-        interval=10,
-        delay=120,
-    )
+from dst_server.management import GentlemanShutdown
+
+notice = GentlemanShutdown(
+    message="Maintenance in {remaining} seconds. Please find a safe place.",
+    interval=10,
+    delay=120,
+)
+async with Manager([local, east]) as manager:
+    results = await manager.batch(rooms, notice, concurrency=2, stop_on_error=False)
     for result in results:
-        print(result.room, result.status, result.error)
+        print(result.room_id, result.state, result.error)
 ```
 
 The Agent checks every shard once, including caves.
@@ -156,8 +177,7 @@ Use `{when}` for a Chinese time phrase such as `将在30秒后`.
 Use `{{` and `}}` for literal braces.
 Blank messages, unknown placeholders and unbalanced braces fail validation before any room receives the request.
 
-Rust callers can pass `&HostOperation::gentleman_shutdown()` to `Host::batch`.
-Use `HostOperation::GentlemanShutdown { message, interval, delay }` for custom text or timing.
+Rust callers pass `management::GentlemanShutdown` or `management::GentlemanShutdownOptions` to `batch`.
 The CLI accepts the same operation for local rooms.
 
 ```sh
@@ -166,34 +186,64 @@ dst-server host run --room 7-9 '{"operation":"gentleman_shutdown"}'
 
 ## Batch and Archive Semantics
 
-`batch` validates all targets before submitting work.
-The Manager validates the request before it enters a room queue and shares an immutable snapshot across the batch.
-When any target is remote, the Manager checks operation support, wait limits and encoded request size before dispatch.
-For example, a batch containing a remote target rejects `edit` and `diagnose` before changing any local room.
-Each node checks its own permissions at execution time, so a batch can still succeed on only some rooms.
-It accepts up to 1024 distinct room IDs and returns one result per input in order.
-By default it submits sequentially and stops on the first failure or unknown outcome.
-Use `ordered=False` for independent operations with bounded concurrency.
-The default concurrency limit is eight.
-A room's queue is shared by control, deployment and export operations in the same Manager.
+The Manager accepts up to 1024 distinct room IDs and returns results in input order.
+Read-only requests default to concurrency 8 and continue after an error.
+Mutating requests run one at a time and stop on the first failure or unknown outcome.
+Use `concurrency` and `stop_on_error` to override these defaults.
 
-| Status | Meaning |
+```sh
+dst-server host restart --room 9,7,12-14
+dst-server host status --room 9,7,12-14 --concurrency 2 --batch-timeout 60
+```
+
+The restart visits 9, 7, 12, 13 and 14 in that order.
+If 9 fails, the other rooms stay untouched.
+The CLI rejects duplicate numbers and overlapping ranges before dispatch.
+`--all` and the server's access list use set membership.
+
+The Manager validates every target and node before queuing any work.
+When a target is remote, it also checks protocol support, wait limits and encoded request size.
+For example, a restart with a 1201-second wait exceeds the remote limit.
+A mixed batch with that request changes no local or remote room.
+Each node checks permissions at execution time, so a batch can still succeed on only some rooms.
+
+| State | Meaning |
 | --- | --- |
-| `done` | The Host confirmed the operation according to its normal contract. |
+| `done` | The host confirmed the operation according to its normal contract. |
 | `failed` | Inspect the error and its details, including any changes already applied. |
-| `unknown` | Work may have been submitted without a confirmed reply. Check the room before retrying. |
+| `unknown` | The caller lost confirmation. Check the room before retrying. |
 | `not_started` | The Manager did not dispatch this entry. |
 
-A batch timeout includes queue time.
-Cancellation raises `BatchCancelled` with a snapshot in `.results`.
-Already dispatched work can finish after the caller leaves.
-Use `await manager.wait()` or exit the context to drain queued and running jobs.
+`submitted` separately records whether the host acknowledged the request.
+It can be true even when the final state is `unknown`.
+Without an acknowledgement, a dispatched job can have `submitted=None`.
+A job still waiting in the queue has `submitted=False`.
+
+Connection timeouts, individual waits and the total batch deadline are separate.
+The default lifecycle wait is 900 seconds.
+Ordinary commands and log queries default to 120 seconds.
+Use `host --command-timeout` for a single systemctl command and `host --log-timeout` for a finite log read.
+The `timeout` on `manager.batch` (`--batch-timeout` on the CLI) includes queue time.
+Each batch limits its own workers and serializes work on the same room within a Manager.
+When provisioning has already published service files, the shared systemd reload can finish after the deadline.
+Cancelling a Python batch raises `BatchCancelled`, an `asyncio.CancelledError` with a snapshot in `results`.
+The Manager stops dispatching new work.
+A later operation on the same room in that Manager waits for previously dispatched work to finish.
+Use `await manager.wait()` or exit the context to drain jobs.
 A remote node can keep working after the network connection closes.
-The SDK never automatically retries a remote operation.
+The SDK never automatically retries a mutation with an unknown outcome.
+
+When provisioning several rooms, the host reloads systemd once and reads back the rooms already written.
+For example, if room 7 succeeds and room 8 already exists, room 9 stays unstarted by default.
+Room 7 still participates in the reload.
+If that step fails, check `applied=true` and the reported stage before making further changes.
+
+### Download an Archive
 
 ```python
-with await manager.export(RoomId("east", 7), stopped=True) as archive:
-    await archive.save(archive.filename)
+async with Manager([east]) as manager:
+    with await manager.export(RoomId("east", 7), stopped=True) as archive:
+        await archive.save(archive.filename)
 ```
 
 `stopped=True` waits for a compression slot before locking the room and verifying that its managed service is stopped.
@@ -205,15 +255,18 @@ Upload the returned archive from the caller to keep object store credentials on 
 
 ## Transport and Limits
 
-Rust applications can embed `remote::HostServer` with a `remote::Service` or connect using `remote::RemoteHost`.
+Rust and Python applications can connect to a running node with `RemoteHost`.
+Rust applications can also embed `management::HostServer` with a `management::Service`.
 The [Host interface](../crates/dst-server/schema/host.capnp) runs Cap'n Proto RPC over mutual TLS.
-After authentication, `Host.hello` returns the node name and protocol version 3.
+After authentication, `Host.hello` returns the node name and protocol version 4.
 Upgrade the Host and its clients together.
 The Agent and local clients also need matching builds.
 The client verifies the server certificate name and logical node before sending a command.
 The embedded Host calls Rust directly.
 It uses [Room RPC](../crates/dst-server/schema/room_rpc.capnp) over the local Unix socket to contact each running Agent.
-Commands, results, status, game events and history checkpoints have explicit schemas.
+Commands, results, status and history checkpoints have explicit schemas.
+History pages carry each telemetry record once as a `Room.Value`.
+Local and remote readers use the same decoder to check event identity, timestamps and coverage.
 The [local reply](../crates/dst-server/schema/room_reply.capnp) includes full diagnostics and editable configuration.
 The Host masks diagnostics and sends only [public game replies](../crates/dst-server/schema/game_reply.capnp).
 Clients verify the reply type against the request and its target.
@@ -231,7 +284,8 @@ The final chunk can be shorter.
 One remote archive transfer can run per server process, including the time spent sending it.
 Concurrent downloads and requests that wait over 30 seconds for the same room return `busy` before dispatch.
 Remote lifecycle waits, announcement completion budgets and notice delays are limited to 1200 seconds.
-Mod maintenance itself can take longer. Set the client's `timeout` accordingly.
+Mod maintenance itself can take longer.
+Allow enough time for that work in the client's command timeout.
 Both the local Agent and remote Host return `overflow` with `details.operation_succeeded=true` for oversized success replies.
 If error details exceed the limit, the reply preserves the error code and confirmed submission or write status.
 For history queries, reduce `page_size` and resume at the previous checkpoint.

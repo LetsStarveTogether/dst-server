@@ -1,25 +1,21 @@
 //! Python handles retain native reader ownership across cancelled Python tasks.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{future::pending, path::PathBuf, sync::Arc, time::Duration};
 
-use dst_server::{logs as native, model::positive_duration};
-use pyo3::{
-    exceptions::{PyRuntimeError, PyValueError},
-    prelude::*,
-};
+use dst_server::{history, logs as native};
+use pyo3::prelude::*;
 use pyo3_async_runtimes::tokio::future_into_py;
-use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::{Mutex, watch};
 
 use crate::{PyJson, bounded_int, deserialize_py, from_python, read_json_fields};
 
-pyo3::create_exception!(_native, LogProcessError, PyRuntimeError);
-pyo3::create_exception!(_native, JournalCursorError, PyRuntimeError);
+pyo3::create_exception!(_native, LogProcessError, crate::DstError);
+pyo3::create_exception!(_native, JournalCursorError, crate::DstError);
 
 pub(crate) fn error(error: anyhow::Error) -> PyErr {
     Python::attach(|py| {
-        if let Some(process) = error.downcast_ref::<native::LogProcessError>() {
+        let result = if let Some(process) = error.downcast_ref::<native::LogProcessError>() {
             let result = LogProcessError::new_err(process.to_string());
             let value = result.value(py);
             let _ = value.setattr("returncode", process.returncode);
@@ -39,9 +35,19 @@ pub(crate) fn error(error: anyhow::Error) -> PyErr {
             let _ = result.value(py).setattr("cursor", &cursor.cursor);
             result
         } else {
-            crate::anyhow_error(error)
-        }
+            return crate::anyhow_error(error);
+        };
+        let failure = dst_server::Error::from(error);
+        let value = result.value(py);
+        let _ = value.setattr("code", PyJson(serde_json::json!(failure.code)));
+        let _ = value.setattr("details", PyJson(failure.details()));
+        let _ = value.setattr("message", failure.message);
+        result
     })
+}
+
+fn invalid_input(error: PyErr) -> PyErr {
+    crate::py_error(dst_server::Error::invalid("logs", error.to_string()))
 }
 
 fn positive_count(value: &Bound<'_, PyAny>) -> PyResult<usize> {
@@ -54,15 +60,12 @@ fn positive_count(value: &Bound<'_, PyAny>) -> PyResult<usize> {
 }
 
 fn deadline(value: &Bound<'_, PyAny>) -> PyResult<Duration> {
-    let seconds = from_python(value)?.as_f64().ok_or_else(|| {
-        PyValueError::new_err("log completion timeout must be positive and finite")
-    })?;
-    positive_duration("completion_timeout", seconds)
-        .map_err(|error| PyValueError::new_err(error.message))
+    Ok(crate::positive_duration(Some(value), "timeout")?.expect("required timeout"))
 }
 
 pub(crate) fn journal_query(value: &Bound<'_, PyAny>) -> PyResult<native::JournalQuery> {
-    native::JournalQuery::from_value(from_python(value)?).map_err(error)
+    native::JournalQuery::from_value(from_python(value).map_err(invalid_input)?)
+        .map_err(crate::py_error)
 }
 
 fn journal_record(record: native::JournalRecord) -> Value {
@@ -105,6 +108,7 @@ impl JournalLogs {
         Self {
             inner: Arc::new(native::JournalLogs {
                 executable,
+                timeout: native::DEFAULT_TIMEOUT,
                 max_record_bytes,
                 max_output_bytes,
             }),
@@ -112,23 +116,24 @@ impl JournalLogs {
         }
     }
 
-    #[pyo3(signature = (units, request, completion_timeout))]
+    #[pyo3(signature = (units, request, timeout))]
     fn query<'py>(
         &self,
         py: Python<'py>,
         units: Option<Vec<String>>,
         request: &Bound<'_, PyAny>,
-        #[pyo3(from_py_with = deadline)] completion_timeout: Duration,
+        #[pyo3(from_py_with = deadline)] timeout: Duration,
     ) -> PyResult<Bound<'py, PyAny>> {
         let request = journal_query(request)?;
         let reader = self.inner.clone();
         let user = self.user;
         future_into_py(py, async move {
             reader
-                .query(
+                .query_cancellable(
                     Some(native::JournalUnits::for_manager(user, units.as_deref())),
                     &request,
-                    completion_timeout,
+                    timeout,
+                    pending(),
                 )
                 .await
                 .map(journal_result)
@@ -153,7 +158,7 @@ impl JournalLogs {
                     &request,
                 )
                 .await
-                .map_err(error)?;
+                .map_err(crate::py_error)?;
             Ok(JournalStream::from_native(stream))
         })
     }
@@ -241,13 +246,13 @@ impl JournalStream {
             let mut closing = cleanup.closing.subscribe();
             let mut stream = cleanup.inner.lock().await;
             let record = if *closing.borrow_and_update() {
-                stream.close().await.map_err(error)?;
+                stream.close_raw().await.map_err(error)?;
                 None
             } else {
                 tokio::select! {
                     biased;
-                    _ = closing.changed() => { stream.close().await.map_err(error)?; None },
-                    record = stream.next_record() => record.map_err(error)?,
+                    _ = closing.changed() => { stream.close_raw().await.map_err(error)?; None },
+                    record = stream.next_raw() => record.map_err(error)?,
                 }
             };
             drop(stream);
@@ -260,7 +265,13 @@ impl JournalStream {
         self.closing.send_replace(true);
         let mut cleanup = self.close_guard();
         future_into_py(py, async move {
-            cleanup.inner.lock().await.close().await.map_err(error)?;
+            cleanup
+                .inner
+                .lock()
+                .await
+                .close_raw()
+                .await
+                .map_err(error)?;
             cleanup.disarm();
             Ok(())
         })
@@ -279,7 +290,7 @@ impl NetdataLogs {
         executable: PathBuf,
         stock_config: PathBuf,
         config: PathBuf,
-        #[pyo3(from_py_with = positive_count)] max_concurrency: usize,
+        #[pyo3(from_py_with = positive_count)] concurrency: usize,
         #[pyo3(from_py_with = positive_count)] max_record_bytes: usize,
         #[pyo3(from_py_with = positive_count)] max_output_bytes: usize,
     ) -> PyResult<Self> {
@@ -289,11 +300,11 @@ impl NetdataLogs {
                     executable,
                     stock_config,
                     config,
-                    max_concurrency,
+                    concurrency,
                     max_record_bytes,
                     max_output_bytes,
                 )
-                .map_err(error)?,
+                .map_err(crate::py_error)?,
             ),
         })
     }
@@ -302,13 +313,13 @@ impl NetdataLogs {
         &self,
         py: Python<'py>,
         request: &Bound<'_, PyAny>,
-        #[pyo3(from_py_with = deadline)] completion_timeout: Duration,
+        #[pyo3(from_py_with = deadline)] timeout: Duration,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let search: native::history::TelemetrySearch = deserialize_py(request)?;
+        let search: history::TelemetrySearch = deserialize_py(request).map_err(invalid_input)?;
         let reader = self.inner.clone();
         future_into_py(py, async move {
             let result = search
-                .read(&reader, completion_timeout)
+                .read_cancellable(&reader, timeout, pending())
                 .await
                 .map_err(error)?;
             PyJson::serialize(result)
@@ -319,14 +330,13 @@ impl NetdataLogs {
         &self,
         py: Python<'py>,
         request: &Bound<'_, PyAny>,
-        #[pyo3(from_py_with = deadline)] completion_timeout: Duration,
+        #[pyo3(from_py_with = deadline)] timeout: Duration,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let request: native::NetdataLogQuery = deserialize_py(request)?;
-        request.validate().map_err(error)?;
+        let request: native::NetdataLogQuery = deserialize_py(request).map_err(invalid_input)?;
         let reader = self.inner.clone();
         future_into_py(py, async move {
             let result = reader
-                .query(&request, completion_timeout)
+                .query_cancellable(&request, timeout, pending())
                 .await
                 .map_err(error)?;
             PyJson::serialize(result)
@@ -334,11 +344,9 @@ impl NetdataLogs {
     }
 }
 
-pub(super) fn event_filter(value: &Bound<'_, PyAny>) -> PyResult<native::history::EventFilter> {
-    let filter: native::history::EventFilter = deserialize_py(value)?;
-    filter
-        .validate(false)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+pub(super) fn event_filter(value: &Bound<'_, PyAny>) -> PyResult<history::EventFilter> {
+    let filter: history::EventFilter = deserialize_py(value).map_err(invalid_input)?;
+    filter.validate(false).map_err(crate::py_error)?;
     Ok(filter)
 }
 
@@ -354,7 +362,7 @@ pub(super) fn decode_room_message(
     user: bool,
     uid: Option<&str>,
 ) -> PyResult<Option<PyJson>> {
-    if native::history::room_writer(unit, uid, user).is_none() {
+    if history::room_writer(unit, uid, user).is_none() {
         return Ok(None);
     }
     // Repeated MESSAGE fields share one budget, including a node per binary byte.
@@ -365,60 +373,46 @@ pub(super) fn decode_room_message(
         native::RECORD_BYTES + 1,
         crate::JsonInput::Plain,
     )?;
-    let result = native::history::decode_journal_field(Some(&field), &Default::default(), false)
-        .map_err(|reason| {
-            PyValueError::new_err(format!("invalid structured room log ({reason:?})"))
-        })?;
+    let result = history::decode_journal_field(Some(&field), &Default::default(), false).map_err(
+        |reason| {
+            crate::py_error(dst_server::Error::invalid(
+                "message",
+                format!("invalid structured room log ({reason:?})"),
+            ))
+        },
+    )?;
     result.map(PyJson::serialize).transpose()
 }
 
-#[derive(Serialize)]
-struct LiveRejection {
-    index: usize,
-    reason: native::history::Rejection,
-}
-
-#[derive(Default, Serialize)]
-struct LiveBatch {
-    dropped: u64,
-    closed: bool,
-    observations: Vec<native::history::Observation>,
-    observation_indices: Vec<usize>,
-    rejections: Vec<LiveRejection>,
-    auxiliary: Vec<Value>,
-    auxiliary_indices: Vec<usize>,
-}
-
 pub(super) fn live_batch(
-    batch: dst_server::rpc::Batch,
-    filter: &native::history::EventFilter,
-    lifecycle: bool,
+    batch: dst_server::runtime::rpc::Batch,
+    filter: &history::EventFilter,
+    stream: dst_server::runtime::rpc::StreamKind,
 ) -> PyResult<PyJson> {
-    let mut result = LiveBatch {
-        dropped: batch.dropped,
-        closed: batch.closed,
-        ..Default::default()
-    };
-    for (index, log) in batch.records.into_iter().enumerate() {
-        let decoded = match native::history::live_auxiliary(&log, lifecycle) {
-            Ok(true) => {
-                result.auxiliary.push(log);
-                result.auxiliary_indices.push(index);
-                continue;
-            }
-            Ok(false) => native::history::decode_record(log, filter, false),
-            Err(reason) => Err(reason),
-        };
-        match decoded {
-            Ok(Some(obs)) => {
-                result.observations.push(obs);
-                result.observation_indices.push(index);
-            }
-            Ok(None) => (),
-            Err(reason) => result.rejections.push(LiveRejection { index, reason }),
-        }
-    }
-    PyJson::serialize(result)
+    PyJson::serialize(
+        history::LiveHistoryBatch::decode(batch, stream, filter).map_err(crate::py_error)?,
+    )
+}
+
+#[pyfunction]
+pub(super) fn reconcile_history(
+    records: Vec<Bound<'_, PyAny>>,
+    projections: Vec<(Bound<'_, PyAny>, Bound<'_, PyAny>)>,
+) -> PyResult<bool> {
+    let complete = records
+        .iter()
+        .map(from_python)
+        .collect::<PyResult<Vec<_>>>()
+        .map_err(invalid_input)?;
+    let projections = projections
+        .iter()
+        .map(|(source, hit)| Ok((deserialize_py(source)?, deserialize_py(hit)?)))
+        .collect::<PyResult<Vec<_>>>()
+        .map_err(invalid_input)?;
+    Ok(history::records_conflict(
+        complete,
+        projections.iter().map(|(source, hit)| (source, hit)),
+    ))
 }
 
 #[pyfunction]

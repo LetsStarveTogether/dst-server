@@ -1,6 +1,7 @@
 //! Select journal files and units, decode native fields and page by cursor.
 
 use super::{Diagnostics, LogOutput, LogProcessError, OUTPUT_BYTES, RECORD_BYTES};
+use crate::Error;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -46,9 +47,14 @@ impl JournalQuery {
             ..Self::default()
         }
     }
-    pub fn from_value(value: Value) -> Result<Self> {
-        ensure!(value.is_object(), "journal query must be a JSON object");
-        Ok(serde_json::from_value(value)?)
+    pub fn from_value(value: Value) -> crate::Result<Self> {
+        if !value.is_object() {
+            return Err(Error::invalid(
+                "query",
+                "journal query must be a JSON object",
+            ));
+        }
+        serde_json::from_value(value).map_err(|e| Error::invalid("query", e.to_string()))
     }
     fn page_size(&self) -> usize {
         self.limit.unwrap_or(100)
@@ -58,26 +64,33 @@ impl JournalQuery {
             .checked_add(1 + usize::from(self.cursor.is_some()))
             .context("journal limit is too large")
     }
-    pub fn validate(&self) -> Result<()> {
-        for value in [
-            &self.cursor,
-            &self.since,
-            &self.until,
-            &self.namespace,
-            &self.grep,
+    fn arguments(&self) -> [(&'static str, &Option<String>); 5] {
+        [
+            ("cursor", &self.cursor),
+            ("since", &self.since),
+            ("until", &self.until),
+            ("namespace", &self.namespace),
+            ("grep", &self.grep),
         ]
-        .into_iter()
-        .flatten()
-        {
-            ensure!(
-                !value.trim().is_empty() && !value.contains(['\0', '\r', '\n']),
-                "journal query values cannot be empty or contain NUL or newline"
-            );
+    }
+    pub fn validate(&self) -> crate::Result<()> {
+        for (field, value) in self.arguments() {
+            if value
+                .as_ref()
+                .is_some_and(|v| v.trim().is_empty() || v.contains(['\0', '\r', '\n']))
+            {
+                return Err(Error::invalid(
+                    field,
+                    "journal query values cannot be empty or contain NUL or newline",
+                ));
+            }
         }
-        ensure!(
-            self.cursor.is_none() || self.since.is_none(),
-            "journal cursor and since cannot be combined"
-        );
+        if self.cursor.is_some() && self.since.is_some() {
+            return Err(Error::invalid(
+                "cursor",
+                "journal cursor and since cannot be combined",
+            ));
+        }
         Ok(())
     }
 }
@@ -92,39 +105,41 @@ struct JournalFields {
     fields: Map<String, Value>,
 }
 impl TryFrom<JournalFields> for JournalRecord {
-    type Error = anyhow::Error;
-    fn try_from(value: JournalFields) -> Result<Self> {
+    type Error = Error;
+    fn try_from(value: JournalFields) -> crate::Result<Self> {
         Self::from_fields(value.fields)
     }
 }
 impl JournalRecord {
-    pub fn from_fields(fields: Map<String, Value>) -> Result<Self> {
-        for value in fields.values() {
-            validate_field(value)?;
+    pub fn from_fields(fields: Map<String, Value>) -> crate::Result<Self> {
+        let invalid = |reason| {
+            Error::invalid(
+                "fields",
+                format!("invalid journalctl JSON record: {reason}"),
+            )
+        };
+        if !fields.values().all(valid_field) {
+            return Err(invalid("invalid journal field value"));
         }
-        let cursor = fields
+        let metadata = || invalid("invalid journal record metadata");
+        fields
             .get("__CURSOR")
             .and_then(Value::as_str)
-            .context("invalid journal record metadata")?;
-        ensure!(
-            !cursor.is_empty() && !cursor.contains(['\0', '\r', '\n']),
-            "invalid journal record metadata"
-        );
+            .filter(|s| !s.is_empty() && !s.contains(['\0', '\r', '\n']))
+            .ok_or_else(metadata)?;
         let timestamp = fields
             .get("__REALTIME_TIMESTAMP")
             .and_then(Value::as_str)
-            .context("invalid journal record metadata")?;
-        ensure!(
-            !timestamp.is_empty() && timestamp.bytes().all(|byte| byte.is_ascii_digit()),
-            "invalid journal record metadata"
-        );
-        let timestamp: u64 = timestamp
-            .parse()
-            .context("journal timestamp is outside the supported datetime range")?;
-        ensure!(
-            timestamp <= 253_402_300_799_999_999,
-            "journal timestamp is outside the supported datetime range"
-        );
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or_else(metadata)?;
+        if !timestamp
+            .parse::<u64>()
+            .is_ok_and(|t| t <= 253_402_300_799_999_999)
+        {
+            return Err(invalid(
+                "journal timestamp is outside the supported datetime range",
+            ));
+        }
         Ok(Self { fields })
     }
     pub fn cursor(&self) -> &str {
@@ -188,42 +203,34 @@ fn field_bytes(items: &[Value]) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn validate_field(value: &Value) -> Result<()> {
+fn valid_field(value: &Value) -> bool {
     match value {
-        Value::Null | Value::String(_) => Ok(()),
-        Value::Array(items) if items.iter().all(|item| item.is_u64() || item.is_i64()) => {
-            ensure!(
-                items
-                    .iter()
-                    .all(|item| item.as_u64().and_then(|n| u8::try_from(n).ok()).is_some()),
-                "invalid journal field value"
-            );
-            Ok(())
-        }
+        Value::Null | Value::String(_) => true,
         Value::Array(items) => {
-            for item in items {
-                validate_field(item)?;
-            }
-            Ok(())
+            items.iter().all(|v| v.as_u64().is_some_and(|n| n <= 255))
+                || items.iter().all(valid_field)
         }
-        _ => bail!("invalid journal field value"),
+        _ => false,
     }
 }
 
-fn field_text(value: &Value) -> Result<String> {
+fn field_text(value: &Value) -> Option<String> {
     match value {
-        Value::Null => Ok(String::new()),
-        Value::String(text) => Ok(text.clone()),
-        Value::Array(items) if items.iter().all(|item| item.is_u64() || item.is_i64()) => {
-            let bytes = field_bytes(items).context("invalid journal field value")?;
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Value::Null => Some(String::new()),
+        Value::String(text) => Some(text.clone()),
+        Value::Array(items) => {
+            if let Some(bytes) = field_bytes(items) {
+                return Some(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            Some(
+                items
+                    .iter()
+                    .map(field_text)
+                    .collect::<Option<Vec<_>>>()?
+                    .join("\n"),
+            )
         }
-        Value::Array(items) => Ok(items
-            .iter()
-            .map(field_text)
-            .collect::<Result<Vec<_>>>()?
-            .join("\n")),
-        _ => bail!("invalid journal field value"),
+        _ => None,
     }
 }
 
@@ -303,6 +310,7 @@ impl<'a> JournalUnits<'a> {
 }
 
 pub struct JournalLogs {
+    pub timeout: Duration,
     pub executable: PathBuf,
     pub max_record_bytes: usize,
     pub max_output_bytes: usize,
@@ -311,6 +319,7 @@ impl Default for JournalLogs {
     fn default() -> Self {
         Self {
             executable: "journalctl".into(),
+            timeout: super::DEFAULT_TIMEOUT,
             max_record_bytes: RECORD_BYTES,
             max_output_bytes: OUTPUT_BYTES,
         }
@@ -322,12 +331,14 @@ impl JournalLogs {
         units: Option<JournalUnits<'_>>,
         request: &JournalQuery,
         follow: bool,
-    ) -> Result<Vec<OsString>> {
+    ) -> crate::Result<Vec<OsString>> {
         request.validate()?;
-        ensure!(
-            !follow || request.direction != Some(Direction::Backward),
-            "journal follow requires forward direction"
-        );
+        if follow && request.direction == Some(Direction::Backward) {
+            return Err(Error::invalid(
+                "direction",
+                "journal follow requires forward direction",
+            ));
+        }
         let mut command = vec![
             self.executable.clone().into_os_string(),
             "--no-pager".into(),
@@ -338,10 +349,12 @@ impl JournalLogs {
             scope.append_to(&mut command)?;
         }
         if follow {
-            ensure!(
-                request.cursor.is_none() || request.limit.is_none(),
-                "journal follow cannot combine a cursor with a line limit"
-            );
+            if request.cursor.is_some() && request.limit.is_some() {
+                return Err(Error::invalid(
+                    "cursor",
+                    "journal follow cannot combine a cursor with a line limit",
+                ));
+            }
             command.push("--follow".into());
             let anchored = request.since.is_some() || request.cursor.is_some();
             if anchored {
@@ -355,23 +368,19 @@ impl JournalLogs {
                 command.push("--lines=0".into());
             }
         } else {
-            ensure!(
-                request.page_size() > 0,
-                "journal query limit must be positive"
-            );
+            if request.page_size() == 0 {
+                return Err(Error::invalid(
+                    "limit",
+                    "journal query limit must be positive",
+                ));
+            }
             let count = request.page_lines()?;
             if request.direction.unwrap_or_default() == Direction::Backward {
                 command.push(format!("--lines={count}").into());
                 command.push("--reverse".into());
             }
         }
-        for (name, value) in [
-            ("cursor", &request.cursor),
-            ("since", &request.since),
-            ("until", &request.until),
-            ("namespace", &request.namespace),
-            ("grep", &request.grep),
-        ] {
+        for (name, value) in request.arguments() {
             if let Some(value) = value {
                 command.push(format!("--{name}={value}").into());
             }
@@ -383,10 +392,19 @@ impl JournalLogs {
         &self,
         units: Option<JournalUnits<'_>>,
         request: &JournalQuery,
-        completion_timeout: Duration,
-    ) -> Result<JournalResult> {
-        self.query_cancellable(units, request, completion_timeout, pending())
-            .await
+    ) -> crate::Result<JournalResult> {
+        self.query_with(units, request, self.timeout).await
+    }
+
+    pub async fn query_with(
+        &self,
+        units: Option<JournalUnits<'_>>,
+        request: &JournalQuery,
+        timeout: Duration,
+    ) -> crate::Result<JournalResult> {
+        Ok(self
+            .query_cancellable(units, request, timeout, pending())
+            .await?)
     }
 
     /// Await cancellation and child cleanup before returning an interrupted error.
@@ -401,7 +419,7 @@ impl JournalLogs {
             .await
     }
 
-    pub(super) async fn query_fields(
+    pub(crate) async fn query_fields(
         &self,
         units: Option<JournalUnits<'_>>,
         request: &JournalQuery,
@@ -445,7 +463,7 @@ impl JournalLogs {
             result = timeout(completion_timeout, async {
                 let mut records = Vec::new();
                 let mut has_more = false;
-                while let Some(record) = stream.next_record().await? {
+                while let Some(record) = stream.next_raw().await? {
                     if request.cursor.as_deref() == Some(record.cursor()) {
                         bail!(JournalCursorError { cursor: record.cursor().to_owned() });
                     }
@@ -461,7 +479,7 @@ impl JournalLogs {
                 Ok((records, has_more))
             }) => result.context("journal query timed out").flatten(),
         };
-        let (records, has_more) = super::finish_read(result, stream.close().await)?;
+        let (records, has_more) = super::finish_read(result, stream.close_raw().await)?;
         Ok(JournalResult {
             next_cursor: records.last().map(|record| record.cursor().to_owned()),
             records,
@@ -475,11 +493,13 @@ impl JournalLogs {
         &self,
         units: Option<JournalUnits<'_>>,
         request: &JournalQuery,
-    ) -> Result<JournalStream> {
-        ensure!(
-            self.max_output_bytes > 0,
-            "log output byte limits must be positive integers"
-        );
+    ) -> crate::Result<JournalStream> {
+        if self.max_output_bytes == 0 {
+            return Err(Error::invalid(
+                "max_output_bytes",
+                "log output byte limits must be positive integers",
+            ));
+        }
         let command = self.command(units, request, true)?;
         Ok(JournalStream {
             output: LogOutput::spawn(command, self.max_record_bytes, None, None, None)?,
@@ -522,10 +542,22 @@ impl JournalStream {
     pub fn diagnostics_truncated(&self) -> bool {
         self.output.diagnostics_truncated()
     }
-    pub async fn close(&mut self) -> Result<()> {
+    pub async fn close(&mut self) -> crate::Result<()> {
+        Ok(self.close_raw().await?)
+    }
+
+    pub async fn next_record(&mut self) -> crate::Result<Option<JournalRecord>> {
+        Ok(self.next_raw().await?)
+    }
+
+    // Bindings need the original process status and command for their typed errors.
+    #[doc(hidden)]
+    pub async fn close_raw(&mut self) -> Result<()> {
         self.output.close().await
     }
-    pub async fn next_record(&mut self) -> Result<Option<JournalRecord>> {
+
+    #[doc(hidden)]
+    pub async fn next_raw(&mut self) -> Result<Option<JournalRecord>> {
         if let Some(cursor) = self.cursor.clone() {
             let anchor = self.read_record().await?;
             ensure!(
@@ -560,7 +592,7 @@ impl JournalStream {
         };
         line.map(|line| {
             let fields = serde_json::from_slice(&line).context("invalid journalctl JSON record")?;
-            JournalRecord::from_fields(fields).context("invalid journalctl JSON record")
+            Ok(JournalRecord::from_fields(fields)?)
         })
         .transpose()
     }

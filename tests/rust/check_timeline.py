@@ -1,6 +1,7 @@
 """Reconcile a delayed journal, projected rows and live retries across nodes."""
 
 import asyncio
+import json
 import sys
 import tempfile
 from dataclasses import replace
@@ -12,20 +13,21 @@ from unittest.mock import AsyncMock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _check_helpers import assert_raises
 from check_history import CHAT, entry, journal_host, uid
-from dst_server import (
+from dst_server import DstError, RemoteHost, RoomId
+from dst_server.history import (
     EventFilter,
     HistoryPage,
+    HistoryRejection,
+    HistorySource,
     LiveHistoryBatch,
-    NetdataLogs,
-    RemoteHost,
-    RoomId,
     RoomStream,
     TelemetryHistory,
+    TelemetryHit,
+    TelemetryPage,
     merge_history,
     read_timeline,
 )
-from dst_server.history import HistoryRejection, HistorySource
-from dst_server.telemetry_history import TelemetryHit, TelemetryPage
+from dst_server.logs import NetdataLogs
 
 NS = 1_798_000_000_123_456_789
 START = datetime.fromtimestamp(NS // 10**9, UTC).replace(microsecond=123456)
@@ -49,7 +51,7 @@ async def journal(directory: Path) -> HistoryPage:
     ]
     host = journal_host(directory, [replace(row, timestamp=RECEIVED) for row in rows])
     read = partial(
-        read_timeline, host, "north", [7], since=START, until=END, where=WHERE
+        read_timeline, host, "north", [7], since=START, until=END, filter=WHERE
     )
     early = await read()
     assert early.entries == ()
@@ -73,10 +75,13 @@ async def journal(directory: Path) -> HistoryPage:
         (MEAL, "player.userid"): 1,
         (MEAL, "feeder.userid"): 1,
     }
+    assert len(json.loads(json.dumps(player_activity.to_dict()))["roles"]) == 3
     [(node, page)] = result.pages
     assert node == NORTH.node
     assert isinstance(page, HistoryPage)
     assert page.records[0].receipt_time == RECEIVED
+    with assert_raises(DstError):
+        RoomStream.from_journal(replace(page.records[0], unit="bad-007.service"))
     warned = await read(page_size=2)
     last = warned.pages[-1][1]
     assert isinstance(last, HistoryPage)
@@ -128,6 +133,8 @@ def check_merge(page: HistoryPage, history: TelemetryHistory) -> None:
     assert marker.record is None
     assert marker.uid == uid(5)
     assert only.sources == {"netdata"}
+    assert result.projected_only == (marker, only)
+    assert len(result.replay_by_run()) == 2
     assert only.record is None
     assert result.counts() == {(CHAT_EVENT,): 2, (MEAL,): 2}
     assert sorted(result.counts("run").values()) == [2, 2]
@@ -161,6 +168,7 @@ def check_merge(page: HistoryPage, history: TelemetryHistory) -> None:
         replace(hit, fields=(("body.emote", "true"),)),
         replace(hit, event_name=MEAL),
         replace(hit, timestamp_ns=NS + 1),
+        replace(hit, timestamp_ns=NS - 1),
     ):
         changed = replace(history, gameplay=replace(history.gameplay, hits=(other,)))
         merged = merge_history(
@@ -170,6 +178,34 @@ def check_merge(page: HistoryPage, history: TelemetryHistory) -> None:
         assert merged.entries[0].record is None
         assert merged.counts() == {(MEAL,): 1}
         assert merged.incomplete
+
+
+def check_live_conflict(page: HistoryPage) -> None:
+    chat = replace(page.records[0], cursor=None, receipt_time=None)
+    live = LiveHistoryBatch(7, "events", (chat,), (), (), 0, False)
+    changed_event = chat.event | {"data": CHAT | {"message": "a different message"}}
+    changed_live = replace(live, observations=(replace(chat, event=changed_event),))
+    conflicting = [("north", page), ("north", changed_live), ("south", page)]
+    for order in (conflicting, reversed(conflicting)):
+        merged = merge_history(order, since_ns=NS, until_ns=NS + 1)
+        assert merged.incomplete
+        (conflict,) = (item for item in merged.entries if item.conflict)
+        assert conflict.room_id == NORTH
+        assert conflict.uid == chat.uid
+        assert conflict.record is None
+        assert len(conflict.occurrences) == 3
+        data = json.loads(json.dumps(merged.to_dict()))
+        assert data["incomplete"] is True
+        evidence = next(item for item in data["entries"] if item["conflict"])
+        assert evidence["room_id"] == {"node": "north", "number": 7}
+        assert {item["source"] for item in evidence["occurrences"]} == {
+            "journal",
+            "live",
+        }
+        assert merged.counts() == {(CHAT_EVENT,): 1, (MEAL,): 2}
+        assert merged.count_by(field="data.userid") == [("KU_a", 1)]
+        assert sum(map(len, merged.replay_by_run().values())) == 3
+        assert merged.player_activity()[NORTH, "KU_a"].events == {MEAL: 1}
 
 
 def check_full_copies(page: HistoryPage) -> None:
@@ -205,14 +241,19 @@ def check_projected_fields(page: HistoryPage, history: TelemetryHistory) -> None
     event["event"] = "dst.server.presence"
     event["data"] = {"players": [{"loaded": None}, {"loaded": True}]}
     roster = replace(chat, event=event)
+    empty = replace(roster, event=event | {"data": {"players": []}})
     meal = page.records[-1]
     attributes = meal.attributes | {"ratio": 1.0, "counter": 2**53 + 1, "extra": None}
     meal = replace(meal, attributes=attributes)
+    data = meal.event["data"] | {"feeder": None}
+    unfed = replace(meal, event=meal.event | {"data": data})
     for row, key, value, conflict in (
         (chat, "body.userid", "KU_b", True),
         (chat, "body.emote", "false", False),
         (roster, "body.players[].loaded", "true", False),
         (roster, "body.players[].loaded", "false", True),
+        (empty, "body.players[].userid", "KU_b", True),
+        (unfed, "body.feeder.userid", "KU_b", True),
         (meal, "body.player.guid", "1", False),
         (meal, "body.player.guid", "2", True),
         (meal, "attributes.ratio", "1", False),
@@ -226,13 +267,11 @@ def check_projected_fields(page: HistoryPage, history: TelemetryHistory) -> None
         journal_page = replace(page, observations=(row,))
         hit = TelemetryHit(NS, ((key, value),), row.uid, row.event["event"], row.shard)
         projected = replace(history, gameplay=replace(history.gameplay, hits=(hit,)))
-        result = merge_history(
-            [("north", projected), ("north", journal_page)],
-            since_ns=NS,
-            until_ns=NS + 1,
-        )
-        assert result.entries[0].conflict is conflict, (key, value)
-        assert result.counts() == ({} if conflict else {(row.event["event"],): 1})
+        pages = [("north", projected), ("north", journal_page)]
+        for order in (pages, reversed(pages)):
+            result = merge_history(order, since_ns=NS, until_ns=NS + 1)
+            assert result.entries[0].conflict is conflict, (key, value)
+            assert result.counts() == ({} if conflict else {(row.event["event"],): 1})
 
 
 async def check_streams(page: HistoryPage, history: TelemetryHistory) -> None:
@@ -244,11 +283,11 @@ async def check_streams(page: HistoryPage, history: TelemetryHistory) -> None:
     streams = [source, other, source]
 
     def change_streams(*_: object, **__: object) -> HistoryPage:
-        streams.append(replace(source, room=8))
+        streams.append(replace(source, number=8))
         return page
 
     host = AsyncMock(spec=HistorySource)
-    host.history_page.side_effect = change_streams
+    host.read_history.side_effect = change_streams
     netdata = AsyncMock(spec=NetdataLogs)
     netdata.search.side_effect = [history, replace(history, source=other)]
     result = await read_timeline(
@@ -258,7 +297,7 @@ async def check_streams(page: HistoryPage, history: TelemetryHistory) -> None:
         since=START,
         until=END,
         receipt_until=page.selection.until,
-        where=Alias(WHERE.events, WHERE.shards, WHERE.userid),
+        filter=Alias(WHERE.events, WHERE.shards, WHERE.userid),
         netdata=netdata,
         streams=streams,
         limit=5,
@@ -270,7 +309,7 @@ async def check_streams(page: HistoryPage, history: TelemetryHistory) -> None:
 
 async def check_scope(page: HistoryPage, history: TelemetryHistory) -> None:
     host = AsyncMock(spec=HistorySource)
-    host.history_page.return_value = page
+    host.read_history.return_value = page
     read = partial(
         read_timeline,
         host,
@@ -278,7 +317,7 @@ async def check_scope(page: HistoryPage, history: TelemetryHistory) -> None:
         since=START,
         until=END,
         receipt_until=page.selection.until,
-        where=WHERE,
+        filter=WHERE,
     )
     wrong = await read([8])
     assert wrong.incomplete
@@ -286,14 +325,14 @@ async def check_scope(page: HistoryPage, history: TelemetryHistory) -> None:
     assert not wrong.pages
     assert len(wrong.failures) == 1
     for rejected in (
-        await read([7], where=EventFilter(userid="KU_b")),
+        await read([7], filter=EventFilter(userid="KU_b")),
         await read([7], receipt_until=END),
         await read([7], namespace="other"),
     ):
         assert rejected.failures
         assert not rejected.pages
     both = replace(page, selection=replace(page.selection, rooms=(8, 7)))
-    host.history_page.return_value = both
+    host.read_history.return_value = both
     equivalent = await read([7, 8, 7])
     assert equivalent.counts() == {(CHAT_EVENT,): 1, (MEAL,): 1}
     assert not equivalent.failures
@@ -310,7 +349,7 @@ async def check_scope(page: HistoryPage, history: TelemetryHistory) -> None:
             candidates_read=1,
         ),
     ):
-        host.history_page.return_value = invalid
+        host.read_history.return_value = invalid
         rejected = await read([7, 8])
         assert rejected.failures
         assert not rejected.pages
@@ -323,12 +362,12 @@ async def check_scope(page: HistoryPage, history: TelemetryHistory) -> None:
         replace(chat, receipt_time=page.selection.until),
         replace(chat, event=other),
     ):
-        host.history_page.return_value = replace(page, observations=(chat, invalid))
+        host.read_history.return_value = replace(page, observations=(chat, invalid))
         rejected = await read([7])
         assert not rejected.pages
         assert rejected.incomplete
 
-    host.history_page.return_value = page
+    host.read_history.return_value = page
     netdata = AsyncMock(spec=NetdataLogs)
     chat_hit = history.gameplay.hits[0]
     different = replace(
@@ -343,9 +382,9 @@ async def check_scope(page: HistoryPage, history: TelemetryHistory) -> None:
         replace(chat_hit, timestamp_ns=float(NS)),
     )
     for bad in (
-        replace(history, source=replace(history.source, room=9)),
+        replace(history, source=replace(history.source, number=9)),
         replace(history, source=replace(history.source, instance_id="other")),
-        replace(history, where=EventFilter()),
+        replace(history, filter=EventFilter()),
         replace(history, since=START - timedelta(hours=1)),
         *(
             replace(history, gameplay=replace(history.gameplay, hits=(chat_hit, hit)))
@@ -361,20 +400,22 @@ async def check_scope(page: HistoryPage, history: TelemetryHistory) -> None:
 
 async def check_failures(page: HistoryPage, history: TelemetryHistory) -> None:
     host = AsyncMock(spec=RemoteHost, node="north")
-    with assert_raises(ValueError, match="node"):
+    with assert_raises(DstError, match="node"):
         await read_timeline(host, "south", [7], since=START, until=END)
-    host.history_page.assert_not_called()
-    where = EventFilter()
-    page = replace(page, selection=replace(page.selection, where=where))
+    with assert_raises(DstError, match="namespace"):
+        await read_timeline(host, "north", [7], since=START, until=END, namespace="*")
+    host.read_history.assert_not_called()
+    predicate = EventFilter()
+    page = replace(page, selection=replace(page.selection, filter=predicate))
     first = replace(
         page, has_more=True, checkpoint=replace(page.checkpoint, cursor="prior")
     )
-    host.history_page.side_effect = [first, OSError("private path")]
+    host.read_history.side_effect = [first, OSError("private path")]
     netdata = AsyncMock(spec=NetdataLogs)
     failed = replace(
         history.coverage, hits=(), error="private diagnostics", truncated=None
     )
-    netdata.search.return_value = replace(history, coverage=failed, where=where)
+    netdata.search.return_value = replace(history, coverage=failed, filter=predicate)
     source = history.source
     read = partial(
         read_timeline,
@@ -384,21 +425,29 @@ async def check_failures(page: HistoryPage, history: TelemetryHistory) -> None:
         since=START,
         until=END,
         receipt_until=page.selection.until,
-        where=where,
+        filter=predicate,
         netdata=netdata,
         streams=[source],
         limit=5,
+        timeout=15,
     )
     result = await read()
+    assert host.read_history.await_args.kwargs["timeout"] == 15
     netdata.search.assert_awaited_once_with(
-        source, since=START, until=END, where=where, limit=5
+        source, since=START, until=END, filter=predicate, limit=5, timeout=15
     )
     (failure,) = result.failures
     assert isinstance(failure.error, OSError)
+    assert (
+        json.loads(json.dumps(result.to_dict()))["failures"][0]["error"]["message"]
+        == "private path"
+    )
     assert result.incomplete
     assert result.entries[-1].uid == uid(4)
     assert result.pages[-1][1] is netdata.search.return_value
     assert all(isinstance(v, int) for v in result.public_summary().values())
+    missing_tick = dict(page.records[0].event)
+    del missing_tick["tick"]
     for field, value in (
         ("uid", []),
         ("uid", 2),
@@ -406,16 +455,17 @@ async def check_failures(page: HistoryPage, history: TelemetryHistory) -> None:
         ("observed_timestamp_ns", True),
         ("attributes", []),
         ("event", {"event": CHAT_EVENT}),
+        ("event", missing_tick),
     ):
         bad = replace(page.records[0], **{field: value})
-        host.history_page.side_effect = [first, replace(page, observations=(bad,))]
+        host.read_history.side_effect = [first, replace(page, observations=(bad,))]
         rejected = await read()
         (failure,) = rejected.failures
         assert failure.source == page.selection
-        assert isinstance(failure.error, ValueError)
+        assert isinstance(failure.error, DstError)
         assert rejected.pages == result.pages
         assert rejected.entries == result.entries
-    with assert_raises(ValueError, match="rooms"):
+    with assert_raises(DstError, match="rooms"):
         await read_timeline(
             host,
             "north",
@@ -425,8 +475,10 @@ async def check_failures(page: HistoryPage, history: TelemetryHistory) -> None:
             netdata=netdata,
             streams=[source],
         )
-    with assert_raises(ValueError, match="positive"):
+    with assert_raises(DstError, match="positive"):
         await read_timeline(host, "north", [7], since=START, until=END, max_pages=0)
+    with assert_raises(DstError, match="timeout"):
+        await read(timeout=0)
 
 
 async def main(directory: Path) -> None:
@@ -435,6 +487,7 @@ async def main(directory: Path) -> None:
     await check_scope(page, history)
     check_merge(page, history)
     check_full_copies(page)
+    check_live_conflict(page)
     check_projected_fields(page, history)
     await check_streams(page, history)
     await check_failures(page, history)

@@ -1,12 +1,12 @@
 use std::{collections::BTreeMap, fs, path::Path, time::Duration};
 
 use dst_server::{
-    files::RoomReader,
     maps::{
         MapFields, SaveReceipt, SnapshotRef, export_snapshots, read_room, read_snapshot,
         wait_for_snapshots,
     },
-    model::{Error, ErrorCode},
+    runtime::files::RoomReader,
+    runtime::model::{Error, ErrorCode},
 };
 use serde_json::json;
 
@@ -103,7 +103,7 @@ fn latest_uses_the_last_complete_snapshot_in_the_indexed_session() -> anyhow::Re
     }
     fs::write(&head, format!("{WORLD};{:80}\n\0", ""))?;
     let meta = head.with_extension("meta");
-    fs::File::create(&meta)?.set_len(dst_server::files::MAX_FILE_BYTES as u64 + 1)?;
+    fs::File::create(&meta)?.set_len(dst_server::runtime::files::MAX_FILE_BYTES as u64 + 1)?;
     assert!(export_snapshots(&reader, &snapshots, &destination, &cancel).is_err());
     assert!(!destination.exists());
     fs::remove_file(meta)?;
@@ -224,5 +224,39 @@ async fn coordinated_export_keeps_the_bytes_read_before_a_rollback() -> anyhow::
         read_snapshot(&RoomReader::open(&export)?, &source, &fields)?,
         saved["Master"]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn seed_search_keeps_original_indices_and_preview_round_trips() -> dst_server::Result<()> {
+    use dst_server::maps::{self, ImageFormat, seeds};
+
+    let mut search = seeds::search_with(
+        3..32,
+        seeds::SearchOptions {
+            required_tasks: vec!["Frogs and bugs".into()],
+            required_layouts: vec!["Maxwell6".into()],
+            concurrency: std::num::NonZeroUsize::new(2).unwrap(),
+            ..Default::default()
+        },
+    );
+    let mut matches = std::collections::BTreeMap::new();
+    while let Some((index, result)) = search.next().await {
+        matches.insert(index, result?);
+    }
+    search.close().await?;
+    assert_eq!(matches, [(1, 4), (4, 7)].into());
+
+    let preview = seeds::preview(12346)?;
+    assert_ne!(preview.origin.stage, maps::MapStage::AtGeneration);
+    assert!(preview.render(ImageFormat::Png)?.starts_with(b"\x89PNG"));
+    let bytes = preview.encode()?;
+    let decoded = maps::decode(&bytes)?;
+    assert_eq!(preview.origin, decoded.origin);
+    assert_eq!(preview.compare(&decoded)?.terrain.unwrap().changed, 0);
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("preview.cbor");
+    std::fs::write(&file, bytes).unwrap();
+    assert_eq!(maps::read(file).await?, decoded);
     Ok(())
 }

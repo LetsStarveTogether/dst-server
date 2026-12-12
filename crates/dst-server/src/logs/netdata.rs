@@ -35,11 +35,11 @@ pub struct NetdataLogQuery {
     #[serde(default = "netdata_limit")]
     pub limit: usize,
 }
-fn netdata_limit() -> usize {
-    200
+pub(crate) fn netdata_limit() -> usize {
+    super::NETDATA_LIMIT
 }
 
-pub(super) fn userid_query<'a>(userid: &str, fields: impl IntoIterator<Item = &'a str>) -> String {
+pub(crate) fn userid_query<'a>(userid: &str, fields: impl IntoIterator<Item = &'a str>) -> String {
     let roles = fields
         .into_iter()
         .map(regex::escape)
@@ -65,69 +65,78 @@ impl NetdataLogQuery {
             query: None,
             userid: None,
             fields: Vec::new(),
-            limit: 200,
+            limit: super::NETDATA_LIMIT,
         }
     }
-    pub fn validate(&self) -> Result<()> {
-        ensure!(self.limit > 0, "Netdata limit must be positive");
-        if let Some(tenant) = &self.tenant {
-            ensure!(
-                !tenant.is_empty()
-                    && !matches!(tenant.as_str(), "." | "..")
-                    && !tenant.contains(['/', '\\', '\0']),
-                "Netdata tenant must be one directory name"
-            );
+    pub fn validate(&self) -> crate::Result<()> {
+        let invalid = |field, message| Err(crate::Error::invalid(field, message));
+
+        if self.limit == 0 {
+            return invalid("limit", "Netdata limit must be positive");
+        }
+        if let Some(tenant) = &self.tenant
+            && (matches!(tenant.as_str(), "" | "." | "..") || tenant.contains(['/', '\\', '\0']))
+        {
+            return invalid("tenant", "Netdata tenant must be one directory name");
         }
         if let Some(userid) = &self.userid {
             crate::events::types::validate_userid(userid)?;
-            ensure!(
-                self.query.is_none(),
-                "Netdata userid and query cannot be combined"
+            if self.query.is_some() {
+                return invalid("userid", "Netdata userid and query cannot be combined");
+            }
+        }
+        if self.until.is_some_and(|until| until <= self.since) {
+            return invalid("until", "Netdata query until must be later than since");
+        }
+        if self.service_namespace.is_some() && self.service_name.is_none() {
+            return invalid(
+                "service_namespace",
+                "Netdata service namespace requires a service name",
             );
         }
-        ensure!(
-            self.until.is_none_or(|until| until > self.since),
-            "Netdata query until must be later than since"
-        );
-        ensure!(
-            self.service_namespace.is_none() || self.service_name.is_some(),
-            "Netdata service namespace requires a service name"
-        );
-        for value in [&self.service_name, &self.query].into_iter().flatten() {
-            ensure!(!value.is_empty(), "Netdata arguments cannot be empty");
-        }
-        for value in [&self.service_name, &self.service_namespace, &self.query]
-            .into_iter()
-            .flatten()
-        {
-            ensure!(
-                !value.contains('\0'),
-                "Netdata arguments cannot contain NUL"
-            );
+        for (field, value) in [
+            ("service_name", &self.service_name),
+            ("service_namespace", &self.service_namespace),
+            ("query", &self.query),
+        ] {
+            let Some(value) = value else { continue };
+            if value.is_empty() && field != "service_namespace" {
+                return invalid(field, "Netdata arguments cannot be empty");
+            }
+            if value.contains('\0') {
+                return invalid(field, "Netdata arguments cannot contain NUL");
+            }
         }
         for (field, value) in &self.filters {
-            ensure!(
-                !field.is_empty() && field == field.trim() && value == value.trim(),
-                "Netdata filters cannot be empty or encode surrounding whitespace"
-            );
-            ensure!(
-                !field.contains([',', '=', '~', '\0']),
-                "Netdata filter fields cannot contain comma, '=', '~' or NUL"
-            );
-            ensure!(
-                !value.contains([',', '\0']),
-                "Netdata filter values cannot contain comma or NUL"
-            );
+            if field.is_empty() || field != field.trim() || value != value.trim() {
+                return invalid(
+                    "filters",
+                    "Netdata filters cannot be empty or encode surrounding whitespace",
+                );
+            }
+            if field.contains([',', '=', '~', '\0']) {
+                return invalid(
+                    "filters",
+                    "Netdata filter fields cannot contain comma, '=', '~' or NUL",
+                );
+            }
+            if value.contains([',', '\0']) {
+                return invalid(
+                    "filters",
+                    "Netdata filter values cannot contain comma or NUL",
+                );
+            }
         }
         for field in &self.fields {
-            ensure!(
-                !field.is_empty() && field == field.trim(),
-                "Netdata fields cannot be empty or encode surrounding whitespace"
-            );
-            ensure!(
-                !field.contains([',', '\0']),
-                "Netdata fields cannot contain comma or NUL"
-            );
+            if field.is_empty() || field != field.trim() {
+                return invalid(
+                    "fields",
+                    "Netdata fields cannot be empty or encode surrounding whitespace",
+                );
+            }
+            if field.contains([',', '\0']) {
+                return invalid("fields", "Netdata fields cannot contain comma or NUL");
+            }
         }
         Ok(())
     }
@@ -168,13 +177,14 @@ impl NetdataLogResult {
 
 #[derive(Debug, thiserror::Error)]
 #[error("{cause}: {diagnostics}")]
-pub(super) struct NetdataReadFailure {
+pub(crate) struct NetdataReadFailure {
     pub cause: String,
     pub diagnostics: String,
     pub truncated: bool,
 }
 
 pub struct NetdataLogs {
+    pub timeout: Duration,
     executable: PathBuf,
     stock_config: PathBuf,
     config: PathBuf,
@@ -188,7 +198,7 @@ impl Default for NetdataLogs {
             "/usr/lib/netdata/plugins.d/otel-plugin".into(),
             "/usr/lib/netdata/conf.d/otel.yaml".into(),
             "/etc/netdata/otel.yaml".into(),
-            1,
+            super::NETDATA_CONCURRENCY,
             RECORD_BYTES,
             OUTPUT_BYTES,
         )
@@ -200,36 +210,43 @@ impl NetdataLogs {
         executable: PathBuf,
         stock_config: PathBuf,
         config: PathBuf,
-        max_concurrency: usize,
+        concurrency: usize,
         max_record_bytes: usize,
         max_output_bytes: usize,
-    ) -> Result<Self> {
+    ) -> crate::Result<Self> {
         use std::os::unix::ffi::OsStrExt;
         for path in [&executable, &stock_config, &config] {
-            ensure!(
-                !path.as_os_str().is_empty() && !path.as_os_str().as_bytes().contains(&0),
-                "Netdata paths must be nonempty and cannot contain NUL"
-            );
+            if path.as_os_str().is_empty() || path.as_os_str().as_bytes().contains(&0) {
+                return Err(crate::Error::invalid(
+                    "path",
+                    "Netdata paths must be nonempty and cannot contain NUL",
+                ));
+            }
         }
-        ensure!(
-            max_concurrency > 0 && max_concurrency <= Semaphore::MAX_PERMITS,
-            "Netdata concurrency must be a positive supported integer"
-        );
-        ensure!(
-            max_record_bytes > 0 && max_output_bytes > 0,
-            "log output byte limits must be positive integers"
-        );
+        if !(1..=Semaphore::MAX_PERMITS).contains(&concurrency) {
+            return Err(crate::Error::invalid(
+                "concurrency",
+                "Netdata concurrency must be a positive supported integer",
+            ));
+        }
+        if max_record_bytes == 0 || max_output_bytes == 0 {
+            return Err(crate::Error::invalid(
+                "limit",
+                "log output byte limits must be positive integers",
+            ));
+        }
         Ok(Self {
             executable,
             stock_config,
             config,
             max_record_bytes,
             max_output_bytes,
-            semaphore: Arc::new(Semaphore::new(max_concurrency)),
+            timeout: super::DEFAULT_TIMEOUT,
+            semaphore: Arc::new(Semaphore::new(concurrency)),
         })
     }
 
-    pub fn command(&self, request: &NetdataLogQuery) -> Result<Vec<OsString>> {
+    pub fn command(&self, request: &NetdataLogQuery) -> crate::Result<Vec<OsString>> {
         request.validate()?;
         let mut stock = OsString::from("--stock-config=");
         stock.push(&self.stock_config);
@@ -283,13 +300,16 @@ impl NetdataLogs {
         Ok(command)
     }
 
-    pub async fn query(
+    pub async fn query(&self, request: &NetdataLogQuery) -> crate::Result<NetdataLogResult> {
+        self.query_with(request, self.timeout).await
+    }
+
+    pub async fn query_with(
         &self,
         request: &NetdataLogQuery,
-        completion_timeout: Duration,
-    ) -> Result<NetdataLogResult> {
-        self.query_cancellable(request, completion_timeout, pending())
-            .await
+        timeout: Duration,
+    ) -> crate::Result<NetdataLogResult> {
+        Ok(self.query_cancellable(request, timeout, pending()).await?)
     }
 
     /// Cancellation includes waiting for a slot and confirms any child is reaped.

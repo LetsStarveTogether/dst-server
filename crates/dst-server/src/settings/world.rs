@@ -683,6 +683,15 @@ impl WorldValues {
     }
 
     fn overlay(&mut self, patch: &Self) -> Result<()> {
+        match (&*self, patch) {
+            (Self::Forest(base), Self::LoadedForest(_)) => {
+                *self = Self::LoadedForest(Box::new(base.loaded()))
+            }
+            (Self::Cave(base), Self::LoadedCave(_)) => {
+                *self = Self::LoadedCave(Box::new(base.loaded()))
+            }
+            _ => {}
+        }
         match (self, patch) {
             (Self::World(_), Self::World(_)) => {}
             (Self::Forest(base), Self::Forest(patch)) => base.overlay(patch),
@@ -690,6 +699,8 @@ impl WorldValues {
             (Self::Quagmire(base), Self::Quagmire(patch)) => base.overlay(patch),
             (Self::LavaArena(base), Self::LavaArena(patch)) => base.overlay(patch),
             (Self::Custom(base), Self::Custom(patch)) => base.0.extend(patch.0.clone()),
+            (Self::LoadedForest(base), Self::Forest(patch)) => base.overlay(&patch.loaded()),
+            (Self::LoadedCave(base), Self::Cave(patch)) => base.overlay(&patch.loaded()),
             (Self::LoadedForest(base), Self::LoadedForest(patch)) => base.overlay(patch),
             (Self::LoadedCave(base), Self::LoadedCave(patch)) => base.overlay(patch),
             _ => bail!("cannot compose different world override kinds"),

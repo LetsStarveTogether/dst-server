@@ -3,7 +3,9 @@
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 use crate::{
-    host::{DEFAULT_LIFECYCLE_TIMEOUT, Host, HostOperation, LifecycleOptions, RoomOutcome},
+    host::{
+        BatchOptions, DEFAULT_LIFECYCLE_TIMEOUT, Host, HostOperation, LifecycleOptions, RoomOutcome,
+    },
     remote::{Credentials, Deployment, HostServer, Service},
     rooms::Room,
 };
@@ -22,6 +24,12 @@ pub struct Arguments {
     systemctl: PathBuf,
     #[arg(long, default_value = "journalctl", global = true)]
     journalctl: PathBuf,
+    /// Timeout for one systemctl command in seconds.
+    #[arg(long, global = true)]
+    command_timeout: Option<f64>,
+    /// Timeout for a finite journal query in seconds.
+    #[arg(long, global = true)]
+    log_timeout: Option<f64>,
     #[arg(long, global = true)]
     user: bool,
     #[command(subcommand)]
@@ -30,6 +38,9 @@ pub struct Arguments {
 
 #[derive(Args)]
 struct Selection {
+    /// A single room number.
+    #[arg(conflicts_with_all = ["all", "rooms"])]
+    number: Option<u16>,
     /// Room numbers, comma-separated lists or ascending ranges (000-299).
     #[arg(long = "room", conflicts_with = "all")]
     rooms: Vec<String>,
@@ -37,6 +48,8 @@ struct Selection {
     all: bool,
     #[arg(long)]
     template: Option<String>,
+    #[command(flatten)]
+    batch: BatchOptions,
 }
 
 #[derive(Args)]
@@ -93,11 +106,11 @@ impl Serve {
         let rooms = if self.all {
             None
         } else {
-            Some(super::numbers(&self.rooms)?)
+            Some(super::expand_numbers(&self.rooms)?)
         };
         let deployment = match self.token_file {
             Some(path) => Some(Deployment {
-                catalog: super::catalog(self.catalog.as_deref())?,
+                catalog: super::catalog(self.catalog.as_deref(), self.lst)?,
                 token: secret(path)?,
                 cluster_key: self.cluster_key_file.map(secret).transpose()?,
             }),
@@ -123,7 +136,7 @@ enum Command {
     /// Serve only explicitly permitted Host operations over mutually authenticated TLS.
     Serve(Serve),
     /// List discovered room services, preserving individual failures.
-    List,
+    List(BatchOptions),
     /// Show a room or a value addressed by JSON Pointer; secrets are redacted.
     Show {
         number: u16,
@@ -137,12 +150,19 @@ enum Command {
     /// Create rooms from a JSON array of complete room definitions.
     Provision {
         value: String,
+        #[command(flatten)]
+        batch: BatchOptions,
     },
     /// Create rooms from a catalog without overwriting existing rooms.
     Fleet {
-        /// JSON catalog. Defaults to the bundled LST fleet with its Steam group, port plan and private telemetry endpoint.
-        #[arg(long)]
+        /// Load deployment settings from this JSON catalog.
+        #[arg(long, conflicts_with = "lst", required_unless_present = "lst")]
         catalog: Option<PathBuf>,
+        /// Use the bundled LST Steam group, port plan and private telemetry endpoint.
+        #[arg(long)]
+        lst: bool,
+        #[command(flatten)]
+        batch: BatchOptions,
         #[arg(long = "room", conflicts_with = "all")]
         rooms: Vec<String>,
         #[arg(long)]
@@ -192,6 +212,9 @@ enum Command {
 }
 
 fn select(selection: &Selection) -> Result<Option<Vec<u16>>> {
+    if let Some(number) = selection.number {
+        return Ok(Some(vec![number]));
+    }
     ensure!(
         selection.all || !selection.rooms.is_empty() || selection.template.is_some(),
         "select --room, --template or --all explicitly"
@@ -223,37 +246,59 @@ async fn run_room(
     .await
 }
 
-async fn run_batch<T: Serialize + Send + 'static>(
-    job: impl Future<Output = Result<Vec<RoomOutcome<T>>>>,
+async fn send_batch<T: Serialize + Send + 'static>(
+    outcomes: Vec<RoomOutcome<T>>,
+    compact: bool,
+    shutdown: &mut super::ShutdownSignal,
+) -> Result<bool> {
+    let success = outcomes.iter().all(|outcome| outcome.result.is_ok());
+    shutdown.send(outcomes, compact).await?;
+    Ok(success)
+}
+
+async fn provision(
+    host: &Host,
+    definitions: &[Room],
+    batch: BatchOptions,
     compact: bool,
 ) -> Result<bool> {
-    super::until_signal(HOST_OPERATION, async {
-        let outcomes = job.await?;
-        let success = outcomes.iter().all(|outcome| outcome.result.is_ok());
-        super::send_json(outcomes, compact).await?;
-        Ok(success)
-    })
-    .await
+    let mut shutdown = super::ShutdownSignal::install()?;
+    let results = host
+        .provision_cancellable(definitions, batch, shutdown.cancelled())
+        .await?;
+    send_batch(results, compact, &mut shutdown).await
 }
 
 pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
     let quadlet_dir = match arguments.quadlet_dir {
         Some(directory) => directory,
-        None if arguments.user => std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| std::env::home_dir().map(|home| home.join(".config")))
-            .context("cannot locate the user Quadlet directory")?
-            .join("containers/systemd"),
-        None => PathBuf::from("/etc/containers/systemd"),
+        None => crate::management::default_quadlet_dir(arguments.user)?,
     };
     let mut host = Host::new(arguments.root, quadlet_dir);
     host.systemd.executable = arguments.systemctl;
     host.journals.executable = arguments.journalctl;
     host.systemd.user = arguments.user;
+    if let Some(timeout) = arguments.command_timeout {
+        host.systemd.command_timeout = crate::model::positive_duration("command_timeout", timeout)?;
+    }
+    if let Some(timeout) = arguments.log_timeout {
+        host.journals.timeout = crate::model::positive_duration("log_timeout", timeout)?;
+    }
     let (selection, operation) = match arguments.command {
         Command::Serve(serve) => return serve.run(host).await,
-        Command::List => return run_batch(host.list(), compact).await,
+        Command::List(batch) => {
+            let mut shutdown = super::ShutdownSignal::install()?;
+            let results = host
+                .batch_matching(
+                    None,
+                    &HostOperation::Status { game: false },
+                    None,
+                    batch,
+                    shutdown.cancelled(),
+                )
+                .await?;
+            return send_batch(results, compact, &mut shutdown).await;
+        }
         Command::Show { number, field } => {
             return run_room(host.load(number), field, compact).await;
         }
@@ -261,16 +306,18 @@ pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
             let room = Room::from_value(super::input(&value)?)?;
             return run_room(host.create(&room), None, compact).await;
         }
-        Command::Provision { value } => {
+        Command::Provision { value, batch } => {
             let definitions: Vec<Room> = serde_json::from_value(super::input(&value)?)?;
             ensure!(
                 !definitions.is_empty(),
                 "provide at least one room definition"
             );
-            return run_batch(host.provision(&definitions), compact).await;
+            return provision(&host, &definitions, batch, compact).await;
         }
         Command::Fleet {
             catalog,
+            lst,
+            batch,
             rooms: selected,
             all,
             token_file,
@@ -281,7 +328,7 @@ pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
         } => {
             let token = std::fs::read_to_string(token_file).context("reading token file")?;
             ensure!(!token.trim().is_empty(), "token file is empty");
-            let catalog = super::catalog(catalog.as_deref())?;
+            let catalog = super::catalog(catalog.as_deref(), lst)?;
             let selected = if all {
                 catalog.room_numbers()
             } else {
@@ -291,7 +338,7 @@ pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
             let mut definitions = Vec::new();
             for number in selected {
                 let mut definition =
-                    catalog.fleet_room(number, token.trim(), cluster_key.as_deref())?;
+                    catalog.fleet_room(number, Some(token.trim()), cluster_key.as_deref())?;
                 if let Some(image) = &image {
                     definition.deployment.image = image.clone();
                 }
@@ -303,7 +350,7 @@ pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
                 }
                 definitions.push(definition);
             }
-            return run_batch(host.provision(&definitions), compact).await;
+            return provision(&host, &definitions, batch, compact).await;
         }
         Command::Edit {
             selection,
@@ -344,16 +391,16 @@ pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
         }
     };
     let selected = select(&selection)?;
-    let batch = async {
-        let results = host
-            .batch_matching(
-                selected.as_deref(),
-                &operation,
-                selection.template.as_deref(),
-            )
-            .await?;
-        ensure!(!results.is_empty(), "no rooms matched the selection");
-        Ok(results)
-    };
-    run_batch(batch, compact).await
+    let mut shutdown = super::ShutdownSignal::install()?;
+    let results = host
+        .batch_matching(
+            selected.as_deref(),
+            &operation,
+            selection.template.as_deref(),
+            selection.batch,
+            shutdown.cancelled(),
+        )
+        .await?;
+    ensure!(!results.is_empty(), "no rooms matched the selection");
+    send_batch(results, compact, &mut shutdown).await
 }

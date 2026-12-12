@@ -3,7 +3,6 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -15,11 +14,9 @@ use serde::{
 
 use crate::{
     files::RoomReader,
-    maps::{self, ImageFormat, MapFields, RenderOptions},
+    maps::{self, ImageFormat, MapFields, RenderOptions, seeds},
 };
-use dst_worldgen::vanilla::{
-    StartingVariety, TaskSet, TerrainStage, choose_layouts, choose_tasks, surface_map,
-};
+use dst_worldgen::{GeneratedWorld, MapView, WorldKey, WorldValue};
 
 mod jobs;
 
@@ -44,7 +41,7 @@ struct Source {
 }
 
 impl Source {
-    async fn read(self, fields: MapFields) -> Result<maps::MapView> {
+    async fn read(self, fields: MapFields) -> Result<MapView> {
         maps::read_path(self.source, self.shard, self.snapshot, fields).await
     }
 }
@@ -86,12 +83,18 @@ enum Command {
         region: Option<String>,
     },
     /// Compare all vanilla world data in two generation-stage world files.
-    CompareGenerated { left: PathBuf, right: PathBuf },
+    CompareGenerated {
+        left: PathBuf,
+        right: PathBuf,
+        /// Include generation metadata, the saved starting season and world overrides.
+        #[arg(long)]
+        details: bool,
+    },
     /// Ask a running room for one coordinated save, then read all its shards.
     Refresh {
         room: PathBuf,
-        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
-        timeout: u64,
+        #[arg(long, default_value_t = crate::model::COMMAND_TIMEOUT)]
+        timeout: f64,
         /// Copy the exact files and their metadata to a new directory.
         #[arg(long)]
         snapshots: Option<PathBuf>,
@@ -107,27 +110,29 @@ enum Command {
     Generate(jobs::Single),
     /// Generate rooms from a JSON Lines seed file and emit indexed results as JSON Lines.
     GenerateMany(jobs::Batch),
-    /// Build the mainland and lunar region story graphs for a small vanilla surface without roads.
+    /// Generate a complete surface, including retries.
+    GenerateSurface(jobs::OneMap),
+    /// Generate a complete cave, including retries.
+    GenerateCave(jobs::OneMap),
+    /// Analyze tasks, layouts and first-attempt terrain.
+    #[command(subcommand)]
+    Seeds(SeedCommand),
+}
+
+#[derive(Subcommand)]
+enum SeedCommand {
+    /// Build the mainland and lunar region story graphs.
     SurfaceStory { seed: u32 },
-    /// Compute the small cave's first room graph and layout assignments.
+    /// Compute the cave's first room graph and layout assignments.
     CaveStory { seed: u32 },
-    /// Return road control points in tile coordinates on the first small surface attempt.
+    /// Return road control points in tile coordinates on the first surface attempt.
     SurfaceRoads { seed: u32 },
-    /// Compute both lunar bridges and the final site positions on a small vanilla surface without roads.
+    /// Compute both lunar bridges and the final site positions.
     SurfaceSites { seed: u32 },
-    /// Generate and render a complete vanilla surface, including retries.
-    SurfaceWorld {
-        seed: u32,
-        /// Optional room configuration for supported gameplay settings.
-        #[arg(long)]
-        source: Option<PathBuf>,
-        #[command(flatten)]
-        view: ViewOutput,
-    },
-    /// Preview a small roadless surface. Defaults to the land connection stage.
-    SurfaceTerrain(Terrain),
-    /// Preview a small cave from terrain conversion through maze and room population.
-    CaveTerrain(Terrain),
+    /// Project terrain from the first attempt without retrying.
+    Preview(Terrain),
+    /// Emit seeds satisfying all required tasks and layouts, one match per line.
+    Search(jobs::Search),
     /// Run vanilla prefab swaps and task selection from a seed.
     ChooseTasks(VanillaOptions),
     /// Allocate layouts to vanilla tasks with the default layout density.
@@ -137,9 +142,12 @@ enum Command {
 #[derive(Args)]
 struct Terrain {
     seed: u32,
+    /// Preview the cave instead of the surface.
+    #[arg(long)]
+    cave: bool,
     /// The world generation stage at which to take the map.
-    #[arg(long, value_parser = parse_option::<TerrainStage>)]
-    stage: Option<TerrainStage>,
+    #[arg(long, value_parser = parse_option::<seeds::TerrainStage>)]
+    stage: Option<seeds::TerrainStage>,
     #[command(flatten)]
     view: ViewOutput,
 }
@@ -166,38 +174,8 @@ struct Drawing {
     embed_map: bool,
 }
 
-impl Terrain {
-    async fn show(
-        self,
-        fields: MapFields,
-        compact: bool,
-        project: fn(u32, TerrainStage, &MapFields) -> Result<maps::MapView>,
-    ) -> Result<()> {
-        self.view
-            .show(fields, compact, move |fields| {
-                project(
-                    self.seed,
-                    self.stage.unwrap_or(TerrainStage::Connected),
-                    fields,
-                )
-            })
-            .await
-    }
-}
-
 impl ViewOutput {
-    async fn show(
-        self,
-        mut fields: MapFields,
-        compact: bool,
-        project: impl FnOnce(&MapFields) -> Result<maps::MapView> + Send + 'static,
-    ) -> Result<()> {
-        let options = self.drawing.options(&mut fields)?;
-        tokio::task::spawn_blocking(move || self.write(project(&fields)?, &options, compact))
-            .await?
-    }
-
-    fn write(&self, map: maps::MapView, options: &RenderOptions, compact: bool) -> Result<()> {
+    fn write(&self, map: MapView, options: &RenderOptions, compact: bool) -> Result<()> {
         if let Some(path) = &self.output {
             write_map(path, &map, options)?;
         }
@@ -212,21 +190,23 @@ impl ViewOutput {
 #[derive(Args)]
 struct VanillaOptions {
     seed: u32,
-    #[arg(long, default_value = "default")]
-    task_set: String,
-    #[arg(long, default_value = "default")]
-    starting_variety: String,
+    #[arg(long, value_parser = parse_option::<seeds::TaskSet>)]
+    task_set: Option<seeds::TaskSet>,
+    #[arg(long, value_parser = parse_option::<seeds::StartingVariety>)]
+    starting_variety: Option<seeds::StartingVariety>,
 }
 
 impl VanillaOptions {
     fn selection<T: Serialize>(
         self,
         compact: bool,
-        select: fn(u32, TaskSet, StartingVariety) -> Result<T>,
+        select: fn(u32, seeds::SelectionOptions) -> crate::Result<T>,
     ) -> Result<()> {
-        let task = parse_option(&self.task_set)?;
-        let variety = parse_option(&self.starting_variety)?;
-        super::emit(&select(self.seed, task, variety)?, compact)
+        let options = seeds::SelectionOptions {
+            task_set: self.task_set.unwrap_or_default(),
+            starting_variety: self.starting_variety.unwrap_or_default(),
+        };
+        super::emit(&select(self.seed, options)?, compact)
     }
 }
 
@@ -242,7 +222,7 @@ struct MapSummary {
     tile_names: BTreeMap<u16, String>,
 }
 
-fn summary(map: maps::MapView) -> MapSummary {
+fn summary(map: MapView) -> MapSummary {
     MapSummary {
         origin: map.origin,
         width: map.width,
@@ -285,7 +265,7 @@ struct ExportReceipt {
     snapshots: Vec<maps::SnapshotRef>,
 }
 
-fn write_map(output: &Path, map: &maps::MapView, options: &RenderOptions) -> Result<()> {
+fn write_map(output: &Path, map: &MapView, options: &RenderOptions) -> Result<()> {
     let extension = output
         .extension()
         .and_then(|s| s.to_str())
@@ -320,6 +300,56 @@ impl Drawing {
         fields.prefabs.extend(options.prefabs.iter().cloned());
         Ok(options)
     }
+}
+
+fn generation_details(path: &Path, bytes: &[u8]) -> Result<serde_json::Value> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let companion = RoomReader::open(parent)?
+        .read_optional_text(
+            path.with_extension("meta")
+                .file_name()
+                .context("missing filename")?,
+        )?
+        .as_deref()
+        .map(crate::lua::parse_return_table)
+        .transpose()?;
+    let mut world = GeneratedWorld::from_bytes(bytes)?;
+    let meta = world
+        .fields
+        .remove("meta")
+        .context("missing meta")?
+        .json()?;
+    let network = world
+        .fields
+        .remove("world_network")
+        .context("missing world_network")?
+        .json()?;
+    let season = network
+        .pointer("/persistdata/seasons/season")
+        .context("missing initial season")?;
+    let Some(WorldValue::Table(mut map)) = world.fields.remove("map") else {
+        anyhow::bail!("missing map");
+    };
+    let Some(WorldValue::Table(mut topology)) = map.remove(&WorldKey::Name("topology".into()))
+    else {
+        anyhow::bail!("missing map.topology");
+    };
+    let overrides = topology
+        .remove(&WorldKey::Name("overrides".into()))
+        .context("missing map.topology.overrides")?
+        .json()?;
+    let mut details = serde_json::json!({
+        "meta": meta, "season": season, "overrides": overrides, "companion": companion,
+    });
+    for name in ["name", "prefab", "width", "height"] {
+        if let Some(value) = map.remove(&WorldKey::Name(name.into())) {
+            details[name] = value.json()?;
+        }
+    }
+    Ok(details)
 }
 
 pub(super) async fn run(args: Arguments, compact: bool) -> Result<()> {
@@ -376,13 +406,21 @@ pub(super) async fn run(args: Arguments, compact: bool) -> Result<()> {
                 super::emit(&left.compare(&right, &fields)?, compact)
             }
         }
-        Command::CompareGenerated { left, right } => super::emit(
-            &maps::compare_generated(
-                &maps::read_world_bytes(&left)?,
-                &maps::read_world_bytes(&right)?,
-            )?,
-            compact,
-        ),
+        Command::CompareGenerated {
+            left,
+            right,
+            details,
+        } => {
+            let left_bytes = maps::read_world_bytes(&left)?;
+            let right_bytes = maps::read_world_bytes(&right)?;
+            let mut report =
+                serde_json::to_value(maps::compare_generated(&left_bytes, &right_bytes)?)?;
+            if details {
+                report["left"] = generation_details(&left, &left_bytes)?;
+                report["right"] = generation_details(&right, &right_bytes)?;
+            }
+            super::emit(&report, compact)
+        }
         Command::Refresh {
             room,
             timeout,
@@ -392,7 +430,7 @@ pub(super) async fn run(args: Arguments, compact: bool) -> Result<()> {
                 let maps = maps::refresh_room(
                     room,
                     fields,
-                    Duration::from_secs(timeout),
+                    crate::model::positive_duration("timeout", timeout)?,
                     snapshots.as_deref(),
                 )
                 .await?;
@@ -414,46 +452,69 @@ pub(super) async fn run(args: Arguments, compact: bool) -> Result<()> {
                     snapshots: selected,
                 })
             });
-            jobs::consume(export, compact, |_, receipt| receipt.map(SortedKeys)).await
-        }
-        Command::Generate(job) => job.run(fields, compact).await,
-        Command::GenerateMany(jobs) => jobs.run(fields).await,
-        Command::SurfaceStory { seed } => {
-            super::emit(&dst_worldgen::vanilla::story::surface_story(seed)?, compact)
-        }
-        Command::CaveStory { seed } => {
-            super::emit(&dst_worldgen::vanilla::story::cave_story(seed)?, compact)
-        }
-        Command::SurfaceRoads { seed } => {
-            super::emit(&dst_worldgen::vanilla::story::surface_roads(seed)?, compact)
-        }
-        Command::SurfaceSites { seed } => {
-            super::emit(&crate::worldgen::surface_sites(seed, || Ok(()))?, compact)
-        }
-        Command::SurfaceWorld { seed, source, view } => {
-            view.show(fields, compact, move |fields| {
-                let source = source
-                    .as_deref()
-                    .map(crate::worldgen::read_vanilla_room)
-                    .transpose()?;
-                Ok(crate::worldgen::generate_surface(
-                    seed,
-                    source.as_ref(),
-                    fields,
-                    None,
-                    Default::default(),
-                )?
-                .map)
+            jobs::consume(export, compact, |_, receipt| {
+                receipt.map(SortedKeys).map(Some)
             })
             .await
         }
-        Command::SurfaceTerrain(options) => options.show(fields, compact, surface_map).await,
-        Command::CaveTerrain(options) => {
+        Command::Generate(job) => job.run(fields, compact).await,
+        Command::GenerateMany(jobs) => jobs.run(fields).await,
+        Command::GenerateSurface(options) => {
             options
-                .show(fields, compact, dst_worldgen::vanilla::cave_map)
+                .run(fields, compact, maps::GenerateOptions::surface)
                 .await
         }
-        Command::ChooseTasks(options) => options.selection(compact, choose_tasks),
-        Command::ChooseLayouts(options) => options.selection(compact, choose_layouts),
+        Command::GenerateCave(options) => {
+            options
+                .run(fields, compact, maps::GenerateOptions::cave)
+                .await
+        }
+        Command::Seeds(command) => command.run(fields, compact).await,
+    }
+}
+
+impl SeedCommand {
+    async fn run(self, fields: MapFields, compact: bool) -> Result<()> {
+        match self {
+            Self::SurfaceStory { seed } => {
+                super::emit(&dst_worldgen::vanilla::story::surface_story(seed)?, compact)
+            }
+            Self::CaveStory { seed } => {
+                super::emit(&dst_worldgen::vanilla::story::cave_story(seed)?, compact)
+            }
+            Self::SurfaceRoads { seed } => {
+                super::emit(&dst_worldgen::vanilla::story::surface_roads(seed)?, compact)
+            }
+            Self::SurfaceSites { seed } => {
+                super::emit(&crate::worldgen::surface_sites(seed, || Ok(()))?, compact)
+            }
+            Self::Preview(Terrain {
+                seed,
+                cave,
+                stage,
+                view,
+            }) => {
+                let mut options = seeds::PreviewOptions {
+                    cave,
+                    fields,
+                    ..Default::default()
+                };
+                if let Some(stage) = stage {
+                    options.stage = stage;
+                }
+                let drawing = view.drawing.options(&mut options.fields)?;
+                tokio::task::spawn_blocking(move || {
+                    view.write(
+                        seeds::preview_with(seed, options)?.into_inner(),
+                        &drawing,
+                        compact,
+                    )
+                })
+                .await?
+            }
+            Self::Search(search) => search.run().await,
+            Self::ChooseTasks(options) => options.selection(compact, seeds::choose_tasks_with),
+            Self::ChooseLayouts(options) => options.selection(compact, seeds::choose_layouts_with),
+        }
     }
 }

@@ -1,9 +1,9 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use dst_server::{
-    driver::{DriverEvent, DriverEventKind},
-    model::MAX_SAFE_INTEGER,
-    telemetry::{LogEvent, TelemetryConfig},
+    runtime::driver::{DriverEvent, DriverEventKind},
+    runtime::model::MAX_SAFE_INTEGER,
+    runtime::telemetry::{LogEvent, TelemetryConfig},
 };
 use opentelemetry_proto::tonic::common::v1::any_value::Value as Proto;
 use serde_json::json;

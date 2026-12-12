@@ -1,4 +1,6 @@
+use super::importing::import_cluster;
 use super::*;
+use crate::settings::ClusterConfig;
 use crate::{files::RoomLock, lua};
 use ::zip::{ZipWriter, write::SimpleFileOptions};
 use std::io::{Read, Write};
@@ -48,7 +50,9 @@ fn successive_exports_have_unique_names() {
 #[tokio::test]
 async fn forge_export_preserves_empty_mod_settings_and_its_level() {
     let source = tempfile::tempdir().unwrap();
-    let cluster = crate::rooms::build_template("forge", 1, "", None, None).unwrap();
+    let cluster = crate::rooms::Catalog::lst()
+        .validated_template("forge", 1, None, None, None)
+        .unwrap();
     let mut room = RoomLock::try_acquire(source.path()).unwrap();
     cluster
         .save(
@@ -161,7 +165,7 @@ async fn custom_presets_follow_the_export_configuration_and_fail_closed() -> Res
     )?;
     fs::write(directory.join("CUSTOM_FROST.wsp"), PRESET)?;
     let mut export = options();
-    export.configuration = Some(original);
+    export.configuration = Some(original.into());
     let archive = prepare(&room, 1, &export)?;
     assert!(
         !archive
@@ -197,7 +201,7 @@ async fn custom_presets_follow_the_export_configuration_and_fail_closed() -> Res
             .keys()
             .any(|p| p.starts_with("forest/save/world_presets"))
     );
-    export.configuration = Some(custom);
+    export.configuration = Some(custom.into());
     let archive = prepare(&room, 1, &export)?;
     for ext in ["wgp", "wsp"] {
         let member = PathBuf::from(format!("forest/save/world_presets/CUSTOM_FROST.{ext}"));
@@ -260,8 +264,15 @@ async fn apply_import_replaces_cumulative_layers_and_preserves_other_files() {
         .unwrap();
         let cluster_ini = fs::read_to_string(target.path().join("cluster.ini"))
             .unwrap()
-            .replace("Shared", "Existing");
+            .replace("Shared", "Existing")
+            .replace("private-password", "local-password")
+            .replace(
+                "steam_group_id = 123",
+                "steam_group_id = 456\nsteam_group_admins = true",
+            );
         fs::write(target.path().join("cluster.ini"), cluster_ini).unwrap();
+        fs::write(target.path().join("whitelist.txt"), b"KU_abcdef12\n").unwrap();
+        fs::write(target.path().join("blocklist.txt"), b"KU_abcdef13\n").unwrap();
         fs::write(
             target.path().join("Surface/modoverrides.lua"),
             b"return {local_mod={enabled=true}}",
@@ -303,6 +314,13 @@ async fn apply_import_replaces_cumulative_layers_and_preserves_other_files() {
         let cache_inode = fs::metadata(&cache).unwrap().ino();
 
         let configuration = imported.apply(target.path(), level).unwrap();
+        let settings = configuration.data().settings();
+        assert_eq!(
+            settings.cluster_password().as_deref(),
+            Some("local-password")
+        );
+        assert_eq!(settings.steam_group_id(), 456);
+        assert!(settings.steam_group_only() && settings.steam_group_admins());
         let presets = target.path().join("Surface/save/world_presets");
         assert_eq!(
             fs::read(presets.join("preset")).unwrap(),
@@ -394,12 +412,10 @@ async fn apply_import_replaces_cumulative_layers_and_preserves_other_files() {
             );
             assert!(!target.path().join("Surface/leveldataoverride.lua").exists());
             assert!(!target.path().join("Below/worldgenoverride.lua").exists());
+            // A restored configuration describes the files on disk, with removed overrides absent.
             let shards = &configuration.as_value()["shards"];
-            assert_eq!(
-                shards["Surface"].get("level"),
-                Some(&serde_json::Value::Null)
-            );
-            assert_eq!(shards["Below"].get("world"), Some(&serde_json::Value::Null));
+            assert!(shards["Surface"].get("level").is_none());
+            assert!(shards["Below"].get("world").is_none());
         }
         assert_eq!(
             configuration.resolved()["settings"]["cluster_name"],
@@ -1011,7 +1027,9 @@ async fn applying_worlds_checks_the_event_game_mode_that_the_destination_keeps()
         let target = saved_room_with_mode(to);
         let replaced = ExportOptions {
             configuration: Some(
-                ClusterConfig::load(&RoomReader::open(target.path()).unwrap()).unwrap(),
+                ClusterConfig::load(&RoomReader::open(target.path()).unwrap())
+                    .unwrap()
+                    .into(),
             ),
             ..options()
         };
@@ -1718,6 +1736,33 @@ async fn import_uses_explicit_settings_and_rejects_ambiguous_master_roles() {
         .err()
         .unwrap();
     assert!(error.to_string().contains("secondary shards"), "{error:#}");
+}
+
+#[tokio::test]
+async fn archive_generation_reads_native_settings_and_presets_without_progress() -> Result<()> {
+    let source = cluster();
+    add_secondary(source.path());
+    custom_settings(source.path());
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("room.zip");
+    let mut input = zip_archive(&tree(source.path()));
+    input.rewind()?;
+    std::io::copy(&mut input, &mut File::create(&path)?)?;
+    let save = crate::saves::Save::open_archive(path).await?;
+    let config = save.config()?;
+    assert_eq!(
+        config.settings.cluster_key().as_deref(),
+        Some("private-key")
+    );
+    assert!(config.shards["underground"].settings.encode_user_path());
+    let files = save.files().unwrap();
+    assert_eq!(
+        files[Path::new("forest/save/world_presets/CUSTOM_冬 日.wsp")],
+        PRESET
+    );
+    assert!(!files.keys().any(|p| p.starts_with("forest/save/session")));
+    assert!(!files.contains_key(Path::new("cluster_token.txt")));
+    Ok(())
 }
 
 #[tokio::test]
@@ -2570,31 +2615,44 @@ async fn round_trip_preserves_native_progress_and_removes_targeted_credentials()
         if client {
             add_secondary(root.path());
         }
+        let ini = root.path().join("cluster.ini");
+        fs::write(
+            &ini,
+            fs::read_to_string(&ini)
+                .unwrap()
+                .replace("[NETWORK]", "[NETWORK]\nwhitelist_slots = 20"),
+        )
+        .unwrap();
+        // The index supplies false by default. An explicit server.ini must win.
+        let server = root.path().join("forest/server.ini");
+        let encoding = if source_encoded {
+            "encode_user_path = true"
+        } else {
+            ""
+        };
+        fs::write(
+            &server,
+            fs::read_to_string(&server)
+                .unwrap()
+                .replace("encode_user_path = false", encoding),
+        )
+        .unwrap();
         if source_encoded {
-            let server = root.path().join("forest/server.ini");
-            fs::write(
-                &server,
-                fs::read_to_string(&server)
-                    .unwrap()
-                    .replace("encode_user_path = false", "encode_user_path = true"),
-            )
-            .unwrap();
             let session = root.path().join("forest/save/session/0123456789ABCDEF");
             fs::rename(
                 session.join("KU_ABCDEFG__"),
                 session.join(encode_klei_id("KU_ABCDEFG_").unwrap()),
             )
             .unwrap();
-            let index = root.path().join("forest/save/shardindex");
-            fs::write(
-                &index,
-                fs::read_to_string(&index)
-                    .unwrap()
-                    .replace("encode_user_path=false", "encode_user_path=true"),
-            )
-            .unwrap();
         }
         let index_path = root.path().join("forest/save/shardindex");
+        fs::write(
+            &index_path,
+            fs::read_to_string(&index_path)
+                .unwrap()
+                .replace("server={", "server={max_players=32,"),
+        )
+        .unwrap();
         let before = fs::read(&index_path).unwrap();
         let lock = RoomLock::try_acquire(root.path()).unwrap();
         let options = if client {
@@ -2682,9 +2740,9 @@ async fn round_trip_preserves_native_progress_and_removes_targeted_credentials()
         )
         .unwrap();
         let expected_server = if client {
-            serde_json::json!({"name":"Shared","description":"","privacy_type":0,"encode_user_path":true})
+            serde_json::json!({"name":"Shared","description":"","privacy_type":0,"encode_user_path":true,"max_players":32})
         } else {
-            serde_json::json!({"privacy_type":0,"encode_user_path":source_encoded})
+            serde_json::json!({"privacy_type":0,"encode_user_path":source_encoded,"max_players":32})
         };
         assert_eq!(index["server"], expected_server);
         assert_eq!(index["world"]["password"], "world-progress");
@@ -2705,6 +2763,7 @@ async fn round_trip_preserves_native_progress_and_removes_targeted_credentials()
         let ini = String::from_utf8_lossy(&files[&format!("{directory}/cluster.ini")]);
         assert!(!ini.contains("steam_group"));
         assert!(ini.contains(&format!("cluster_key = {key}")));
+        assert!(ini.contains("whitelist_slots = 20") && ini.contains("max_players = 32"));
         let ini = String::from_utf8_lossy(&files[&format!("{prefix}/server.ini")]);
         assert!(ini.contains(&format!("encode_user_path = {}", client || source_encoded)));
         if client {
@@ -2783,7 +2842,7 @@ fn client_export_fills_missing_master_slot_strings() -> Result<()> {
     config["settings"]["cluster_description"] = "Lobby".into();
     let options = ExportOptions {
         client_compatible: true,
-        configuration: Some(ClusterConfig::from_value(config)?),
+        configuration: Some(ClusterConfig::from_value(config)?.into()),
         ..Default::default()
     };
     for (fields, name, description) in [
@@ -2827,7 +2886,7 @@ async fn customized_configuration_preserves_topology_and_native_source_encoding(
     value["settings"]["cluster_name"] = "Customized archive".into();
     value["shards"]["forest"]["settings"]["encode_user_path"] = true.into();
     let mut options = ExportOptions {
-        configuration: Some(ClusterConfig::from_value(value.clone()).unwrap()),
+        configuration: Some(ClusterConfig::from_value(value.clone()).unwrap().into()),
         ..options()
     };
     let error = prepare(&lock, 1, &options).err().unwrap();
@@ -2839,7 +2898,7 @@ async fn customized_configuration_preserves_topology_and_native_source_encoding(
     options.client_compatible = true;
     options.room_id = None;
     value["shards"]["underground"]["settings"]["id"] = 4.into();
-    options.configuration = Some(ClusterConfig::from_value(value.clone()).unwrap());
+    options.configuration = Some(ClusterConfig::from_value(value.clone()).unwrap().into());
     assert!(
         prepare(&lock, 1, &options)
             .err()
@@ -2848,7 +2907,7 @@ async fn customized_configuration_preserves_topology_and_native_source_encoding(
             .contains("source shard ID")
     );
     value["shards"]["underground"]["settings"]["id"] = 2.into();
-    options.configuration = Some(ClusterConfig::from_value(value.clone()).unwrap());
+    options.configuration = Some(ClusterConfig::from_value(value.clone()).unwrap().into());
     let files = contents(
         prepare(&lock, 1, &options)
             .unwrap()
@@ -2874,7 +2933,7 @@ async fn customized_configuration_preserves_topology_and_native_source_encoding(
         .remove("forest")
         .unwrap();
     value["shards"]["different-world"] = shard;
-    options.configuration = Some(ClusterConfig::from_value(value).unwrap());
+    options.configuration = Some(ClusterConfig::from_value(value).unwrap().into());
     let error = prepare(&lock, 1, &options).err().unwrap();
     assert!(error.to_string().contains("source shard topology"));
 
@@ -3347,6 +3406,9 @@ async fn import_uses_custom_preset_bases_instead_of_stale_indexed_levels() -> Re
             )?;
         }
     }
+    let config = crate::config::ClusterConfig::from_dir(root.path())?;
+    assert!(config.shards["Top"].settings.is_master());
+    assert!(!config.shards["Bottom"].settings.is_master());
     for input in [
         ImportSource::Path(root.path().into()),
         ImportSource::Archive(zip_archive(&tree(root.path()))),

@@ -253,6 +253,7 @@
     "portal_spawnrate": "default",
     "portalresurection": "none",
     "powder_monkey_portalrate": "default",
+    "prefabswaps_start": "default",
     "rabbits": "default",
     "rabbits_setting": "default",
     "reeds": "default",

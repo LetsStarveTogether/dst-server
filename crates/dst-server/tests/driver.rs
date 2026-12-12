@@ -2,12 +2,12 @@
 use std::{path::PathBuf, time::Duration};
 
 use dst_server::{
-    driver::{
+    runtime::ProcessSpec,
+    runtime::driver::{
         ControlEvent, ControlFailureReason, Driver, DriverErrorCode, DriverEventKind,
         DriverEventSender, DriverEvents, DriverState,
     },
-    process::ProcessSpec,
-    telemetry::LogEvent,
+    runtime::telemetry::LogEvent,
 };
 use serde_json::json;
 use tokio::{

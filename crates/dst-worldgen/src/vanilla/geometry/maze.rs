@@ -218,9 +218,8 @@ mod tests {
 
     use super::*;
     use crate::vanilla::{
-        cave_story,
         geometry::site_cells,
-        tests::{hex, tile_digest},
+        tests::{hex, small_cave_story, tile_digest},
     };
 
     #[test]
@@ -257,7 +256,7 @@ mod tests {
         patch_digest: &str,
         next: u32,
     ) -> Result<()> {
-        let story = cave_story(seed)?;
+        let story = small_cave_story(seed)?;
         let frame = story.terrain_frame()?;
         let cells = site_cells(frame.side, &frame.sites)?;
         let positions = frame.sites.iter().map(|s| [s.x as f32, s.y as f32]);

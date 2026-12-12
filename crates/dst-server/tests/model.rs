@@ -1,11 +1,15 @@
-use dst_server::host::HostOperation;
-use dst_server::model::{
+use dst_server::runtime::host::HostOperation;
+use dst_server::runtime::model::{
     Countdown, CountdownParameter, EntityRef, Envelope, ErrorCode, MAX_SAFE_INTEGER, Request,
     Scope, SessionIdentity, Target, describe,
 };
 use serde_json::{Value, json};
 
-fn call(target: Target, method: &str, arguments: Value) -> dst_server::model::Result<Envelope> {
+fn call(
+    target: Target,
+    method: &str,
+    arguments: Value,
+) -> dst_server::runtime::model::Result<Envelope> {
     Envelope::from_json(
         &serde_json::to_vec(&json!({
             "target": target, "request": { "method": method, "arguments": arguments }
@@ -76,7 +80,7 @@ fn configuration_field_edits_validate_scope_and_paths() {
 }
 
 #[test]
-fn configure_preserves_sparse_fields_and_secrets_but_redacts_debug_output() {
+fn configuration_requests_mask_secrets_in_public_output() {
     let configuration = json!({
         "token":"local-token",
         "settings":{"cluster_key":"shared-key","cluster_password":"room-password","cluster_name":null},
@@ -89,12 +93,31 @@ fn configure_preserves_sparse_fields_and_secrets_but_redacts_debug_output() {
     )
     .unwrap()
     .request;
-    let arguments = json!({"configuration":configuration,"replace_permissions":false});
-    assert_eq!(request.arguments().unwrap(), arguments);
-    assert_eq!(json!(request)["arguments"], arguments);
-    let debug = format!("{request:?}");
-    for secret in ["local-token", "shared-key", "room-password"] {
-        assert!(!debug.contains(secret));
+    let Request::Configure {
+        configuration: data,
+        ..
+    } = &request
+    else {
+        panic!("expected configure")
+    };
+    assert_eq!(data.to_value(), configuration);
+    let edits = Request::EditConfiguration {
+        changes: vec![
+            ("/cluster/token".into(), json!("local-token")),
+            (
+                "/cluster/settings".into(),
+                configuration["settings"].clone(),
+            ),
+        ],
+        unset: vec![],
+    };
+    for request in [request, edits] {
+        let arguments = request.arguments().unwrap();
+        assert_eq!(json!(request)["arguments"], arguments);
+        for secret in ["local-token", "shared-key", "room-password"] {
+            assert!(!arguments.to_string().contains(secret));
+            assert!(!format!("{request:?}").contains(secret));
+        }
     }
 }
 
@@ -219,7 +242,7 @@ fn gentleman_shutdown_rejects_invalid_messages_and_durations_before_dispatch() {
         json!({"message":""}),
         json!({"message":" \n\t\u{3000}"}),
         json!({"message":"a\0b"}),
-        json!({"message":"a".repeat(dst_server::model::MAX_SOURCE_BYTES + 1)}),
+        json!({"message":"a".repeat(dst_server::runtime::model::MAX_SOURCE_BYTES + 1)}),
         json!({"message":"\\".repeat(2048)}),
         json!({"message":"closing","interval":0}),
         json!({"message":"closing","interval":f64::MIN_POSITIVE}),
@@ -562,7 +585,7 @@ fn registry_is_the_discovery_contract_for_every_method() {
     let mut seen = std::collections::HashSet::new();
     let room = describe(Scope::Room);
     let shard = describe(Scope::Shard);
-    for method in dst_server::model::METHODS {
+    for method in dst_server::runtime::model::METHODS {
         assert!(seen.insert(method.name));
         let description = method.description();
         let mut arguments = serde_json::Map::new();
@@ -640,7 +663,8 @@ fn countdown_templates_reject_execution_and_preserve_literal_braces() {
         let error = notice.validate().unwrap_err();
         assert_eq!(error.details()["field"], "notice.template");
         for remaining in [0.0, f64::NAN] {
-            let failure = dst_server::policy::render_countdown(&notice, remaining).unwrap_err();
+            let failure =
+                dst_server::runtime::policy::render_countdown(&notice, remaining).unwrap_err();
             assert_eq!(failure.downcast_ref(), Some(&error));
         }
     }

@@ -14,6 +14,25 @@ pub enum GenerationCheckpoint<'a> {
     Progress,
 }
 
+/// All native attempts for a seed were rejected. The final rejection remains the error's cause.
+#[derive(Debug)]
+pub struct GenerationExhausted {
+    pub seed: u32,
+    pub attempts: u8,
+}
+
+impl fmt::Display for GenerationExhausted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "world generation rejected all five attempts for seed {}",
+            self.seed
+        )
+    }
+}
+
+impl std::error::Error for GenerationExhausted {}
+
 /// A vanilla check explicitly rejected this attempt and returned `nil` to GenerateNew.
 #[derive(Debug)]
 pub(in crate::vanilla) struct AttemptRejected(pub(in crate::vanilla) String);
@@ -61,8 +80,9 @@ pub(in crate::vanilla) fn run_attempts<T>(
         match result {
             Err(error) if error.is::<AttemptRejected>() => {
                 if attempt == 5 {
-                    return Err(error).with_context(|| {
-                        format!("world generation rejected all five attempts for seed {seed}")
+                    return Err(error).context(GenerationExhausted {
+                        seed,
+                        attempts: attempt,
                     });
                 }
                 attempt += 1;
@@ -81,8 +101,8 @@ pub(in crate::vanilla) fn run_attempts<T>(
 mod tests {
     use super::*;
     use crate::vanilla::{
-        options::SMALL_SIDE,
         story::{ground, story_from_level, terrain},
+        tests::SMALL_SURFACE,
     };
 
     #[test]
@@ -190,7 +210,7 @@ mod tests {
                 Ok(())
             },
             |level, _, rng| {
-                let story = story_from_level(level, SMALL_SIDE, rng)?;
+                let story = story_from_level(level, &SMALL_SURFACE, rng)?;
                 terrain::with_story(&story, rng, &|| Ok(()), |connected, _, terrain, rng| {
                     let mut map = terrain.bake(story.seed, rng);
                     ground::place(connected, terrain, &mut map, rng, 1, false)?;

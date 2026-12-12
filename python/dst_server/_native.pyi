@@ -1,48 +1,33 @@
 import builtins
-from collections.abc import Awaitable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from os import PathLike
 from pathlib import Path
 from typing import Any, Literal, SupportsIndex
 
-from .events import GameEvent, SubscriptionBatch
-from .external import (
-    KleiEndpoints,
-    Lobby,
-    LobbyFilter,
-    LobbyQuery,
-    LobbySearch,
-    Platform,
-    QueryResult,
-    Region,
-    RoomDiscovery,
-    RoomFilter,
-    RoomProgress,
-    RoomQuery,
-    RoomSearch,
-    Version,
-    VersionSummary,
+from ._history import _Profile
+from ._operations import _WireOutcome
+from .config import (
+    ClusterConfig,
+    ClusterSettings,
+    DeploymentOptions,
+    Policy,
+    RoomPreset,
 )
-from .external import Room as KleiRoom
-from .history import _NativeFilter, _NativeObservation, _NativePage, _Profile
-from .live_history import _NativeBatch
-from .management import HostRequest, HostStatus, RoomDefinition, RoomOutcome
-from .maps import (
-    GeneratedRoom,
-    GeneratedVanillaRoom,
-    GeneratedVanillaShard,
-    GridLayer,
-    ImageOrigin,
-    MapEntity,
-    MapFields,
-    MapOrigin,
-    MapRoad,
-    TerrainStage,
-)
-from .settings import RoomInfo
+from .events import GameEvent
+from .events import _WireBatch as SubscriptionBatch
+from .klei import KleiEndpoints, LobbyFilter, Platform, Region, RoomFilter
+from .maps import GenerateOptions, GridLayer, MapFields, TerrainStage
+from .maps.seeds import StartingVariety, TaskSet
+from .rooms import RoomInfo, RoomSchedule
+
+DEFAULT_HISTORY_PAGE_SIZE: int
+DEFAULT_LOG_TIMEOUT: float
 
 class DstError(Exception):
     code: str
+    message: str
     details: Any
+    submitted: bool | None
 
 class Client:
     @staticmethod
@@ -54,7 +39,11 @@ class Client:
         *,
         shard: str | None = None,
         timeout: float | None = None,
+        typed: bool = False,
     ) -> Awaitable[Any]: ...
+    def patch_config(
+        self, settings: Configuration, *, timeout: float | None = None
+    ) -> Awaitable[None]: ...
     def describe(self) -> Awaitable[dict[str, Any]]: ...
     def subscribe(
         self, kind: Literal["logs", "lifecycle", "events"]
@@ -65,16 +54,28 @@ class Subscription:
     def next(self, max_items: int = 512) -> Awaitable[SubscriptionBatch]: ...
     def next_history(
         self, max_items: int, filter: Mapping[str, object]
-    ) -> Awaitable[_NativeBatch]: ...
+    ) -> Awaitable[dict[str, Any]]: ...
     def close(self) -> Awaitable[None]: ...
 
 def describe(scope: Literal["room", "shard"] = "room") -> list[dict[str, Any]]: ...
 def inspect(directory: str | PathLike[str]) -> dict[str, Any]: ...
 def run_cli(arguments: list[str]) -> int: ...
 
-class _OperationSnapshot: ...
+class _OperationSnapshot:
+    def tracked(self) -> _OperationSnapshot: ...
+    @property
+    def submitted(self) -> bool: ...
+    @property
+    def mutating(self) -> bool: ...
+    @staticmethod
+    def batch_options(
+        mutating: bool,
+        concurrency: int | None,
+        stop_on_error: bool | None,
+        timeout: float | None,
+    ) -> tuple[int, bool]: ...
 
-def _snapshot(value: HostRequest, remote: bool) -> _OperationSnapshot: ...
+def _snapshot(value: Mapping[str, object], remote: bool) -> _OperationSnapshot: ...
 
 class MapView:
     @property
@@ -82,23 +83,21 @@ class MapView:
     @property
     def height(self) -> int: ...
     @property
-    def origin(self) -> MapOrigin: ...
+    def origin(self) -> dict[str, Any]: ...
     @property
     def tile_names(self) -> dict[int, str]: ...
     @property
     def tiles(self) -> bytes: ...
     @property
-    def roads(self) -> dict[int, MapRoad] | None: ...
+    def roads(self) -> dict[int, dict[str, Any]] | None: ...
     @property
     def topology(self) -> Any: ...
     @property
     def adjacency(self) -> Any: ...
     def grid(self, name: GridLayer) -> bytes | None: ...
-    def entities(self, prefab: str) -> list[MapEntity] | None: ...
-    def to_cbor(self) -> Awaitable[bytes]: ...
-    @staticmethod
-    def from_cbor(data: bytes) -> Awaitable[MapView]: ...
-    def to_json(self) -> Awaitable[bytes]: ...
+    def entities(self, prefab: str) -> list[dict[str, Any]] | None: ...
+    def encode(self, format: Literal["cbor", "json"]) -> Awaitable[bytes]: ...
+    def to_dict(self) -> dict[str, Any]: ...
     def render(
         self,
         format: Literal["svg", "png", "jpeg", "jpg"],
@@ -112,40 +111,56 @@ class MapView:
         self, other: MapView, region: Mapping[str, Sequence[int]]
     ) -> Awaitable[dict[str, Any]]: ...
 
-class NativeJob:
+class GameEngine:
     def __init__(
         self,
-        source: str | PathLike[str],
         install: str | PathLike[str],
         *,
-        seeds: Mapping[str, SupportsIndex] | None = None,
-        stage: Literal["after_startup", "at_generation"] = "after_startup",
-        timeout: float = 900,
-        snapshots: str | PathLike[str] | None = None,
-        playable: str | PathLike[str] | None = None,
+        stage: Literal["after_startup", "at_generation"] | None = None,
+        timeout: float | None = None,
     ) -> None: ...
+    @property
+    def install(self) -> Path: ...
+    @property
+    def stage(self) -> Literal["after_startup", "at_generation"]: ...
+    @property
+    def timeout(self) -> float: ...
+
+class Generator:
+    def __init__(self, defaults: GenerateOptions) -> None: ...
+    def generate_many(
+        self,
+        source: Iterable[GenerateOptions],
+        *,
+        concurrency: int | None = None,
+    ) -> GenerationBatch[dict[str, dict[str, Any]]]: ...
 
 class GenerationBatch[T]:
     def next(self) -> Awaitable[tuple[int, T | Exception] | None]: ...
     def acknowledge(self) -> None: ...
     def close(self) -> Awaitable[None]: ...
 
-def native_batch(
-    source: Iterable[NativeJob], *, jobs: int = 1, fields: MapFields | None = None
-) -> GenerationBatch[GeneratedRoom]: ...
+def search_batch(
+    seeds: Iterable[SupportsIndex],
+    *,
+    task_set: TaskSet | None = None,
+    required_tasks: Sequence[str],
+    required_layouts: Sequence[str],
+    concurrency: int | None = None,
+) -> GenerationBatch[int | None]: ...
 def story_batch(
-    seeds: Iterable[SupportsIndex], *, jobs: int = 1
+    seeds: Iterable[SupportsIndex], *, concurrency: int | None = None
 ) -> GenerationBatch[dict[str, Any]]: ...
 def terrain_batch(
     seeds: Iterable[SupportsIndex],
     *,
-    jobs: int = 1,
-    stage: TerrainStage = "connected",
+    concurrency: int | None = None,
+    stage: TerrainStage | None = None,
     fields: MapFields | None = None,
 ) -> GenerationBatch[MapView]: ...
 def read_image_origin(
     source: str | PathLike[str] | bytes,
-) -> Awaitable[ImageOrigin]: ...
+) -> Awaitable[dict[str, Any]]: ...
 def read_map(
     source: str | PathLike[str] | bytes | ImportedCluster,
     *,
@@ -157,11 +172,11 @@ def refresh_maps(
     room: str | PathLike[str],
     *,
     fields: MapFields | None = None,
-    timeout: float = 120,
+    timeout: float | None = None,
     snapshots: str | PathLike[str] | None = None,
 ) -> Awaitable[dict[str, MapView]]: ...
 def start_export(
-    room: str | PathLike[str],
+    room: str | PathLike[str] | Save,
     selected: Sequence[Mapping[str, Any]],
     destination: str | PathLike[str],
 ) -> GenerationBatch[None]: ...
@@ -171,41 +186,10 @@ def compare_generated(
 def choose_tasks(
     seed: SupportsIndex,
     *,
-    task_set: Literal["default", "classic", "cave_default"] = "default",
-    starting_variety: Literal["default", "classic", "highly random"] = "default",
+    task_set: TaskSet | None = None,
+    starting_variety: StartingVariety | None = None,
 ) -> dict[str, Any]: ...
 def surface_story(seed: SupportsIndex) -> Awaitable[dict[str, Any]]: ...
-def start_surface(
-    seed: SupportsIndex,
-    *,
-    source: PathLike[str] | str | None = None,
-    session: str | None = None,
-    snapshots: PathLike[str] | str | None = None,
-    playable: PathLike[str] | str | None = None,
-    fields: MapFields | None = None,
-) -> GenerationBatch[GeneratedVanillaShard]: ...
-def surface_world_batch(
-    seeds: Iterable[SupportsIndex],
-    *,
-    jobs: int = 1,
-    source: PathLike[str] | str | None = None,
-    fields: MapFields | None = None,
-) -> GenerationBatch[GeneratedVanillaShard]: ...
-def start_vanilla(
-    source: PathLike[str] | str,
-    *,
-    seeds: Mapping[str, SupportsIndex] | None = None,
-    snapshots: PathLike[str] | str | None = None,
-    playable: PathLike[str] | str | None = None,
-    fields: MapFields | None = None,
-) -> GenerationBatch[GeneratedVanillaRoom]: ...
-def vanilla_room_batch(
-    source: PathLike[str] | str,
-    seeds: Iterable[Mapping[str, SupportsIndex]],
-    *,
-    jobs: int = 1,
-    fields: MapFields | None = None,
-) -> GenerationBatch[GeneratedVanillaRoom]: ...
 def cave_story(seed: SupportsIndex) -> Awaitable[dict[str, Any]]: ...
 def surface_roads(seed: SupportsIndex) -> GenerationBatch[dict[str, Any]]: ...
 def surface_sites(seed: SupportsIndex) -> GenerationBatch[dict[str, Any]]: ...
@@ -213,37 +197,37 @@ def terrain(
     seed: SupportsIndex,
     *,
     cave: bool,
-    stage: TerrainStage = "connected",
+    stage: TerrainStage | None = None,
     fields: MapFields | None = None,
 ) -> GenerationBatch[MapView]: ...
 def choose_layouts(
     seed: SupportsIndex,
     *,
-    task_set: Literal["default", "classic", "cave_default"] = "default",
-    starting_variety: Literal["default", "classic", "highly random"] = "default",
+    task_set: TaskSet | None = None,
+    starting_variety: StartingVariety | None = None,
 ) -> dict[str, Any]: ...
 
 class Configuration:
-    def __init__(
-        self, model: str, values: Mapping[str, Any] | None = None, **fields: Any
-    ) -> None: ...
-    @property
-    def model(self) -> str: ...
+    def __init__(self, model: str, values: Mapping[str, Any]) -> None: ...
+    def validate(self) -> None: ...
     def dump(
         self, *, defaults: bool = False, secrets: bool = False
     ) -> dict[str, Any]: ...
-    def replace(self, **changes: Any) -> Configuration: ...
     @staticmethod
     def parse(model: str, source: str, *, kind: str | None = None) -> Configuration: ...
     @staticmethod
-    def load(
-        directory: str | PathLike[str],
+    def from_file(model: str, source: str | PathLike[str]) -> Configuration: ...
+    @staticmethod
+    def from_dir(
+        source: str | PathLike[str],
         *,
         world_kinds: dict[str, str] | None = None,
         level_kinds: dict[str, str] | None = None,
     ) -> Configuration: ...
-    def render(self, *, multi_shard: bool = False) -> str: ...
-    def files(self) -> dict[str, str]: ...
+    @staticmethod
+    def from_files(files: dict[str, bytes]) -> Configuration: ...
+    def render(self, *, multi_shard: bool | None = None) -> str: ...
+    def to_files(self) -> dict[str, bytes]: ...
     def save(
         self, directory: str | PathLike[str], *, replace_permissions: bool = False
     ) -> list[Path]: ...
@@ -252,25 +236,30 @@ class Configuration:
     def build(
         self,
         *,
-        token: str = "",
+        token: str | None = None,
         cluster_key: str | None = None,
-        settings: Configuration | Mapping[str, Any] | None = None,
+        settings: ClusterSettings | None = None,
     ) -> Configuration: ...
 
 MAX_ROOM_SLOT: int
 
 class Room:
     def __init__(
-        self, value: Mapping[str, Any] | None = None, **fields: Any
+        self,
+        *,
+        number: int,
+        cluster: ClusterConfig,
+        template: str | None = None,
+        policy: Policy | None = None,
+        deployment: DeploymentOptions | None = None,
     ) -> None: ...
     @property
     def number(self) -> int: ...
     @property
-    def cluster(self) -> Configuration: ...
+    def cluster(self) -> ClusterConfig: ...
     def public_info(self, address: str | None = None) -> RoomInfo: ...
-    def dump(
-        self, *, defaults: bool = False, secrets: bool = False
-    ) -> dict[str, Any]: ...
+    def to_dict(self) -> dict[str, Any]: ...
+    def _spec(self) -> dict[str, Any]: ...
     def get(self, pointer: str = "") -> Any: ...
     def edit(self, pointer: str, value: Any = None, *, unset: bool = False) -> Room: ...
     def edit_many(
@@ -289,9 +278,9 @@ class RoomStore:
     ) -> None: ...
     @property
     def root(self) -> Path: ...
-    def path(self, room_number: int) -> Path: ...
+    def path(self, number: int) -> Path: ...
     def numbers(self) -> builtins.list[int]: ...
-    def load(self, room_number: int) -> Room: ...
+    def load(self, number: int) -> Room: ...
     def list(self) -> builtins.list[Room]: ...
     def save(self, room: Room) -> builtins.list[Path]: ...
     def save_policy(self, room: Room) -> None: ...
@@ -302,40 +291,23 @@ class Catalog:
     def lst() -> Catalog: ...
     def template_names(self) -> list[str]: ...
     def preset_names(self) -> list[str]: ...
-    def preset(self, name: str) -> Configuration: ...
+    def preset(self, name: str) -> RoomPreset: ...
     def room_numbers(self) -> list[int]: ...
     def build_template(
         self,
         name: str,
         *,
         number: int | None = None,
-        token: str = "",
+        token: str | None = None,
         cluster_key: str | None = None,
-        settings: Configuration | Mapping[str, Any] | None = None,
-    ) -> Configuration: ...
+        settings: ClusterSettings | None = None,
+    ) -> ClusterConfig: ...
     def fleet_room(
-        self, room_number: int, *, token: str = "", cluster_key: str | None = None
+        self, number: int, *, token: str | None = None, cluster_key: str | None = None
     ) -> Room: ...
-    def room_name(self, room_number: int) -> str: ...
-    def room_schedule(self, room_number: int) -> dict[str, str] | None: ...
+    def room_name(self, number: int) -> str: ...
+    def room_schedule(self, number: int) -> RoomSchedule | None: ...
 
-def template_names() -> list[str]: ...
-def preset_names() -> list[str]: ...
-def preset(name: str) -> Configuration: ...
-def room_numbers() -> list[int]: ...
-def build_template(
-    name: str,
-    *,
-    number: int | None = None,
-    token: str = "",
-    cluster_key: str | None = None,
-    settings: Configuration | Mapping[str, Any] | None = None,
-) -> Configuration: ...
-def fleet_room(
-    room_number: int, *, token: str = "", cluster_key: str | None = None
-) -> Room: ...
-def room_name(room_number: int) -> str: ...
-def room_schedule(room_number: int) -> tuple[str, int, int] | None: ...
 def build_bundle(
     source: str | PathLike[str], output: str | PathLike[str]
 ) -> dict[str, Any]: ...
@@ -363,37 +335,39 @@ class RemoteHost:
         cert: str | PathLike[str],
         key: str | PathLike[str],
         server_name: str | None = None,
-        timeout: float = 1300.0,
+        connect_timeout: float | None = None,
+        command_timeout: float | None = None,
     ) -> None: ...
     @property
     def node(self) -> str: ...
-    def list(self) -> Awaitable[builtins.list[RoomOutcome[HostStatus]]]: ...
-    def operate(
-        self, number: int, request: HostRequest | _OperationSnapshot
-    ) -> Awaitable[Any]: ...
-    def deploy(self, number: int) -> Awaitable[RoomInfo]: ...
-    def history_page(self, request: Mapping[str, object]) -> Awaitable[_NativePage]: ...
+    def list(self) -> Awaitable[builtins.list[_WireOutcome[dict[str, Any]]]]: ...
+    def operate(self, number: int, snapshot: _OperationSnapshot) -> Awaitable[Any]: ...
+    def deploy(self, number: int) -> Awaitable[dict[str, Any]]: ...
+    def history_page(
+        self, request: Mapping[str, object], timeout: float | None = None
+    ) -> Awaitable[dict[str, Any]]: ...
     def export(
         self,
         number: int,
         *,
         stopped: bool = False,
         client_compatible: bool = False,
-        compression_level: int = 9,
+        compression_level: int | None = None,
     ) -> Awaitable[ClusterArchive]: ...
 
 class Host:
     def __init__(
         self,
         root: str | PathLike[str],
-        quadlet_dir: str | PathLike[str],
+        quadlet_dir: str | PathLike[str] | None = None,
         *,
         systemctl: str | PathLike[str] | None = None,
         journalctl: str | PathLike[str] | None = None,
         user: bool = False,
-        command_timeout: float = 30.0,
-        port_start: int = 30000,
-        port_end: int = 65535,
+        command_timeout: float | None = None,
+        log_timeout: float | None = None,
+        port_start: int | None = None,
+        port_end: int | None = None,
     ) -> None: ...
     @property
     def user(self) -> bool: ...
@@ -401,7 +375,7 @@ class Host:
     def rooms(self) -> RoomStore: ...
     def is_managed(self, number: int) -> bool: ...
     def units(self, number: int) -> builtins.list[str]: ...
-    def list(self) -> Awaitable[builtins.list[RoomOutcome[HostStatus]]]: ...
+    def list(self) -> Awaitable[builtins.list[_WireOutcome[dict[str, Any]]]]: ...
     def load(self, number: int) -> Awaitable[Room]: ...
     def export(
         self,
@@ -409,29 +383,30 @@ class Host:
         *,
         stopped: bool = False,
         client_compatible: bool = False,
-        compression_level: int = 9,
+        compression_level: int | None = None,
     ) -> Awaitable[ClusterArchive]: ...
     def create(self, definition: Room) -> Awaitable[Room]: ...
-    def edit(self, definition: Room) -> Awaitable[Room]: ...
-    def edit_fields(
-        self,
-        number: int,
-        changes: Sequence[tuple[str, object]],
-        unset: Sequence[str],
-    ) -> Awaitable[Room]: ...
-    def operate(
-        self, number: int, request: HostRequest | _OperationSnapshot
-    ) -> Awaitable[Any]: ...
-    def batch(
-        self, numbers: Sequence[int], request: HostRequest | _OperationSnapshot
-    ) -> Awaitable[builtins.list[RoomOutcome[Any]]]: ...
+    def replace_config(
+        self, number: int, source: Configuration
+    ) -> Awaitable[ClusterConfig]: ...
+    def patch_config(self, number: int, settings: Configuration) -> Awaitable[None]: ...
+    def operate(self, number: int, snapshot: _OperationSnapshot) -> Awaitable[Any]: ...
     def provision(
-        self, definitions: Sequence[Room]
-    ) -> Awaitable[builtins.list[RoomOutcome[RoomDefinition]]]: ...
+        self,
+        definitions: Sequence[Room],
+        concurrency: int,
+        stop_on_error: bool,
+        timeout: float | None,
+    ) -> tuple[Awaitable[builtins.list[_WireOutcome[Room]]], Callable[[], None]]: ...
     def connect(self, number: int) -> Awaitable[Client]: ...
-    def history_page(self, request: Mapping[str, object]) -> Awaitable[_NativePage]: ...
+    def history_page(
+        self, request: Mapping[str, object], timeout: float | None = None
+    ) -> Awaitable[dict[str, Any]]: ...
     def journal(
-        self, numbers: Sequence[int], request: Mapping[str, Any]
+        self,
+        numbers: Sequence[int],
+        request: Mapping[str, Any],
+        timeout: float | None = None,
     ) -> Awaitable[dict[str, Any]]: ...
     def follow_journal(
         self, numbers: Sequence[int], request: Mapping[str, Any]
@@ -440,7 +415,7 @@ class Host:
 def parse_room_data(source: str) -> dict[str, object]: ...
 def parse_room_progress(
     data: str | None, season: str | None = None
-) -> RoomProgress: ...
+) -> dict[str, Any]: ...
 
 class KleiClient:
     def __init__(
@@ -448,53 +423,89 @@ class KleiClient:
         access_token: str | None = None,
         *,
         endpoints: KleiEndpoints | None = None,
-        request_timeout: float = 30.0,
-        connect_timeout: float = 10.0,
-        max_response_bytes: int = 33_554_432,
-        lobby_concurrency: int = 8,
-        room_concurrency: int = 24,
+        branch: str | None = None,
+        regions: Sequence[Region] | None = None,
+        platforms: Sequence[Platform] | None = None,
+        timeout: float | None = None,
+        connect_timeout: float | None = None,
+        max_response_bytes: int | None = None,
+        lobby_concurrency: int | None = None,
+        room_concurrency: int | None = None,
     ) -> None: ...
-    def get_latest_build(self, version_type: str = "release") -> Awaitable[int]: ...
-    def get_versions(self) -> Awaitable[list[Version]]: ...
+    def get_latest_build(
+        self, *, branch: str | None = None, timeout: float | None = None
+    ) -> Awaitable[int]: ...
+    def get_versions(
+        self, *, timeout: float | None = None
+    ) -> Awaitable[list[dict[str, Any]]]: ...
     def get_version_summary(
-        self, branch: str = "release"
-    ) -> Awaitable[VersionSummary]: ...
-    def get_regions(self) -> Awaitable[list[str]]: ...
-    def lobby(
-        self, region: Region, platform: Platform = "Steam"
-    ) -> Awaitable[list[Lobby]]: ...
-    def room(self, row_id: str, region: Region) -> Awaitable[KleiRoom | None]: ...
+        self, *, branch: str | None = None, timeout: float | None = None
+    ) -> Awaitable[dict[str, Any]]: ...
+    def get_regions(self, *, timeout: float | None = None) -> Awaitable[list[str]]: ...
+    def get_lobby(
+        self,
+        region: Region,
+        platform: Platform | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> Awaitable[dict[str, Any]]: ...
+    def get_room(
+        self, row_id: str, region: Region, *, timeout: float | None = None
+    ) -> Awaitable[dict[str, Any] | None]: ...
     def get_lobbies(
         self,
+        *,
         regions: Sequence[Region] | None = None,
         platforms: Sequence[Platform] | None = None,
-    ) -> Awaitable[list[QueryResult[LobbyQuery, list[Lobby]]]]: ...
+        concurrency: int | None = None,
+        timeout: float | None = None,
+    ) -> Awaitable[list[dict[str, Any]]]: ...
     def get_rooms(
-        self, rooms: list[RoomQuery]
-    ) -> Awaitable[list[QueryResult[RoomQuery, KleiRoom | None]]]: ...
-    def discover_rooms(self) -> Awaitable[RoomDiscovery]: ...
+        self,
+        rooms: list[dict[str, Any]],
+        *,
+        concurrency: int | None = None,
+        timeout: float | None = None,
+    ) -> Awaitable[list[dict[str, Any]]]: ...
+    def discover_rooms(
+        self,
+        *,
+        regions: Sequence[Region] | None = None,
+        platforms: Sequence[Platform] | None = None,
+        concurrency: int | None = None,
+        timeout: float | None = None,
+    ) -> Awaitable[dict[str, Any]]: ...
     def search_lobbies(
         self,
-        where: LobbyFilter | None = None,
         *,
+        filter: LobbyFilter | None = None,
         regions: Sequence[Region] | None = None,
         platforms: Sequence[Platform] | None = None,
-    ) -> Awaitable[LobbySearch]: ...
+        concurrency: int | None = None,
+        timeout: float | None = None,
+    ) -> Awaitable[dict[str, Any]]: ...
     def search_rooms(
         self,
-        where: RoomFilter | None = None,
         *,
+        filter: RoomFilter | None = None,
         regions: Sequence[Region] | None = None,
         platforms: Sequence[Platform] | None = None,
-    ) -> Awaitable[RoomSearch]: ...
+        concurrency: int | None = None,
+        timeout: float | None = None,
+    ) -> Awaitable[dict[str, Any]]: ...
 
-class LogProcessError(RuntimeError):
+LOG_RECORD_BYTES: int
+LOG_OUTPUT_BYTES: int
+NETDATA_LIMIT: int
+NETDATA_CONCURRENCY: int
+
+class LogProcessError(DstError):
     command: list[str]
     returncode: int
     diagnostics: str
     diagnostics_truncated: bool
 
-class JournalCursorError(RuntimeError):
+class JournalCursorError(DstError):
     cursor: str
 
 class JournalLogs:
@@ -509,7 +520,7 @@ class JournalLogs:
         self,
         units: Sequence[str] | None,
         request: Mapping[str, Any],
-        completion_timeout: float,
+        timeout: float,
     ) -> Awaitable[dict[str, Any]]: ...
     def follow(
         self, units: Sequence[str] | None, request: Mapping[str, Any]
@@ -531,25 +542,29 @@ class NetdataLogs:
         executable: str | PathLike[str],
         stock_config: str | PathLike[str],
         config: str | PathLike[str],
-        max_concurrency: int,
+        concurrency: int,
         max_record_bytes: int,
         max_output_bytes: int,
     ) -> None: ...
     def search(
-        self, request: Mapping[str, Any], completion_timeout: float
+        self, request: Mapping[str, Any], timeout: float
     ) -> Awaitable[dict[str, Any]]: ...
     def query(
-        self, request: Mapping[str, Any], completion_timeout: float
+        self, request: Mapping[str, Any], timeout: float
     ) -> Awaitable[dict[str, Any]]: ...
 
+def reconcile_history(
+    records: list[dict[str, Any]],
+    projections: list[tuple[dict[str, Any], dict[str, Any]]],
+) -> bool: ...
 def event_capture(name: str) -> tuple[_Profile, list[str]]: ...
 def event_names() -> list[str]: ...
 def validate_event(value: object) -> GameEvent: ...
 def validate_coverage(value: object) -> None: ...
-def normalize_event_filter(value: Mapping[str, object]) -> _NativeFilter: ...
+def normalize_event_filter(value: Mapping[str, object]) -> dict[str, Any]: ...
 def decode_room_message(
     message: object, unit: str, user: bool, uid: str | None
-) -> _NativeObservation | None: ...
+) -> dict[str, Any] | None: ...
 def event_userid_fields(name: str) -> list[str]: ...
 
 class ClusterArchive:
@@ -582,17 +597,39 @@ def export_archive(
     number: int,
     *,
     options: Mapping[str, Any] | None = None,
-    compression_level: int = 9,
+    compression_level: int | None = None,
 ) -> Awaitable[ClusterArchive]: ...
 
+class Save:
+    @staticmethod
+    def open(source: str | PathLike[str]) -> Awaitable[Save]: ...
+    @staticmethod
+    def from_files(files: Mapping[str, bytes]) -> Save: ...
+    def config(self) -> Configuration: ...
+    def has_worlds(self) -> bool: ...
+    def get_session(self, shard: str) -> str | None: ...
+    def list_snapshots(self, shard: str) -> list[dict[str, Any]]: ...
+    def read_map(
+        self,
+        shard: str,
+        *,
+        snapshot: int | None = None,
+        fields: MapFields | None = None,
+    ) -> Awaitable[MapView]: ...
+    def read_snapshot(
+        self,
+        selected: Mapping[str, Any],
+        *,
+        fields: MapFields | None = None,
+    ) -> Awaitable[MapView]: ...
+
 class ImportedCluster:
-    @property
-    def configuration(self) -> Configuration: ...
+    def config(self) -> Configuration: ...
     @property
     def files(self) -> list[str]: ...
     def read_file(self, path: str | PathLike[str]) -> bytes: ...
     def save(self, destination: str | PathLike[str]) -> Awaitable[None]: ...
-    def apply(
+    def restore(
         self,
         destination: str | PathLike[str],
         *,
@@ -602,3 +639,23 @@ class ImportedCluster:
 def import_archive(
     source: str | PathLike[str] | ClusterArchive,
 ) -> Awaitable[ImportedCluster]: ...
+
+MAX_PUBLISHED_FILES: int
+
+class SteamClient:
+    def __init__(
+        self,
+        *,
+        endpoint: str | None = None,
+        proxy: str | None = None,
+        timeout: float | None = None,
+        request_timeout: float | None = None,
+        connect_timeout: float | None = None,
+    ) -> None: ...
+    def get_published_file_details(
+        self,
+        ids: Sequence[int],
+        *,
+        timeout: float | None = None,
+        request_timeout: float | None = None,
+    ) -> Awaitable[list[dict[str, Any]]]: ...

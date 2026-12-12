@@ -4,62 +4,90 @@ use std::{
     io::{BufRead, BufReader, Read},
     num::NonZeroUsize,
     path::PathBuf,
-    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, ValueEnum};
-use serde::Serialize;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use super::{MapSummary, SortedKeys, shard_summaries, summary};
+use super::{MapSummary, SortedKeys, ViewOutput, shard_summaries, summary, write_map};
 use crate::{
     cli::{Output, input, until_signal},
-    maps::{MapFields, MapView},
-    model::{self, Error, ErrorCode},
-    worldgen::{
-        self, NativeCapture, NativeGeneration, NativeJob, NativeStage, VanillaGeneration,
-        VanillaRoom,
+    maps::{
+        self, Engine, GameEngine, GameStage, GenerateOptions, GeneratedShard, Generation, MapFields,
     },
-    worldgen_batch::{self, GenerationBatch},
+    model::{self, Error, ErrorCode},
+    worldgen_batch::{GenerationBatch, try_generate_worlds, try_search_seeds},
 };
 
-#[derive(Clone, Copy, Default, ValueEnum)]
+#[derive(Clone, Copy, ValueEnum)]
 enum Backend {
-    #[default]
-    Game,
     Rust,
+    Game,
 }
 
 #[derive(Args)]
 struct EngineArgs {
-    /// Room configuration shared by all generated worlds.
-    source: PathBuf,
-    #[arg(long, value_enum, default_value_t)]
-    engine: Backend,
+    /// Configuration directory or JSON file. Omit for a new survival world.
+    #[arg(long)]
+    source: Option<PathBuf>,
+    /// Use the built-in generator unless the dedicated server is explicitly selected.
+    #[arg(long, value_enum)]
+    engine: Option<Backend>,
     /// Dedicated server installation, required for the game engine.
     #[arg(long)]
     install: Option<PathBuf>,
     #[arg(long, value_enum)]
-    stage: Option<NativeStage>,
+    stage: Option<GameStage>,
     /// Time limit per dedicated server job, in seconds.
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
-    timeout: Option<u64>,
-    /// Include all projected map data.
     #[arg(long)]
-    full: bool,
+    timeout: Option<f64>,
     /// Write one .cbor file per shard to a new directory (per input index in batches).
     #[arg(long)]
     maps: Option<PathBuf>,
 }
 
+impl EngineArgs {
+    fn configure(self, options: &mut GenerateOptions, fields: MapFields) -> Result<()> {
+        options.source = self.source.map(Into::into);
+        options.fields = Some(fields);
+        options.maps = self.maps;
+        options.engine = match self.engine {
+            Some(Backend::Game) => {
+                let mut game = GameEngine::new(
+                    self.install
+                        .context("provide --install for the game engine")?,
+                );
+                if let Some(stage) = self.stage {
+                    game.stage = stage;
+                }
+                if let Some(timeout) = self.timeout {
+                    game.timeout = model::positive_duration("timeout", timeout)?;
+                }
+                Some(Engine::Game(game))
+            }
+            _ => {
+                ensure!(self.install.is_none(), "--install requires --engine game");
+                ensure!(
+                    self.stage != Some(GameStage::AfterStartup),
+                    "--stage after-startup requires --engine game"
+                );
+                ensure!(self.timeout.is_none(), "--timeout requires --engine game");
+                self.engine.map(|_| Engine::Rust)
+            }
+        };
+        Ok(())
+    }
+}
+
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Record {
-    Native(NativeGeneration),
-    Vanilla {
-        shards: VanillaGeneration,
-    },
+    Full(Generation),
+    Map(Box<GeneratedShard>),
+    MapSummary(Box<SortedKeys<ShardSummary>>),
+    Seed(u32),
     Summary {
         shards: SortedKeys<BTreeMap<String, ShardSummary>>,
     },
@@ -70,166 +98,168 @@ enum Record {
     },
 }
 
-#[derive(Serialize)]
-#[serde(untagged)]
-enum ShardSummary {
-    Native {
-        #[serde(flatten)]
-        capture: NativeCapture,
-        map: MapSummary,
-    },
-    Vanilla {
-        attempt: u8,
-        map: MapSummary,
-    },
+impl Record {
+    fn generated(room: Generation, full: bool) -> Self {
+        if full {
+            Self::Full(room)
+        } else {
+            Self::Summary {
+                shards: shard_summaries(room.shards, ShardSummary::from),
+            }
+        }
+    }
 }
 
-impl EngineArgs {
-    fn save_maps<'a>(
-        &self,
-        index: Option<usize>,
-        shards: impl Iterator<Item = (&'a String, &'a MapView)>,
-    ) -> Result<()> {
-        let Some(root) = &self.maps else {
-            return Ok(());
-        };
-        let directory = index.map(|i| root.join(i.to_string()));
-        let destination = directory.as_deref().unwrap_or(root);
-        crate::files::publish_new_tree(destination, |path| {
-            for (name, map) in shards {
-                crate::configuration::validate_configured_shard_name(name)?;
-                std::fs::write(path.join(format!("{name}.cbor")), map.to_cbor()?)?;
-            }
-            Ok(())
-        })
-        .with_context(|| format!("save maps to {}", destination.display()))
-    }
+#[derive(Serialize)]
+struct ShardSummary {
+    requested_seed: Option<u32>,
+    attempts: Option<maps::GenerationAttempts>,
+    playable_snapshot: Option<maps::SnapshotRef>,
+    map: MapSummary,
+}
 
-    fn native_record(&self, index: Option<usize>, room: NativeGeneration) -> Result<Record> {
-        self.save_maps(
-            index,
-            room.shards.iter().map(|(name, shard)| (name, &shard.map)),
-        )?;
-        if self.full {
-            return Ok(Record::Native(room));
+impl From<GeneratedShard> for ShardSummary {
+    fn from(shard: GeneratedShard) -> Self {
+        Self {
+            requested_seed: shard.requested_seed,
+            attempts: shard.attempts,
+            playable_snapshot: shard.playable_snapshot,
+            map: summary(shard.map.into()),
         }
-        let shards = shard_summaries(room.shards, |shard| ShardSummary::Native {
-            capture: shard.capture,
-            map: summary(shard.map),
-        });
-        Ok(Record::Summary { shards })
     }
+}
 
-    fn vanilla_record(&self, index: Option<usize>, shards: VanillaGeneration) -> Result<Record> {
-        self.save_maps(index, shards.iter().map(|(name, shard)| (name, &shard.map)))?;
-        if self.full {
-            return Ok(Record::Vanilla { shards });
-        }
-        let shards = shard_summaries(shards, |shard| ShardSummary::Vanilla {
-            attempt: shard.attempt,
-            map: summary(shard.map),
-        });
-        Ok(Record::Summary { shards })
-    }
-
-    fn game(&self) -> Result<NativeJob> {
-        let install = self
-            .install
-            .as_ref()
-            .context("provide --install for the game engine")?;
-        let mut job = NativeJob::new(&self.source, install);
-        job.stage = self.stage.unwrap_or_default();
-        if let Some(timeout) = self.timeout {
-            job.timeout = Duration::from_secs(timeout);
-        }
-        Ok(job)
-    }
-
-    fn rust(&self) -> Result<VanillaRoom> {
-        ensure!(
-            self.install.is_none(),
-            "--install selects an installation for the game engine"
-        );
-        ensure!(
-            self.stage != Some(NativeStage::AfterStartup),
-            "the Rust engine generates the initial world, use --stage at-generation"
-        );
-        ensure!(
-            self.timeout.is_none(),
-            "--timeout applies to dedicated server jobs"
-        );
-        worldgen::read_vanilla_room(&self.source)
-    }
+#[derive(Args)]
+struct Destinations {
+    /// Copy the initial snapshots and metadata to a new directory.
+    #[arg(long)]
+    snapshots: Option<PathBuf>,
+    /// Publish a new playable room.
+    #[arg(long)]
+    playable: Option<PathBuf>,
 }
 
 #[derive(Args)]
 pub(super) struct Single {
     #[command(flatten)]
-    options: EngineArgs,
+    engine: EngineArgs,
     /// Requested seeds by shard name, as JSON, @file, or - for stdin.
-    #[arg(long, default_value = "{}")]
-    seeds: String,
     #[arg(long)]
-    snapshots: Option<PathBuf>,
-    /// Publish a new playable room. Rust forest/cave pairs require a secondary named Caves.
+    seeds: Option<String>,
+    #[command(flatten)]
+    output: Destinations,
+    /// Include all projected map data.
     #[arg(long)]
-    playable: Option<PathBuf>,
+    full: bool,
 }
 
 impl Single {
     pub async fn run(self, fields: MapFields, compact: bool) -> Result<()> {
-        worldgen::check_destinations(
-            self.snapshots.as_deref(),
-            self.playable.as_deref(),
-            self.options.maps.as_deref(),
-        )?;
-        let seeds = input(&self.seeds)?;
-        match self.options.engine {
-            Backend::Game => {
-                let mut job = self.options.game()?;
-                job.seeds = seeds;
-                job.snapshots = self.snapshots;
-                job.playable = self.playable;
-                let batch = worldgen_batch::generate_many(NonZeroUsize::MIN, [job], fields);
-                consume(batch, compact, |_, room| {
-                    self.options.native_record(None, room?)
-                })
-                .await
+        let mut options = GenerateOptions::default();
+        self.engine.configure(&mut options, fields)?;
+        options.seeds = self.seeds.as_deref().map(input).transpose()?;
+        options.snapshots = self.output.snapshots;
+        options.playable = self.output.playable;
+        let batch = try_generate_worlds(NonZeroUsize::MIN, [Ok(options)]);
+        consume(batch, compact, |_, room| {
+            Ok(Some(Record::generated(room?, self.full)))
+        })
+        .await
+    }
+}
+
+#[derive(Args)]
+pub(super) struct OneMap {
+    seed: Option<u32>,
+    #[command(flatten)]
+    engine: EngineArgs,
+    #[command(flatten)]
+    output: Destinations,
+    #[arg(long)]
+    session: Option<String>,
+    #[command(flatten)]
+    view: ViewOutput,
+}
+
+impl OneMap {
+    pub async fn run(
+        self,
+        mut fields: MapFields,
+        compact: bool,
+        make: fn(Option<u32>) -> GenerateOptions,
+    ) -> Result<()> {
+        let drawing = self.view.drawing.options(&mut fields)?;
+        let mut options = make(self.seed);
+        self.engine.configure(&mut options, fields)?;
+        options.session = self.session;
+        options.snapshots = self.output.snapshots;
+        options.playable = self.output.playable;
+        let batch = try_generate_worlds(NonZeroUsize::MIN, [Ok(options)]);
+        consume(batch, compact, |_, value| {
+            let shard = value?
+                .shards
+                .into_values()
+                .next()
+                .context("missing generated shard")?;
+            if let Some(output) = &self.view.output {
+                write_map(output, &shard.map, &drawing)?;
             }
-            Backend::Rust => {
-                let source = self.options.rust()?;
-                let batch = GenerationBatch::single(move |cancel| {
-                    worldgen::generate_vanilla(
-                        &source,
-                        &seeds,
-                        &fields,
-                        worldgen::GenerationOutput {
-                            snapshots: self.snapshots.as_deref(),
-                            playable: self.playable.as_deref(),
-                            cancel: Some(&cancel),
-                        },
-                    )
-                });
-                consume(batch, compact, |_, room| {
-                    self.options.vanilla_record(None, room?)
-                })
-                .await
-            }
-        }
+            Ok(Some(if self.view.full {
+                Record::Map(Box::new(shard))
+            } else {
+                Record::MapSummary(Box::new(SortedKeys(shard.into())))
+            }))
+        })
+        .await
     }
 }
 
 #[derive(Args)]
 pub(super) struct Batch {
     #[command(flatten)]
-    options: EngineArgs,
+    engine: EngineArgs,
     /// A local JSON Lines file, with one object of shard seeds on each line.
     seeds_file: PathBuf,
-    #[arg(long, default_value = "1")]
-    jobs: NonZeroUsize,
+    #[arg(long, default_value_t = maps::DEFAULT_CONCURRENCY)]
+    concurrency: NonZeroUsize,
+    /// Include all projected map data.
+    #[arg(long)]
+    full: bool,
 }
 
-fn seed_rows(mut reader: impl BufRead) -> impl Iterator<Item = Result<BTreeMap<String, u32>>> {
+#[derive(Args)]
+pub(super) struct Search {
+    /// A regular JSON Lines file with one integer seed per line.
+    seeds_file: PathBuf,
+    #[arg(long, value_parser = super::parse_option::<maps::seeds::TaskSet>)]
+    task_set: Option<maps::seeds::TaskSet>,
+    #[arg(long = "require-task")]
+    required_tasks: Vec<String>,
+    #[arg(long = "require-layout")]
+    required_layouts: Vec<String>,
+    #[arg(long, default_value_t = maps::DEFAULT_CONCURRENCY)]
+    concurrency: NonZeroUsize,
+}
+
+impl Search {
+    pub async fn run(self) -> Result<()> {
+        ensure!(
+            self.seeds_file.is_file(),
+            "search seeds must be a regular file"
+        );
+        let rows = seed_rows(BufReader::new(File::open(self.seeds_file)?));
+        let options = maps::seeds::SearchOptions {
+            task_set: self.task_set.unwrap_or_default(),
+            required_tasks: self.required_tasks,
+            required_layouts: self.required_layouts,
+            concurrency: self.concurrency,
+        };
+        let batch = try_search_seeds(rows, options);
+        emit_batch(batch, |seed| seed.map(Record::Seed)).await
+    }
+}
+
+fn seed_rows<T: DeserializeOwned>(mut reader: impl BufRead) -> impl Iterator<Item = Result<T>> {
     let mut line = Vec::new();
     let mut failed = false;
     std::iter::from_fn(move || {
@@ -253,7 +283,7 @@ fn seed_rows(mut reader: impl BufRead) -> impl Iterator<Item = Result<BTreeMap<S
             Ok(_) => {
                 let row = line.strip_suffix(b"\n").unwrap_or(&line);
                 let row = row.strip_suffix(b"\r").unwrap_or(row);
-                Some(model::parse_json(row).context("parse shard seeds"))
+                Some(model::parse_json(row).context("parse seed row"))
             }
             Err(error) => {
                 failed = true;
@@ -269,7 +299,7 @@ fn invalid_seed_rows_do_not_shift_later_indices() {
     input.push(b'\n');
     input.extend(std::iter::repeat_n(b' ', model::MAX_REQUEST_BYTES + 2));
     input.extend_from_slice(b"{}\r\n{\"forest\":7}");
-    let mut rows = seed_rows(input.as_slice());
+    let mut rows = seed_rows::<BTreeMap<String, u32>>(input.as_slice());
     assert!(rows.next().unwrap().is_err());
     assert!(rows.next().unwrap().is_err());
     assert_eq!(rows.next().unwrap().unwrap()["forest"], 7);
@@ -282,52 +312,40 @@ impl Batch {
             self.seeds_file.is_file(),
             "batch seeds must be a regular file"
         );
-        let seeds = seed_rows(BufReader::new(File::open(self.seeds_file)?));
-        match self.options.engine {
-            Backend::Game => {
-                let template = self.options.game()?;
-                let inputs = seeds.map(move |seeds| {
-                    Ok(NativeJob {
-                        seeds: seeds?,
-                        ..template.clone()
-                    })
-                });
-                let batch = worldgen_batch::try_generate_many(self.jobs, inputs, fields);
-                emit_batch(batch, |index, room| {
-                    self.options.native_record(Some(index), room)
-                })
-                .await
+        let mut template = GenerateOptions::default();
+        self.engine.configure(&mut template, fields)?;
+        let rows = seed_rows(BufReader::new(File::open(self.seeds_file)?));
+        let inputs = rows.enumerate().map(move |(index, row)| {
+            let seeds = row?;
+            let mut options = template.clone();
+            options.seeds = Some(seeds);
+            if let Some(path) = &mut options.maps {
+                path.push(index.to_string());
             }
-            Backend::Rust => {
-                let source = self.options.rust()?;
-                let batch =
-                    worldgen_batch::try_vanilla_rooms(self.jobs, seeds, move || Ok(source), fields);
-                emit_batch(batch, |index, room| {
-                    self.options.vanilla_record(Some(index), room)
-                })
-                .await
-            }
-        }
+            Ok(options)
+        });
+        let batch = try_generate_worlds(self.concurrency, inputs);
+        emit_batch(batch, |room| Some(Record::generated(room, self.full))).await
     }
 }
 
 async fn emit_batch<T>(
     batch: GenerationBatch<T>,
-    prepare: impl Fn(usize, T) -> Result<Record>,
+    project: impl Fn(T) -> Option<Record>,
 ) -> Result<()> {
     let mut failures = 0usize;
     consume(batch, true, |index, value| {
-        let record = match value.and_then(|room| prepare(index, room)) {
-            Ok(record) => record,
+        let record = match value {
+            Ok(value) => project(value),
             Err(error) => {
                 failures += 1;
-                Record::Failure {
+                Some(Record::Failure {
                     error: format!("{error:#}"),
                     details: error.downcast::<Error>().ok().map(|error| error.details()),
-                }
+                })
             }
         };
-        Ok((index, record))
+        Ok(record.map(|value| (index, value)))
     })
     .await?;
     if failures > 0 {
@@ -345,7 +363,7 @@ async fn emit_batch<T>(
 pub(super) async fn consume<T, R: Serialize + Send + 'static>(
     mut batch: GenerationBatch<T>,
     compact: bool,
-    mut prepare: impl FnMut(usize, Result<T>) -> Result<R>,
+    mut prepare: impl FnMut(usize, Result<T>) -> Result<Option<R>>,
 ) -> Result<()> {
     let result = until_signal("generation", async {
         let mut out = Output::stdout()?;
@@ -359,7 +377,9 @@ pub(super) async fn consume<T, R: Serialize + Send + 'static>(
                     batch.acknowledge();
                 }
             })?;
-            out.send(record, compact).await?;
+            if let Some(record) = record {
+                out.send(record, compact).await?;
+            }
             batch.acknowledge();
         }
         Ok(())
@@ -370,39 +390,36 @@ pub(super) async fn consume<T, R: Serialize + Send + 'static>(
 }
 
 #[test]
-fn native_summary_keeps_capture_fields_and_omits_cells() -> Result<()> {
-    use clap::FromArgMatches;
-    let matches = EngineArgs::augment_args(clap::Command::new("generate"))
-        .try_get_matches_from(["generate", "."])?;
-    let args = EngineArgs::from_arg_matches(&matches)?;
-    let shard = worldgen::NativeShard {
-        capture: NativeCapture {
-            attempts: None,
-            playable_snapshot: Some(crate::maps::SnapshotRef {
-                shard: "Master".into(),
-                session: "up".into(),
-                snapshot: 2,
-            }),
-        },
-        map: MapView {
+fn summary_keeps_generation_fields_and_omits_cells() -> Result<()> {
+    let shard = GeneratedShard {
+        requested_seed: Some(0),
+        attempts: None,
+        playable_snapshot: Some(maps::SnapshotRef {
+            shard: "Master".into(),
+            session: "up".into(),
+            snapshot: 2,
+        }),
+        map: dst_worldgen::MapView {
             width: 2,
             height: 1,
             tiles: vec![2, 10],
             tile_names: BTreeMap::from([(2, "FOREST".into()), (10, "WATER".into())]),
             ..Default::default()
-        },
+        }
+        .into(),
     };
-    let room = NativeGeneration {
+    let full = serde_json::to_value(Record::Map(Box::new(shard.clone())))?;
+    assert_eq!(full["requested_seed"], 0);
+    assert_eq!(full["map"]["tiles"], json!([2, 10]));
+    let room = Generation {
         shards: BTreeMap::from([("Master".into(), shard)]),
     };
-    assert_eq!(
-        serde_json::to_string(&args.native_record(None, room)?)?,
-        concat!(
-            r#"{"shards":{"Master":{"attempts":null,"map":{"height":1,"origin":{"stage":"saved"},"#,
-            r#""tile_names":{"10":"WATER","2":"FOREST"},"width":2},"#,
-            r#""playable_snapshot":{"session":"up","shard":"Master","snapshot_id":2}}}}"#,
-        )
-    );
+    let report = serde_json::to_value(Record::generated(room, false))?;
+    let shard = &report["shards"]["Master"];
+    assert_eq!(shard["requested_seed"], 0);
+    assert_eq!(shard["playable_snapshot"]["snapshot_id"], 2);
+    assert_eq!(shard["map"]["tile_names"]["10"], "WATER");
+    assert!(shard["map"].get("tiles").is_none());
     Ok(())
 }
 
@@ -417,7 +434,7 @@ async fn cleanup_failure_survives_failed_json_output() {
     };
     let error = consume(batch(), true, |_, _| {
         // JSON objects cannot have tuple keys.
-        Ok(BTreeMap::from([((1, 2), 3)]))
+        Ok(Some(BTreeMap::from([((1, 2), 3)])))
     })
     .await
     .unwrap_err();
@@ -425,7 +442,7 @@ async fn cleanup_failure_survives_failed_json_output() {
     assert!(failure.cleanup_failed());
     assert_eq!(failure.message, "generation input 0: shutdown failed");
 
-    let direct = consume(batch(), true, |_, result| result)
+    let direct = consume(batch(), true, |_, result| result.map(Some))
         .await
         .unwrap_err();
     assert_eq!(direct.to_string(), "shutdown failed");

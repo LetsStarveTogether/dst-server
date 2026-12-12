@@ -1,9 +1,10 @@
 use std::{collections::BTreeSet, os::fd::AsRawFd, path::PathBuf, time::Duration};
 
 use dst_server::{
-    model::{self, Envelope, Error, ErrorCode, Request, Scope, Target},
-    room::RoomReply,
-    rpc::{self, Client, EventHub, Incoming, StreamKind},
+    AgentClient,
+    runtime::model::{self, Envelope, Error, ErrorCode, Request, Scope, Target},
+    runtime::room::RoomReply,
+    runtime::rpc::{self, EventHub, Incoming, StreamKind},
 };
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
@@ -18,7 +19,7 @@ struct RpcHarness {
     socket: PathBuf,
     hub: EventHub,
     shutdown: oneshot::Sender<()>,
-    server: tokio::task::JoinHandle<dst_server::model::Result<()>>,
+    server: tokio::task::JoinHandle<dst_server::runtime::model::Result<()>>,
 }
 
 impl RpcHarness {
@@ -53,8 +54,8 @@ impl RpcHarness {
         )
     }
 
-    async fn connect(&self) -> Client {
-        Client::connect(&self.socket).await.unwrap()
+    async fn connect(&self) -> AgentClient {
+        AgentClient::connect(&self.socket).await.unwrap()
     }
 
     async fn finish(self) {
@@ -70,7 +71,7 @@ async fn with_local<F: Future<Output = ()>>(run: F) {
 }
 
 async fn round_trip(
-    client: &Client,
+    client: &AgentClient,
     incoming: &mut mpsc::Receiver<Incoming>,
     expected: Envelope,
     reply: model::Result<RoomReply>,
@@ -678,7 +679,7 @@ async fn silent_peer_cannot_stall_describe_or_subscribe() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("silent.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
-    let (client, peer) = tokio::join!(Client::connect(&path), listener.accept());
+    let (client, peer) = tokio::join!(AgentClient::connect(&path), listener.accept());
     let client = client.unwrap();
     let _peer = peer.unwrap();
     tokio::time::pause();
@@ -700,11 +701,11 @@ async fn close_releases_its_socket_before_acknowledging_a_silent_peer() {
     let path = directory.path().join("silent.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     // Initialize the shared client broker before measuring per-client resources.
-    let (warm, peer) = tokio::join!(Client::connect(&path), listener.accept());
+    let (warm, peer) = tokio::join!(AgentClient::connect(&path), listener.accept());
     warm.unwrap().close().await.unwrap();
     drop(peer.unwrap());
     let before = socket_fds();
-    let (client, peer) = tokio::join!(Client::connect(&path), listener.accept());
+    let (client, peer) = tokio::join!(AgentClient::connect(&path), listener.accept());
     let client = client.unwrap();
     let (peer, _) = peer.unwrap();
     let opened: Vec<_> = socket_fds()

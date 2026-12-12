@@ -1,6 +1,4 @@
 use std::{
-    borrow::Cow,
-    collections::BTreeMap,
     fs,
     io::ErrorKind,
     path::{Component, Path, PathBuf},
@@ -8,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use dst_worldgen::{GeneratedWorld, WorldKey, WorldValue, vanilla::VanillaWorld};
+use dst_worldgen::vanilla::{GAME_BUILD, VanillaWorld};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -19,22 +17,19 @@ const INITIAL_SIDECAR: &[u8] = b"return {clock={},seasons={}}\0";
 
 /// Optional destinations and cancellation for generation and publication.
 #[derive(Clone, Copy, Default)]
-pub struct GenerationOutput<'a> {
+pub(super) struct GenerationOutput<'a> {
     pub snapshots: Option<&'a Path>,
     pub playable: Option<&'a Path>,
     pub cancel: Option<&'a CancellationToken>,
 }
 
 impl GenerationOutput<'_> {
-    pub(super) fn preflight(self, source: Option<&VanillaRoom>) -> Result<()> {
+    pub(super) fn preflight(self, room: &VanillaRoom) -> Result<()> {
         self.check()?;
-        check_destinations(self.snapshots, self.playable, None)?;
-        if self.playable.is_none() {
-            return Ok(());
-        }
-        let room = source.context("provide a source configuration to publish a playable room")?;
         // Stock cave entrances match the secondary's advertised name exactly.
-        if let [_, cave] = room.shards() {
+        if self.playable.is_some()
+            && let [_, cave] = room.shards()
+        {
             ensure!(
                 cave.advertised_name.as_deref() == Some("Caves"),
                 "stock cave entrances require [SHARD] name = Caves in {}/server.ini",
@@ -82,7 +77,7 @@ fn check_destination(path: &Path) -> Result<PathBuf> {
     Ok(absolute)
 }
 
-pub(crate) fn check_destinations(
+pub(super) fn check_destinations(
     snapshots: Option<&Path>,
     playable: Option<&Path>,
     maps: Option<&Path>,
@@ -109,141 +104,54 @@ pub(crate) fn check_destinations(
 pub(super) struct InitialShard<'a> {
     pub(super) selected: SnapshotRef,
     world_file: PathBuf,
-    world: Cow<'a, [u8]>,
-    level: Option<&'a Value>,
-}
-
-pub(super) enum WorldSource<'bytes, 'record> {
-    Bytes(&'bytes [u8]),
-    Generated(&'record VanillaWorld),
-}
-
-fn field<'a, 'data>(
-    table: Option<&'a WorldValue<'data>>,
-    name: &'static str,
-) -> Option<&'a WorldValue<'data>> {
-    let WorldValue::Table(table) = table? else {
-        return None;
-    };
-    table.get(&WorldKey::Name(name.into()))
-}
-
-struct WorldFacts<'a> {
-    session: Option<&'a str>,
-    build: Option<&'a str>,
-    prefab: Option<&'a str>,
-    before_gameplay: bool,
-    populated: bool,
-}
-
-impl WorldFacts<'_> {
-    fn validate(&self, selected: &SnapshotRef, prefab: &str) -> Result<()> {
-        let name = &selected.shard;
-        let build = dst_worldgen::vanilla::GAME_BUILD.to_string();
-        for (key, actual, expected) in [
-            (
-                "session_identifier",
-                self.session,
-                selected.session.as_str(),
-            ),
-            ("build_version", self.build, build.as_str()),
-            ("prefab", self.prefab, prefab),
-        ] {
-            ensure!(
-                actual == Some(expected),
-                "{name} snapshot does not match {key} {expected:?}"
-            );
-        }
-        ensure!(
-            self.before_gameplay,
-            "{name} needs a generation snapshot from before gameplay"
-        );
-        ensure!(self.populated, "{name} needs a fully populated native map");
-        Ok(())
-    }
-}
-
-fn str_field<'a>(table: Option<&'a WorldValue<'_>>, key: &'static str) -> Option<&'a str> {
-    match field(table, key) {
-        Some(WorldValue::String(value)) => Some(value.as_ref()),
-        _ => None,
-    }
-}
-
-fn has_entity(group: &WorldValue<'_>) -> bool {
-    let WorldValue::Table(entries) = group else {
-        return false;
-    };
-    entries
-        .values()
-        .any(|value| matches!(value, WorldValue::Table(fields) if !fields.is_empty()))
+    world: Vec<u8>,
+    level: &'a Value,
 }
 
 impl<'a> InitialShard<'a> {
     pub(super) fn new(
-        shard: Option<&'a VanillaShard>,
+        shard: &'a VanillaShard,
         session: &str,
-        input: WorldSource<'a, '_>,
+        world: &VanillaWorld,
     ) -> Result<Self> {
-        let name = shard.map_or("Master", |s| s.name.as_str());
-        let prefab = match shard {
-            Some(s) => s.level["location"]
-                .as_str()
-                .context("missing generated level location")?,
-            None => "forest",
-        };
+        let name = &shard.name;
+        let prefab = shard.level["location"]
+            .as_str()
+            .context("missing generated level location")?;
         let selected = SnapshotRef {
-            shard: name.into(),
+            shard: name.clone(),
             session: session.into(),
             snapshot: 2,
         };
         let world_file = selected.world_file()?;
-        let world = match input {
-            WorldSource::Generated(world) => {
-                WorldFacts {
-                    session: world.meta().session_identifier.as_deref(),
-                    build: Some(&world.meta().build_version),
-                    prefab: Some(world.prefab()),
-                    // InitialWorldNetwork always has persistdata and no clock.
-                    before_gameplay: true,
-                    populated: world.has_entities() && world.has_complete_grids(),
-                }
-                .validate(&selected, prefab)?;
-                Cow::Owned(world.to_bytes()?)
-            }
-            WorldSource::Bytes(bytes) => {
-                let decoded = GeneratedWorld::from_snapshot(bytes)?;
-                let fields = &decoded.fields;
-                let meta = fields.get("meta");
-                let map = fields.get("map");
-                let network = field(fields.get("world_network"), "persistdata");
-                WorldFacts {
-                    session: str_field(meta, "session_identifier"),
-                    build: str_field(meta, "build_version"),
-                    prefab: str_field(map, "prefab"),
-                    before_gameplay: matches!(network, Some(WorldValue::Table(_)))
-                        && field(network, "clock").is_none(),
-                    populated: decoded.entities.values().any(has_entity)
-                        && ["tiles", "tiledata", "nav", "nodeidtilemap"]
-                            .iter()
-                            .all(|key| matches!(field(map, key), Some(WorldValue::Grid(_)))),
-                }
-                .validate(&selected, prefab)?;
-                Cow::Borrowed(bytes)
-            }
-        };
+        ensure!(
+            world.meta().session_identifier.as_deref() == Some(session),
+            "{name} snapshot does not match session_identifier {session:?}"
+        );
+        ensure!(
+            world.meta().build_version == GAME_BUILD.to_string(),
+            "{name} snapshot does not match build_version {GAME_BUILD}"
+        );
+        ensure!(
+            world.prefab() == prefab,
+            "{name} snapshot does not match prefab {prefab:?}"
+        );
+        ensure!(
+            world.has_entities() && world.has_complete_grids(),
+            "{name} needs a fully populated native map"
+        );
         Ok(Self {
             selected,
             world_file,
-            world,
-            level: shard.map(|s| &s.level),
+            world: world.to_bytes()?,
+            level: &shard.level,
         })
     }
 
     fn write_snapshot(&self, root: &Path) -> Result<()> {
         let path = root.join(&self.world_file);
         fs::create_dir_all(path.parent().context("missing snapshot parent")?)?;
-        fs::write(&path, self.world.as_ref())?;
+        fs::write(&path, &self.world)?;
         fs::write(path.with_extension("meta"), INITIAL_SIDECAR)?;
         Ok(())
     }
@@ -252,12 +160,9 @@ impl<'a> InitialShard<'a> {
         let shard = Path::new(&self.selected.shard);
         self.write_snapshot(root)?;
         let save = root.join(shard).join("save");
-        let level = self
-            .level
-            .context("a playable shard requires resolved level options")?;
         let index = json!({
             "version": 5, "session_id": self.selected.session, "server": {"encode_user_path": encode_user_path},
-            "enabled_mods": {}, "world": {"options": level}
+            "enabled_mods": {}, "world": {"options": self.level}
         });
         fs::write(
             save.join("shardindex"),
@@ -272,16 +177,12 @@ impl<'a> InitialShard<'a> {
 }
 
 pub(super) fn publish(
-    source: Option<&VanillaRoom>,
+    source: &VanillaRoom,
     shards: &[InitialShard<'_>],
     output: GenerationOutput<'_>,
 ) -> Result<()> {
     ensure!(
-        output.keeps_world(),
-        "provide a snapshot or playable destination"
-    );
-    ensure!(
-        !shards.is_empty() && shards.len() == source.map_or(1, |room| room.shards().len()),
+        !shards.is_empty() && shards.len() == source.shards().len(),
         "generation must provide exactly one world for every configured shard"
     );
     if let [master, cave] = shards {
@@ -293,9 +194,7 @@ pub(super) fn publish(
     }
     if let Some(path) = output.playable {
         output.check()?;
-        let config = &source
-            .context("a playable room requires source room configuration")?
-            .playable;
+        let config = &source.playable;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         publish_new_tree(path, |root| {
             // The container mounts this directory before the Agent can populate it.
@@ -328,103 +227,23 @@ pub(super) fn publish(
     Ok(())
 }
 
-/// Publish the initial #2 for every configured shard in a single new room or snapshot tree.
-pub fn deliver_room(
-    source: &VanillaRoom,
-    worlds: &BTreeMap<String, (String, Vec<u8>)>,
-    output: GenerationOutput<'_>,
-) -> Result<BTreeMap<String, SnapshotRef>> {
-    output.preflight(Some(source))?;
-    ensure!(
-        worlds.len() == source.shards().len(),
-        "generation must provide exactly one world for every configured shard"
-    );
-    let mut shards = Vec::with_capacity(worlds.len());
-    for config in source.shards() {
-        output.check()?;
-        let (session, world) = worlds
-            .get(&config.name)
-            .with_context(|| format!("missing generated shard {:?}", config.name))?;
-        shards.push(InitialShard::new(
-            Some(config),
-            session,
-            WorldSource::Bytes(world),
-        )?);
-    }
-    publish(Some(source), &shards, output)?;
-    Ok(shards
-        .into_iter()
-        .map(|s| (s.selected.shard.clone(), s.selected))
-        .collect())
-}
-
-/// Publish a single surface, including raw snapshots generated without a source room.
-pub fn deliver_surface(
-    source: Option<&VanillaRoom>,
-    session: &str,
-    world: &[u8],
-    output: GenerationOutput<'_>,
-) -> Result<SnapshotRef> {
-    let config = source.map(VanillaRoom::single_surface).transpose()?;
-    output.preflight(source)?;
-    let shard = InitialShard::new(config, session, WorldSource::Bytes(world))?;
-    publish(source, std::slice::from_ref(&shard), output)?;
-    Ok(shard.selected)
-}
-
 #[cfg(test)]
 #[test]
-fn direct_publication_preserves_original_bytes_and_rejects_incomplete_worlds() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let snapshots = temp.path().join("snapshots");
-    let output = GenerationOutput {
-        snapshots: Some(&snapshots),
-        ..Default::default()
-    };
-    let session = "0123456789ABCDEF";
-    let grid = "VlJTTgABAAAAAQI=";
-    let mut world = json!({
-        "meta": {"session_identifier": session, "saveversion": 5.27, "build_version": dst_worldgen::vanilla::GAME_BUILD.to_string()},
-        "map": {
-            "width": 1, "height": 1, "prefab": "forest", "topology": {
-                "ids": [], "nodes": [], "edges": [], "colours": [], "overrides": {}, "level_type": "SURVIVAL"
-            },
-            "tiles": grid, "tiledata": grid, "nav": grid, "nodeidtilemap": grid
-        },
-        "world_network": {"persistdata": {}}, "ents": {"tree": [{"x": 1, "z": 2}], "grass": []}
-    });
-    let original = crate::files::render_lua_table(&world)?;
-    assert!(
-        deliver_surface(
-            None,
-            session,
-            original.as_bytes(),
-            GenerationOutput::default()
-        )
-        .is_err()
-    );
-    for empty in [
-        json!([]),
-        json!([true]),
-        json!([{}]),
-        json!([{"x":1}, true]),
-    ] {
-        let mut invalid = world.clone();
-        invalid["ents"]["tree"] = empty;
-        let bytes = crate::files::render_lua_table(&invalid)?;
-        assert!(deliver_surface(None, session, bytes.as_bytes(), output).is_err());
-        assert!(!snapshots.exists());
-    }
-    world["map"].as_object_mut().unwrap().remove("nav");
-    let incomplete = crate::files::render_lua_table(&world)?;
-    assert!(deliver_surface(None, session, incomplete.as_bytes(), output).is_err());
-    assert!(!snapshots.exists());
+fn publication_rejects_a_different_session_or_world_type() -> Result<()> {
+    use dst_worldgen::vanilla::{CaveOptions, cave_world, small_cave_overrides};
 
-    let saved = deliver_surface(None, session, original.as_bytes(), output)?;
-    assert_eq!((saved.shard.as_str(), saved.snapshot), ("Master", 2));
-    assert_eq!(
-        fs::read(snapshots.join(saved.world_file()?))?,
-        original.as_bytes()
-    );
+    let session = "0123456789ABCDEF";
+    let options = CaveOptions::from_overrides(&small_cave_overrides())?;
+    let (_, cave) = cave_world(12347, session, &options)?;
+    let room = super::inputs::from_files(&crate::ClusterConfig::default().validated()?.files()?)?;
+    for (id, field) in [
+        ("AAAAAAAAAAAAAAAA", "session_identifier"),
+        (session, "prefab"),
+    ] {
+        let error = InitialShard::new(&room.shards()[0], id, &cave)
+            .err()
+            .context("published an unrelated world")?;
+        assert!(error.to_string().contains(field), "{error}");
+    }
     Ok(())
 }

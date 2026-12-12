@@ -1,4 +1,4 @@
-use dst_server::{events, model::ErrorCode};
+use dst_server::{events, runtime::model::ErrorCode};
 use serde_json::{Value, json};
 
 fn record() -> Value {

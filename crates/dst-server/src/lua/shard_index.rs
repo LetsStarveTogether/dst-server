@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use anyhow::{Context, Result, bail, ensure};
 use full_moon::{
     ast::{
-        Expression, Field, Index, LastStmt, Prefix, Stmt, Suffix, UnOp, Var, punctuated::Punctuated,
+        Ast, Expression, Field, Index, LastStmt, Prefix, Stmt, Suffix, UnOp, Var,
+        punctuated::Punctuated,
     },
     tokenizer::{Symbol, TokenReference, TokenType},
 };
@@ -13,8 +14,7 @@ use serde_json::Value;
 
 use super::{metadata_source, parse_script, string, string_bytes, value};
 
-pub(crate) fn shard_session_id(source: &str) -> Result<Option<String>> {
-    let ast = parse_script(metadata_source(source)?)?;
+fn index_fields(ast: &Ast) -> Result<HashMap<Value, Literal<'_>>> {
     let Some(LastStmt::Return(statement)) = ast.nodes().last_stmt() else {
         bail!("shard index must return a table");
     };
@@ -41,7 +41,7 @@ pub(crate) fn shard_session_id(source: &str) -> Result<Option<String>> {
                 // DataDumper records a table at its first occurrence and leaves nil at later
                 // occurrences. Both paths resolve in the initial tree, before any assignment.
                 ensure!(
-                    matches!(root.at(&source)?, Literal::Table(_)),
+                    matches!(root.at(&source)?, Literal::Table(..)),
                     "shared reference must select a literal table"
                 );
                 ensure!(
@@ -57,11 +57,33 @@ pub(crate) fn shard_session_id(source: &str) -> Result<Option<String>> {
         }
         _ => bail!("expected a returned or local shard index table"),
     };
-    let Literal::Table(fields) = root else {
+    let Literal::Table(fields, _) = root else {
         bail!("shard index must return a table");
     };
+    Ok(fields)
+}
+
+/// Mod data may contain shared references or mixed tables. Only the server
+/// and index version are needed to inherit missing dedicated-room settings.
+pub(crate) fn shard_server_settings(source: &str) -> Result<Value> {
+    let ast = parse_script(metadata_source(source)?)?;
+    let fields = index_fields(&ast)?;
+    let mut result = serde_json::Map::new();
+    for key in ["version", "server"] {
+        if let Some(Literal::Scalar(expression) | Literal::Table(_, expression)) =
+            fields.get(&Value::from(key))
+        {
+            result.insert(key.to_owned(), value(expression, 0)?);
+        }
+    }
+    Ok(Value::Object(result))
+}
+
+pub(crate) fn shard_session_id(source: &str) -> Result<Option<String>> {
+    let ast = parse_script(metadata_source(source)?)?;
+    let fields = index_fields(&ast)?;
     ensure!(
-        matches!(fields.get(&Value::from("server")), Some(Literal::Table(_))),
+        matches!(fields.get(&Value::from("server")), Some(Literal::Table(..))),
         "shard index must contain a server table"
     );
     match fields.get(&Value::from("session_id")) {
@@ -73,7 +95,7 @@ pub(crate) fn shard_session_id(source: &str) -> Result<Option<String>> {
 
 // Keep the original scalar expressions. Mod strings may hold bytes outside UTF-8.
 enum Literal<'a> {
-    Table(HashMap<Value, Self>),
+    Table(HashMap<Value, Self>, &'a Expression),
     Scalar(&'a Expression),
     Nil,
 }
@@ -101,7 +123,7 @@ impl<'a> Literal<'a> {
                         "duplicate shard index table key"
                     );
                 }
-                Ok(Self::Table(fields))
+                Ok(Self::Table(fields, expression))
             }
             Expression::String(token) => {
                 string_bytes(token)?;
@@ -127,7 +149,7 @@ impl<'a> Literal<'a> {
 
     fn at(&self, path: &[Value]) -> Result<&Self> {
         path.iter().try_fold(self, |parent, key| {
-            let Self::Table(fields) = parent else {
+            let Self::Table(fields, _) = parent else {
                 bail!("shared reference crosses a non-table field");
             };
             fields
@@ -154,7 +176,16 @@ fn name_key(name: &TokenReference) -> Result<Value> {
 
 fn scalar_key(expression: &Expression) -> Result<Value> {
     ensure!(
-        !matches!(expression, Expression::TableConstructor(_)),
+        matches!(
+            expression,
+            Expression::String(_)
+                | Expression::Number(_)
+                | Expression::Symbol(_)
+                | Expression::UnaryOperator {
+                    unop: UnOp::Minus(_),
+                    ..
+                }
+        ),
         "expected a scalar shard index key"
     );
     let key = value(expression, 0)?;

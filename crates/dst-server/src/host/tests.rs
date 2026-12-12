@@ -13,7 +13,7 @@ const NO_WAIT: LifecycleOptions = LifecycleOptions {
     ..WAIT
 };
 
-async fn offline_host() -> (tempfile::TempDir, Host) {
+fn empty_host() -> (tempfile::TempDir, Host) {
     let temporary = tempfile::tempdir().unwrap();
     let script = temporary.path().join("systemctl");
     write_executable(
@@ -25,7 +25,14 @@ async fn offline_host() -> (tempfile::TempDir, Host) {
         temporary.path().join("units"),
     );
     host.systemd.executable = script;
-    let cluster = crate::rooms::build_template("pure_survival", 1, "token", None, None).unwrap();
+    (temporary, host)
+}
+
+async fn offline_host() -> (tempfile::TempDir, Host) {
+    let (temporary, host) = empty_host();
+    let cluster = crate::rooms::Catalog::lst()
+        .validated_template("pure_survival", 1, Some("token"), None, None)
+        .unwrap();
     host.create(&Room::new(1, cluster).unwrap()).await.unwrap();
     (temporary, host)
 }
@@ -191,7 +198,9 @@ async fn restart_timeouts_report_whether_systemd_accepted_the_job() {
     std::fs::write(&mode, "reject").unwrap();
     let error = host.operate(1, &Restart(NO_WAIT)).await.unwrap_err();
     assert!(error.to_string().contains("fixture rejected job"));
-    assert!(error.downcast_ref::<model::Error>().is_none());
+    let rejection = error.downcast_ref::<model::Error>().unwrap();
+    assert_ne!(rejection.code, ErrorCode::Unknown);
+    assert_eq!(rejection.public().unwrap().submitted, Some(false));
     std::fs::remove_file(temporary.path().join("submitted")).unwrap();
     std::fs::write(&mode, "missing-reply").unwrap();
     let error = host.operate(1, &Restart(WAIT)).await.unwrap_err();
@@ -255,7 +264,17 @@ async fn gentleman_shutdown_rejects_service_transitions_before_connecting() {
 async fn gentleman_shutdown_waits_for_agent_exit_without_submitting_a_second_stop() {
     let (temporary, host) = offline_host().await;
     let operation = HostOperation::gentleman_shutdown();
-    let rows = host.batch(&[2, 1], &operation).await.unwrap();
+    let rows = host
+        .batch_with(
+            &[2, 1],
+            &operation,
+            BatchOptions {
+                stop_on_error: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     assert_eq!(
         rows[0].result.as_ref().unwrap_err().code,
         ErrorCode::NotFound
@@ -381,7 +400,9 @@ async fn waits_retry_unavailable_agents_but_stop_on_invalid_status() {
 #[tokio::test]
 async fn batch_jobs_reload_once_after_a_selected_room_passes_preflight() {
     let (temporary, host) = offline_host().await;
-    let cluster = crate::rooms::build_template("pure_survival", 2, "fixture", None, None).unwrap();
+    let cluster = crate::rooms::Catalog::lst()
+        .validated_template("pure_survival", 2, Some("fixture"), None, None)
+        .unwrap();
     host.create(&Room::new(2, cluster).unwrap()).await.unwrap();
     trace_jobs(&host);
     let calls = temporary.path().join("calls");
@@ -398,7 +419,18 @@ async fn batch_jobs_reload_once_after_a_selected_room_passes_preflight() {
         (&Stop(options), LifecycleAction::Stop, 0),
     ] {
         std::fs::write(&calls, "").unwrap();
-        let rows = host.batch(&[2, 3, 1], operation).await.unwrap();
+        let rows = host
+            .batch_with(
+                &[2, 3, 1],
+                operation,
+                BatchOptions {
+                    concurrency: Some(2),
+                    stop_on_error: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         assert!(rows.iter().map(|row| row.number).eq([2, 3, 1]));
         for row in [&rows[0], &rows[2]] {
             let Ok(HostReply::Submitted(job)) = &row.result else {
@@ -424,15 +456,31 @@ async fn batch_jobs_reload_once_after_a_selected_room_passes_preflight() {
     std::fs::write(&calls, "").unwrap();
     assert!(host.batch(&[], &start).await.unwrap().is_empty());
     assert!(
-        host.batch_matching(Some(&[2, 1]), &start, Some("other"))
-            .await
-            .unwrap()
-            .is_empty()
+        host.batch_matching(
+            Some(&[2, 1]),
+            &start,
+            Some("other"),
+            BatchOptions::default(),
+            std::future::pending()
+        )
+        .await
+        .unwrap()
+        .is_empty()
     );
     assert!(host.batch(&[3], &start).await.unwrap()[0].result.is_err());
     assert!(std::fs::read_to_string(&calls).unwrap().is_empty());
     std::fs::write(&mode, "reject-reload").unwrap();
-    let rows = host.batch(&[1, 2], &start).await.unwrap();
+    let rows = host
+        .batch_with(
+            &[1, 2],
+            &start,
+            BatchOptions {
+                stop_on_error: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     assert!(rows.iter().all(|row| {
         row.result
             .as_ref()
@@ -456,21 +504,18 @@ fn closed_policy() -> Policy {
 }
 
 #[tokio::test]
-async fn offline_edits_keep_each_shards_game_and_query_host_ports() {
-    use crate::deployment::PortMapping;
-
+async fn offline_edits_keep_each_shards_game_and_query_host_ports() -> Result<()> {
     let (_temporary, host) = offline_host().await;
-    let directory = host.rooms.path(1).unwrap();
+    let directory = host.rooms.path(1)?;
     let ini = directory.join("cluster.ini");
-    let without_key = std::fs::read_to_string(&ini)
-        .unwrap()
+    let without_key = std::fs::read_to_string(&ini)?
         .lines()
         .filter(|line| !line.starts_with("cluster_key ="))
         .collect::<Vec<_>>()
         .join("\n");
-    std::fs::write(&ini, without_key).unwrap();
+    std::fs::write(&ini, without_key)?;
     assert!(crate::configuration::discover(&directory).is_err());
-    host.rooms.save(&host.load(1).await.unwrap()).unwrap();
+    host.rooms.save(&host.load(1).await?)?;
     assert!(crate::configuration::discover(&directory).is_ok());
 
     let port = |room: &Room, container: u16| {
@@ -481,62 +526,64 @@ async fn offline_edits_keep_each_shards_game_and_query_host_ports() {
             .unwrap()
             .host
     };
-    let mut room = host.load(1).await.unwrap();
-    let fixed = std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+    let fixed = std::net::UdpSocket::bind("127.0.0.1:0")?
+        .local_addr()?
         .port();
-    room.deployment.ports = vec![PortMapping {
-        container: 10999,
-        host: fixed,
-    }];
-    let room = host.edit(&room).await.unwrap();
+    let ports = json!([{"container":10999, "host":fixed}]);
+    host.edit_fields(1, &[("/deployment/ports".into(), ports)], &[])
+        .await?;
+    let room = host.load(1).await?;
     let query = port(&room, 27016);
     assert_eq!(port(&room, 10999), fixed);
 
     let game_field = "/cluster/shards/forest/settings/server_port";
     let query_field = "/cluster/shards/forest/settings/master_server_port";
-    let swapped = room
-        .edit_many(
-            &[(game_field, json!(27016)), (query_field, json!(10999))],
-            &[],
-        )
-        .unwrap();
+    let swap = [
+        (game_field.to_owned(), json!(27016)),
+        (query_field.to_owned(), json!(10999)),
+    ];
+    let swapped = room.edit_many(&swap, &[])?;
     assert!(host.rooms.save(&swapped).is_err());
-    let change_deployment = room
-        .edit("/deployment/start_on_boot", json!(false), false)
-        .unwrap();
+    let change_deployment = room.edit("/deployment/start_on_boot", json!(false), false)?;
     assert!(host.rooms.save(&change_deployment).is_err());
-    assert_eq!(host.load(1).await.unwrap().get(game_field).unwrap(), 10999);
+    assert_eq!(host.load(1).await?.get(game_field)?, 10999);
 
-    let swapped = host.edit(&swapped).await.unwrap();
+    host.edit_fields(1, &swap, &[]).await?;
+    let swapped = host.load(1).await?;
     assert_eq!(
         (port(&swapped, 27016), port(&swapped, 10999)),
         (fixed, query)
     );
-    let edited = host
-        .edit_fields(
-            1,
-            &[(game_field.into(), json!(19388))],
-            &["/cluster/shards/cave".into()],
-        )
-        .await
-        .unwrap();
+    host.edit_fields(
+        1,
+        &[(game_field.into(), json!(19388))],
+        &["/cluster/shards/cave".into()],
+    )
+    .await?;
+    let edited = host.load(1).await?;
     assert_eq!(edited.deployment.ports.len(), 2);
     assert_eq!((port(&edited, 19388), port(&edited, 10999)), (fixed, query));
     assert_eq!(
-        host.managed_unit(1).unwrap().published_game_ports,
+        host.managed_unit(1)?.published_game_ports,
         [("forest".into(), fixed)].into()
     );
+
+    let replacement = json!({"shards":{"forest":{"settings":{}}}});
+    host.edit_fields(1, &[("/cluster".into(), replacement)], &[])
+        .await?;
+    let saved = host.load(1).await?;
+    assert_eq!((port(&saved, 19388), port(&saved, 10999)), (fixed, query));
+    assert_eq!(saved.cluster.as_value()["token"], "token");
+    host.managed_unit(1)?.check_native_ports()?;
+    Ok(())
 }
 
 #[tokio::test]
-async fn explicit_field_edits_keep_the_requested_mapping_when_shard_ports_swap() {
+async fn explicit_field_edits_keep_the_requested_mapping_when_shard_ports_swap() -> Result<()> {
     let (_temporary, host) = offline_host().await;
     let game = "/cluster/shards/forest/settings/server_port";
     let query = "/cluster/shards/forest/settings/master_server_port";
-    let mut room = host.load(1).await.unwrap();
+    let mut room = host.load(1).await?;
     let published = |room: &Room| {
         room.deployment
             .ports
@@ -551,17 +598,64 @@ async fn explicit_field_edits_keep_the_requested_mapping_when_shard_ports_swap()
         "/deployment",
     ] {
         let changes = [
-            (game.into(), room.get(query).unwrap()),
-            (query.into(), room.get(game).unwrap()),
-            (path.into(), room.get(path).unwrap()),
+            (game.into(), room.get(query)?),
+            (query.into(), room.get(game)?),
+            (path.into(), room.get(path)?),
         ];
-        room = host.edit_fields(1, &changes, &[]).await.unwrap();
+        host.edit_fields(1, &changes, &[]).await?;
+        room = host.load(1).await?;
         assert_eq!(published(&room), requested, "{path}");
     }
+    Ok(())
 }
 
 #[tokio::test]
-async fn offline_policy_and_template_edits_only_write_room_state() {
+async fn settings_edits_leave_shard_paths_and_dynamic_worlds_alone() -> Result<()> {
+    use crate::config::ClusterSettings;
+    use std::fs;
+
+    let (_temporary, host) = offline_host().await;
+    let room = host.rooms.path(1)?;
+    let replacement = host.rooms.load(1)?.as_value()["cluster"].take();
+    let shard = room.join("forest");
+    fs::create_dir_all(shard.join("save"))?;
+    fs::write(
+        shard.join("save/shardindex"),
+        "return {server={encode_user_path=false}}",
+    )?;
+    let server = shard.join("server.ini");
+    let original = fs::read_to_string(&server)?.replace("encode_user_path = true\n", "");
+    fs::write(&server, &original)?;
+    let lua = shard.join("worldgenoverride.lua");
+    let script = "local preset = 'CUSTOM_FROST'\nreturn {preset=preset}\n";
+    fs::write(&lua, script)?;
+    let field = "/cluster/settings/max_snapshots";
+    let ini = room.join("cluster.ini");
+    host.operate(
+        1,
+        &HostOperation::Edit {
+            changes: vec![(field.into(), json!(8))],
+            unset: Vec::new(),
+        },
+    )
+    .await?;
+    assert_eq!(ClusterSettings::from_file(&ini)?.max_snapshots, Some(8));
+    host.edit_fields(1, &[], &[field.into()]).await?;
+    assert_eq!(ClusterSettings::from_file(ini)?.max_snapshots, None);
+    assert_eq!(fs::read_to_string(server)?, original);
+    assert_eq!(fs::read_to_string(lua)?, script);
+
+    let edits = [
+        ("/policy/timezone".into(), json!("UTC")),
+        ("/cluster".into(), replacement),
+    ];
+    host.edit_fields(1, &edits, &[]).await?;
+    assert_eq!(host.rooms.load(1)?.policy.timezone, "UTC");
+    Ok(())
+}
+
+#[tokio::test]
+async fn offline_policy_and_template_edits_only_write_room_state() -> Result<()> {
     let (temporary, host) = offline_host().await;
     let calls = temporary.path().join("calls");
     write_executable(
@@ -575,51 +669,46 @@ ActiveState=inactive'
     assert!(host.edit_fields(1, &[], &[]).await.is_err());
     assert!(!calls.exists());
 
-    let ini = host.rooms.path(1).unwrap().join("cluster.ini");
-    let source = format!(
-        "# local comment\n{}",
-        std::fs::read_to_string(&ini).unwrap()
-    );
-    std::fs::write(&ini, &source).unwrap();
+    let ini = host.rooms.path(1)?.join("cluster.ini");
+    let source = format!("# local comment\n{}", std::fs::read_to_string(&ini)?);
+    std::fs::write(&ini, &source)?;
     std::fs::write(
         host.quadlet_dir.join("other.container"),
         "[Container]\nPublishPort=invalid:10999/udp\n",
-    )
-    .unwrap();
+    )?;
     let changes = [
         ("/policy/timezone".into(), json!("UTC")),
         ("/template".into(), json!("custom")),
     ];
-    host.edit_fields(1, &changes, &[]).await.unwrap();
-    let saved = host.rooms.load(1).unwrap();
+    host.edit_fields(1, &changes, &[]).await?;
+    let saved = host.rooms.load(1)?;
     assert_eq!(saved.policy.timezone, "UTC");
     assert_eq!(saved.template.as_deref(), Some("custom"));
-    host.edit_fields(1, &[], &["/template".into()])
-        .await
-        .unwrap();
-    assert_eq!(host.rooms.load(1).unwrap().template, None);
-    assert_eq!(std::fs::read_to_string(ini).unwrap(), source);
-    assert_eq!(
-        std::fs::read_to_string(calls).unwrap(),
-        "show\nshow\nshow\nshow\n"
-    );
+    host.operate(
+        1,
+        &HostOperation::Edit {
+            changes: vec![],
+            unset: vec!["/template".into()],
+        },
+    )
+    .await?;
+    assert_eq!(host.rooms.load(1)?.template, None);
+    assert_eq!(std::fs::read_to_string(ini)?, source);
+    assert_eq!(std::fs::read_to_string(calls)?, "show\nshow\nshow\nshow\n");
+    Ok(())
 }
 
 #[tokio::test]
-async fn native_port_drift_blocks_start_and_both_offline_edits_can_repair_it() {
+async fn native_port_drift_blocks_start_and_both_offline_edits_can_repair_it() -> Result<()> {
     let (_temporary, host) = offline_host().await;
     let native = RoomStore::new(host.rooms.root());
     let field = "/cluster/shards/forest/settings/server_port";
-    let initial = host.managed_unit(1).unwrap().published_game_ports;
+    let initial = host.managed_unit(1)?.published_game_ports;
     for (port, restore_definition) in [(19388, false), (19389, true)] {
-        let before = host.load(1).await.unwrap();
-        let changed = native
-            .load(1)
-            .unwrap()
-            .edit(field, json!(port), false)
-            .unwrap();
-        native.save(&changed).unwrap();
-        let status = host.status(1, false).await.unwrap();
+        let before = host.load(1).await?;
+        let changed = native.load(1)?.edit(field, json!(port), false)?;
+        native.save(&changed)?;
+        let status = host.status(1, false).await?;
         assert!(status.configuration_error.unwrap().contains("host edit"));
         assert!(
             host.load(1)
@@ -640,35 +729,29 @@ async fn native_port_drift_blocks_start_and_both_offline_edits_can_repair_it() {
                 .is::<crate::deployment::PublishedPortMismatch>()
         );
         if restore_definition {
-            host.edit(&before).await.unwrap();
+            host.replace_config(1, before.cluster.into()).await?;
         } else {
             host.edit_fields(1, &[(field.into(), json!(port))], &[])
-                .await
-                .unwrap();
+                .await?;
         }
-        let room = host.load(1).await.unwrap();
-        assert_eq!(room.get(field).unwrap(), 19388);
-        assert_eq!(host.managed_unit(1).unwrap().published_game_ports, initial);
-        host.operate(1, &Start(NO_WAIT)).await.unwrap();
+        let room = host.load(1).await?;
+        assert_eq!(room.get(field)?, 19388);
+        assert_eq!(host.managed_unit(1)?.published_game_ports, initial);
+        host.operate(1, &Start(NO_WAIT)).await?;
     }
-    let before = host.load(1).await.unwrap();
+    let before = host.load(1).await?;
     let cave = "/cluster/shards/cave/settings/master_server_port";
     let forest = "/cluster/shards/forest/settings/master_server_port";
     let changes = [
-        (cave.into(), before.get(forest).unwrap()),
-        (forest.into(), before.get(cave).unwrap()),
+        (cave.into(), before.get(forest)?),
+        (forest.into(), before.get(cave)?),
     ];
-    let changed = native.load(1).unwrap().edit_many(&changes, &[]).unwrap();
-    native.save(&changed).unwrap();
-    assert!(
-        host.status(1, false)
-            .await
-            .unwrap()
-            .configuration_error
-            .is_some()
-    );
+    let changed = native.load(1)?.edit_many(&changes, &[])?;
+    native.save(&changed)?;
+    assert!(host.status(1, false).await?.configuration_error.is_some());
     assert!(host.operate(1, &Start(NO_WAIT)).await.is_err());
-    let after = host.edit_fields(1, &changes, &[]).await.unwrap();
+    host.edit_fields(1, &changes, &[]).await?;
+    let after = host.load(1).await?;
     assert!(
         before
             .deployment
@@ -677,7 +760,8 @@ async fn native_port_drift_blocks_start_and_both_offline_edits_can_repair_it() {
             .map(|port| port.host)
             .eq(after.deployment.ports.iter().map(|port| port.host))
     );
-    host.operate(1, &Start(NO_WAIT)).await.unwrap();
+    host.operate(1, &Start(NO_WAIT)).await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -723,24 +807,19 @@ async fn offline_field_edits_do_not_overwrite_another_edit() {
 }
 
 #[tokio::test]
-async fn offline_edit_and_store_save_cancel_only_applied_mod_participants() {
-    use crate::{mods::UpdateTarget, policy::PolicyState, settings::ClusterConfig};
+async fn offline_edit_and_store_save_cancel_only_applied_mod_participants() -> Result<()> {
+    use crate::{config::ModOverrides, mods::UpdateTarget};
     let (_temporary, host) = offline_host().await;
-    let mut room = host.rooms.load(1).unwrap();
-    let mut cluster = room.cluster.clone().into_value();
-    let shards: Vec<_> = cluster["shards"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .cloned()
-        .collect();
-    for shard in &shards {
-        cluster["shards"][shard]["mods"] = json!({"entries":{"workshop-42":{"enabled":true}}});
+    let mut config: crate::ClusterConfig = host.rooms.load(1)?.cluster.into();
+    let shards: Vec<_> = config.shards.keys().cloned().collect();
+    for shard in config.shards.values_mut() {
+        shard.mods = Some(ModOverrides::from_value(
+            json!({"entries":{"workshop-42":{"enabled":true}}}),
+        )?);
     }
-    room.cluster = ClusterConfig::from_value(cluster).unwrap();
-    host.edit(&room).await.unwrap();
-    let directory = host.rooms.path(1).unwrap();
-    let mut lock = RoomLock::try_acquire(&directory).unwrap();
+    host.replace_config(1, config).await?;
+    let directory = host.rooms.path(1)?;
+    let mut lock = RoomLock::try_acquire(&directory)?;
     let mut state = PolicyState::default();
     state.mods.enter_pending();
     state.mods.phase = ModPhase::Verifying;
@@ -753,20 +832,18 @@ async fn offline_edit_and_store_save_cancel_only_applied_mod_participants() {
         },
     )]
     .into();
-    state.save(&mut lock).unwrap();
+    state.save(&mut lock)?;
     drop(lock);
     for (index, shard) in shards.iter().enumerate() {
-        room = host.rooms.load(1).unwrap();
-        let mut cluster = room.cluster.into_value();
-        cluster["shards"][shard]["mods"] = json!({});
-        room.cluster = ClusterConfig::from_value(cluster).unwrap();
+        let field = format!("/cluster/shards/{shard}/mods");
+        let room = host.rooms.load(1)?.edit(&field, json!({}), false)?;
         if index == 0 {
-            host.edit(&room).await.unwrap();
+            host.replace_config(1, room.cluster.into()).await?;
         } else {
-            host.rooms.save(&room).unwrap();
+            host.rooms.save(&room)?;
         }
-        let lock = RoomLock::try_acquire(&directory).unwrap();
-        let remaining = PolicyState::load(&lock).unwrap();
+        let lock = RoomLock::try_acquire(&directory)?;
+        let remaining = PolicyState::load(&lock)?;
         if index + 1 == shards.len() {
             assert_eq!(remaining.mods, Default::default());
         } else {
@@ -775,8 +852,9 @@ async fn offline_edit_and_store_save_cancel_only_applied_mod_participants() {
                 shards[index + 1..].iter().cloned().collect()
             );
         }
-        assert_eq!(Policy::load(&lock).unwrap(), room.policy);
+        assert_eq!(Policy::load(&lock)?, room.policy);
     }
+    Ok(())
 }
 
 #[tokio::test]
@@ -789,7 +867,10 @@ async fn a_closed_schedule_still_requires_a_resident_agent() {
     assert!(matches!(applied[0].result, Ok(HostReply::Done)));
     assert_eq!(
         json!(applied),
-        json!([{"number": 1, "result": {"ok": true, "value": null}}])
+        json!([{
+            "number": 1, "state": "done", "submitted": true,
+            "result": {"ok": true, "value": null}
+        }])
     );
     let error = host.operate(1, &Start(WAIT)).await.unwrap_err();
     assert_eq!(error.to_string(), "room Agent service is stopped");
@@ -825,12 +906,7 @@ async fn diagnosis_keeps_status_when_the_journal_is_unavailable() {
 #[tokio::test]
 async fn mismatched_quadlet_cannot_edit_or_start_a_room_or_queue_maintenance() {
     let (_temporary, host) = offline_host().await;
-    let edit = host
-        .load(1)
-        .await
-        .unwrap()
-        .edit("/cluster/settings/max_players", json!(12), false)
-        .unwrap();
+    let edit = [("/cluster/settings/max_players".into(), json!(12))];
     let path = host.quadlet_dir.join("dst-001.container");
     let mut unit = ContainerUnit::load(&path).unwrap();
     unit.cluster = host.rooms.path(2).unwrap();
@@ -853,7 +929,13 @@ async fn mismatched_quadlet_cannot_edit_or_start_a_room_or_queue_maintenance() {
         expected
     );
     assert_eq!(host.load(1).await.unwrap_err().to_string(), expected);
-    assert_eq!(host.edit(&edit).await.unwrap_err().to_string(), expected);
+    assert_eq!(
+        host.edit_fields(1, &edit, &[])
+            .await
+            .unwrap_err()
+            .to_string(),
+        expected
+    );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), foreign);
     assert_eq!(std::fs::read(directory.join("cluster.ini")).unwrap(), ini);
     for (active, sub) in [("inactive", "dead"), ("active", "running")] {
@@ -954,7 +1036,9 @@ async fn host_edits_do_not_deploy_a_standalone_room() {
     let state = room.join(files::STATE_FILE);
     assert!(!state.exists());
     for result in [
-        host.edit(&definition).await,
+        host.replace_config(1, definition.cluster.clone().into())
+            .await
+            .map(drop),
         host.edit_fields(1, &[("/policy/timezone".into(), json!("UTC"))], &[])
             .await,
     ] {
@@ -1008,7 +1092,11 @@ async fn dropins_must_preserve_both_room_volumes() {
     ] {
         std::fs::write(&path, format!("[Container]\n{invalid}\n")).unwrap();
         assert!(host.load(1).await.is_err());
-        assert!(host.edit(&room).await.is_err());
+        assert!(
+            host.replace_config(1, room.cluster.clone().into())
+                .await
+                .is_err()
+        );
         assert!(host.operate(1, &Start(NO_WAIT)).await.is_err());
     }
     std::fs::write(
@@ -1016,7 +1104,7 @@ async fn dropins_must_preserve_both_room_volumes() {
         format!("[Container]\n{mounts}Volume=/srv/extra:/extra:ro\n"),
     )
     .unwrap();
-    host.edit(&room).await.unwrap();
+    host.replace_config(1, room.cluster.into()).await.unwrap();
     host.operate(1, &Start(NO_WAIT)).await.unwrap();
 }
 
@@ -1062,6 +1150,9 @@ async fn invalid_room_calls_fail_before_service_checks_or_agent_connections() {
     agent.set_nonblocking(true).unwrap();
     // Discovery would fail on this marker if it ran before validation.
     std::fs::create_dir(host.quadlet_dir.join("dst-002.container")).unwrap();
+    assert!(host.load(300).await.is_err());
+    assert!(host.call(300, Request::ReadPermissions {}).await.is_err());
+    assert!(host.set_policy(300, &Policy::default()).await.is_err());
 
     for (request, code, details) in [
         (
@@ -1090,7 +1181,15 @@ async fn invalid_room_calls_fail_before_service_checks_or_agent_connections() {
         let single = host.call(2, request.clone()).await;
         let operation = HostOperation::Call { request };
         let batch = host.batch(&[1, 2], &operation).await;
-        let all = host.batch_matching(None, &operation, None).await;
+        let all = host
+            .batch_matching(
+                None,
+                &operation,
+                None,
+                BatchOptions::default(),
+                std::future::pending(),
+            )
+            .await;
         for error in [single.unwrap_err(), batch.unwrap_err(), all.unwrap_err()] {
             let error = error.downcast::<model::Error>().unwrap();
             assert_eq!(error.code, code);
@@ -1157,11 +1256,10 @@ async fn offline_status_checks_native_workshop_scripts_without_requiring_a_downl
         .edit_fields(1, &[("/cluster/downloads/items".into(), json!([7]))], &[])
         .await
         .unwrap_err();
-    let policy = host
-        .edit_fields(1, &[("/policy/timezone".into(), json!("UTC"))], &[])
+    host.edit_fields(1, &[("/policy/timezone".into(), json!("UTC"))], &[])
         .await
-        .unwrap_err();
-    for error in [view, edit, policy] {
+        .unwrap();
+    for error in [view, edit] {
         assert!(error.to_string().contains("Edit this file directly"));
     }
     assert_eq!(std::fs::read_to_string(&setup).unwrap(), script);
@@ -1427,89 +1525,62 @@ async fn offline_maintenance_preserves_failed_services_until_an_explicit_restart
 }
 
 #[tokio::test]
-async fn native_permission_metadata_survives_configuration_and_targeted_edits() {
-    let temporary = tempfile::tempdir().unwrap();
-    let root = temporary.path().join("rooms");
-    let script = temporary.path().join("systemctl");
-    write_executable(
-        &script,
-        "#!/bin/sh\nprintf 'Id=dst-001.service\\nLoadState=not-found\\nActiveState=inactive\\nSubState=dead\\nJob=0\\nResult=success\\n'\n",
-    );
-    let mut host = Host::new(&root, temporary.path().join("units"));
-    host.systemd.executable = script;
-    let mut cluster = crate::rooms::build_template("pure_survival", 1, "token", None, None)
-        .unwrap()
-        .into_value();
-    cluster["blocklist"] = json!("KU_initial_ban\n");
-    cluster["adminlist"] = json!("KU_initial_admin\n");
-    cluster["whitelist"] = json!("KU_initial_guest\n");
-    let definition = Room::new(1, ClusterConfig::from_value(cluster).unwrap()).unwrap();
+async fn native_permission_metadata_survives_configuration_and_targeted_edits() -> Result<()> {
+    let (_temporary, host) = empty_host();
+    use std::fs;
+    let definition = Room::new(
+        1,
+        crate::ClusterConfig {
+            blocklist: Some("KU_initial_ban\n".into()),
+            adminlist: Some("KU_initial_admin\n".into()),
+            whitelist: Some("KU_initial_guest\n".into()),
+            ..Default::default()
+        },
+    )?;
     let definition = definition
-        .edit("/cluster", definition.as_value()["cluster"].take(), false)
-        .unwrap()
-        .edit("/cluster/settings/max_players", json!(10), false)
-        .unwrap();
-    host.create(&definition).await.unwrap();
-    let room = root.join("001");
+        .edit("/cluster", definition.as_value()["cluster"].take(), false)?
+        .edit("/cluster/settings/max_players", json!(10), false)?;
+    host.create(&definition).await?;
+    let room = host.rooms.path(1)?;
+    let blocklist = room.join("blocklist.txt");
     for (name, contents) in [
         ("blocklist.txt", "KU_initial_ban\n"),
         ("adminlist.txt", "KU_initial_admin\n"),
         ("whitelist.txt", "KU_initial_guest\n"),
     ] {
-        assert_eq!(std::fs::read_to_string(room.join(name)).unwrap(), contents);
+        assert_eq!(fs::read_to_string(room.join(name))?, contents);
     }
     let first = b"KU_first\xba\xba1790989763\xba\xbaRoom \xff\xba\n";
     let second = b"KU_second\xbaName\xba1790989764\xba\xbaOther room\xba\n";
     let native = [first.as_slice(), second.as_slice()].concat();
-    std::fs::write(room.join("blocklist.txt"), &native).unwrap();
-    std::fs::write(room.join("adminlist.txt"), b"KU_admin\r\n").unwrap();
-    std::fs::write(room.join("whitelist.txt"), b"KU_guest\n").unwrap();
-    let loaded = host.load(1).await.unwrap();
-    let changed = loaded
-        .edit("/cluster/settings/max_players", json!(12), false)
-        .unwrap();
-    host.edit(&changed).await.unwrap();
-    assert_eq!(std::fs::read(room.join("blocklist.txt")).unwrap(), native);
+    fs::write(&blocklist, &native)?;
+    fs::write(room.join("adminlist.txt"), b"KU_admin\r\n")?;
+    fs::write(room.join("whitelist.txt"), b"KU_guest\n")?;
+    let mut changed: crate::ClusterConfig = host.load(1).await?.cluster.into();
+    changed.settings.max_players = Some(12);
+    host.replace_config(1, changed).await?;
+    assert_eq!(fs::read(&blocklist)?, native);
     assert!(matches!(
-        host.call(1, Request::Blocklist {}).await.unwrap(),
+        host.call(1, Request::Blocklist {}).await?,
         RoomReply::Users(users) if users == ["KU_first", "KU_second"]
     ));
-    host.call(
-        1,
-        Request::Ban {
-            userid: "KU_first".into(),
-            seconds: None,
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(std::fs::read(room.join("blocklist.txt")).unwrap(), native);
-    host.call(
-        1,
-        Request::Ban {
-            userid: "KU_new".into(),
-            seconds: None,
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        std::fs::read(room.join("blocklist.txt")).unwrap(),
-        [&native[..], b"KU_new\n"].concat()
-    );
+    let ban = |userid: &str| Request::Ban {
+        userid: userid.into(),
+        seconds: None,
+    };
+    host.call(1, ban("KU_first")).await?;
+    assert_eq!(fs::read(&blocklist)?, native);
+    host.call(1, ban("KU_new")).await?;
+    assert_eq!(fs::read(&blocklist)?, [&native[..], b"KU_new\n"].concat());
     host.call(
         1,
         Request::Unban {
             userid: "KU_first".into(),
         },
     )
-    .await
-    .unwrap();
+    .await?;
     let remaining = [&second[..], b"KU_new\n"].concat();
-    assert_eq!(
-        std::fs::read(room.join("blocklist.txt")).unwrap(),
-        remaining
-    );
+    assert_eq!(fs::read(&blocklist)?, remaining);
     host.call(
         1,
         Request::SetAdmin {
@@ -1517,26 +1588,21 @@ async fn native_permission_metadata_survives_configuration_and_targeted_edits() 
             enabled: true,
         },
     )
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(
-        std::fs::read(room.join("adminlist.txt")).unwrap(),
+        fs::read(room.join("adminlist.txt"))?,
         b"KU_admin\r\nKU_newadmin\n"
     );
-    assert_eq!(
-        std::fs::read(room.join("whitelist.txt")).unwrap(),
-        b"KU_guest\n"
-    );
-    assert_eq!(
-        std::fs::read(room.join("blocklist.txt")).unwrap(),
-        remaining
-    );
+    assert_eq!(fs::read(room.join("whitelist.txt"))?, b"KU_guest\n");
+    assert_eq!(fs::read(&blocklist)?, remaining);
+    Ok(())
 }
 
 #[tokio::test]
 async fn provisioning_retries_a_rejected_quadlet_and_initializes_permission_lists() {
     let (_temporary, host) = offline_host().await;
-    let mut cluster = crate::rooms::build_template("pure_survival", 2, "token", None, None)
+    let mut cluster = crate::rooms::Catalog::lst()
+        .validated_template("pure_survival", 2, Some("token"), None, None)
         .unwrap()
         .into_value();
     cluster["adminlist"] = json!("KU_owner\n");
@@ -1597,7 +1663,10 @@ async fn waited_stop_reports_systemd_failures() {
                 "#!/bin/sh\ncase \"$*\" in *show*) printf 'LoadState=loaded\\nActiveState={active}\\nJob=0\\nResult={result}\\n';; esac\n"
             ),
         );
-        let error = host.operate(1, &Stop(WAIT)).await.unwrap_err().to_string();
+        let failure = host.operate(1, &Stop(WAIT)).await.unwrap_err();
+        let failure = failure.downcast_ref::<model::Error>().unwrap();
+        assert_eq!(failure.public().unwrap().submitted, Some(true));
+        let error = failure.to_string();
         assert!(
             error.contains(&format!("ActiveState={active}, Result={result}")),
             "{error}"
@@ -1606,72 +1675,50 @@ async fn waited_stop_reports_systemd_failures() {
 }
 
 #[tokio::test]
-async fn deployment_preflight_and_room_lock_protect_native_edits() {
-    let temporary = tempfile::tempdir().unwrap();
-    let root = temporary.path().join("rooms");
-    let units = temporary.path().join("units");
-    let script = temporary.path().join("systemctl");
-    write_executable(
-        &script,
-        "#!/bin/sh\ncase \"$*\" in *show*) printf 'Id=dst-001.service\\nLoadState=not-found\\nActiveState=inactive\\nSubState=dead\\nJob=0\\nResult=success\\n';; esac\n",
-    );
-    let mut host = Host::new(&root, &units);
-    host.systemd.executable = script;
-    host.port_pool = 45000..=45100;
-    let cluster =
-        crate::rooms::build_template("pure_survival", 1, "test-token", None, None).unwrap();
-    let room = host.create(&Room::new(1, cluster).unwrap()).await.unwrap();
-    assert_eq!(room.deployment.ports.len(), 4);
-    let changed = room
-        .edit("/cluster/settings/max_players", json!(12), false)
-        .unwrap();
-    let guard = RoomLock::try_acquire(root.join("001")).unwrap();
-    assert!(host.edit(&changed).await.is_err());
+async fn deployment_preflight_and_room_lock_protect_native_edits() -> Result<()> {
+    let (_temporary, host) = offline_host().await;
+    let root = host.rooms.root();
+    let units = &host.quadlet_dir;
+    assert_eq!(host.load(1).await?.deployment.ports.len(), 4);
+    let changed = [("/cluster/settings/max_players".into(), json!(12))];
+    let guard = RoomLock::try_acquire(root.join("001"))?;
+    assert!(host.edit_fields(1, &changed, &[]).await.is_err());
     drop(guard);
-    host.edit(&changed).await.unwrap();
-    let native = std::fs::read(root.join("001/cluster.ini")).unwrap();
+    host.edit_fields(1, &changed, &[]).await?;
+    let native = std::fs::read(root.join("001/cluster.ini"))?;
     let dropin = units.join("dst-001.container.d");
-    std::fs::create_dir(&dropin).unwrap();
+    std::fs::create_dir(&dropin)?;
     std::fs::write(
         dropin.join("image.conf"),
         "[Container]\nImage=foreign/image\n",
-    )
-    .unwrap();
-    let changed = changed
-        .edit_many(
-            &[
-                ("/deployment/image", json!("example/new:image")),
-                ("/cluster/settings/max_players", json!(13)),
-            ],
-            &[],
-        )
-        .unwrap();
-    assert!(host.edit(&changed).await.is_err());
-    assert_eq!(std::fs::read(root.join("001/cluster.ini")).unwrap(), native);
-    std::fs::remove_file(dropin.join("image.conf")).unwrap();
+    )?;
+    let changed = [
+        ("/deployment/image".into(), json!("example/new:image")),
+        ("/cluster/settings/max_players".into(), json!(13)),
+    ];
+    assert!(host.edit_fields(1, &changed, &[]).await.is_err());
+    assert_eq!(std::fs::read(root.join("001/cluster.ini"))?, native);
+    std::fs::remove_file(dropin.join("image.conf"))?;
     let unit_path = units.join("dst-001.container");
-    let current = std::fs::read_to_string(&unit_path).unwrap();
+    let current = std::fs::read_to_string(&unit_path)?;
     let old = current
         .replace("StopSignal=SIGTERM\n", "")
         .replace("StopTimeout=540", "StopTimeout=360")
         .replace("TimeoutStopSec=600", "TimeoutStopSec=420");
-    std::fs::write(&unit_path, &old).unwrap();
+    std::fs::write(&unit_path, &old)?;
     assert!(
-        host.edit(&changed)
+        host.edit_fields(1, &changed, &[])
             .await
             .unwrap_err()
             .to_string()
             .contains("unsupported or inconsistent managed Quadlet field: Container.StopSignal")
     );
-    assert_eq!(std::fs::read(root.join("001/cluster.ini")).unwrap(), native);
-    assert_eq!(std::fs::read_to_string(&unit_path).unwrap(), old);
-    std::fs::write(&unit_path, current).unwrap();
-    host.edit(&changed).await.unwrap();
-    assert!(
-        std::fs::read_to_string(unit_path)
-            .unwrap()
-            .contains("StopSignal=SIGTERM\nStopTimeout=540\n")
-    );
+    assert_eq!(std::fs::read(root.join("001/cluster.ini"))?, native);
+    assert_eq!(std::fs::read_to_string(&unit_path)?, old);
+    std::fs::write(&unit_path, current)?;
+    host.edit_fields(1, &changed, &[]).await?;
+    assert!(std::fs::read_to_string(unit_path)?.contains("StopSignal=SIGTERM\nStopTimeout=540\n"));
+    Ok(())
 }
 
 #[tokio::test]
@@ -1713,4 +1760,39 @@ async fn corrupt_room_still_has_status_and_stop_uses_only_its_service() {
             .contains("Container.StopSignal")
     );
     assert_eq!(std::fs::read_to_string(trace).unwrap(), calls);
+}
+
+#[tokio::test]
+async fn cancelling_restart_after_systemd_receipt_keeps_evidence_and_stops_dispatch() {
+    let (temporary, host) = offline_host().await;
+    trace_jobs(&host);
+    let directory = temporary.path();
+    std::fs::write(directory.join("mode"), "queued-restart").unwrap();
+    let cancel = async {
+        crate::test_support::wait_for(|| {
+            std::fs::read_to_string(directory.join("calls"))
+                .is_ok_and(|log| log.contains("restart\nshow\n"))
+        })
+        .await;
+    };
+    let rows = host
+        .batch_matching(
+            Some(&[1, 2]),
+            &Restart(WAIT),
+            None,
+            BatchOptions::default(),
+            cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (rows[0].state, rows[0].submitted),
+        (OutcomeState::Unknown, Some(true))
+    );
+    assert_eq!(
+        (rows[1].state, rows[1].submitted),
+        (OutcomeState::NotStarted, Some(false))
+    );
+    let calls = std::fs::read_to_string(directory.join("calls")).unwrap();
+    assert_eq!(calls.matches("restart").count(), 1);
 }

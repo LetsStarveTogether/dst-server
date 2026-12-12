@@ -1,19 +1,22 @@
 # ruff: file-ignore[private-member-access]
 """Native room imports, exports in memory and cancellable S3 uploads."""
 
-from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, BinaryIO, Protocol, Self, cast
+from typing import BinaryIO, Literal, Protocol, Self, TypedDict, Unpack, cast
 lazy from asyncio import CancelledError
-lazy from collections.abc import AsyncGenerator, Mapping
 lazy from os import PathLike
 
+from ._records import Record
 lazy from ._cleanup import finish
 lazy from ._native import ClusterArchive as _Archive
-lazy from ._native import ImportedCluster
+lazy from ._native import ImportedCluster as _ImportedCluster
 lazy from ._native import export_archive as _export_archive
 lazy from ._native import import_archive as _import_archive
-lazy from .settings import Configuration, RoomStore
+lazy from .config import ClusterConfig
+lazy from .rooms import RoomStore
+
+type Path = str | PathLike[str]
+type ImportLevel = Literal["data", "runtime", "all"]
 
 
 class SecretValue(Protocol):
@@ -27,7 +30,7 @@ def _secret(value: str | SecretValue | None) -> str | None:
 
 
 @dataclass(frozen=True, slots=True)
-class ArchiveUploadResult:
+class ArchiveUploadResult(Record):
     key: str
     url: str | None
 
@@ -55,7 +58,7 @@ class ClusterArchive:
         return cast("BinaryIO", self._archive.stream)
 
     async def save(self, path: str | PathLike[str]) -> None:
-        """Write a new file; existing files are preserved."""
+        """Write a new file without replacing an existing one."""
         await self._archive.save(path)
 
     async def upload(
@@ -99,46 +102,113 @@ class ClusterArchive:
         self.close()
 
 
-@asynccontextmanager
-async def export_cluster(
+async def export(
     rooms: RoomStore,
     number: int,
     *,
-    configuration: Configuration | Mapping[str, Any] | None = None,
+    configuration: ClusterConfig | None = None,
     room_id: str | None = None,
     client_compatible: bool = False,
-    compression_level: int = 9,
-) -> AsyncGenerator[ClusterArchive]:
-    """Return an archive in RAM; optionally adapt two shards for a client save slot."""
-    with ClusterArchive._from_native(
+    compression_level: int | None = None,
+) -> ClusterArchive:
+    """Export to memory, optionally adapting two shards for a client save slot."""
+    return ClusterArchive._from_native(
         await _export_archive(
             rooms,
             number,
             options={
-                "configuration": configuration,
+                "configuration": None
+                if configuration is None
+                else configuration._native,
                 "room_id": room_id,
                 "client_compatible": client_compatible,
             },
             compression_level=compression_level,
         )
-    ) as archive:
-        yield archive
+    )
+
+
+class ImportedCluster:
+    """An explicitly normalized import, held in memory until saved or restored."""
+
+    __slots__ = ("_native",)
+
+    def __init__(self, imported: _ImportedCluster) -> None:
+        self._native = imported
+
+    def config(self) -> ClusterConfig:
+        return ClusterConfig._from_native(self._native.config())
+
+    @property
+    def files(self) -> list[str]:
+        return self._native.files
+
+    def read_file(self, path: Path) -> bytes:
+        return self._native.read_file(path)
+
+    async def save(self, destination: Path) -> None:
+        """Create a new room. An existing destination is never replaced."""
+        await self._native.save(destination)
+
+    async def restore(
+        self, destination: Path, *, level: ImportLevel = "runtime"
+    ) -> ClusterConfig:
+        """Restore a stopped room while retaining its access restrictions."""
+        return ClusterConfig._from_native(
+            await self._native.restore(destination, level=level)
+        )
 
 
 async def import_cluster(
-    source: str | PathLike[str] | ClusterArchive,
+    source: Path | ClusterArchive,
 ) -> ImportedCluster:
-    """Parse in memory; save() creates a room, apply() updates a stopped room."""
-    return await _import_archive(
-        source._archive if isinstance(source, ClusterArchive) else source,
+    """Convert an archive or directory to a new server configuration in memory."""
+    return ImportedCluster(
+        await _import_archive(
+            source._archive if isinstance(source, ClusterArchive) else source
+        )
     )
+
+
+async def restore(
+    source: Path | ClusterArchive | ImportedCluster,
+    destination: Path,
+    *,
+    level: ImportLevel = "runtime",
+) -> ClusterConfig:
+    """Restore progress and optional settings after stopping the Agent and games."""
+    imported = (
+        source if isinstance(source, ImportedCluster) else await import_cluster(source)
+    )
+    return await imported.restore(destination, level=level)
+
+
+class UploadOptions(TypedDict, total=False):
+    bucket: str | None
+    endpoint: str | None
+    region: str | None
+    access_key_id: str | SecretValue | None
+    secret_access_key: str | SecretValue | None
+    session_token: str | SecretValue | None
+    object_prefix: str
+    url_prefix: str | None
+
+
+async def upload(
+    archive: ClusterArchive, **options: Unpack[UploadOptions]
+) -> ArchiveUploadResult:
+    return await archive.upload(**options)
 
 
 __all__ = [
     "ArchiveUploadResult",
     "ClusterArchive",
+    "ImportLevel",
     "ImportedCluster",
     "SecretValue",
-    "export_cluster",
+    "UploadOptions",
+    "export",
     "import_cluster",
+    "restore",
+    "upload",
 ]

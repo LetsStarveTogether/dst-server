@@ -1,13 +1,14 @@
 //! Native archive files with Python BinaryIO access and awaited upload cleanup.
 
 use std::{
+    collections::BTreeMap,
     io::Write,
     os::fd::AsRawFd,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
 
-use dst_server::archive as native;
+use dst_server::{Error, ErrorCode, archive as native, saves};
 use pyo3::{
     exceptions::{PyOSError, PyTypeError, PyValueError},
     prelude::*,
@@ -16,11 +17,98 @@ use pyo3::{
 use pyo3_async_runtimes::tokio::future_into_py;
 
 use crate::{
-    JsonInput, PyJson, anyhow_error as error, bounded_int,
+    JsonInput, PyJson, anyhow_error as error, bounded_int, deserialize_py,
     host::room_number,
-    settings::{Configuration, RoomStore},
+    maps::{MapView, options},
+    py_error,
+    settings::{Configuration, RoomStore, config_files},
     spawn_blocking,
 };
+
+#[pyclass(module = "dst_server._native", frozen)]
+pub(crate) struct Save {
+    pub(crate) inner: saves::Save,
+}
+
+#[pymethods]
+impl Save {
+    #[staticmethod]
+    fn open(py: Python<'_>, source: PathBuf) -> PyResult<Bound<'_, PyAny>> {
+        future_into_py(py, async move {
+            saves::Save::open(source)
+                .await
+                .map(|inner| Self { inner })
+                .map_err(py_error)
+        })
+    }
+
+    #[staticmethod]
+    fn from_files(py: Python<'_>, files: BTreeMap<String, Vec<u8>>) -> PyResult<Self> {
+        let files = config_files(files)?;
+        let inner = py
+            .detach(|| saves::Save::from_files(&files))
+            .map_err(py_error)?;
+        Ok(Self { inner })
+    }
+
+    fn config(&self, py: Python<'_>) -> PyResult<Configuration> {
+        let config = py.detach(|| self.inner.config()).map_err(py_error)?;
+        Ok(Configuration::from_config(&config))
+    }
+
+    fn has_worlds(&self, py: Python<'_>) -> PyResult<bool> {
+        py.detach(|| self.inner.has_worlds()).map_err(py_error)
+    }
+
+    fn get_session(&self, py: Python<'_>, shard: &str) -> PyResult<Option<String>> {
+        py.detach(|| self.inner.get_session(shard))
+            .map_err(py_error)
+    }
+
+    fn list_snapshots(&self, py: Python<'_>, shard: &str) -> PyResult<PyJson> {
+        let snapshots = py
+            .detach(|| self.inner.list_snapshots(shard))
+            .map_err(py_error)?;
+        PyJson::serialize(snapshots)
+    }
+
+    #[pyo3(signature = (shard, *, snapshot=None, fields=None))]
+    fn read_map<'py>(
+        &self,
+        py: Python<'py>,
+        shard: String,
+        snapshot: Option<&Bound<'_, PyAny>>,
+        fields: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let snapshot = crate::maps::snapshot(snapshot)?;
+        let save = self.inner.clone();
+        let fields = options(fields)?;
+        future_into_py(py, async move {
+            save.read_map_with(&shard, snapshot, fields)
+                .await
+                .map(MapView::from)
+                .map_err(py_error)
+        })
+    }
+
+    #[pyo3(signature = (selected, *, fields=None))]
+    fn read_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        selected: &Bound<'_, PyAny>,
+        fields: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let save = self.inner.clone();
+        let selected = deserialize_py(selected)?;
+        let fields = options(fields)?;
+        future_into_py(py, async move {
+            save.read_snapshot_with(&selected, fields)
+                .await
+                .map(MapView::from)
+                .map_err(py_error)
+        })
+    }
+}
 
 #[pyfunction]
 pub(super) fn import_archive<'py>(
@@ -38,7 +126,7 @@ pub(super) fn import_archive<'py>(
             .map(|inner| ImportedCluster {
                 inner: Arc::new(inner),
             })
-            .map_err(error)
+            .map_err(py_error)
     })
 }
 
@@ -49,9 +137,8 @@ pub(crate) struct ImportedCluster {
 
 #[pymethods]
 impl ImportedCluster {
-    #[getter]
-    fn configuration(&self) -> Configuration {
-        Configuration::from_cluster(self.inner.configuration())
+    fn config(&self) -> Configuration {
+        Configuration::from_config(&self.inner.config())
     }
 
     #[getter]
@@ -64,35 +151,39 @@ impl ImportedCluster {
     }
 
     fn read_file<'py>(&self, py: Python<'py>, path: PathBuf) -> PyResult<Bound<'py, PyBytes>> {
-        let bytes = self
-            .inner
-            .files()
-            .get(&path)
-            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(path))?;
+        let bytes =
+            self.inner.files().get(&path).ok_or_else(|| {
+                py_error(Error::new(ErrorCode::NotFound, "archive member not found"))
+            })?;
         Ok(PyBytes::new(py, bytes))
     }
 
     fn save<'py>(&self, py: Python<'py>, destination: PathBuf) -> PyResult<Bound<'py, PyAny>> {
         let imported = self.inner.clone();
         future_into_py(py, async move {
-            spawn_blocking(move || imported.save(destination)).await?;
-            Ok(None::<()>)
+            spawn_blocking(move || Ok(imported.save(destination)?)).await
         })
     }
 
     #[pyo3(signature = (destination, *, level="runtime"))]
-    fn apply<'py>(
+    fn restore<'py>(
         &self,
         py: Python<'py>,
         destination: PathBuf,
         level: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let level = serde_json::from_value(serde_json::Value::String(level.to_owned()))
-            .map_err(|_| PyValueError::new_err("level must be data, runtime or all"))?;
+        let level =
+            serde_json::from_value(serde_json::Value::String(level.to_owned())).map_err(|_| {
+                py_error(Error::invalid(
+                    "level",
+                    "level must be data, runtime or all",
+                ))
+            })?;
         let imported = self.inner.clone();
         future_into_py(py, async move {
-            let configuration = spawn_blocking(move || imported.apply(destination, level)).await?;
-            Ok(Configuration::from_cluster(&configuration))
+            let configuration =
+                spawn_blocking(move || Ok(imported.restore_with(destination, level)?)).await?;
+            Ok(Configuration::from_config(&configuration))
         })
     }
 }
@@ -186,7 +277,7 @@ impl ClusterArchive {
     fn save<'py>(&self, py: Python<'py>, path: PathBuf) -> PyResult<Bound<'py, PyAny>> {
         let archive = self.copy()?;
         future_into_py(py, async move {
-            spawn_blocking(move || archive.save(path)).await
+            spawn_blocking(move || Ok(archive.save(path)?)).await
         })
     }
 
@@ -246,27 +337,31 @@ impl Upload {
 }
 
 #[pyfunction]
-#[pyo3(signature = (rooms, number, *, options=None, compression_level=9))]
+#[pyo3(signature = (rooms, number, *, options=None, compression_level=None))]
 pub(super) fn export_archive<'py>(
     py: Python<'py>,
     rooms: Py<RoomStore>,
     #[pyo3(from_py_with = room_number)] number: u16,
     options: Option<&Bound<'_, PyAny>>,
-    #[pyo3(from_py_with = level)] compression_level: u32,
+    compression_level: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let compression_level = level(compression_level)?;
     let options = options
         .map(|value| JsonInput::Model("ExportOptions").deserialize(value))
         .transpose()?
         .unwrap_or_default();
     future_into_py(py, async move {
-        let archive = native::export_room(&rooms.get().inner, number, options, compression_level)
+        let archive = native::export_with(&rooms.get().inner, number, options, compression_level)
             .await
-            .map_err(error)?;
+            .map_err(py_error)?;
         Python::attach(|py| ClusterArchive::from_native(py, archive))
     })
 }
 
-pub(crate) fn level(value: &Bound<'_, PyAny>) -> PyResult<u32> {
+pub(crate) fn level(value: Option<&Bound<'_, PyAny>>) -> PyResult<u32> {
+    let Some(value) = value else {
+        return Ok(dst_server::management::ExportOptions::default().compression_level);
+    };
     bounded_int(
         value,
         1,

@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CaveStory, ConnectedRegions, GroundPlacement, PopulatedRoom, RoomGraph, TileFrame, WorldRng,
-    ground, story_with_rng, with_population,
+    CaveStory, ConnectedRegions, DEFAULT_SURFACE, GroundPlacement, PopulatedRoom, RoomGraph,
+    SurfaceOptions, TileFrame, WorldRng, ground, story_with_rng, with_population,
 };
 use crate::vanilla::geometry::{self, SiteCell, frame::TerrainSite};
 
@@ -59,7 +59,7 @@ impl SurfaceTerrain {
     }
 }
 
-/// Generate the requested stage of the first small, roadless survival surface attempt.
+/// Generate the requested stage of the first default survival forest attempt.
 pub fn surface_terrain(seed: u32, stage: TerrainStage) -> Result<SurfaceTerrain> {
     generate(seed, stage, None, &|| Ok(()))
 }
@@ -95,6 +95,7 @@ fn generate(
     if matches!(stage, TerrainStage::Populated | TerrainStage::Ocean) {
         return with_population(
             seed,
+            &DEFAULT_SURFACE,
             usize::MAX,
             want_topology,
             check,
@@ -111,27 +112,33 @@ fn generate(
             },
         );
     }
-    with_terrain(seed, check, |connected, _, terrain, rng| {
-        let mut map = terrain.bake_to(seed, stage, rng, fields);
-        if stage == TerrainStage::Ground {
-            check()?;
-            let (ground, _) =
-                ground::place(connected, terrain, &mut map, rng, usize::MAX, want_topology)?;
-            map.ground = Some(ground);
-            map.stage = stage;
-        }
-        Ok(map)
-    })
+    with_terrain(
+        seed,
+        &DEFAULT_SURFACE,
+        check,
+        |connected, _, terrain, rng| {
+            let mut map = terrain.bake_to(seed, stage, rng, fields);
+            if stage == TerrainStage::Ground {
+                check()?;
+                let (ground, ..) =
+                    ground::place(connected, terrain, &mut map, rng, usize::MAX, want_topology)?;
+                map.ground = Some(ground);
+                map.stage = stage;
+            }
+            Ok(map)
+        },
+    )
 }
 
 pub(super) fn with_terrain<R>(
     seed: u32,
+    options: &SurfaceOptions,
     check: &dyn Fn() -> Result<()>,
     run: impl FnOnce(&ConnectedRegions<'_>, &TileFrame<'_>, &Terrain<'_>, &mut WorldRng) -> Result<R>,
 ) -> Result<R> {
     check()?;
     let mut rng = WorldRng::for_world(seed);
-    let story = story_with_rng(seed, &mut rng)?;
+    let story = story_with_rng(seed, options, &mut rng)?;
     with_story(&story, &mut rng, check, run)
 }
 

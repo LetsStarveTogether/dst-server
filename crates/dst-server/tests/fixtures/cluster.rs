@@ -47,7 +47,7 @@ pub(crate) fn create_cluster(
                 shard_dir.join("save/shardindex"),
                 format!(
                     "KLEI     1 return {}",
-                    dst_server::lua::render_literal(&index).unwrap()
+                    dst_server::tools::lua::render_literal(&index).unwrap()
                 ),
             )
             .unwrap();

@@ -13,7 +13,7 @@ fn broken_stdout_stops_before_the_next_room_is_saved() -> anyhow::Result<()> {
     drop(reader);
     let output = Command::new(env!("CARGO_BIN_EXE_dst-server"))
         .current_dir(root)
-        .args(["map", "generate-many", ".", "seeds.jsonl"])
+        .args(["map", "generate-many", "--source", ".", "seeds.jsonl"])
         .args(["--engine", "rust", "--maps", "maps"])
         .stdout(writer)
         .output()?;

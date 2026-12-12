@@ -12,11 +12,19 @@ pub(crate) fn pointer_within(pointer: &str, prefix: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-pub(super) fn get_pointer<'a>(mut current: &'a Value, pointer: &str) -> Result<&'a Value> {
-    for part in pointer_parts(pointer)? {
-        current = pointer_item(current, &part)?;
-    }
-    Ok(current)
+pub(super) fn check_pointer(pointer: &str) -> Result<()> {
+    ensure!(
+        pointer.is_empty() || pointer.starts_with('/'),
+        "invalid JSON Pointer"
+    );
+    ensure!(
+        pointer
+            .split('~')
+            .skip(1)
+            .all(|tail| tail.starts_with(['0', '1'])),
+        "invalid JSON Pointer escape"
+    );
+    Ok(())
 }
 
 pub(crate) fn edit_fields<S: AsRef<str>>(
@@ -43,32 +51,6 @@ pub(crate) fn edit_fields<S: AsRef<str>>(
     Ok(value)
 }
 
-fn pointer_parts(pointer: &str) -> Result<Vec<String>> {
-    if pointer.is_empty() {
-        return Ok(Vec::new());
-    }
-    ensure!(pointer.starts_with('/'), "invalid JSON Pointer");
-    pointer[1..]
-        .split('/')
-        .map(|part| {
-            let mut decoded = String::with_capacity(part.len());
-            let mut characters = part.chars();
-            while let Some(character) = characters.next() {
-                decoded.push(if character == '~' {
-                    match characters.next() {
-                        Some('0') => '~',
-                        Some('1') => '/',
-                        _ => bail!("invalid JSON Pointer escape"),
-                    }
-                } else {
-                    character
-                });
-            }
-            Ok(decoded)
-        })
-        .collect()
-}
-
 fn pointer_index(part: &str, length: usize) -> Result<usize> {
     ensure!(
         !part.is_empty()
@@ -83,27 +65,13 @@ fn pointer_index(part: &str, length: usize) -> Result<usize> {
     Ok(index)
 }
 
-fn pointer_item<'a>(value: &'a Value, part: &str) -> Result<&'a Value> {
-    match value {
-        Value::Object(object) => object.get(part).context("JSON Pointer field is absent"),
-        Value::Array(array) => Ok(&array[pointer_index(part, array.len())?]),
-        _ => bail!("JSON Pointer cannot traverse a scalar"),
-    }
-}
-
-fn pointer_item_mut<'a>(value: &'a mut Value, part: &str) -> Result<&'a mut Value> {
-    match value {
-        Value::Object(object) => object.get_mut(part).context("JSON Pointer field is absent"),
-        Value::Array(array) => {
-            let index = pointer_index(part, array.len())?;
-            Ok(&mut array[index])
-        }
-        _ => bail!("JSON Pointer cannot traverse a scalar"),
-    }
-}
-
 pub(crate) fn edit_parts(pointer: &str, value: &Value) -> Result<Vec<String>> {
-    let parts = pointer_parts(pointer)?;
+    check_pointer(pointer)?;
+    let parts: Vec<_> = pointer
+        .split('/')
+        .skip(1)
+        .map(|part| part.replace("~1", "/").replace("~0", "~"))
+        .collect();
     ensure!(
         !parts.is_empty() && parts[0] != "number",
         "room identity cannot be changed through a configuration field"
@@ -137,38 +105,42 @@ fn edit_pointer(
     value: &Value,
     unset: bool,
 ) -> Result<()> {
-    let parts = edit_parts(pointer, value)?;
+    let mut parts = edit_parts(pointer, value)?;
+    let key = parts.pop().expect("nonempty pointer");
     let mut target = data;
-    let mut fallback = Some(defaults);
-    for part in &parts[..parts.len() - 1] {
-        fallback = fallback.and_then(|parent| pointer_item(parent, part).ok());
-        if let Value::Object(object) = target
-            && !object.contains_key(part)
-        {
-            match fallback {
-                Some(Value::Object(_)) => {
-                    object.insert(part.clone(), json!({}));
-                }
-                Some(Value::Array(array)) => {
-                    object.insert(part.clone(), Value::Array(array.clone()));
-                }
-                _ => {}
+    let mut fallback = defaults;
+    for part in parts {
+        match target {
+            Value::Object(object) => {
+                fallback = &fallback[&part];
+                target = object.entry(part).or_insert_with(|| match fallback {
+                    Value::Object(_) => json!({}),
+                    Value::Array(_) => fallback.clone(),
+                    _ => Value::Null,
+                });
             }
+            Value::Array(array) => {
+                let index = pointer_index(&part, array.len())?;
+                fallback = &fallback[index];
+                target = &mut array[index];
+            }
+            _ => bail!("JSON Pointer cannot traverse a scalar"),
         }
-        target = pointer_item_mut(target, part)?;
     }
-    let key = parts.last().expect("nonempty pointer");
     match target {
         Value::Object(object) => {
             if unset {
-                ensure!(object.remove(key).is_some(), "JSON Pointer field is absent");
+                ensure!(
+                    object.remove(&key).is_some(),
+                    "JSON Pointer field is absent"
+                );
             } else {
-                object.insert(key.clone(), value.clone());
+                object.insert(key, value.clone());
             }
         }
         Value::Array(array) if key == "-" && !unset => array.push(value.clone()),
         Value::Array(array) => {
-            let index = pointer_index(key, array.len())?;
+            let index = pointer_index(&key, array.len())?;
             if unset {
                 array.remove(index);
             } else {

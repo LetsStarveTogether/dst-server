@@ -21,12 +21,16 @@ use full_moon::{
 use serde_json::{Map, Number, Value};
 
 mod shard_index;
-pub(crate) use shard_index::shard_session_id;
+pub(crate) use shard_index::{shard_server_settings, shard_session_id};
 
 pub const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 pub const MAX_NESTING: usize = 64;
 pub const MAX_TOKENS: usize = 65_536;
 pub const MAX_SAFE_INTEGER: i64 = (1_i64 << 53) - 1;
+
+pub(crate) fn unsupported(message: &'static str) -> crate::Error {
+    crate::Error::new(crate::ErrorCode::Unsupported, message)
+}
 
 /// Parse one literal; Lua's empty table is represented as a JSON object.
 pub fn parse_literal(source: &str) -> Result<Value> {
@@ -103,13 +107,13 @@ pub fn literal_calls(source: &str) -> Result<Vec<(String, Vec<Value>)>> {
     let mut calls = Vec::new();
     for statement in ast.nodes().stmts() {
         let Stmt::FunctionCall(call) = statement else {
-            bail!("expected literal function calls");
+            bail!(unsupported("expected literal function calls"));
         };
         calls.push(literal_call(call)?);
     }
     if let Some(last) = ast.nodes().last_stmt() {
         let LastStmt::Return(statement) = last else {
-            bail!("expected literal function calls");
+            bail!(unsupported("expected literal function calls"));
         };
         for expression in statement.returns() {
             let Expression::FunctionCall(call) = unparenthesized(expression) else {
@@ -228,7 +232,7 @@ pub(crate) fn top_level_string_calls<'a>(
 
 fn literal_call(call: &FunctionCall) -> Result<(String, Vec<Value>)> {
     let (name, arguments) =
-        direct_call(call)?.context("expected one direct call to a named function")?;
+        direct_call(call)?.context(unsupported("expected one direct call to a named function"))?;
     let arguments = match arguments {
         FunctionArgs::Parentheses { arguments, .. } => arguments
             .iter()
@@ -243,7 +247,7 @@ fn literal_call(call: &FunctionCall) -> Result<(String, Vec<Value>)> {
 fn returned_value(ast: &Ast) -> Result<Value> {
     ensure!(
         ast.nodes().stmts().next().is_none(),
-        "expected one literal Lua return value"
+        unsupported("expected one literal Lua return value")
     );
     let Some(LastStmt::Return(statement)) = ast.nodes().last_stmt() else {
         bail!("expected one literal Lua return value");
@@ -298,6 +302,9 @@ fn value(expression: &Expression, depth: usize) -> Result<Value> {
                         let key = match key.as_ref() {
                             Expression::String(token) => Value::String(string(token)?),
                             Expression::Number(token) => number(token, false)?,
+                            Expression::Var(_) => {
+                                bail!(unsupported("expected a literal table key"))
+                            }
                             _ => bail!("table keys must be literal strings or positive integers"),
                         };
                         (key, expression.as_ref())
@@ -337,7 +344,7 @@ fn value(expression: &Expression, depth: usize) -> Result<Value> {
                 Ok(Value::Array(array.into_values().collect()))
             }
         }
-        _ => bail!("only literal Lua values are supported"),
+        _ => bail!(unsupported("only literal Lua values are supported")),
     }
 }
 
@@ -444,30 +451,29 @@ enum Grammar {
 }
 
 impl Grammar {
-    fn check_token(
+    fn unsupported_token(
         &self,
         kind: &TokenType,
         can_end_expression: bool,
         after_minus: bool,
-    ) -> Result<()> {
+    ) -> Option<&'static str> {
         use Symbol::*;
 
         if matches!(self, Self::Script) {
-            return Ok(());
+            return None;
         }
-        ensure!(
-            !after_minus || matches!(kind, TokenType::Number { .. }),
-            "minus requires a literal number"
-        );
+        if after_minus && !matches!(kind, TokenType::Number { .. }) {
+            return Some("minus requires a literal number");
+        }
         match kind {
-            TokenType::Symbol { symbol: Minus } if !can_end_expression => Ok(()),
+            TokenType::Symbol { symbol: Minus } if !can_end_expression => None,
             TokenType::Symbol {
                 symbol: LeftParen | RightParen,
-            } if matches!(self, Self::LiteralCalls) => Ok(()),
+            } if matches!(self, Self::LiteralCalls) => None,
             TokenType::Symbol {
                 symbol:
-                    LeftBrace | RightBrace | LeftBracket | RightBracket | Return | True | False | Equal
-                    | Comma | Semicolon,
+                    LeftBrace | RightBrace | LeftBracket | RightBracket | Return | True | False | Nil
+                    | Equal | Comma | Semicolon,
             }
             | TokenType::Identifier { .. }
             | TokenType::Number { .. }
@@ -475,8 +481,8 @@ impl Grammar {
                 quote_type: StringLiteralQuoteType::Single | StringLiteralQuoteType::Double,
                 ..
             }
-            | TokenType::Eof => Ok(()),
-            _ => bail!("only literal Lua data is supported"),
+            | TokenType::Eof => None,
+            _ => Some("only literal Lua data is supported"),
         }
     }
 }
@@ -491,7 +497,7 @@ fn parse(source: &str, grammar: Grammar) -> Result<Ast> {
         "Lua source contains an embedded NUL"
     );
     let source = normalize_line_endings(source);
-    check_tokens(&source, grammar)?;
+    let non_literal = check_tokens(&source, grammar)?;
     let ast = full_moon::parse_fallible(&source, LuaVersion::lua51())
         .into_result()
         .map_err(|_| anyhow::anyhow!("invalid Lua 5.1 syntax"))?;
@@ -499,6 +505,10 @@ fn parse(source: &str, grammar: Grammar) -> Result<Ast> {
         ast.to_string() == source,
         "Lua parser did not consume the complete source"
     );
+    // Only valid Lua outside the static subset can use the official engine.
+    if let Some(reason) = non_literal {
+        bail!(unsupported(reason));
+    }
     Ok(ast)
 }
 
@@ -534,11 +544,12 @@ impl ScriptScope {
     }
 }
 
-fn check_tokens(source: &str, grammar: Grammar) -> Result<()> {
+fn check_tokens(source: &str, grammar: Grammar) -> Result<Option<&'static str>> {
     let mut lexer = Lexer::new(source, LuaVersion::lua51());
     let mut scopes = vec![ScriptScope::new(None, false)];
     let mut can_end_expression = false;
     let mut after_minus = false;
+    let mut non_literal = None;
     let mut tokens = 0_usize;
     while let Some(token) = lexer.consume() {
         let LexerResult::Ok(token) = token else {
@@ -547,7 +558,8 @@ fn check_tokens(source: &str, grammar: Grammar) -> Result<()> {
         tokens += 1;
         ensure!(tokens <= MAX_TOKENS, "Lua source exceeds the token limit");
         let kind = token.token_type();
-        grammar.check_token(kind, can_end_expression, after_minus)?;
+        non_literal = non_literal
+            .or_else(|| grammar.unsupported_token(kind, can_end_expression, after_minus));
         after_minus = token.is_symbol(Symbol::Minus);
         // These tokens after a complete expression start another Lua statement.
         if can_end_expression
@@ -653,7 +665,7 @@ fn check_tokens(source: &str, grammar: Grammar) -> Result<()> {
         );
     }
     ensure!(scopes.len() == 1, "unclosed Lua scope");
-    Ok(())
+    Ok(non_literal)
 }
 
 /// Render a finite JSON value as literal Lua data; null has no supported mapping.

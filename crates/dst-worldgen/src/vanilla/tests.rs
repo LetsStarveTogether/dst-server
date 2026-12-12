@@ -1,9 +1,65 @@
-use std::{collections::BTreeMap, fmt::Write};
+use std::{collections::BTreeMap, fmt::Write, sync::LazyLock};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::*;
+
+pub(super) static SMALL_SURFACE: LazyLock<SurfaceOptions> =
+    LazyLock::new(|| SurfaceOptions::from_overrides(&small_surface_overrides()).unwrap());
+pub(super) static SMALL_CAVE: LazyLock<CaveOptions> =
+    LazyLock::new(|| CaveOptions::from_overrides(&small_cave_overrides()).unwrap());
+
+pub(super) fn small_cave_story(seed: u32) -> Result<CaveStory> {
+    story::cave::with_rng(seed, &SMALL_CAVE, &mut WorldRng::for_world(seed))
+}
+
+#[test]
+fn client_defaults_follow_the_shard_role() -> Result<()> {
+    let surface = default_surface_level();
+    let master = default_cave_level(true);
+    let cave = default_cave_level(false);
+    for (level, preset, task_set, roads, count) in [
+        (&surface, "SURVIVAL_TOGETHER", "default", "default", 196),
+        (&master, "DST_CAVE", "cave_default", "never", 130),
+        (&cave, "DST_CAVE", "cave_default", "never", 126),
+    ] {
+        assert_eq!(level["id"], preset);
+        let overrides = &level["overrides"];
+        assert_eq!(overrides.as_object().unwrap().len(), count);
+        assert_eq!(overrides["task_set"], task_set);
+        assert_eq!(overrides["roads"], roads);
+        for key in ["season_start", "prefabswaps_start", "world_size"] {
+            assert_eq!(overrides[key], "default");
+        }
+    }
+    for season in ["autumn", "winter", "spring", "summer"] {
+        assert_eq!(master["overrides"][season], "default");
+        assert!(cave["overrides"].get(season).is_none());
+    }
+    assert_eq!(
+        CaveOptions::from_overrides(&master["overrides"])?.minimum_side,
+        425
+    );
+    assert_eq!(CaveOptions::default().minimum_side, 425);
+    assert_eq!(SurfaceOptions::default().minimum_side, 425);
+    Ok(())
+}
+
+#[test]
+fn explicit_overrides_keep_their_original_scope() -> Result<()> {
+    let mut surface = small_surface_overrides();
+    surface["season_start"] = "winter".into();
+    let options = SurfaceOptions::from_overrides(&surface)?;
+    assert_eq!(options.overrides, surface);
+    assert_eq!(options.roads, SurfaceRoadSetting::Never);
+    assert_eq!(options.minimum_side, 50);
+    assert_eq!(SMALL_CAVE.minimum_side, 50);
+    assert_eq!(CaveOptions::default().overrides["season_start"], "default");
+    surface["islands"] = "default".into();
+    assert!(SurfaceOptions::from_overrides(&surface).is_err());
+    Ok(())
+}
 
 #[derive(Deserialize)]
 struct Reference {

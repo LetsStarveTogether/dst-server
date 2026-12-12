@@ -1,14 +1,14 @@
 //! Real subprocess fixtures verify room ownership without launching or editing a live game.
 use dst_server::{
-    driver::{DriverControl, DriverOptions, RecoveryRequest},
-    files::RoomLock,
-    model::{
+    ClusterConfig,
+    runtime::driver::{DriverControl, DriverOptions, RecoveryRequest},
+    runtime::files::RoomLock,
+    runtime::model::{
         Countdown, CountdownParameter, Envelope, ErrorCode, Outcome, Phase, Request, StopResult,
         Target,
     },
-    room::{Room, RoomReply},
-    rpc::EventHub,
-    settings::ClusterConfig,
+    runtime::room::{Room, RoomReply},
+    runtime::rpc::EventHub,
 };
 use serde_json::{Value, json};
 use std::{fs, sync::Arc, time::Duration};
@@ -40,7 +40,7 @@ fn room_with_shards(shards: &[(&str, u16, u16)]) -> (tempfile::TempDir, Arc<Room
 async fn invoke(
     room: &Arc<Room>,
     request: Request,
-) -> dst_server::model::Result<serde_json::Value> {
+) -> dst_server::runtime::model::Result<serde_json::Value> {
     room.invoke(Envelope::new(Target::Room, request).unwrap())
         .await
         .and_then(RoomReply::into_value)
@@ -148,7 +148,7 @@ async fn start_records_the_shard_and_check_that_failed_identity_validation() {
         let failure = room.last_failure().unwrap();
         assert_eq!(
             failure.trigger.stage,
-            dst_server::recovery::FailureStage::Startup
+            dst_server::runtime::FailureStage::Startup
         );
         assert_eq!(failure.trigger.command.as_deref(), Some(command));
         assert_eq!(failure.trigger.code, Some(code));
@@ -157,7 +157,7 @@ async fn start_records_the_shard_and_check_that_failed_identity_validation() {
         assert!(failure.complete);
         assert_eq!(
             failure.classification,
-            dst_server::recovery::Failure::Unknown
+            dst_server::runtime::Failure::Unknown
         );
     }
 }
@@ -216,7 +216,7 @@ async fn preparation_failure_does_not_reuse_a_previous_driver() {
     assert_ne!(json!(record.attempt_id), previous_attempt);
     assert_eq!(
         record.trigger.stage,
-        dst_server::recovery::FailureStage::Prepare
+        dst_server::runtime::FailureStage::Prepare
     );
     assert!(
         record
@@ -226,7 +226,7 @@ async fn preparation_failure_does_not_reuse_a_previous_driver() {
     );
     assert!(matches!(
         record.classification,
-        dst_server::recovery::Failure::Unknown
+        dst_server::runtime::Failure::Unknown
     ));
     assert!(record.complete);
 }
@@ -338,7 +338,8 @@ async fn probe_requires_a_coordinated_save_on_disk() {
                 .unwrap();
             }
         }
-        let result = dst_server::probe::run(&root, &game, 2, 1, std::future::pending()).await;
+        let result =
+            dst_server::tools::probe::run(&root, &game, 2, 1, std::future::pending()).await;
         if let Some(reason) = expected {
             let failure = result.unwrap_err();
             assert!(format!("{failure:#}").contains(reason), "{failure:#}");
@@ -499,7 +500,7 @@ async fn pause_reports_native_booleans_and_keeps_partial_failures_per_shard() {
     assert_eq!(pause(master).await.unwrap_err().code, ErrorCode::Protocol);
     let error = pause(Target::Room).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::PartialFailure);
-    let shards: Vec<dst_server::model::ShardResult> =
+    let shards: Vec<dst_server::runtime::model::ShardResult> =
         serde_json::from_value(error.details()["shards"].clone()).unwrap();
     assert!(shards.iter().any(|shard| shard.shard == "Master" && matches!(&shard.result, Outcome::Failure { error } if error.code == ErrorCode::Protocol)));
     assert!(shards.iter().any(|shard| shard.shard == "Caves"
@@ -948,7 +949,10 @@ async fn despawn_requires_a_valid_player_observation_before_dispatch() {
         ("loaded", json!("false")),
         ("guid", json!("17")),
         ("guid", json!(0)),
-        ("guid", json!(dst_server::model::MAX_SAFE_INTEGER + 1)),
+        (
+            "guid",
+            json!(dst_server::runtime::model::MAX_SAFE_INTEGER + 1),
+        ),
     ] {
         let mut malformed = observation.clone();
         malformed[field] = value;
@@ -1220,10 +1224,7 @@ async fn configuration_field_edits_validate_all_changes_before_writing() {
         .unwrap();
     assert!(!format!("{reply:?}").contains("test-room-key"));
     let before = reply.into_value().unwrap();
-    assert_eq!(
-        before["cluster"]["settings"]["cluster_key"],
-        "test-room-key"
-    );
+    assert_eq!(before["cluster"]["settings"]["cluster_key"], "**********");
     let invalid = invoke(
         &room,
         Request::EditConfiguration {
@@ -1304,12 +1305,13 @@ async fn configuration_cannot_change_published_query_ports() {
         .unwrap();
     let path = temp.path().join("cluster/Master/server.ini");
     let before = fs::read(&path).unwrap();
-    let mut configuration = invoke(&room, Request::ReadConfiguration {}).await.unwrap();
-    configuration["cluster"]["shards"]["Master"]["settings"]["master_server_port"] = json!(19102);
+    let mut configuration = ClusterConfig::from_dir(temp.path().join("cluster")).unwrap();
+    let master = configuration.shards.get_mut("Master").unwrap();
+    master.settings.master_server_port = Some(19102);
     let error = invoke(
         &room,
         Request::Configure {
-            configuration: Box::new(ClusterConfig::from_ref(&configuration["cluster"]).unwrap()),
+            configuration: Box::new(configuration),
             replace_permissions: false,
         },
     )
@@ -1326,8 +1328,14 @@ async fn admin_changes_preserve_native_lists_and_reload_every_shard() {
     let banned = b"KU_banned\xba\xba1790989763\xba\xbaRoom \xff\xba\n";
     fs::write(root.join("blocklist.txt"), banned).unwrap();
     fs::write(root.join("whitelist.txt"), b"KU_guest\n").unwrap();
-    let configuration = invoke(&room, Request::ReadConfiguration {}).await.unwrap();
-    assert_eq!(configuration["cluster"]["blocklist"], "KU_banned\n");
+    let RoomReply::Configuration(configuration) = room
+        .invoke(Envelope::new(Target::Room, Request::ReadConfiguration {}).unwrap())
+        .await
+        .unwrap()
+    else {
+        panic!("expected configuration")
+    };
+    assert_eq!(configuration.cluster.as_value()["blocklist"], "KU_banned\n");
     assert_eq!(
         invoke(
             &room,
@@ -1571,7 +1579,7 @@ async fn save_returns_on_acceptance_and_unexpected_shard_exit_stops_the_room() {
     assert!(states.iter().all(|state| state.failure.is_none()));
     assert!(matches!(
         room.last_failure().unwrap().classification,
-        dst_server::recovery::Failure::Retryable
+        dst_server::runtime::Failure::Retryable
     ));
     assert_eq!(
         invoke(&room, Request::Start {}).await.unwrap_err().code,
@@ -1889,7 +1897,7 @@ async fn regeneration_reports_unknown_when_the_reloaded_shards_cannot_be_confirm
     let failure = room.last_failure().unwrap();
     assert_eq!(
         failure.trigger.stage,
-        dst_server::recovery::FailureStage::Runtime
+        dst_server::runtime::FailureStage::Runtime
     );
     assert_eq!(failure.trigger.operation_id, Some(last.id));
     assert_eq!(failure.trigger.command.as_deref(), Some("connected_shards"));
@@ -2221,7 +2229,7 @@ async fn archive_export_does_not_stop_or_mutate_a_running_room() {
     invoke(&room, Request::Start {}).await.unwrap();
     let before = room.status();
     let prepared = dst_server::archive::prepare(
-        &dst_server::files::RoomReader::open(temp.path().join("cluster")).unwrap(),
+        &dst_server::runtime::files::RoomReader::open(temp.path().join("cluster")).unwrap(),
         1,
         &dst_server::archive::ExportOptions {
             room_id: Some("fixture".into()),

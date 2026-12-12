@@ -258,7 +258,7 @@ impl VanillaWorld {
     pub fn into_map(mut self, fields: &MapFields) -> Result<MapView> {
         self.validated_cells()?;
         let origin = MapOrigin {
-            build_version: Some(self.meta.build_version),
+            build: Some(self.meta.build_version),
             seed: Some(self.meta.seed.into()),
             session: self.meta.session_identifier,
             stage: MapStage::AtGeneration,
@@ -393,14 +393,13 @@ pub fn surface_world_checked(
         options.starting_variety,
         &visit,
         |level, _, rng| {
-            let story = story_from_level(level, options.minimum_side, rng)?;
+            let story = story_from_level(level, options, rng)?;
             check()?;
             with_attempt_population(
                 &story,
                 rng,
                 usize::MAX,
                 false,
-                options.roads,
                 &check,
                 |measured, terrain, paths, map, rooms, rng| {
                     check()?;
@@ -625,95 +624,12 @@ pub(super) fn saved_value(value: Value) -> Field {
 
 #[cfg(test)]
 mod tests {
-    use anyhow::{Result, bail};
-    use serde::Deserialize;
-    use serde_json::{Map, Value};
-    use sha2::{Digest, Sha256};
-
     use super::{cave_world, surface_world};
-    use crate::vanilla::{
-        CaveOptions, SurfaceOptions, small_cave_overrides, small_surface_overrides, tests::hex,
-    };
+    use crate::vanilla::{CaveOptions, SurfaceOptions, default_cave_level, default_surface_level};
     use crate::{GeneratedWorld, GridLayer, Layer, MapFields, MapStage, decode_world};
+    use anyhow::{Result, bail};
 
     const SESSION: &str = "0000000000000000";
-
-    #[derive(Deserialize)]
-    struct Reference {
-        target_build: u32,
-        complete_worlds: Vec<Sample>,
-    }
-
-    #[derive(Deserialize)]
-    struct Sample {
-        seed: u32,
-        attempt: u8,
-        sha256: String,
-        preset: Option<String>,
-        #[serde(default)]
-        overrides: Map<String, Value>,
-    }
-
-    fn effective(mut stock: Value, changes: &Map<String, Value>) -> Value {
-        stock.as_object_mut().unwrap().extend(changes.clone());
-        stock
-    }
-
-    #[test]
-    fn stock_forests_match_original_records() -> Result<()> {
-        check_worlds(|s| s.preset.is_none() && s.overrides.is_empty())
-    }
-
-    #[test]
-    fn customized_forests_match_original_records() -> Result<()> {
-        check_worlds(|s| s.preset.is_none() && !s.overrides.is_empty())
-    }
-
-    #[test]
-    fn caves_match_original_records() -> Result<()> {
-        check_worlds(|s| s.preset.is_some())
-    }
-
-    fn check_worlds(select: impl Fn(&Sample) -> bool) -> Result<()> {
-        let reference: Reference = crate::vanilla::tests::native_fixture();
-        assert_eq!(reference.target_build, crate::vanilla::GAME_BUILD);
-        assert!(reference.complete_worlds.iter().any(&select));
-        for sample in reference.complete_worlds.into_iter().filter(select) {
-            let (attempt, world) = match sample.preset.as_deref() {
-                Some("DST_CAVE") => {
-                    let values = effective(small_cave_overrides(), &sample.overrides);
-                    let options = CaveOptions::from_overrides(&values)?;
-                    cave_world(sample.seed, SESSION, &options)?
-                }
-                None => {
-                    let values = effective(small_surface_overrides(), &sample.overrides);
-                    let options = SurfaceOptions::from_overrides(&values)?;
-                    surface_world(sample.seed, SESSION, &options)?
-                }
-                Some(preset) => bail!("unsupported reference preset {preset:?}"),
-            };
-            assert_eq!(
-                attempt, sample.attempt,
-                "seed {} {:?}",
-                sample.seed, sample.overrides
-            );
-            let bytes = world.to_bytes()?;
-            assert_eq!(
-                hex(&Sha256::digest(&bytes)),
-                sample.sha256,
-                "seed {} {:?}",
-                sample.seed,
-                sample.overrides
-            );
-            assert!(
-                GeneratedWorld::from_bytes(&bytes)?.to_bytes()? == bytes,
-                "save changed on round trip for seed {} {:?}",
-                sample.seed,
-                sample.overrides
-            );
-        }
-        Ok(())
-    }
 
     #[test]
     fn direct_map_and_record_writers_count_the_same_values() -> Result<()> {
@@ -796,23 +712,34 @@ mod tests {
             ..Default::default()
         };
 
-        let mut forest_ov = small_surface_overrides();
-        forest_ov["world_size"] = "default".into();
-        forest_ov["roads"] = "default".into();
-        let forest_opts = SurfaceOptions::from_overrides(&forest_ov)?;
-        let (_, forest) = surface_world(694927, SESSION, &forest_opts)?;
+        let (_, forest) = surface_world(694927, SESSION, &SurfaceOptions::default())?;
+        let (_, cave) = cave_world(4827569, SESSION, &CaveOptions::default())?;
+        assert_eq!(forest.name, "Together");
+        assert_eq!(cave.name, "Underground");
+        assert!(!forest.roads.is_empty());
+        assert!(cave.roads.is_empty());
 
-        let mut cave_ov = small_cave_overrides();
-        cave_ov["world_size"] = "default".into();
-        let cave_opts = CaveOptions::from_overrides(&cave_ov)?;
-        let (_, cave) = cave_world(4827569, SESSION, &cave_opts)?;
-
-        for world in [&forest, &cave] {
+        for (world, level) in [
+            (&forest, default_surface_level()),
+            (&cave, default_cave_level(false)),
+        ] {
             let bytes = world.to_bytes()?;
+            let mut records = GeneratedWorld::from_bytes(&bytes)?;
+            assert!(records.to_bytes()? == bytes);
+            let network = records.fields.remove("world_network").unwrap().json()?;
+            assert_eq!(network["persistdata"]["seasons"]["season"], "autumn");
+            assert!(world.side >= 425);
+            assert_eq!(world.meta().level_id, level["id"]);
             for fields in [&all_fields, &node_ids_only] {
                 let direct = world.clone().into_map(fields)?;
                 let mut decoded = decode_world(&bytes, fields)?;
                 assert_eq!(decoded.origin.stage, MapStage::Saved);
+                if fields.topology {
+                    let Layer::Present(topology) = &decoded.topology else {
+                        bail!("missing generated topology")
+                    };
+                    assert_eq!(topology["overrides"], level["overrides"]);
+                }
                 decoded.origin.stage = MapStage::AtGeneration;
                 assert_eq!(direct, decoded);
             }

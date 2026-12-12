@@ -64,7 +64,7 @@ pub(super) fn verify(
             "saved room adjacency {seed}"
         );
     }
-    let (ground, _) = ground::place(connected, terrain, &mut map, rng, usize::MAX, false).unwrap();
+    let (ground, ..) = ground::place(connected, terrain, &mut map, rng, usize::MAX, false).unwrap();
     if let Some(expected) = &expected.nodeid_sha256 {
         assert_eq!(
             tile_digest(&ground.node_id_tiles),

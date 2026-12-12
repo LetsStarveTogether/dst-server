@@ -137,7 +137,10 @@ pub(crate) struct RoomInis {
 
 impl RoomInis {
     pub(crate) fn read(reader: &RoomReader) -> Result<Self> {
-        let cluster = reader.read_ini("cluster.ini")?;
+        Self::with_cluster(reader, reader.read_ini("cluster.ini")?)
+    }
+
+    pub(crate) fn with_cluster(reader: &RoomReader, cluster: IniDocument) -> Result<Self> {
         let mut shards = BTreeMap::new();
         for name in reader.shard_directories()? {
             let relative = Path::new(&name).join("server.ini");

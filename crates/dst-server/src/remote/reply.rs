@@ -46,7 +46,7 @@ pub(super) fn write(
         }
         Response::Operation(reply) => write_operation(out.init_operation(), &reply)?,
         Response::Deployed(info) => write_info(out.init_deployed(), &info)?,
-        Response::History(page) => write_page(out.init_history(), &page)?,
+        Response::History(page) => write_page(out.init_history(), *page)?,
         Response::Archive((value, slot)) => {
             return archive::publish(value, slot, out.init_download()).map(Some);
         }
@@ -71,7 +71,7 @@ fn write_operation(mut out: wire::operation_result::Builder<'_>, value: &HostRep
         }
         HostReply::Done => out.set_done(()),
         HostReply::Call(value) => game::write(out.init_call(), value, MAX_REPLY)?,
-        HostReply::Edited(_) | HostReply::Diagnosis(_) => bail!("local host operation only"),
+        HostReply::Diagnosis(_) => bail!("local host operation only"),
     }
     Ok(())
 }
@@ -94,8 +94,9 @@ pub(super) async fn read(
             Response::Deployed(read_info(info?)?)
         }
         (Command::History { query }, Which::History(page), None) if input.has_history() => {
-            let page = read_page(page?)?;
+            let mut page = read_page(page?)?;
             check_page(query, &page)?;
+            page.after = query.checkpoint.as_ref().and_then(|c| c.cursor.clone());
             Response::History(Box::new(page))
         }
         (Command::Export { .. }, Which::Download(download), Some(cap)) if input.has_download() => {
@@ -135,7 +136,7 @@ fn read_list(
             Which::Error(error) if row.has_error() => Err(read_error(error?)?),
             _ => bail!("incomplete room result"),
         };
-        results.push(RoomOutcome { number, result });
+        results.push(RoomOutcome::from_result(number, result));
     }
     Ok(results)
 }
@@ -207,10 +208,8 @@ mod tests {
     async fn room_failures_are_local_to_unique_list_entries() -> Result<()> {
         let error = model::Error::new(model::ErrorCode::Busy, "busy");
         let mut message = TypedBuilder::<wire::reply::Owned>::new_default();
-        let rows = [0, MAX_ROOM_SLOT].map(|number| RoomOutcome {
-            number,
-            result: Err(error.clone()),
-        });
+        let rows =
+            [0, MAX_ROOM_SLOT].map(|number| RoomOutcome::from_result(number, Err(error.clone())));
         let cap = write(message.init_root(), Response::List(rows.into()))?;
         let Response::List(rows) =
             read(&Command::List, message.get_root_as_reader()?, cap).await??

@@ -100,7 +100,8 @@ async fn while_stopped<T: Send + 'static, F: Future<Output = Result<T>> + Send +
         })?
 }
 
-pub async fn catalog(room: Arc<Room>, duration: Duration) -> Result<Catalogs> {
+#[cfg(test)]
+pub(crate) async fn catalog(room: Arc<Room>, duration: Duration) -> Result<Catalogs> {
     while_stopped(room, move |stopped, mut cancelled| async move {
         let cluster = configuration::launch_topology(stopped.reader())?;
         catalog_stopped(&stopped, &cluster, duration, &mut cancelled).await

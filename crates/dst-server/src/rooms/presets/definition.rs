@@ -76,35 +76,6 @@ crate::validation::object! {
     }
 }
 
-impl Definition {
-    fn validate(&self) -> Result<()> {
-        self.deployment.validate()?;
-        if let Some(plan) = &self.port_plan {
-            ensure!(
-                self.deployment.ports.is_empty(),
-                "port_plan conflicts with deployment.ports"
-            );
-            ensure!(
-                plan.base >= 1024 && plan.stride >= 2,
-                "invalid port plan base or stride"
-            );
-        }
-        self.policy.validate()?;
-        ensure!(
-            self.policy.schedule.is_empty() || self.schedules.is_empty(),
-            "schedules conflict with policy.schedule"
-        );
-        ensure!(
-            !self.policy.idle_regeneration || self.idle_regeneration.is_empty(),
-            "idle_regeneration conflicts with policy.idle_regeneration"
-        );
-        for schedule in &self.schedules {
-            schedule.window.validate()?;
-        }
-        Ok(())
-    }
-}
-
 impl PortPlan {
     fn mappings(&self, number: u16, cluster: &ClusterConfig) -> Result<Vec<PortMapping>> {
         let shards = &cluster.data().shards;
@@ -198,25 +169,54 @@ impl Catalog {
     /// Extend the native presets with a JSON definition.
     /// Templates compose the optional base, named parts in order, then the inline preset.
     /// Each room range is inclusive and may be assigned only once per rule type.
-    pub fn from_value(value: Value) -> Result<Self> {
-        let input: Definition = serde_path_to_error::deserialize(value)?;
-        input.validate()?;
-        let mut catalog = Self {
-            name_prefix: input.name_prefix,
-            policy: input.policy,
-            ..Self::default()
+    pub fn from_value(value: Value) -> crate::Result<Self> {
+        let input: Definition =
+            serde_path_to_error::deserialize(value).map_err(anyhow::Error::from)?;
+        Ok(input.compile()?)
+    }
+}
+
+impl Definition {
+    fn compile(self) -> Result<Catalog> {
+        self.deployment.validate()?;
+        if let Some(plan) = &self.port_plan {
+            ensure!(
+                self.deployment.ports.is_empty(),
+                "port_plan conflicts with deployment.ports"
+            );
+            ensure!(
+                plan.base >= 1024 && plan.stride >= 2,
+                "invalid port plan base or stride"
+            );
+        }
+        self.policy.validate()?;
+        ensure!(
+            self.policy.schedule.is_empty() || self.schedules.is_empty(),
+            "schedules conflict with policy.schedule"
+        );
+        ensure!(
+            !self.policy.idle_regeneration || self.idle_regeneration.is_empty(),
+            "idle_regeneration conflicts with policy.idle_regeneration"
+        );
+        for schedule in &self.schedules {
+            schedule.window.validate()?;
+        }
+        let mut catalog = Catalog {
+            name_prefix: self.name_prefix,
+            policy: self.policy,
+            ..Catalog::default()
         };
         let mut names: BTreeSet<_> = catalog.parts.keys().collect();
-        for name in input.parts.keys().chain(input.shared.keys()) {
+        for name in self.parts.keys().chain(self.shared.keys()) {
             ensure!(!name.trim().is_empty(), "empty preset name");
             ensure!(names.insert(name), "duplicate preset name {name}");
         }
-        catalog.parts.extend(input.parts);
-        let mut schedules = assignments(input.schedules.iter().map(|s| (s.rooms.as_slice(), s)))?;
-        let mut overrides = assignments(input.overrides.iter().map(|o| (o.rooms.as_slice(), o)))?;
-        let mut idle = assignments([(input.idle_regeneration.as_slice(), ())])?;
+        catalog.parts.extend(self.parts);
+        let mut schedules = assignments(self.schedules.iter().map(|s| (s.rooms.as_slice(), s)))?;
+        let mut overrides = assignments(self.overrides.iter().map(|o| (o.rooms.as_slice(), o)))?;
+        let mut idle = assignments([(self.idle_regeneration.as_slice(), ())])?;
         let mut used_ports = BTreeSet::new();
-        for source in input.templates {
+        for source in self.templates {
             validate_template(Some(&source.name))?;
             ensure!(!source.name.trim().is_empty(), "empty template name");
             ensure!(
@@ -224,13 +224,13 @@ impl Catalog {
                 "duplicate template name {}",
                 source.name
             );
-            let mut parts: Vec<_> = input.base.iter().cloned().collect();
+            let mut parts: Vec<_> = self.base.iter().cloned().collect();
             for name in source.parts {
                 parts.push(
                     catalog
                         .parts
                         .get(&name)
-                        .or_else(|| input.shared.get(&name))
+                        .or_else(|| self.shared.get(&name))
                         .with_context(|| {
                             format!("unknown preset {name} in template {}", source.name)
                         })?
@@ -240,7 +240,7 @@ impl Catalog {
             parts.extend(source.preset);
             let preset = RoomPreset::compose(&parts)?;
             let cluster = preset
-                .build("", None, None)
+                .build(None, None, None)
                 .with_context(|| format!("invalid template {}", source.name))?;
             let template = Template {
                 label: source.label.unwrap_or_else(|| source.name.clone()),
@@ -259,11 +259,11 @@ impl Catalog {
                     name.push_str(&schedule.name_suffix);
                 }
                 ClusterSettings::from_value(json!({"cluster_name":name}))?;
-                let mut deployment = input.deployment.clone();
+                let mut deployment = self.deployment.clone();
                 if let Some(image) = change.and_then(|item| item.image.as_ref()) {
                     deployment.image.clone_from(image);
                 }
-                if let Some(plan) = &input.port_plan {
+                if let Some(plan) = &self.port_plan {
                     deployment.ports = plan.mappings(number, &cluster)?;
                 } else if !deployment.ports.is_empty() {
                     let ports = configured_ports(&cluster)?;

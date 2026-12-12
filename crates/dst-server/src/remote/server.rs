@@ -11,8 +11,8 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 
 use super::{
-    Command, Credentials, HANDSHAKE, MAX_REPLY, ServerResponse, Service, VERSION, command, failure,
-    reply, validate_node,
+    Command, Credentials, DEFAULT_CONNECT_TIMEOUT, MAX_REPLY, ServerResponse, Service, VERSION,
+    command, failure, reply, validate_node,
 };
 use crate::{
     host_capnp::{self as wire, host},
@@ -21,8 +21,8 @@ use crate::{
 };
 
 const MAX_CONNECTIONS: usize = 32;
-const SEND_TIMEOUT: Duration = Duration::from_secs(60);
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(1200);
+pub(super) const SEND_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(1200);
 
 /// A bounded listener for one named node and one client trust domain.
 pub struct HostServer {
@@ -200,7 +200,7 @@ async fn handle(
     node: Arc<str>,
     service: &Service,
 ) -> Result<()> {
-    let deadline = Instant::now() + HANDSHAKE;
+    let deadline = Instant::now() + DEFAULT_CONNECT_TIMEOUT;
     let stream = timeout_at(deadline, tls.accept(socket)).await??;
     let (submit, pending) = oneshot::channel();
     let rpc = rpc::on_local(move || async move {
@@ -276,7 +276,13 @@ mod tests {
             assert!(submit.send(work).is_ok());
             Err(rpc::transport("disconnected"))
         };
-        let end = serve_command(&service, pending, rpc, Instant::now() + HANDSHAKE).await;
+        let end = serve_command(
+            &service,
+            pending,
+            rpc,
+            Instant::now() + DEFAULT_CONNECT_TIMEOUT,
+        )
+        .await;
         assert!(end.is_err());
         assert!(matches!(reply.await??, ServerResponse::List(rows) if rows.is_empty()));
 
@@ -293,7 +299,13 @@ mod tests {
             delivered = matches!(reply.await, Ok(Ok(ServerResponse::List(_))));
             Ok(())
         };
-        serve_command(&service, pending, rpc, Instant::now() - HANDSHAKE).await?;
+        serve_command(
+            &service,
+            pending,
+            rpc,
+            Instant::now() - DEFAULT_CONNECT_TIMEOUT,
+        )
+        .await?;
         assert!(delivered);
         Ok(())
     }

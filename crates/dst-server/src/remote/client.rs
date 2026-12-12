@@ -11,13 +11,14 @@ use tokio_rustls::{TlsConnector, rustls::pki_types::ServerName};
 use tokio_util::task::AbortOnDropHandle;
 
 use super::{
-    Command, Credentials, HANDSHAKE, MAX_REPLY, Response, VERSION, command, reply, validate_node,
+    Command, Credentials, MAX_REPLY, QUEUE_TIMEOUT, Response, VERSION, command, reply, server,
+    validate_node,
 };
 use crate::{
     archive::ClusterArchive,
-    host::{HostOperation, HostReply, LifecycleAction, RoomOutcome},
+    history::{HistoryPage, HistoryQuery},
+    host::{DEFAULT_LIFECYCLE_TIMEOUT, HostOperation, HostReply, LifecycleAction, RoomOutcome},
     host_capnp::{self as wire, host},
-    logs::history::{HistoryPage, HistoryQuery},
     model::{self, Error, ErrorCode, PublicError},
     rooms::RoomInfo,
     rpc::{self, codec::check_size},
@@ -31,14 +32,15 @@ pub struct RemoteHost {
     port: u16,
     server_name: ServerName<'static>,
     connector: TlsConnector,
-    timeout: Duration,
+    connect_timeout: Duration,
+    operation_timeout: Option<Duration>,
 }
 
-fn transport(submitted: bool, timed_out: bool) -> Error {
-    if submitted {
+fn transport(dispatched: bool, timed_out: bool) -> Error {
+    if dispatched {
         return Error::new(
             ErrorCode::Unknown,
-            "remote change unconfirmed, check the room before retrying",
+            "remote result unconfirmed, check the room before retrying",
         );
     }
     let (code, message) = if timed_out {
@@ -59,17 +61,14 @@ impl RemoteHost {
         port: u16,
         server_name: Option<String>,
         credentials: &Credentials,
-        timeout: Duration,
+        connect_timeout: Duration,
     ) -> Result<Self> {
         validate_node(&node)?;
         ensure!(
             port != 0 && !host.trim().is_empty(),
             "invalid remote endpoint"
         );
-        ensure!(
-            !timeout.is_zero() && Instant::now().checked_add(timeout).is_some(),
-            "invalid timeout"
-        );
+        validate_timeout("connect_timeout", connect_timeout)?;
         let server_name = ServerName::try_from(server_name.unwrap_or_else(|| host.clone()))?;
         Ok(Self {
             node,
@@ -77,7 +76,25 @@ impl RemoteHost {
             port,
             server_name,
             connector: credentials.connector()?,
-            timeout,
+            connect_timeout,
+            operation_timeout: None,
+        })
+    }
+
+    /// Setting an explicit operation timeout replaces the per-command response budget.
+    pub fn with_timeouts(
+        &self,
+        connect: Duration,
+        operation: Option<Duration>,
+    ) -> model::Result<Self> {
+        validate_timeout("connect_timeout", connect)?;
+        if let Some(timeout) = operation {
+            validate_timeout("timeout", timeout)?;
+        }
+        Ok(Self {
+            connect_timeout: connect,
+            operation_timeout: operation,
+            ..self.clone()
         })
     }
 
@@ -108,7 +125,7 @@ impl RemoteHost {
             .await?;
         match outcome {
             Response::Operation(value) if matches_operation(number, request, &value) => Ok(value),
-            _ if mutating(request) => Err(transport(true, false)),
+            _ if request.mutating() => Err(transport(true, false)),
             _ => Err(protocol()),
         }
     }
@@ -153,37 +170,38 @@ impl RemoteHost {
     }
 
     async fn exchange(&self, command: Command) -> model::Result<Response> {
-        let deadline = Instant::now() + self.timeout;
         let client = self.clone();
-        rpc::on_local(move || client.session(command, deadline)).await
+        rpc::on_local(move || client.session(command)).await
     }
 
-    async fn session(self, command: Command, deadline: Instant) -> model::Result<Response> {
-        let mutation = match &command {
-            Command::Deploy { .. } => true,
-            Command::Operate { request, .. } => mutating(request),
-            _ => false,
-        };
+    async fn session(self, command: Command) -> model::Result<Response> {
         let mut message = TypedBuilder::<wire::command::Owned>::new_default();
         command::write(message.init_root(), &command).map_err(command::invalid)?;
         let input = command::checked_reader(&message)?;
-
-        let (endpoint, _running, verified) =
-            timeout_at(deadline.min(Instant::now() + HANDSHAKE), async {
-                let socket = TcpStream::connect((self.host.as_str(), self.port)).await?;
-                let stream = self.connector.connect(self.server_name, socket).await?;
-                let mut rpc = rpc::system(stream, MAX_REPLY, None);
-                let endpoint: host::Client = rpc.bootstrap(Side::Server);
-                let running = AbortOnDropHandle::new(tokio::task::spawn_local(rpc));
-                let response = endpoint.hello_request().send().promise.await?;
-                let hello = response.get()?;
-                let verified =
-                    hello.get_version() == VERSION && hello.get_node()?.to_str()? == self.node;
-                Ok::<_, anyhow::Error>((endpoint, running, verified))
-            })
-            .await
-            .map_err(|_| transport(false, true))?
-            .map_err(|_| transport(false, false))?;
+        let budget = match self.operation_timeout {
+            Some(timeout) => timeout,
+            None => command.response_budget()?,
+        };
+        let connect_deadline = Instant::now()
+            .checked_add(self.connect_timeout)
+            .ok_or_else(|| {
+                Error::invalid("connect_timeout", "connection timeout is out of range")
+            })?;
+        let (endpoint, _running, verified) = timeout_at(connect_deadline, async {
+            let socket = TcpStream::connect((self.host.as_str(), self.port)).await?;
+            let stream = self.connector.connect(self.server_name, socket).await?;
+            let mut rpc = rpc::system(stream, MAX_REPLY, None);
+            let endpoint: host::Client = rpc.bootstrap(Side::Server);
+            let running = AbortOnDropHandle::new(tokio::task::spawn_local(rpc));
+            let response = endpoint.hello_request().send().promise.await?;
+            let hello = response.get()?;
+            let verified =
+                hello.get_version() == VERSION && hello.get_node()?.to_str()? == self.node;
+            Ok::<_, anyhow::Error>((endpoint, running, verified))
+        })
+        .await
+        .map_err(|_| transport(false, true))?
+        .map_err(|_| transport(false, false))?;
         if !verified {
             return Err(Error::new(
                 ErrorCode::Protocol,
@@ -193,9 +211,9 @@ impl RemoteHost {
         let mut call = endpoint.execute_request();
         call.get().set_request(input).map_err(rpc::transport)?;
         drop(message);
-        if Instant::now() >= deadline {
-            return Err(transport(false, true));
-        }
+        let deadline = Instant::now()
+            .checked_add(budget)
+            .ok_or_else(|| Error::invalid("timeout", "remote operation timeout is out of range"))?;
         let response = call.send().promise;
         timeout_at(deadline, async {
             let response = response.await?;
@@ -210,8 +228,8 @@ impl RemoteHost {
             reply::read(&command, reply, archive).await
         })
         .await
-        .map_err(|_| transport(mutation, true))?
-        .map_err(|_| transport(mutation, false))?
+        .map_err(|_| transport(true, true))?
+        .map_err(|_| transport(true, false))?
     }
 }
 
@@ -219,14 +237,49 @@ fn protocol() -> Error {
     Error::new(ErrorCode::Protocol, "unexpected host reply")
 }
 
-fn mutating(request: &HostOperation) -> bool {
-    match request {
-        HostOperation::Status { .. }
-        | HostOperation::PublicInfo { .. }
-        | HostOperation::Diagnose
-        | HostOperation::WaitReady { .. } => false,
-        HostOperation::Call { request } => request.mutating(),
-        _ => true,
+fn validate_timeout(field: &str, duration: Duration) -> model::Result<()> {
+    if duration.is_zero() || Instant::now().checked_add(duration).is_none() {
+        return Err(Error::invalid(
+            field,
+            "timeout must be positive and in range",
+        ));
+    }
+    Ok(())
+}
+
+impl Command {
+    fn response_budget(&self) -> model::Result<Duration> {
+        let ordinary = Duration::from_secs_f64(model::COMMAND_TIMEOUT);
+        // Give the node time to report its own deadline and acceptance evidence.
+        let work = match self {
+            Self::List => ordinary,
+            Self::History { .. } => crate::logs::DEFAULT_TIMEOUT,
+            Self::Deploy { .. } => QUEUE_TIMEOUT + ordinary,
+            Self::Export { .. } => return Ok(QUEUE_TIMEOUT + ordinary + server::DOWNLOAD_TIMEOUT),
+            Self::Operate { request, .. } => {
+                let wait = match request.as_ref() {
+                    HostOperation::Start(options)
+                    | HostOperation::Stop(options)
+                    | HostOperation::Restart(options) => {
+                        model::positive_duration("timeout", options.timeout)?
+                    }
+                    HostOperation::WaitReady { timeout } => {
+                        model::positive_duration("timeout", *timeout)?
+                    }
+                    _ => match request.agent_request() {
+                        Some(request) => request.completion_timeout()?,
+                        None => ordinary,
+                    },
+                };
+                let exit = if matches!(request.as_ref(), HostOperation::GentlemanShutdown { .. }) {
+                    DEFAULT_LIFECYCLE_TIMEOUT
+                } else {
+                    Duration::ZERO
+                };
+                QUEUE_TIMEOUT + wait + exit
+            }
+        };
+        Ok(work + server::SEND_TIMEOUT)
     }
 }
 
@@ -268,6 +321,37 @@ fn matches_operation(number: u16, request: &HostOperation, reply: &HostReply) ->
 mod tests {
     use super::*;
     use crate::{model::Request, room::RoomReply};
+
+    #[test]
+    fn response_budget_allows_the_node_to_finish_long_operations() {
+        let budget = |request| {
+            Command::Operate {
+                number: 7,
+                request: Box::new(request),
+            }
+            .response_budget()
+            .unwrap()
+        };
+        let ordinary = budget(HostOperation::Status { game: false });
+        let restart = budget(HostOperation::Restart(crate::host::LifecycleOptions {
+            wait: true,
+            timeout: 1200.0,
+        }));
+        assert!(restart > Duration::from_secs(1200) && restart > ordinary);
+        let update = budget(HostOperation::UpdateMods {
+            restart: true,
+            notice: None,
+        });
+        assert!(update > Duration::from_secs(7000));
+        let announce = budget(HostOperation::Call {
+            request: Request::Announce {
+                message: "fixture".into(),
+                count: 3,
+                interval: 30.0,
+            },
+        });
+        assert_eq!(announce - ordinary, Duration::from_secs(60));
+    }
 
     #[test]
     fn lost_confirmation_does_not_claim_the_change_was_never_submitted() {

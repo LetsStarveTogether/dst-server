@@ -17,7 +17,7 @@ pub(super) struct EncodedValue {
     pub expanded_bytes: usize,
     pub native_bytes: usize,
 }
-pub(super) type EnvelopeMessage = TypedBuilder<wire::envelope::Owned>;
+pub(crate) type EnvelopeMessage = TypedBuilder<wire::envelope::Owned>;
 
 fn message<T: capnp::traits::Owned>() -> TypedBuilder<T> {
     TypedBuilder::new(Builder::new(HeapAllocator::new().first_segment_words(64)))
@@ -310,7 +310,7 @@ pub(crate) fn read_entries(
     Ok(values)
 }
 
-pub(super) fn encode_envelope(envelope: &Envelope) -> Result<EnvelopeMessage> {
+pub(crate) fn encode_envelope(envelope: &Envelope) -> Result<EnvelopeMessage> {
     envelope.validate()?;
     let mut encoded = message::<wire::envelope::Owned>();
     let mut builder: wire::envelope::Builder<'_> = encoded.init_root();
@@ -542,7 +542,7 @@ macro_rules! request_codec {
         policy::write_policy($args.reborrow().$init(), $val).map_err(invalid)?;
     };
     (@write $args:ident, $val:ident, cluster($init:ident, $_has:ident, $_get:ident)) => {
-        write_dynamic($args.reborrow().$init(), &$val.as_value(), MAX_MESSAGE)?;
+        write_dynamic($args.reborrow().$init(), &$val.to_value(), MAX_MESSAGE)?;
     };
     (@read $args:ident, scalar($_set:ident, $get:ident)) => {
         $args.$get()
@@ -570,7 +570,7 @@ macro_rules! request_codec {
             return Err(invalid("missing RPC cluster configuration"));
         }
         let value = read_value($args.$get().map_err(invalid)?)?;
-        Box::new(crate::settings::ClusterConfig::from_value(value).map_err(invalid)?)
+        crate::model::deserialize_cluster(value).map_err(invalid)?
     }};
 }
 

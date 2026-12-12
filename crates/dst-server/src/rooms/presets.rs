@@ -5,7 +5,6 @@ mod definition;
 use std::{collections::BTreeMap, sync::LazyLock};
 
 use anyhow::{Context, Result};
-use chrono::Timelike;
 
 use super::{Room, validate_number};
 use crate::{
@@ -23,6 +22,15 @@ pub struct Catalog {
     policy: Policy,
     templates: Vec<Template>,
     rooms: BTreeMap<u16, Slot>,
+}
+
+/// Omitted credentials inherit when the configuration is applied to an existing room.
+#[derive(Default)]
+pub struct TemplateOptions<'a> {
+    pub number: u16,
+    pub token: Option<&'a str>,
+    pub cluster_key: Option<&'a str>,
+    pub settings: Option<ClusterSettings>,
 }
 
 #[derive(Clone)]
@@ -54,7 +62,7 @@ struct Slot {
 }
 
 impl Catalog {
-    /// The bundled LST catalog used by the module's template and fleet functions.
+    /// Explicitly opt into the bundled LST templates and fleet assignments.
     pub fn lst() -> &'static Self {
         static LST: LazyLock<Catalog> = LazyLock::new(|| {
             let definition =
@@ -76,16 +84,42 @@ impl Catalog {
         self.parts.keys().map(String::as_str).collect()
     }
 
-    pub fn preset(&self, name: &str) -> Result<RoomPreset> {
-        self.parts.get(name).cloned().context("unknown room preset")
+    pub fn preset(&self, name: &str) -> crate::Result<crate::config::RoomPreset> {
+        Ok(self
+            .parts
+            .get(name)
+            .context("unknown room preset")?
+            .data()
+            .clone())
+    }
+
+    /// Build a template with the catalog defaults and no credentials.
+    pub fn build_template(&self, name: &str) -> crate::Result<crate::ClusterConfig> {
+        self.build_template_with(name, TemplateOptions::default())
     }
 
     /// Build a template for any valid room number, without applying fleet rules.
-    pub fn build_template(
+    pub fn build_template_with(
+        &self,
+        name: &str,
+        options: TemplateOptions<'_>,
+    ) -> crate::Result<crate::ClusterConfig> {
+        let TemplateOptions {
+            number,
+            token,
+            cluster_key,
+            settings,
+        } = options;
+        Ok(self
+            .validated_template(name, number, token, cluster_key, settings)?
+            .into())
+    }
+
+    pub(crate) fn validated_template(
         &self,
         name: &str,
         number: u16,
-        token: &str,
+        token: Option<&str>,
         cluster_key: Option<&str>,
         settings: Option<ClusterSettings>,
     ) -> Result<ClusterConfig> {
@@ -112,18 +146,18 @@ impl Catalog {
         self.rooms.keys().copied().collect()
     }
 
-    pub fn room(&self, number: u16) -> Result<(&str, &str, u8)> {
+    pub fn room(&self, number: u16) -> crate::Result<(&str, &str, u8)> {
         let template = &self.templates[self.slot(number)?.template];
         Ok((&template.name, &template.label, template.capacity))
     }
 
-    pub fn room_name(&self, number: u16) -> Result<String> {
+    pub fn room_name(&self, number: u16) -> crate::Result<String> {
         Ok(self.slot(number)?.name.clone())
     }
 
     /// The named window assigned by room number. The complete schedule, including
     /// any catalog-wide windows, is available on the built room's policy.
-    pub fn room_schedule(&self, number: u16) -> Result<Option<(&str, &DailyWindow)>> {
+    pub fn room_schedule(&self, number: u16) -> crate::Result<Option<(&str, &DailyWindow)>> {
         Ok(self
             .slot(number)?
             .schedule
@@ -131,24 +165,18 @@ impl Catalog {
             .map(|(label, window)| (label.as_str(), window)))
     }
 
-    pub fn build(
+    pub fn fleet_room(
         &self,
         number: u16,
-        token: &str,
+        token: Option<&str>,
         cluster_key: Option<&str>,
-    ) -> Result<ClusterConfig> {
+    ) -> crate::Result<Room> {
         let slot = self.slot(number)?;
+        let template = &self.templates[slot.template];
         let patch = ClusterSettings {
             cluster_name: Some(Some(slot.name.clone())),
             ..Default::default()
         };
-        self.templates[slot.template]
-            .preset
-            .build(token, cluster_key, Some(patch))
-    }
-
-    pub fn fleet_room(&self, number: u16, token: &str, cluster_key: Option<&str>) -> Result<Room> {
-        let slot = self.slot(number)?;
         let mut policy = self.policy.clone();
         policy.idle_regeneration |= slot.idle_regeneration;
         if let Some((_, window)) = &slot.schedule {
@@ -156,60 +184,12 @@ impl Catalog {
         }
         let room = Room {
             number,
-            template: Some(self.templates[slot.template].name.clone()),
-            cluster: self.build(number, token, cluster_key)?,
+            template: Some(template.name.clone()),
+            cluster: template.preset.build(token, cluster_key, Some(patch))?,
             deployment: slot.deployment.clone(),
             policy,
         };
         room.validate()?;
         Ok(room)
     }
-}
-
-pub fn template_names() -> Vec<&'static str> {
-    Catalog::lst().template_names()
-}
-
-pub fn preset_names() -> Vec<&'static str> {
-    Catalog::native().preset_names()
-}
-
-pub fn preset(name: &str) -> Result<RoomPreset> {
-    Catalog::native().preset(name)
-}
-
-pub fn build_template(
-    name: &str,
-    number: u16,
-    token: &str,
-    cluster_key: Option<&str>,
-    settings: Option<ClusterSettings>,
-) -> Result<ClusterConfig> {
-    Catalog::lst().build_template(name, number, token, cluster_key, settings)
-}
-
-pub fn room_numbers() -> Vec<u16> {
-    Catalog::lst().room_numbers()
-}
-
-pub fn room(number: u16) -> Result<(&'static str, &'static str, u8)> {
-    Catalog::lst().room(number)
-}
-
-pub fn room_name(number: u16) -> Result<String> {
-    Catalog::lst().room_name(number)
-}
-
-pub fn room_schedule(number: u16) -> Result<Option<(&'static str, u8, u8)>> {
-    Ok(Catalog::lst()
-        .room_schedule(number)?
-        .map(|(label, window)| (label, window.start.hour() as u8, window.end.hour() as u8)))
-}
-
-pub fn build(number: u16, token: &str, cluster_key: Option<&str>) -> Result<ClusterConfig> {
-    Catalog::lst().build(number, token, cluster_key)
-}
-
-pub fn fleet_room(number: u16, token: &str, cluster_key: Option<&str>) -> Result<Room> {
-    Catalog::lst().fleet_room(number, token, cluster_key)
 }

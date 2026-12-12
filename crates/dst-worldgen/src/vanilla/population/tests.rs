@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 use crate::vanilla::{
     story::{PopulatedRoom, with_population},
-    tests::hex,
+    tests::{SMALL_SURFACE, hex},
 };
 
 #[derive(Deserialize)]
@@ -30,6 +30,7 @@ fn whole_population_matches_native_order_counts_positions_and_next_word() -> Res
     for sample in reference.population {
         with_population(
             sample.seed,
+            &SMALL_SURFACE,
             usize::MAX,
             false,
             &|| Ok(()),

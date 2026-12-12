@@ -8,8 +8,8 @@ from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _check_helpers import SAVED_WORLD, add_saved_world, assert_raises, write_executable
-from check_host import SYSTEMCTL, definition
-from dst_server import Host
+from check_host import SYSTEMCTL, spec
+from dst_server import DstError, LocalHost
 from dst_server.archive import import_cluster
 
 WORLD = "save/session/0123456789ABCDEF/0000000001"
@@ -18,14 +18,14 @@ WORLD = "save/session/0123456789ABCDEF/0000000001"
 async def check(directory: Path) -> None:
     root, units = directory / "rooms", directory / "units"
     systemctl = write_executable(directory, "systemctl", SYSTEMCTL)
-    host = Host(root, units, systemctl=systemctl)
-    await host.create(definition(1))
+    host = LocalHost(root, units, systemctl=systemctl)
+    await host.create(1, spec(1))
     room = host.rooms.path(1)
     add_saved_world(room)
     trace = systemctl.with_suffix(".trace")
     trace.unlink()
 
-    unavailable = Host(root, units, systemctl=directory / "missing")
+    unavailable = LocalHost(root, units, systemctl=directory / "missing")
     lock_path = room / ".dst-room.lock"
     with lock_path.open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -34,12 +34,12 @@ async def check(directory: Path) -> None:
             imported = await import_cluster(archive)
             assert imported.read_file(f"forest/{WORLD}") == SAVED_WORLD
         assert archive.stream.closed
-        with assert_raises(BlockingIOError):
+        with assert_raises(DstError):
             await host.export(1, stopped=True)
-    with assert_raises(FileNotFoundError):
+    with assert_raises(DstError):
         await unavailable.export(1, stopped=True)
     for level in (0, 10, True):
-        with assert_raises(ValueError, match="compression_level"):
+        with assert_raises(DstError, match="compression_level"):
             await host.export(1, stopped=True, compression_level=level)
     assert not trace.exists()
 
@@ -56,10 +56,10 @@ async def check(directory: Path) -> None:
 
     other = directory / "other"
     (other / "001").mkdir(parents=True)
-    with assert_raises(ValueError, match="must mount the selected room"):
-        await Host(other, units, systemctl=systemctl).export(1, stopped=True)
+    with assert_raises(DstError, match="must mount the selected room"):
+        await LocalHost(other, units, systemctl=systemctl).export(1, stopped=True)
     write_executable(directory, "systemctl", SYSTEMCTL.replace("inactive", "active"))
-    with assert_raises(ValueError, match="inactive room service"):
+    with assert_raises(DstError, match="inactive room service"):
         await host.export(1, stopped=True)
     assert all(" show " in command for command in trace.read_text().splitlines())
 

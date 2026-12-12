@@ -116,7 +116,7 @@ pub struct RoomReader {
     root: Directory,
 }
 
-fn optional<T>(opened: Result<T>) -> Result<Option<T>> {
+pub(crate) fn optional<T>(opened: Result<T>) -> Result<Option<T>> {
     match opened {
         Err(error)
             if error
@@ -528,12 +528,13 @@ impl RoomLock {
         Ok(result)
     }
 
-    /// Prepare the complete room before exchanging it, retaining the lock inode.
-    pub(crate) fn replace_import(
+    /// Validate the complete room before exchanging it, retaining the lock inode.
+    pub(crate) fn replace_import<T>(
         self,
         changes: &BTreeMap<PathBuf, impl AsRef<[u8]>>,
         replaced: &BTreeSet<PathBuf>,
-    ) -> Result<()> {
+        validate: impl FnOnce(&RoomReader) -> Result<T>,
+    ) -> Result<T> {
         let destination = std::path::absolute(self.directory())?;
         let opened = self.root.0.metadata()?;
         for ancestor in std::env::current_dir()?.ancestors() {
@@ -549,11 +550,15 @@ impl RoomLock {
         let temporary_name = temporary.path().file_name().unwrap().to_owned();
         let discarded = destination.with_file_name(&temporary_name);
         let mut published = false;
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<T> {
             let root = parent.child_os(&temporary_name, false, 0o700)?;
             set_owner(&root.0, &self.root.0.metadata()?)?;
             root.write_imported(changes)?;
             self.root.preserve_import(&root, Path::new(""), replaced)?;
+            let validated = validate(&RoomReader {
+                directory: discarded.clone(),
+                root,
+            })?;
             let current = parent.child_os(name, false, 0)?.0.metadata()?;
             ensure!(
                 (current.dev(), current.ino()) == (opened.dev(), opened.ino()),
@@ -575,7 +580,8 @@ impl RoomLock {
                 return Err(std::io::Error::last_os_error()).context("publish imported room");
             }
             published = true;
-            parent.sync()
+            parent.sync()?;
+            Ok(validated)
         })();
         let temporary_path = temporary.keep();
         if published && result.is_err() {
@@ -599,9 +605,12 @@ impl RoomLock {
                 discarded.display()
             ))),
             (Err(error), Ok(())) => Err(error),
-            (Ok(()), cleanup) => cleanup.with_context(|| {
-                format!("import applied; cleanup failed at {}", discarded.display())
-            }),
+            (Ok(validated), cleanup) => {
+                cleanup.with_context(|| {
+                    format!("import applied; cleanup failed at {}", discarded.display())
+                })?;
+                Ok(validated)
+            }
         }
     }
 }

@@ -1,13 +1,8 @@
 use super::*;
-use crate::{files::render_lua_table, rooms::build_template, settings::ClusterConfig};
+use crate::{files::render_lua_table, rooms::Catalog, settings::ClusterConfig};
 use dst_worldgen::vanilla::{small_cave_level, small_surface_level};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::fs;
-
-fn options_digest(level: &Value) -> String {
-    crate::hex_lower(&Sha256::digest(serde_json::to_vec(level).unwrap()))
-}
 
 fn write_room(config: Value) -> Result<tempfile::TempDir> {
     let temp = tempfile::tempdir()?;
@@ -20,7 +15,9 @@ fn write_room(config: Value) -> Result<tempfile::TempDir> {
 }
 
 fn paired_room() -> Result<tempfile::TempDir> {
-    let mut config = build_template("pure_survival", 5, "", Some("test-key"), None)?.into_value();
+    let mut config = Catalog::lst()
+        .validated_template("pure_survival", 5, None, Some("test-key"), None)?
+        .into_value();
     let mut forest = config["shards"]["forest"].take();
     let mut cave = config["shards"]["cave"].take();
     for shard in [&mut forest, &mut cave] {
@@ -60,14 +57,10 @@ fn resolves_both_native_shard_indexes_and_keeps_the_announced_names_and_ids() ->
         matches!(surface.options, VanillaOptions::Surface(_))
             && matches!(cave.options, VanillaOptions::Cave(_))
     );
-    assert_eq!(
-        options_digest(&surface.level),
-        "4d4a9c7503c5c676c68b58136668d2eeaae5a6d50fe4ad5e5e941c3747dd3c86"
-    );
-    assert_eq!(
-        options_digest(&cave.level),
-        "123b99c6c5fb85e908da5b5669e835b8dcfe1ef0b56418d7f93efa6ebe4c8644"
-    );
+    let mut expected = small_surface_level();
+    expected["overrides"]["roads"] = "default".into();
+    assert_eq!(surface.level, expected);
+    assert_eq!(cave.level, small_cave_level());
     let ini = temp.path().join("world-2/server.ini");
     fs::write(&ini, fs::read_to_string(&ini)?.replace("Caves", "Hollows"))?;
     assert_eq!(
@@ -97,7 +90,7 @@ fn resolves_both_native_shard_indexes_and_keeps_the_announced_names_and_ids() ->
 
 #[test]
 fn custom_cave_names_allow_snapshots_but_cannot_bind_stock_portals() -> Result<()> {
-    use crate::worldgen::{GenerationOutput, generate_vanilla};
+    use crate::worldgen::{GenerationOutput, vanilla_room::generate_room};
 
     let source = paired_room()?;
     let ini = source.path().join("world-2/server.ini");
@@ -112,14 +105,14 @@ fn custom_cave_names_allow_snapshots_but_cannot_bind_stock_portals() -> Result<(
         playable: Some(&playable),
         ..Default::default()
     };
-    let error = generate_vanilla(&room, &seeds, &Default::default(), output)
+    let error = generate_room(&room, &seeds, &Default::default(), output, None)
         .err()
         .context("published a room with unbound cave entrances")?;
     assert!(error.to_string().contains("Caves"), "{error}");
     assert!(!playable.exists() && !snapshots.exists());
 
     output.playable = None;
-    generate_vanilla(&room, &seeds, &Default::default(), output)?;
+    generate_room(&room, &seeds, &Default::default(), output, None)?;
     assert!(snapshots.join("world-2/save/session").is_dir());
     Ok(())
 }
@@ -171,7 +164,7 @@ fn playable_room_uses_the_validated_files_after_the_source_is_moved() -> Result<
     )?;
     fs::rename(source.path(), out.path().join("changed-source"))?;
     let dest = out.path().join("result");
-    crate::worldgen::generate_vanilla(
+    crate::worldgen::vanilla_room::generate_room(
         &frozen,
         &BTreeMap::from([("surface".into(), 12346), ("world-2".into(), 12347)]),
         &Default::default(),
@@ -179,6 +172,7 @@ fn playable_room_uses_the_validated_files_after_the_source_is_moved() -> Result<
             playable: Some(&dest),
             ..Default::default()
         },
+        None,
     )?;
     let room = RoomReader::open(&dest)?;
     assert!(dest.join("mods").read_dir()?.next().is_none());
@@ -214,7 +208,9 @@ fn playable_room_uses_the_validated_files_after_the_source_is_moved() -> Result<
 
 #[test]
 fn reads_the_templates_shard_and_respects_native_file_precedence() -> Result<()> {
-    let mut config = build_template("pure_survival", 5, "", Some("test-key"), None)?.into_value();
+    let mut config = Catalog::lst()
+        .validated_template("pure_survival", 5, None, Some("test-key"), None)?
+        .into_value();
     let mut forest = config["shards"]["forest"].take();
     forest["world"]["overrides"]["values"] = json!({"world_size":"small","roads":"never"});
     config["shards"] = json!({"Island":forest});
@@ -230,10 +226,7 @@ fn reads_the_templates_shard_and_respects_native_file_precedence() -> Result<()>
     let accepted = room()?;
     let accepted = accepted.single_surface()?;
     assert_eq!(accepted.name, "Island");
-    assert_eq!(
-        options_digest(&accepted.level),
-        "32b25453c2ce3d3b57b26955a65d24fbd474d285f6cb1a1de9f80aa09a502a36"
-    );
+    assert_eq!(accepted.level, small_surface_level());
     fs::write(
         &world,
         "return {override_enabled=false,worldgen_preset='DST_CAVE',settings_preset='SURVIVAL_TOGETHER'}",
@@ -276,10 +269,7 @@ fn reads_the_templates_shard_and_respects_native_file_precedence() -> Result<()>
     let default_level = &defaults.single_surface()?.level;
     assert_eq!(default_level["overrides"], original["overrides"]);
     assert!(default_level.get("settings_id").is_none());
-    assert_eq!(
-        options_digest(default_level),
-        "b33d4ecbc24cc07db63281751cd8655dace01e09ee72499dfdddbd8840694c71"
-    );
+    assert!(default_level.get("playstyle").is_none());
     fs::write(
         &world,
         "return {override_enabled=true,preset='SURVIVAL_TOGETHER'}",

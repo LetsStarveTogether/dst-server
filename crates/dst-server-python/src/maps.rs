@@ -12,49 +12,55 @@ use std::{
 };
 
 use dst_server::{
-    maps::{self, GridLayer, Layer, MapFields, RenderOptions},
-    worldgen::{self, NativeGeneration},
-    worldgen_batch,
+    maps::{self, Engine, GenerateOptions, GridLayer, Layer, MapFields, RawMapView, RenderOptions},
+    runtime::{worldgen, worldgen_batch},
 };
 use pyo3::{
-    exceptions::{PyException, PyRuntimeError, PyTypeError, PyValueError},
+    exceptions::{PyException, PyRuntimeError},
     prelude::*,
     pybacked::PyBackedBytes,
-    types::{PyBool, PyBytes, PyDict, PyIterator, PyMapping},
+    types::{PyBytes, PyDict, PyIterator, PyMapping},
 };
 use pyo3_async_runtimes::tokio::future_into_py;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::{
-    PyJson, anyhow_error, archive::ImportedCluster, deserialize_py, spawn_blocking as blocking,
+    PyJson, anyhow_error,
+    archive::{ImportedCluster, Save},
+    bounded_int, deserialize_py, invalid_argument as invalid, positive_duration, py_error,
+    settings::Configuration,
+    spawn_blocking as blocking,
 };
 
-fn options<T: Default + DeserializeOwned>(value: Option<&Bound<'_, PyAny>>) -> PyResult<T> {
-    let Some(obj) = value else {
-        return Ok(T::default());
-    };
-    if let Ok(bytes) = obj.cast::<PyBytes>() {
-        return serde_json::from_slice(bytes.as_bytes())
-            .map_err(|e| PyValueError::new_err(e.to_string()));
-    }
-    deserialize_py(obj)
+pub(crate) fn options(value: Option<&Bound<'_, PyAny>>) -> PyResult<MapFields> {
+    Ok(value.map(deserialize_py).transpose()?.unwrap_or_default())
 }
 
 fn parse<T: DeserializeOwned>(value: &str) -> PyResult<T> {
-    serde_json::from_value(value.into()).map_err(|e| PyValueError::new_err(e.to_string()))
+    serde_json::from_value(value.into()).map_err(|e| invalid(e.to_string()))
 }
 
-fn duration(seconds: f64) -> PyResult<Duration> {
-    dst_server::model::positive_duration("timeout", seconds)
-        .map_err(|error| PyValueError::new_err(error.message))
+pub(crate) fn snapshot(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<u64>> {
+    value
+        .map(|v| {
+            bounded_int(
+                v,
+                1,
+                u32::MAX.into(),
+                "snapshot must be a positive 32-bit integer",
+            )
+        })
+        .transpose()
 }
 
 fn extract_seed(value: &Bound<'_, PyAny>) -> PyResult<u32> {
-    if value.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err("seed must be an integer, got bool"));
-    }
-    value.extract()
+    bounded_int(
+        value,
+        0,
+        u32::MAX.into(),
+        "seed must be an unsigned 32-bit integer",
+    )
 }
 
 fn shard_seeds(value: &Bound<'_, PyAny>) -> PyResult<BTreeMap<String, u32>> {
@@ -78,29 +84,24 @@ fn selected<'a, T>(layer: Option<&'a Layer<T>>, name: &str) -> PyResult<Option<&
     match layer {
         Some(Layer::Present(value)) => Ok(Some(value)),
         Some(Layer::Missing) => Ok(None),
-        Some(Layer::NotRequested) | None => Err(PyValueError::new_err(format!(
+        Some(Layer::NotRequested) | None => Err(invalid(format!(
             "{name:?} was not requested when reading the map"
         ))),
     }
 }
 
 #[pyclass(module = "dst_server._native", frozen)]
-pub(super) struct MapView(Arc<maps::MapView>);
+pub(super) struct MapView(Arc<RawMapView>);
 
-impl From<maps::MapView> for MapView {
-    fn from(value: maps::MapView) -> Self {
+impl From<RawMapView> for MapView {
+    fn from(value: RawMapView) -> Self {
         Self(Arc::new(value))
     }
 }
 
-impl MapView {
-    fn encode<'py>(
-        &self,
-        py: Python<'py>,
-        encode: fn(&maps::MapView) -> anyhow::Result<Vec<u8>>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let map = self.0.clone();
-        future_into_py(py, blocking(move || encode(&map)))
+impl From<maps::MapView> for MapView {
+    fn from(value: maps::MapView) -> Self {
+        Self::from(value.into_inner())
     }
 }
 
@@ -122,8 +123,8 @@ impl MapView {
     }
 
     #[getter]
-    fn tile_names(&self) -> BTreeMap<u16, String> {
-        self.0.tile_names.clone()
+    fn tile_names(&self) -> &BTreeMap<u16, String> {
+        &self.0.tile_names
     }
 
     /// Row-major terrain IDs, encoded as little-endian unsigned 16-bit integers.
@@ -169,23 +170,18 @@ impl MapView {
             .transpose()
     }
 
-    /// Serialize the map for storage or transfer.
-    fn to_cbor<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.encode(py, maps::MapView::to_cbor)
+    fn to_dict(&self) -> PyResult<PyJson> {
+        PyJson::serialize(&*self.0)
     }
 
-    #[staticmethod]
-    fn from_cbor<'py>(py: Python<'py>, data: Bound<'_, PyBytes>) -> PyResult<Bound<'py, PyAny>> {
-        let data = PyBackedBytes::from(data);
-        future_into_py(
-            py,
-            blocking(move || maps::MapView::from_cbor(&data).map(MapView::from)),
-        )
-    }
-
-    /// Inspect the data selected when this view was read.
-    fn to_json<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.encode(py, |map| Ok(serde_json::to_vec(map)?))
+    fn encode<'py>(&self, py: Python<'py>, format: &str) -> PyResult<Bound<'py, PyAny>> {
+        let encode: fn(&RawMapView) -> anyhow::Result<Vec<u8>> = match format {
+            "cbor" => RawMapView::to_cbor,
+            "json" => |map| Ok(serde_json::to_vec(map)?),
+            _ => return Err(invalid("map format must be cbor or json")),
+        };
+        let map = self.0.clone();
+        future_into_py(py, blocking(move || encode(&map)))
     }
 
     #[pyo3(signature = (format, *, options=None))]
@@ -250,7 +246,7 @@ impl MapView {
         other: &Self,
         region: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let region: maps::TerrainRegion = deserialize_py(region)?;
+        let region = deserialize_py(region)?;
         let (left, right) = (self.0.clone(), other.0.clone());
         blocking_json(py, move || left.compare_terrain_region(&right, &region))
     }
@@ -289,7 +285,7 @@ pub(super) fn read_image_origin<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let source = MapInput::from_python(source)?;
     blocking_json(py, move || match source {
-        MapInput::Path(path) => maps::read_image_origin(&path),
+        MapInput::Path(path) => Ok(maps::read_image_origin(&path)?),
         MapInput::World(bytes) => maps::ImageOrigin::read(&bytes),
         MapInput::Imported(_) => anyhow::bail!("expected an image file or its bytes"),
     })
@@ -304,7 +300,10 @@ pub(super) fn compare_generated<'py>(
     let left = MapInput::from_python(left)?;
     let right = MapInput::from_python(right)?;
     blocking_json(py, move || {
-        maps::compare_generated(&left.world_bytes()?, &right.world_bytes()?)
+        Ok(maps::compare_generated(
+            &left.world_bytes()?,
+            &right.world_bytes()?,
+        )?)
     })
 }
 
@@ -314,10 +313,11 @@ pub(super) fn read_map<'py>(
     py: Python<'py>,
     source: &Bound<'_, PyAny>,
     shard: Option<String>,
-    snapshot: Option<u64>,
+    snapshot: Option<&Bound<'_, PyAny>>,
     fields: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let fields: MapFields = options(fields)?;
+    let snapshot = self::snapshot(snapshot)?;
+    let fields = options(fields)?;
     let source = MapInput::from_python(source)?;
     future_into_py(py, async move {
         let map = match source {
@@ -325,18 +325,17 @@ pub(super) fn read_map<'py>(
                 .await
                 .map_err(anyhow_error)?,
             MapInput::Imported(archive) => {
-                let shard = shard.ok_or_else(|| {
-                    PyValueError::new_err("reading a cluster archive requires a shard")
-                })?;
+                let shard =
+                    shard.ok_or_else(|| invalid("reading a cluster archive requires a shard"))?;
                 blocking(move || maps::read_imported(&archive, &shard, snapshot, &fields)).await?
             }
             MapInput::World(bytes) => {
                 if shard.is_some() || snapshot.is_some() {
-                    return Err(PyValueError::new_err(
+                    return Err(invalid(
                         "a standalone world file does not select a shard or snapshot",
                     ));
                 }
-                blocking(move || maps::decode(&bytes, &fields)).await?
+                blocking(move || maps::decode_raw(&bytes, &fields)).await?
             }
         };
         Ok(MapView::from(map))
@@ -344,16 +343,17 @@ pub(super) fn read_map<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (room, *, fields=None, timeout=120.0, snapshots=None))]
+#[pyo3(signature = (room, *, fields=None, timeout=None, snapshots=None))]
 pub(super) fn refresh_maps<'py>(
     py: Python<'py>,
     room: PathBuf,
     fields: Option<&Bound<'_, PyAny>>,
-    timeout: f64,
+    timeout: Option<&Bound<'_, PyAny>>,
     snapshots: Option<PathBuf>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let fields = options(fields)?;
-    let timeout = duration(timeout)?;
+    let timeout = positive_duration(timeout, "timeout")?
+        .unwrap_or_else(|| Duration::from_secs_f64(dst_server::runtime::model::COMMAND_TIMEOUT));
     future_into_py(py, async move {
         let saved = maps::refresh_room(room, fields, timeout, snapshots.as_deref())
             .await
@@ -365,88 +365,162 @@ pub(super) fn refresh_maps<'py>(
     })
 }
 
-#[pyclass(name = "NativeJob", module = "dst_server._native", frozen)]
-pub(super) struct Job(worldgen::NativeJob);
-
 #[pyfunction]
 pub(super) fn start_export(
-    room: PathBuf,
+    room: &Bound<'_, PyAny>,
     selected: &Bound<'_, PyAny>,
     destination: PathBuf,
 ) -> PyResult<GenerationBatch> {
     let selected: Vec<maps::SnapshotRef> = deserialize_py(selected)?;
-    let job = worldgen_batch::GenerationBatch::single(move |cancel| {
-        maps::export_snapshots(
-            &dst_server::files::RoomReader::open(room)?,
-            &selected,
-            &destination,
-            &cancel,
-        )
-    });
+    let job = if let Ok(save) = room.extract::<PyRef<'_, Save>>() {
+        let save = save.inner.clone();
+        worldgen_batch::GenerationBatch::single(move |cancel| {
+            Ok(save.export_snapshots_with(&selected, &destination, &cancel)?)
+        })
+    } else {
+        let path: PathBuf = room.extract()?;
+        worldgen_batch::GenerationBatch::single(move |cancel| {
+            maps::export_snapshots(
+                &dst_server::runtime::files::RoomReader::open(path)?,
+                &selected,
+                &destination,
+                &cancel,
+            )
+        })
+    };
     Ok(GenerationBatch::new(job, |py, ()| Ok(py.None())))
 }
 
+#[pyclass(module = "dst_server._native", frozen)]
+pub(super) struct GameEngine(maps::GameEngine);
+
 #[pymethods]
-impl Job {
+impl GameEngine {
     #[new]
-    #[pyo3(signature = (source, install, *, seeds=None, stage="after_startup", timeout=900.0, snapshots=None, playable=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (install, *, stage=None, timeout=None))]
     fn new(
-        source: PathBuf,
         install: PathBuf,
-        seeds: Option<&Bound<'_, PyAny>>,
-        stage: &str,
-        timeout: f64,
-        snapshots: Option<PathBuf>,
-        playable: Option<PathBuf>,
+        stage: Option<&str>,
+        timeout: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let mut job = worldgen::NativeJob::new(source, install);
-        job.seeds = seeds.map(shard_seeds).transpose()?.unwrap_or_default();
-        job.stage = parse(stage)?;
-        job.timeout = duration(timeout)?;
-        job.snapshots = snapshots;
-        job.playable = playable;
-        Ok(Self(job))
+        let mut game = maps::GameEngine::new(install);
+        if let Some(stage) = stage {
+            game.stage = parse(stage)?;
+        }
+        if let Some(duration) = positive_duration(timeout, "timeout")? {
+            game.timeout = duration;
+        }
+        Ok(Self(game))
+    }
+
+    #[getter]
+    fn install(&self) -> &std::path::Path {
+        &self.0.install
+    }
+
+    #[getter]
+    fn stage(&self) -> PyResult<PyJson> {
+        PyJson::serialize(self.0.stage)
+    }
+
+    #[getter]
+    fn timeout(&self) -> f64 {
+        self.0.timeout.as_secs_f64()
     }
 }
 
-fn generation(py: Python<'_>, value: NativeGeneration) -> PyResult<Py<PyAny>> {
-    let result = PyDict::new(py);
+fn generate_options(item: &Bound<'_, PyAny>) -> PyResult<GenerateOptions> {
+    let source = item.getattr("_source")?;
+    let source = if source.is_none() {
+        None
+    } else if let Ok(config) = source.extract::<PyRef<'_, Configuration>>() {
+        Some(config.cluster()?.into())
+    } else if let Ok(save) = source.extract::<PyRef<'_, Save>>() {
+        Some(save.inner.clone().into())
+    } else {
+        Some(source.extract::<PathBuf>()?.into())
+    };
+    let engine = item.getattr("engine")?;
+    let engine = if engine.is_none() {
+        None
+    } else if let Ok(game) = engine.extract::<PyRef<'_, GameEngine>>() {
+        Some(Engine::Game(game.0.clone()))
+    } else if engine.extract::<&str>()? == "rust" {
+        Some(Engine::Rust)
+    } else {
+        return Err(invalid("engine must be 'rust' or a GameEngine"));
+    };
+    let location = match item.getattr("location")?.extract::<Option<&str>>()? {
+        None => None,
+        Some("surface") => Some(maps::Location::Surface),
+        Some("cave") => Some(maps::Location::Cave),
+        _ => {
+            return Err(invalid("location must be 'surface' or 'cave'"));
+        }
+    };
+    let seed = item.getattr("seed")?;
+    let seeds = item.getattr("seeds")?;
+    Ok(GenerateOptions {
+        source,
+        engine,
+        location,
+        seed: (!seed.is_none()).then(|| extract_seed(&seed)).transpose()?,
+        seeds: (!seeds.is_none())
+            .then(|| shard_seeds(&seeds))
+            .transpose()?,
+        fields: deserialize_py(&item.getattr("fields")?)?,
+        session: item.getattr("session")?.extract()?,
+        snapshots: item.getattr("snapshots")?.extract()?,
+        playable: item.getattr("playable")?.extract()?,
+        maps: item.getattr("maps")?.extract()?,
+    })
+}
+
+#[pyclass(module = "dst_server._native", frozen)]
+pub(super) struct Generator(maps::Generator);
+
+#[pymethods]
+impl Generator {
+    #[new]
+    fn new(defaults: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Ok(Self(maps::Generator::new(generate_options(defaults)?)))
+    }
+
+    #[pyo3(signature = (source, *, concurrency=None))]
+    fn generate_many(
+        &self,
+        source: &Bound<'_, PyAny>,
+        concurrency: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<GenerationBatch> {
+        let (state, jobs, items) = inputs(source, concurrency, generate_options)?;
+        let generator = self.0.clone();
+        let items = items.map(move |item| Ok(generator.options(item?)));
+        let batch = worldgen_batch::try_generate_worlds(jobs, items);
+        Ok(GenerationBatch::new(batch, generation).with_source(state))
+    }
+}
+
+fn generation(py: Python<'_>, value: maps::Generation) -> PyResult<Py<PyAny>> {
     let shards = PyDict::new(py);
     for (name, shard) in value.shards {
-        let data = PyJson::serialize(shard.capture)?.into_pyobject(py)?;
+        let data = PyDict::new(py);
         data.set_item("map", MapView::from(shard.map))?;
+        data.set_item("requested_seed", shard.requested_seed)?;
+        data.set_item("attempts", PyJson::serialize(shard.attempts)?)?;
+        data.set_item(
+            "playable_snapshot",
+            PyJson::serialize(shard.playable_snapshot)?,
+        )?;
         shards.set_item(name, data)?;
     }
-    result.set_item("shards", shards)?;
-    Ok(result.into_any().unbind())
-}
-
-fn vanilla_shard(py: Python<'_>, world: worldgen::VanillaShardMap) -> PyResult<Py<PyAny>> {
-    let result = PyDict::new(py);
-    result.set_item("attempt", world.attempt)?;
-    result.set_item("map", MapView::from(world.map))?;
-    Ok(result.into_any().unbind())
-}
-
-fn generated_vanilla_room(
-    py: Python<'_>,
-    room: worldgen::VanillaGeneration,
-) -> PyResult<Py<PyAny>> {
-    let shards = PyDict::new(py);
-    for (name, world) in room {
-        shards.set_item(name, vanilla_shard(py, world)?)?;
-    }
-    let result = PyDict::new(py);
-    result.set_item("shards", shards)?;
-    Ok(result.into_any().unbind())
+    Ok(shards.into_any().unbind())
 }
 
 fn json_item<T: Serialize>(py: Python<'_>, value: T) -> PyResult<Py<PyAny>> {
     Ok(PyJson::serialize(value)?.into_pyobject(py)?.unbind())
 }
 
-fn map_item(py: Python<'_>, map: maps::MapView) -> PyResult<Py<PyAny>> {
+fn map_item(py: Python<'_>, map: RawMapView) -> PyResult<Py<PyAny>> {
     Ok(Py::new(py, MapView::from(map))?.into_any())
 }
 
@@ -457,7 +531,7 @@ trait BatchInner: Send {
     fn admit(&mut self);
     fn next(&mut self) -> BoxFuture<'_, BatchNext>;
     fn acknowledge(&mut self);
-    fn close(&mut self) -> BoxFuture<'_, dst_server::model::Result<()>>;
+    fn close(&mut self) -> BoxFuture<'_, dst_server::runtime::model::Result<()>>;
 }
 
 struct TypedBatch<T> {
@@ -478,13 +552,11 @@ impl<T: Send + 'static> BatchInner for TypedBatch<T> {
             Python::attach(|py| {
                 let value = match result {
                     Ok(value) => (self.encode)(py, value)?,
-                    Err(error) => {
-                        let error = error.downcast::<PyErr>().unwrap_or_else(anyhow_error);
-                        if !error.is_instance_of::<PyException>(py) {
-                            return Err(error);
-                        }
-                        error.into_value(py).into_any()
-                    }
+                    Err(error) => error
+                        .downcast::<PyErr>()
+                        .unwrap_or_else(anyhow_error)
+                        .into_value(py)
+                        .into_any(),
                 };
                 Ok(Some((index, value)))
             })
@@ -495,14 +567,14 @@ impl<T: Send + 'static> BatchInner for TypedBatch<T> {
         self.batch.acknowledge();
     }
 
-    fn close(&mut self) -> BoxFuture<'_, dst_server::model::Result<()>> {
+    fn close(&mut self) -> BoxFuture<'_, dst_server::runtime::model::Result<()>> {
         Box::pin(self.batch.close())
     }
 }
 
 #[pyclass(module = "dst_server._native", frozen)]
 pub(super) struct GenerationBatch {
-    stream: Arc<Mutex<Box<dyn BatchInner>>>,
+    stream: Arc<Mutex<dyn BatchInner>>,
     source: Option<Source>,
     cancellation: worldgen_batch::CancellationToken,
 }
@@ -514,7 +586,7 @@ impl GenerationBatch {
     ) -> Self {
         let cancellation = batch.cancellation_token();
         Self {
-            stream: Arc::new(Mutex::new(Box::new(TypedBatch { batch, encode }))),
+            stream: Arc::new(Mutex::new(TypedBatch { batch, encode })),
             source: None,
             cancellation,
         }
@@ -525,102 +597,12 @@ impl GenerationBatch {
         self
     }
 
-    fn try_stream(&self) -> PyResult<OwnedMutexGuard<Box<dyn BatchInner>>> {
+    fn try_stream(&self) -> PyResult<OwnedMutexGuard<dyn BatchInner>> {
         self.stream
             .clone()
             .try_lock_owned()
             .map_err(|_| PyRuntimeError::new_err("generation batch already in use"))
     }
-}
-
-#[pyfunction]
-#[pyo3(signature = (source, *, seeds=None, snapshots=None, playable=None, fields=None))]
-pub(super) fn start_vanilla(
-    source: PathBuf,
-    seeds: Option<&Bound<'_, PyAny>>,
-    snapshots: Option<PathBuf>,
-    playable: Option<PathBuf>,
-    fields: Option<&Bound<'_, PyAny>>,
-) -> PyResult<GenerationBatch> {
-    let seeds = seeds.map(shard_seeds).transpose()?.unwrap_or_default();
-    let fields = options(fields)?;
-    let job = worldgen_batch::GenerationBatch::single(move |cancel| {
-        let source = worldgen::read_vanilla_room(&source)?;
-        worldgen::generate_vanilla(
-            &source,
-            &seeds,
-            &fields,
-            worldgen::GenerationOutput {
-                snapshots: snapshots.as_deref(),
-                playable: playable.as_deref(),
-                cancel: Some(&cancel),
-            },
-        )
-    });
-    Ok(GenerationBatch::new(job, generated_vanilla_room))
-}
-
-#[pyfunction]
-#[pyo3(signature = (seed, *, source=None, session=None, snapshots=None, playable=None, fields=None))]
-pub(super) fn start_surface(
-    #[pyo3(from_py_with = extract_seed)] seed: u32,
-    source: Option<PathBuf>,
-    session: Option<String>,
-    snapshots: Option<PathBuf>,
-    playable: Option<PathBuf>,
-    fields: Option<&Bound<'_, PyAny>>,
-) -> PyResult<GenerationBatch> {
-    let fields = options(fields)?;
-    let job = worldgen_batch::GenerationBatch::single(move |cancel| {
-        let source = source
-            .as_deref()
-            .map(worldgen::read_vanilla_room)
-            .transpose()?;
-        worldgen::generate_surface(
-            seed,
-            source.as_ref(),
-            &fields,
-            session.as_deref(),
-            worldgen::GenerationOutput {
-                snapshots: snapshots.as_deref(),
-                playable: playable.as_deref(),
-                cancel: Some(&cancel),
-            },
-        )
-    });
-    Ok(GenerationBatch::new(job, vanilla_shard))
-}
-
-#[pyfunction]
-#[pyo3(signature = (seeds, *, jobs=1, source=None, fields=None))]
-pub(super) fn surface_world_batch(
-    seeds: &Bound<'_, PyAny>,
-    jobs: usize,
-    source: Option<PathBuf>,
-    fields: Option<&Bound<'_, PyAny>>,
-) -> PyResult<GenerationBatch> {
-    let (state, seeds) = inputs(seeds, extract_seed)?;
-    let batch =
-        worldgen_batch::try_surface_worlds(job_count(jobs)?, seeds, source, options(fields)?);
-    Ok(GenerationBatch::new(batch, vanilla_shard).with_source(state))
-}
-
-#[pyfunction]
-#[pyo3(signature = (source, seeds, *, jobs=1, fields=None))]
-pub(super) fn vanilla_room_batch(
-    source: PathBuf,
-    seeds: &Bound<'_, PyAny>,
-    jobs: usize,
-    fields: Option<&Bound<'_, PyAny>>,
-) -> PyResult<GenerationBatch> {
-    let (state, seeds) = inputs(seeds, shard_seeds)?;
-    let batch = worldgen_batch::try_vanilla_rooms(
-        job_count(jobs)?,
-        seeds,
-        move || worldgen::read_vanilla_room(&source),
-        options(fields)?,
-    );
-    Ok(GenerationBatch::new(batch, generated_vanilla_room).with_source(state))
 }
 
 // Only the Python caller pulls and releases the iterator. A background job never owns it.
@@ -635,11 +617,25 @@ struct Input {
 
 fn inputs<T: 'static>(
     source: &Bound<'_, PyAny>,
+    concurrency: Option<&Bound<'_, PyAny>>,
     extract: fn(&Bound<'_, PyAny>) -> PyResult<T>,
 ) -> PyResult<(
     Source,
+    NonZeroUsize,
     impl Iterator<Item = anyhow::Result<T>> + Send + 'static + use<T>,
 )> {
+    let jobs = match concurrency {
+        None => maps::DEFAULT_CONCURRENCY,
+        Some(value) => {
+            let count = bounded_int(
+                value,
+                1,
+                usize::MAX as u64,
+                "concurrency must be a positive integer",
+            )?;
+            NonZeroUsize::new(count).unwrap()
+        }
+    };
     let iter = source.try_iter()?;
     let generator = source.py().import("types")?.getattr("GeneratorType")?;
     let mut check_generator = iter.is_exact_instance(&generator);
@@ -666,59 +662,64 @@ fn inputs<T: 'static>(
             if more {
                 state.iter = Some(iter.unbind());
             }
-            if let Err(error) = &result
-                && !error.is_instance_of::<PyException>(py)
-            {
-                state.interrupt = Some(error.clone_ref(py));
-                return None;
+            match result {
+                Err(error) if !error.is_instance_of::<PyException>(py) => {
+                    state.interrupt = Some(error);
+                    None
+                }
+                result => Some(result.map_err(Into::into)),
             }
-            Some(result.map_err(anyhow::Error::from))
         })
     });
-    Ok((state, items))
-}
-
-fn job_count(jobs: usize) -> PyResult<NonZeroUsize> {
-    NonZeroUsize::new(jobs).ok_or_else(|| PyValueError::new_err("jobs must be positive"))
+    Ok((state, jobs, items))
 }
 
 #[pyfunction]
-#[pyo3(signature = (source, *, jobs=1, fields=None))]
-pub(super) fn native_batch(
-    source: &Bound<'_, PyAny>,
-    jobs: usize,
-    fields: Option<&Bound<'_, PyAny>>,
+#[pyo3(signature = (seeds, *, task_set=None, required_tasks, required_layouts, concurrency=None))]
+pub(super) fn search_batch(
+    seeds: &Bound<'_, PyAny>,
+    task_set: Option<&str>,
+    required_tasks: Vec<String>,
+    required_layouts: Vec<String>,
+    concurrency: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<GenerationBatch> {
-    let (state, inputs) = inputs(source, |item| {
-        Ok(item.extract::<PyRef<'_, Job>>()?.0.clone())
-    })?;
-    let batch = worldgen_batch::try_generate_many(job_count(jobs)?, inputs, options(fields)?);
-    Ok(GenerationBatch::new(batch, generation).with_source(state))
-}
-
-#[pyfunction]
-#[pyo3(signature = (seeds, *, jobs=1))]
-pub(super) fn story_batch(seeds: &Bound<'_, PyAny>, jobs: usize) -> PyResult<GenerationBatch> {
-    let (state, seeds) = inputs(seeds, extract_seed)?;
-    let batch = worldgen_batch::try_surface_stories(job_count(jobs)?, seeds);
+    let (state, concurrency, seeds) = inputs(seeds, concurrency, extract_seed)?;
+    let options = maps::seeds::SearchOptions {
+        task_set: task_set.map(parse).transpose()?.unwrap_or_default(),
+        required_tasks,
+        required_layouts,
+        concurrency,
+    };
+    let batch = worldgen_batch::try_search_seeds(seeds, options);
     Ok(GenerationBatch::new(batch, json_item).with_source(state))
 }
 
 #[pyfunction]
-#[pyo3(signature = (seeds, *, jobs=1, stage="connected", fields=None))]
+#[pyo3(signature = (seeds, *, concurrency=None))]
+pub(super) fn story_batch(
+    seeds: &Bound<'_, PyAny>,
+    concurrency: Option<&Bound<'_, PyAny>>,
+) -> PyResult<GenerationBatch> {
+    let (state, jobs, seeds) = inputs(seeds, concurrency, extract_seed)?;
+    let batch = worldgen_batch::try_surface_stories(jobs, seeds);
+    Ok(GenerationBatch::new(batch, json_item).with_source(state))
+}
+
+fn preview_stage(value: Option<&str>) -> PyResult<maps::seeds::TerrainStage> {
+    value.map_or_else(|| Ok(maps::seeds::PreviewOptions::default().stage), parse)
+}
+
+#[pyfunction]
+#[pyo3(signature = (seeds, *, concurrency=None, stage=None, fields=None))]
 pub(super) fn terrain_batch(
     seeds: &Bound<'_, PyAny>,
-    jobs: usize,
-    stage: &str,
+    concurrency: Option<&Bound<'_, PyAny>>,
+    stage: Option<&str>,
     fields: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<GenerationBatch> {
-    let (state, seeds) = inputs(seeds, extract_seed)?;
-    let batch = worldgen_batch::try_surface_terrains(
-        job_count(jobs)?,
-        seeds,
-        parse(stage)?,
-        options(fields)?,
-    );
+    let (state, jobs, seeds) = inputs(seeds, concurrency, extract_seed)?;
+    let batch =
+        worldgen_batch::try_surface_terrains(jobs, seeds, preview_stage(stage)?, options(fields)?);
     Ok(GenerationBatch::new(batch, map_item).with_source(state))
 }
 
@@ -765,49 +766,48 @@ impl GenerationBatch {
 
 fn choose_vanilla<T: Serialize>(
     seed: u32,
-    task_set: &str,
-    starting_variety: &str,
-    choose: fn(
-        u32,
-        worldgen::vanilla::TaskSet,
-        worldgen::vanilla::StartingVariety,
-    ) -> anyhow::Result<T>,
+    task_set: Option<&str>,
+    starting_variety: Option<&str>,
+    choose: fn(u32, maps::seeds::SelectionOptions) -> dst_server::Result<T>,
 ) -> PyResult<PyJson> {
-    let (task_set, variety) = (parse(task_set)?, parse(starting_variety)?);
-    PyJson::serialize(choose(seed, task_set, variety).map_err(anyhow_error)?)
+    let options = maps::seeds::SelectionOptions {
+        task_set: task_set.map(parse).transpose()?.unwrap_or_default(),
+        starting_variety: starting_variety.map(parse).transpose()?.unwrap_or_default(),
+    };
+    PyJson::serialize(choose(seed, options).map_err(py_error)?)
 }
 
 #[pyfunction]
-#[pyo3(signature = (seed, *, task_set="default", starting_variety="default"))]
+#[pyo3(signature = (seed, *, task_set=None, starting_variety=None))]
 pub(super) fn choose_tasks(
     #[pyo3(from_py_with = extract_seed)] seed: u32,
-    task_set: &str,
-    starting_variety: &str,
+    task_set: Option<&str>,
+    starting_variety: Option<&str>,
 ) -> PyResult<PyJson> {
     choose_vanilla(
         seed,
         task_set,
         starting_variety,
-        worldgen::vanilla::choose_tasks,
+        maps::seeds::choose_tasks_with,
     )
 }
 
 #[pyfunction]
-#[pyo3(signature = (seed, *, task_set="default", starting_variety="default"))]
+#[pyo3(signature = (seed, *, task_set=None, starting_variety=None))]
 pub(super) fn choose_layouts(
     #[pyo3(from_py_with = extract_seed)] seed: u32,
-    task_set: &str,
-    starting_variety: &str,
+    task_set: Option<&str>,
+    starting_variety: Option<&str>,
 ) -> PyResult<PyJson> {
     choose_vanilla(
         seed,
         task_set,
         starting_variety,
-        worldgen::vanilla::choose_layouts,
+        maps::seeds::choose_layouts_with,
     )
 }
 
-/// Generate mainland and lunar region story graphs for a small vanilla surface without roads.
+/// Generate mainland and lunar region story graphs for the first surface attempt.
 #[pyfunction]
 pub(super) fn surface_story<'py>(
     py: Python<'py>,
@@ -816,7 +816,7 @@ pub(super) fn surface_story<'py>(
     blocking_json(py, move || worldgen::vanilla::story::surface_story(seed))
 }
 
-/// Generate the first room graph of a small vanilla cave.
+/// Generate the first room graph of a vanilla cave.
 #[pyfunction]
 pub(super) fn cave_story<'py>(
     py: Python<'py>,
@@ -825,7 +825,7 @@ pub(super) fn cave_story<'py>(
     blocking_json(py, move || worldgen::vanilla::story::cave_story(seed))
 }
 
-/// Return the small surface's first road network in tile coordinates.
+/// Return the surface's first road network in tile coordinates.
 #[pyfunction]
 pub(super) fn surface_roads(#[pyo3(from_py_with = extract_seed)] seed: u32) -> GenerationBatch {
     let batch = worldgen_batch::GenerationBatch::preview(move |check| {
@@ -834,7 +834,7 @@ pub(super) fn surface_roads(#[pyo3(from_py_with = extract_seed)] seed: u32) -> G
     GenerationBatch::new(batch, json_item)
 }
 
-/// Compute both lunar bridges and the final site positions on a small vanilla surface without roads.
+/// Compute both lunar bridges and the final site positions on the first surface attempt.
 #[pyfunction]
 pub(super) fn surface_sites(#[pyo3(from_py_with = extract_seed)] seed: u32) -> GenerationBatch {
     let batch =
@@ -843,14 +843,14 @@ pub(super) fn surface_sites(#[pyo3(from_py_with = extract_seed)] seed: u32) -> G
 }
 
 #[pyfunction]
-#[pyo3(signature = (seed, *, cave, stage="connected", fields=None))]
+#[pyo3(signature = (seed, *, cave, stage=None, fields=None))]
 pub(super) fn terrain(
     #[pyo3(from_py_with = extract_seed)] seed: u32,
     cave: bool,
-    stage: &str,
+    stage: Option<&str>,
     fields: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<GenerationBatch> {
-    let stage = parse(stage)?;
+    let stage = preview_stage(stage)?;
     let fields = options(fields)?;
     let batch = worldgen_batch::GenerationBatch::preview(move |check| {
         if cave {

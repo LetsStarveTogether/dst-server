@@ -1,11 +1,14 @@
 use super::*;
-use crate::{files::PermissionFiles, policy::Policy, settings::ClusterConfig};
+use crate::{
+    files::{PermissionFiles, StoppedRoom},
+    policy::Policy,
+    settings::ClusterConfig,
+};
 
-/// The trusted local Agent must return the original secrets for online edits.
+/// Ordinary serialization masks secrets. The local Agent transfers editable data explicitly.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoomConfiguration {
-    #[serde(serialize_with = "ClusterConfig::serialize_editable")]
     pub cluster: ClusterConfig,
     pub policy: Policy,
     pub template: Option<String>,
@@ -27,57 +30,50 @@ impl Room {
         changes: &[(String, Value)],
         unset: &[String],
     ) -> Result<RoomReply> {
-        let edit_cluster = changes
-            .iter()
-            .map(|(path, _)| path)
-            .chain(unset)
-            .any(|path| crate::rooms::pointer_within(path, "/cluster"));
-        let (cluster, policy) = self.with_lock(|lock| {
-            Ok((
-                edit_cluster
-                    .then(|| ClusterConfig::load(lock))
-                    .transpose()?,
-                Policy::load(lock)?,
-            ))
-        })?;
-        let mut data = json!({"policy":policy});
-        let mut defaults = data.clone();
-        if let Some(cluster) = &cluster {
-            data["cluster"] = cluster.as_value();
-            defaults["cluster"] = cluster.resolved();
+        if crate::rooms::settings_only(changes, unset) {
+            self.require_stopped()?;
+            return Ok(RoomReply::Configured {
+                changed: self.write_configuration(|room| {
+                    ClusterConfig::edit_settings(room, changes, unset)
+                })?,
+                policy_changed: false,
+            });
         }
-        let mut edited = crate::rooms::edit_fields(data, defaults, changes, unset)
-            .map_err(|e| Error::invalid("pointer", e.to_string()))?;
-        let next_policy: Policy = match edited.get_mut("policy") {
-            Some(value) => serde_json::from_value(value.take())
-                .map_err(|e| Error::invalid("policy", e.to_string()))?,
-            None => Policy::default(),
-        };
-        next_policy
-            .validate()
-            .map_err(|e| Error::invalid("policy", e.to_string()))?;
-        let mut changed = Vec::new();
-        if let Some(cluster) = cluster {
-            let next = ClusterConfig::from_value(edited["cluster"].take())
-                .map_err(|e| Error::invalid("cluster", e.to_string()))?;
-            if cluster != next {
-                changed = self.configure(&next, false)?;
+        let edit = crate::rooms::RoomEdit::read(self.reader(), None, changes, unset)?;
+        let changed = match edit.cluster {
+            Some(cluster) => {
+                self.apply_configuration(&cluster, PermissionFiles::Preserve, edit.replace)?
             }
-        }
-        let policy_changed = policy != next_policy;
-        if policy_changed {
-            self.with_lock(|lock| next_policy.save(lock))?;
+            None => Vec::new(),
+        };
+        if edit.policy_changed {
+            self.with_lock(|lock| edit.policy.save(lock))?;
         }
         Ok(RoomReply::Configured {
             changed,
-            policy_changed,
+            policy_changed: edit.policy_changed,
         })
     }
 
     pub(super) fn configure(
         &self,
-        configuration: &ClusterConfig,
+        configuration: &crate::config::ClusterConfig,
         replace_permissions: bool,
+    ) -> Result<Vec<PathBuf>> {
+        let permissions = if replace_permissions {
+            PermissionFiles::ReplaceOffline
+        } else {
+            PermissionFiles::Preserve
+        };
+        let cluster = configuration.inherited(self.reader()).map_err(file_error)?;
+        self.apply_configuration(&cluster, permissions, true)
+    }
+
+    fn apply_configuration(
+        &self,
+        configuration: &ClusterConfig,
+        permissions: PermissionFiles,
+        replace: bool,
     ) -> Result<Vec<PathBuf>> {
         self.require_stopped()?;
         crate::telemetry::validate_context(
@@ -93,13 +89,21 @@ impl Room {
                 "changing shard names or published game or query ports requires an inactive room service",
             ));
         }
-        let (changed, cluster) = self.with_lock(|lock| {
-            let permissions = if replace_permissions {
-                PermissionFiles::ReplaceOffline
+        self.write_configuration(|room| {
+            if replace {
+                configuration.save_editable(room, permissions)
             } else {
-                PermissionFiles::Preserve
-            };
-            let changed = configuration.save(&mut lock.while_stopped(), permissions)?;
+                configuration.save(room, permissions)
+            }
+        })
+    }
+
+    fn write_configuration(
+        &self,
+        write: impl FnOnce(&mut StoppedRoom<'_>) -> anyhow::Result<Vec<PathBuf>>,
+    ) -> Result<Vec<PathBuf>> {
+        let (changed, cluster) = self.with_lock(|lock| {
+            let changed = write(&mut lock.while_stopped())?;
             let cluster = configuration::read_topology(lock, configuration::ClusterKey::Required)?;
             Ok((changed, cluster))
         })?;

@@ -28,14 +28,20 @@ use serde::{Deserialize, Serialize};
 
 use self::rng::WorldRng;
 pub use layouts::{LayoutSelection, TaskLayouts, choose_layouts};
-pub use options::{CaveOptions, SurfaceOptions, SurfaceRoadSetting, small_surface_overrides};
-pub use presets::{small_cave_level, small_cave_overrides, small_surface_level};
+pub use options::{
+    CaveOptions, SurfaceOptions, SurfaceRoadSetting, default_cave_overrides,
+    default_surface_overrides, small_cave_overrides, small_surface_overrides,
+};
+pub use presets::{
+    default_cave_level, default_surface_level, small_cave_level, small_surface_level,
+    stock_cave_level, stock_surface_level,
+};
 pub use story::{
-    CaveStory, GenerationCheckpoint, GroundEntity, GroundLayout, GroundPlacement, PopulatedRoom,
-    SurfaceRoads, SurfaceStory, SurfaceTerrain, TerrainStage, VanillaWorld, cave_map,
-    cave_map_checked, cave_story, cave_world, cave_world_checked, surface_ground_layouts,
-    surface_map, surface_map_checked, surface_population, surface_roads, surface_roads_checked,
-    surface_story, surface_terrain, surface_world, surface_world_checked,
+    CaveStory, GenerationCheckpoint, GenerationExhausted, GroundEntity, GroundLayout,
+    GroundPlacement, PopulatedRoom, SurfaceRoads, SurfaceStory, SurfaceTerrain, TerrainStage,
+    VanillaWorld, cave_map, cave_map_checked, cave_story, cave_world, cave_world_checked,
+    surface_ground_layouts, surface_map, surface_map_checked, surface_population, surface_roads,
+    surface_roads_checked, surface_story, surface_terrain, surface_world, surface_world_checked,
 };
 
 /// Game build whose world generation rules are compiled into this module.

@@ -140,14 +140,15 @@ fn quoted_len(input: &[u8]) -> Result<usize> {
 }
 
 /// Check for references inside values and keys, including escaped spellings of the ID.
-pub(super) fn unique_string_containing(source: &[u8], needle: &str) -> Result<bool> {
+pub(super) fn unique_session(source: &[u8], sessions: [&str; 2]) -> Result<bool> {
     let mut seen = false;
     let mut cursor = Cursor::new(source);
+    let references_session = |value: &str| sessions.iter().any(|id| value.contains(id));
     while !cursor.done() {
         let found = if matches!(cursor.rest[0], b'"' | b'\'') {
-            string(cursor.value()?)?.contains(needle)
+            references_session(&string(cursor.value()?)?)
         } else if let Some(word) = cursor.word() {
-            cursor.eat(b"=") && str::from_utf8(word)?.contains(needle)
+            cursor.eat(b"=") && references_session(str::from_utf8(word)?)
         } else {
             cursor.rest = &cursor.rest[1..];
             continue;

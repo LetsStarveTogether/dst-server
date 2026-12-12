@@ -23,14 +23,20 @@ use crate::{
     settings::{self, ClusterConfig},
 };
 
+pub use crate::management::{RoomId, RoomSpec};
 pub use info::{RoomInfo, ShardInfo};
 pub(crate) use pointer::{edit_fields, edit_parts, pointer_within};
-pub use presets::{
-    Catalog, build, build_template, fleet_room, preset, preset_names, room, room_name,
-    room_numbers, room_schedule, template_names,
-};
+pub use presets::{Catalog, TemplateOptions};
 
 pub const MAX_ROOM_SLOT: u16 = 299;
+
+pub(crate) fn settings_only(changes: &[(String, Value)], unset: &[String]) -> bool {
+    changes
+        .iter()
+        .map(|(path, _)| path)
+        .chain(unset)
+        .all(|path| pointer_within(path, "/cluster/settings"))
+}
 
 #[derive(Clone)]
 pub struct Room {
@@ -73,12 +79,13 @@ impl Room {
         number: u16,
         reader: &RoomReader,
         deployment: DeploymentOptions,
+        cluster: ClusterConfig,
     ) -> Result<Self> {
         let state = reader.read_state()?;
         let room = Self {
             number,
             template: saved_template(&state)?,
-            cluster: ClusterConfig::load(reader)?,
+            cluster,
             deployment,
             policy: Policy::from_document(&state)?,
         };
@@ -86,42 +93,43 @@ impl Room {
         Ok(room)
     }
 
-    pub fn new(number: u16, cluster: ClusterConfig) -> Result<Self> {
-        let room = Self {
-            number,
-            template: None,
-            cluster,
-            deployment: DeploymentOptions::default(),
-            policy: Policy::default(),
-        };
-        room.validate()?;
-        Ok(room)
+    pub fn new(number: u16, cluster: impl Into<crate::ClusterConfig>) -> crate::Result<Self> {
+        RoomSpec::from(cluster.into()).definition(number)
     }
 
-    pub fn from_value(value: Value) -> Result<Self> {
-        #[derive(Deserialize)]
-        #[serde(remote = "Room", deny_unknown_fields)]
-        struct Definition {
-            number: u16,
-            template: Option<String>,
-            cluster: ClusterConfig,
-            #[serde(default)]
-            deployment: DeploymentOptions,
-            #[serde(default)]
-            policy: Policy,
-        }
-
-        ensure!(value.is_object(), "room must be an object");
-        let room = Definition::deserialize(value)?;
-        room.validate()?;
-        Ok(room)
+    pub fn from_value(mut value: Value) -> crate::Result<Self> {
+        let number = value
+            .as_object_mut()
+            .and_then(|fields| fields.remove("number"))
+            .context("expected a numbered room object")?;
+        let number = serde_json::from_value(number).context("invalid room number")?;
+        RoomSpec::deserialize(value)
+            .map_err(anyhow::Error::from)?
+            .definition(number)
     }
 
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> crate::Result<()> {
         validate_number(self.number)?;
         validate_template(self.template.as_deref())?;
         self.deployment.validate()?;
-        self.policy.validate()?;
+        Ok(self.policy.validate()?)
+    }
+
+    pub(crate) fn validate_creation(&self) -> crate::Result<()> {
+        self.validate()?;
+        for (name, shard) in &self.cluster.data().shards {
+            if let Some(Some(world)) = &shard.world
+                && let Some(path) = crate::archive::world_presets(name, world)?.first()
+            {
+                return Err(crate::Error::new(
+                    crate::ErrorCode::Unsupported,
+                    format!(
+                        "creating a room from configuration cannot install {}",
+                        path.display()
+                    ),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -138,20 +146,23 @@ impl Room {
         let mut value = json!({
             "number": self.number,
             "template": self.template,
-            "deployment": self.deployment,
+            "deployment": self.deployment.as_value(),
             "policy": self.policy,
         });
         value["cluster"] = without_permissions(cluster);
         value
     }
 
-    pub fn get(&self, pointer: &str) -> Result<Value> {
+    pub fn get(&self, pointer: &str) -> crate::Result<Value> {
         self.validate()?;
-        let value = settings::redact(self.resolved());
-        Ok(pointer::get_pointer(&value, pointer)?.clone())
+        pointer::check_pointer(pointer)?;
+        settings::redact(self.resolved())
+            .pointer(pointer)
+            .cloned()
+            .ok_or_else(|| crate::Error::invalid("pointer", "JSON Pointer field is absent"))
     }
 
-    pub fn edit(&self, pointer: &str, value: Value, unset: bool) -> Result<Self> {
+    pub fn edit(&self, pointer: &str, value: Value, unset: bool) -> crate::Result<Self> {
         if unset {
             self.edit_many(&[], &[pointer])
         } else {
@@ -159,7 +170,11 @@ impl Room {
         }
     }
 
-    pub fn edit_many<S: AsRef<str>>(&self, changes: &[(S, Value)], unset: &[S]) -> Result<Self> {
+    pub fn edit_many<S: AsRef<str>>(
+        &self,
+        changes: &[(S, Value)],
+        unset: &[S],
+    ) -> crate::Result<Self> {
         self.validate()?;
         let mut edited = Self::from_value(edit_fields(
             self.as_value(),
@@ -169,6 +184,72 @@ impl Room {
         )?)?;
         edited.cluster.copy_permissions_from(&self.cluster);
         Ok(edited)
+    }
+}
+
+pub(crate) struct RoomEdit {
+    pub cluster: Option<ClusterConfig>,
+    pub replace: bool,
+    pub policy: Policy,
+    pub policy_changed: bool,
+    pub template: Option<String>,
+    pub deployment: DeploymentOptions,
+}
+
+impl RoomEdit {
+    pub fn read(
+        reader: &RoomReader,
+        deployment: Option<&DeploymentOptions>,
+        changes: &[(String, Value)],
+        unset: &[String],
+    ) -> crate::Result<Self> {
+        let state = reader.read_state()?;
+        let policy = Policy::from_document(&state)?;
+        let mut data = json!({"policy": policy});
+        if let Some(deployment) = deployment {
+            data["template"] = json!(saved_template(&state)?);
+            data["deployment"] = deployment.as_value();
+        }
+
+        let mut defaults = data.clone();
+        let mut paths = changes.iter().map(|(path, _)| path).chain(unset);
+        let first_cluster = paths.clone().find(|p| pointer_within(p, "/cluster"));
+        let replace = first_cluster.is_some_and(|p| p == "/cluster");
+        let needs_cluster =
+            first_cluster.is_some() || paths.any(|p| pointer_within(p, "/deployment"));
+        if needs_cluster && !replace {
+            let current = ClusterConfig::load(reader)?;
+            data["cluster"] = without_permissions(current.as_value());
+            defaults["cluster"] = current.resolved();
+        }
+
+        let mut edited = edit_fields(data, defaults, changes, unset)
+            .map_err(|e| crate::Error::invalid("pointer", e.to_string()))?;
+        let fields = edited.as_object().unwrap();
+        let next = Policy::from_document(fields)
+            .map_err(|e| crate::Error::invalid("policy", e.to_string()))?;
+        let template = saved_template(fields)?;
+        let deployment: DeploymentOptions = files::state_section(fields, "deployment")?;
+        deployment.validate()?;
+        let cluster = if replace {
+            let data = settings::types::ClusterConfig::from_value(edited["cluster"].take())?;
+            Some(ClusterConfig::from_inherited(data, reader)?)
+        } else if needs_cluster {
+            Some(
+                ClusterConfig::from_value(edited["cluster"].take())
+                    .map_err(|e| crate::Error::invalid("cluster", e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            cluster,
+            replace,
+            policy_changed: policy != next,
+            policy: next,
+            template,
+            deployment,
+        })
     }
 }
 
@@ -193,9 +274,7 @@ fn validate_template(template: Option<&str>) -> Result<()> {
 
 pub(crate) fn saved_template(state: &serde_json::Map<String, Value>) -> Result<Option<String>> {
     let invalid = || settings::NativeFileIssue::new(files::STATE_FILE, "invalid template");
-    let template: Option<String> =
-        serde_json::from_value(state.get("template").cloned().unwrap_or(Value::Null))
-            .with_context(invalid)?;
+    let template: Option<String> = files::state_section(state, "template").with_context(invalid)?;
     validate_template(template.as_deref()).with_context(invalid)?;
     Ok(template)
 }
@@ -217,16 +296,16 @@ impl RoomStore {
         &self.root
     }
 
-    pub fn path(&self, number: u16) -> Result<PathBuf> {
+    pub fn path(&self, number: u16) -> crate::Result<PathBuf> {
         validate_number(number)?;
         Ok(self.root.join(format!("{number:03}")))
     }
 
-    pub fn numbers(&self) -> Result<Vec<u16>> {
+    pub fn numbers(&self) -> crate::Result<Vec<u16>> {
         match fs::symlink_metadata(&self.root) {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             state => {
-                state?;
+                state.context("inspect room root")?;
             }
         }
         let root = RoomReader::open(&self.root)?;
@@ -236,7 +315,7 @@ impl RoomStore {
             {
                 continue;
             }
-            let number: u16 = name.parse()?;
+            let number: u16 = name.parse().context("invalid room number")?;
             if number <= MAX_ROOM_SLOT && root.has_file(&Path::new(&name).join("cluster.ini"))? {
                 numbers.push(number);
             }
@@ -249,81 +328,81 @@ impl RoomStore {
         saved_template(&state)
     }
 
-    pub fn load(&self, number: u16) -> Result<Room> {
+    pub fn load(&self, number: u16) -> crate::Result<Room> {
         let reader = RoomReader::open(self.path(number)?)?;
-        self.load_from(number, &reader)
+        Ok(self.load_from(number, &reader)?)
     }
 
     pub(crate) fn load_from(&self, number: u16, reader: &RoomReader) -> Result<Room> {
-        let unit = self.deployment(number, reader.directory())?;
-        let deployment = unit
-            .as_ref()
-            .map(|unit| unit.options.clone())
-            .unwrap_or_default();
-        let room = Room::read(number, reader, deployment)?;
-        if let Some(unit) = unit {
-            unit.check_ports(configured_ports(&room.cluster)?)?;
-        }
-        Ok(room)
+        let cluster = ClusterConfig::load(reader)?;
+        let deployment = self.deployment(number, reader.directory(), &cluster)?;
+        Room::read(number, reader, deployment, cluster)
     }
 
-    pub(crate) fn deployment(&self, number: u16, room: &Path) -> Result<Option<ContainerUnit>> {
+    fn deployment(
+        &self,
+        number: u16,
+        room: &Path,
+        cluster: &ClusterConfig,
+    ) -> Result<DeploymentOptions> {
         let Some(directory) = &self.quadlet_dir else {
-            return Ok(None);
+            return Ok(DeploymentOptions::default());
         };
         let path = directory.join(format!("dst-{number:03}.container"));
         match fs::symlink_metadata(&path) {
-            Ok(_) => Ok(Some(ContainerUnit::load_for_room(path, room)?)),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(DeploymentOptions::default()),
             Err(error) => Err(error.into()),
+            Ok(_) => {
+                let unit = ContainerUnit::load_for_room(path, room)?;
+                unit.check_ports(configured_ports(cluster)?)?;
+                Ok(unit.options)
+            }
         }
     }
 
-    pub fn list(&self) -> Result<Vec<Room>> {
+    pub fn list(&self) -> crate::Result<Vec<Room>> {
         self.numbers()?
             .into_iter()
             .map(|number| self.load(number))
             .collect()
     }
 
-    pub fn save(&self, room: &Room) -> Result<Vec<PathBuf>> {
+    /// Save a room snapshot. Fields removed by an edit must stay absent from the INI.
+    pub fn save(&self, room: &Room) -> crate::Result<Vec<PathBuf>> {
         room.validate()?;
         let directory = self.path(room.number)?;
         files::create_directory(&directory)?;
         let mut guard = RoomLock::try_acquire(&directory)?;
-        if let Some(unit) = self.deployment(room.number, &directory)? {
-            ensure!(
-                room.deployment == unit.options,
-                "use Host.edit to change a managed deployment"
-            );
-            unit.check_ports(configured_ports(&room.cluster)?)?;
-        } else {
-            ensure!(
-                room.deployment == DeploymentOptions::default(),
-                "use Host.create or Host.edit to save deployment options"
-            );
+        if room.deployment != self.deployment(room.number, &directory, &room.cluster)? {
+            return Err(crate::Error::invalid(
+                "deployment",
+                "use host create or host edit to save deployment options",
+            ));
         }
         guard.read_state()?;
-        let changed = {
-            let mut stopped = guard.while_stopped();
-            room.cluster.save(&mut stopped, PermissionFiles::Preserve)?
-        };
-        save_definition_fields(&mut guard, room)?;
+        let changed = room
+            .cluster
+            .save_editable(&mut guard.while_stopped(), PermissionFiles::Preserve)?;
+        save_definition_fields(&mut guard, &room.template, &room.policy)?;
         Ok(changed
             .into_iter()
             .map(|path| directory.join(path))
             .collect())
     }
 
-    pub fn save_policy(&self, room: &Room) -> Result<()> {
+    pub fn save_policy(&self, room: &Room) -> crate::Result<()> {
         let mut guard = RoomLock::try_acquire(self.path(room.number)?)?;
-        room.policy.save(&mut guard)
+        Ok(room.policy.save(&mut guard)?)
     }
 }
 
-pub(crate) fn save_definition_fields(guard: &mut RoomLock, room: &Room) -> Result<()> {
+pub(crate) fn save_definition_fields(
+    guard: &mut RoomLock,
+    template: &Option<String>,
+    policy: &Policy,
+) -> Result<()> {
     guard.update_state(|control| {
-        files::put_section(control, "template", serde_json::to_value(&room.template)?);
-        room.policy.write_to(control)
+        files::put_section(control, "template", serde_json::to_value(template)?);
+        policy.write_to(control)
     })
 }

@@ -6,8 +6,11 @@ use anyhow::Result;
 use clap::{Args, Subcommand};
 use serde_json::json;
 
-use crate::logs::history::{EventFilter, HistoryQuery, HistorySelection};
-use crate::logs::{JournalLogs, JournalQuery, JournalUnits, NetdataLogQuery, NetdataLogs};
+use crate::history::{DEFAULT_PAGE_SIZE, EventFilter, HistoryQuery, HistorySelection};
+use crate::logs::{
+    DEFAULT_TIMEOUT, JournalLogs, JournalQuery, JournalUnits, NetdataLogQuery, NetdataLogs,
+    OUTPUT_BYTES, RECORD_BYTES,
+};
 use crate::model::positive_duration;
 
 #[derive(Args)]
@@ -19,13 +22,13 @@ pub struct Arguments {
 #[derive(Args)]
 struct Limits {
     /// Maximum size of an individual native log record.
-    #[arg(long, default_value_t = 4 * 1024 * 1024)]
+    #[arg(long, default_value_t = RECORD_BYTES)]
     max_record_bytes: usize,
     /// Maximum total output of a finite query.
-    #[arg(long, default_value_t = 64 * 1024 * 1024)]
+    #[arg(long, default_value_t = OUTPUT_BYTES)]
     max_output_bytes: usize,
     /// Completion timeout in seconds for finite queries.
-    #[arg(long, default_value_t = 120.0)]
+    #[arg(long, default_value_t = DEFAULT_TIMEOUT.as_secs_f64())]
     timeout: f64,
 }
 
@@ -54,11 +57,8 @@ struct History {
     #[arg(long, conflicts_with_all = ["events", "userid"])]
     coverage_only: bool,
     /// Maximum raw candidates scanned in this page.
-    #[arg(long, default_value_t = 500)]
+    #[arg(long, default_value_t = DEFAULT_PAGE_SIZE)]
     page_size: usize,
-    /// A raw cursor from the same selection.
-    #[arg(long, conflicts_with = "checkpoint")]
-    cursor: Option<String>,
     /// Resume a saved checkpoint, given as JSON, @filename or - for stdin.
     #[arg(long)]
     checkpoint: Option<String>,
@@ -103,8 +103,8 @@ enum Command {
         stock_config: PathBuf,
         #[arg(long, default_value = "/etc/netdata/otel.yaml")]
         config: PathBuf,
-        #[arg(long, default_value_t = 1)]
-        max_concurrency: usize,
+        #[arg(long, default_value_t = crate::logs::NETDATA_CONCURRENCY)]
+        concurrency: usize,
         #[command(flatten)]
         limits: Limits,
     },
@@ -138,7 +138,6 @@ pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
                         userid: args.userid,
                     },
                 },
-                cursor: args.cursor,
                 page_size: args.page_size,
                 checkpoint: serde_json::from_value(value)?,
             };
@@ -146,13 +145,10 @@ pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
                 executable: args.executable,
                 max_record_bytes: args.limits.max_record_bytes,
                 max_output_bytes: args.limits.max_output_bytes,
+                timeout: positive_duration("timeout", args.limits.timeout)?,
             };
             let page = query
-                .read(
-                    &reader,
-                    positive_duration("timeout", args.limits.timeout)?,
-                    stop.cancelled(),
-                )
+                .read_cancellable(&reader, reader.timeout, stop.cancelled())
                 .await?;
             stop.send(page, compact).await?;
         }
@@ -173,11 +169,11 @@ pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
                 executable,
                 max_record_bytes: limits.max_record_bytes,
                 max_output_bytes: limits.max_output_bytes,
+                timeout: positive_duration("timeout", limits.timeout)?,
             };
-            let duration = positive_duration("timeout", limits.timeout)?;
             if !follow {
                 let page = reader
-                    .query_cancellable(units, &query, duration, stop.cancelled())
+                    .query_cancellable(units, &query, reader.timeout, stop.cancelled())
                     .await?;
                 stop.send(page, compact).await?;
                 return Ok(true);
@@ -186,7 +182,7 @@ pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
             let mut stream = reader.follow(units, &query).await?;
             let follow = async {
                 let mut out = super::Output::stdout()?;
-                while let Some(record) = stream.next_record().await? {
+                while let Some(record) = stream.next_raw().await? {
                     out.send(record, compact).await?;
                 }
                 anyhow::Ok(())
@@ -196,7 +192,7 @@ pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
                 _ = stop.wait() => Ok(()),
                 result = follow => result,
             };
-            let closed = stream.close().await;
+            let closed = stream.close_raw().await;
             let diagnostics = stream.diagnostics();
             if !diagnostics.is_empty() || stream.diagnostics_truncated() {
                 let notice = json!({
@@ -212,7 +208,7 @@ pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
             executable,
             stock_config,
             config,
-            max_concurrency,
+            concurrency,
             limits,
             ..
         } => {
@@ -220,12 +216,12 @@ pub async fn run(arguments: Arguments, compact: bool) -> Result<bool> {
                 executable,
                 stock_config,
                 config,
-                max_concurrency,
+                concurrency,
                 limits.max_record_bytes,
                 limits.max_output_bytes,
             )?;
             if structured {
-                let search: crate::logs::history::TelemetrySearch = serde_json::from_value(value)?;
+                let search: crate::history::TelemetrySearch = serde_json::from_value(value)?;
                 let timeout = positive_duration("timeout", limits.timeout)?;
                 let result = search
                     .read_cancellable(&reader, timeout, stop.cancelled())
