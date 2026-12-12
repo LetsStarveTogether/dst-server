@@ -397,11 +397,10 @@ pub(crate) fn serialize_changes<S: serde::Serializer>(
     serializer: S,
 ) -> std::result::Result<S::Ok, S::Error> {
     serializer.collect_seq(changes.iter().map(|(path, value)| {
-        let field = path.rsplit('/').next().unwrap_or_default();
-        (
-            path,
-            crate::settings::redact(json!({field: value}))[field].take(),
-        )
+        let (parent, field) = path.rsplit_once('/').unwrap_or(("", path));
+        let mut value = value.clone();
+        crate::settings::redact_field(parent, field, &mut value);
+        (path, value)
     }))
 }
 
@@ -455,11 +454,14 @@ requests! {
     Rollback { count: u64 = DEFAULT_COUNT }
         => ("rollback", true, ROOM, RELOAD_TIMEOUT),
     Regenerate {
+        seeds: BTreeMap<String, u32> = Default::default(),
         expected_session_id: Option<String>,
         require_empty: Option<bool>,
     } => ("regenerate", true, ROOM, RELOAD_TIMEOUT),
-    RegenerateShard { preserve_settings: bool = PRESERVE_SETTINGS }
-        => ("regenerate_shard", true, SHARD, RELOAD_TIMEOUT),
+    RegenerateShard {
+        seed: Option<u32>,
+        preserve_settings: bool = PRESERVE_SETTINGS,
+    } => ("regenerate_shard", true, SHARD, RELOAD_TIMEOUT),
     Snapshots {
         limit: u64 = SNAPSHOT_LIMIT,
         before: Option<u64>,

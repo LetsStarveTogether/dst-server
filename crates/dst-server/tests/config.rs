@@ -72,7 +72,7 @@ fn trusted_json_and_native_files_keep_credentials_but_display_masks_them() -> an
         .environment
         .insert("API_KEY".into(), "private-key".into());
     assert_eq!(
-        deployment.as_value()["environment"]["API_KEY"],
+        deployment.to_value()["environment"]["API_KEY"],
         "private-key"
     );
     for display in [
@@ -254,6 +254,19 @@ fn editable_replacement_retains_shard_identity_and_honors_optional_key_clears() 
         original.save(directory.path())?;
         replacement.settings.cluster_key = key.clone();
         let mut files = replacement.to_files()?;
+        let overrides = [
+            "Surface/worldgenoverride.lua",
+            "Surface/leveldataoverride.lua",
+        ];
+        for path in overrides {
+            fs::write(directory.path().join(path), "return {}")?;
+        }
+        let level = files
+            .get_mut(Path::new("Surface/leveldataoverride.lua"))
+            .unwrap();
+        *level = std::str::from_utf8(level)?
+            .replace('\n', "\r\n")
+            .into_bytes();
         files.insert(
             "Surface/save/shardindex".into(),
             b"return {server={}}".to_vec(),
@@ -262,6 +275,9 @@ fn editable_replacement_retains_shard_identity_and_honors_optional_key_clears() 
         assert_eq!(parsed.shards["Surface"].world, Some(None));
         assert_eq!(parsed.shards["Surface"].level, Some(None));
         parsed.save(directory.path())?;
+        for path in overrides {
+            assert!(!directory.path().join(path).exists());
+        }
         let saved = ClusterConfig::from_dir(directory.path())?;
         assert_eq!(
             saved.settings.cluster_key,

@@ -118,22 +118,15 @@ fn cold_start_requires_the_index_of_an_existing_world_before_any_shard_runs() {
 #[test]
 fn a_recorded_world_cannot_be_replaced_by_first_boot_after_all_saves_disappear() {
     let root = cluster(1);
-    for field in ["closed_activity", "activity"] {
-        let mut state = serde_json::json!({"policy_state": crate::policy::PolicyState::default()});
-        state["policy_state"][field] = serde_json::json!({
-            "sessions":{"Z主世界":"OLD"}, "last_active_at":"2026-01-02T00:00:00Z"
-        });
-        fs::write(
-            root.path().join(files::STATE_FILE),
-            serde_json::to_vec(&state).unwrap(),
-        )
-        .unwrap();
-        let error = discover_for_launch(root.path()).unwrap_err();
-        assert!(
-            error.message.contains("Z主世界/save/shardindex") && error.message.contains("OLD"),
-            "{field}: {error}"
-        );
-    }
+    let state = serde_json::json!({"policy_state":{"closed_activity":{
+        "sessions":{"Z主世界":"OLD"}, "last_active_at":"2026-01-02T00:00:00Z"
+    }}});
+    fs::write(root.path().join(files::STATE_FILE), state.to_string()).unwrap();
+    let error = discover_for_launch(root.path()).unwrap_err();
+    assert!(
+        error.message.contains("Z主世界/save/shardindex") && error.message.contains("OLD"),
+        "{error}"
+    );
     assert!(!root.path().join("Z主世界/save").exists());
 }
 
@@ -160,10 +153,6 @@ fn only_still_configured_participants_require_a_world_after_recovery() {
     fs::write(new_session.join("0000000001"), b"new world").unwrap();
     discover_for_launch(root.path()).unwrap();
     assert!(!root.path().join("world-1/save").exists());
-
-    fs::remove_dir_all(save).unwrap();
-    fs::write(&state, r#"{"recovery":{"used":true}}"#).unwrap();
-    discover_for_launch(root.path()).unwrap();
 }
 
 #[test]

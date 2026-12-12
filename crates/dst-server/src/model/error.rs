@@ -7,7 +7,11 @@ use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
 use serde_json::{Value, json};
 
 use super::{ErrorCode, Outcome, ShardStopped, StopResult};
-use crate::{driver::DriverError, recovery::RecoveryErrorReason, worldgen::NativeAttempts};
+use crate::{
+    driver::DriverError,
+    recovery::RecoveryErrorReason,
+    worldgen::{GenerationRejection, NativeAttempts},
+};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
 #[error("{message}")]
@@ -33,10 +37,58 @@ impl From<anyhow::Error> for Error {
     }
 }
 
+impl From<dst_assets::Error> for Error {
+    fn from(error: dst_assets::Error) -> Self {
+        Self::from_asset_error(&error, error.to_string())
+    }
+}
+
 impl Error {
+    fn from_asset_error(error: &dst_assets::Error, message: String) -> Self {
+        match error {
+            dst_assets::Error::NotFound(_) => Self::new(ErrorCode::NotFound, message),
+            dst_assets::Error::InvalidPath(_) | dst_assets::Error::InvalidFormat(_) => {
+                Self::new(ErrorCode::Invalid, message)
+            }
+            dst_assets::Error::Unsupported(_) => Self::new(ErrorCode::Unsupported, message),
+            dst_assets::Error::LimitExceeded {
+                resource,
+                limit,
+                actual,
+            } => Self::new(ErrorCode::Overflow, message).with_details(json!({
+                "resource": resource,
+                "limit": limit,
+                "actual": actual,
+            })),
+            dst_assets::Error::Conflict(_) => Self::new(ErrorCode::Conflict, message),
+            dst_assets::Error::Io(io) => Self::from_io(io, message),
+        }
+    }
+
+    fn from_io(io: &std::io::Error, message: String) -> Self {
+        use std::io::ErrorKind;
+        let code = match io.kind() {
+            ErrorKind::NotFound => ErrorCode::NotFound,
+            ErrorKind::AlreadyExists => ErrorCode::Conflict,
+            ErrorKind::WouldBlock => ErrorCode::Busy,
+            ErrorKind::TimedOut => ErrorCode::Timeout,
+            ErrorKind::Unsupported => ErrorCode::Unsupported,
+            ErrorKind::StorageFull | ErrorKind::FileTooLarge => ErrorCode::Internal,
+            _ => ErrorCode::Invalid,
+        };
+        let failure = Self::new(code, message);
+        match io.raw_os_error() {
+            Some(errno) => failure.with_details(json!({"errno": errno})),
+            None => failure,
+        }
+    }
+
     fn from_ref(error: &anyhow::Error) -> Self {
         if let Some(error) = error.downcast_ref::<Self>() {
             return error.clone();
+        }
+        if let Some(asset_err) = error.downcast_ref::<dst_assets::Error>() {
+            return Self::from_asset_error(asset_err, format!("{error:#}"));
         }
         if let Some(error) = error.downcast_ref::<crate::logs::JournalCursorError>() {
             return Self::new(ErrorCode::StaleReference, error.to_string())
@@ -56,21 +108,7 @@ impl Error {
         let Some(io) = error.downcast_ref::<std::io::Error>() else {
             return Self::new(ErrorCode::Invalid, message);
         };
-        use std::io::ErrorKind;
-        let code = match io.kind() {
-            ErrorKind::NotFound => ErrorCode::NotFound,
-            ErrorKind::AlreadyExists => ErrorCode::Conflict,
-            ErrorKind::WouldBlock => ErrorCode::Busy,
-            ErrorKind::TimedOut => ErrorCode::Timeout,
-            ErrorKind::Unsupported => ErrorCode::Unsupported,
-            ErrorKind::StorageFull | ErrorKind::FileTooLarge => ErrorCode::Internal,
-            _ => ErrorCode::Invalid,
-        };
-        let failure = Self::new(code, message);
-        match io.raw_os_error() {
-            Some(errno) => failure.with_details(json!({"errno": errno})),
-            None => failure,
-        }
+        Self::from_io(io, message)
     }
 
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
@@ -91,6 +129,18 @@ impl Error {
     /// Arbitrary diagnostics do not confer control or submission state.
     pub fn with_details(self, details: Value) -> Self {
         self.with_context(details.into())
+    }
+
+    /// A stock generator rejected all attempts. Arbitrary callback diagnostics do not qualify.
+    pub fn is_generation_exhausted(&self) -> bool {
+        let ErrorContext::Local(diagnostic) = &self.context else {
+            return false;
+        };
+        self.code == ErrorCode::Unknown
+            && matches!(
+                diagnostic.as_ref(),
+                LocalDiagnostic::Attempts { exhaustion_by_shard, .. } if !exhaustion_by_shard.is_empty()
+            )
     }
 
     pub fn details(&self) -> Value {
@@ -292,6 +342,8 @@ pub enum LocalDiagnostic {
         #[serde(flatten, serialize_with = "cause_fields")]
         cause: ErrorContext,
         attempts_by_shard: BTreeMap<String, Option<NativeAttempts>>,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        exhaustion_by_shard: BTreeMap<String, GenerationRejection>,
     },
     PreloadCleanup {
         #[serde(flatten, serialize_with = "cause_fields")]

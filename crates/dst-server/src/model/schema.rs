@@ -133,6 +133,28 @@ fn integer_bounds(method: &str, field: &str) -> (u64, u64) {
     }
 }
 
+impl ArgumentType for u32 {
+    fn schema(_: &str, _: &str) -> Value {
+        json!({"type":"integer","minimum":0,"maximum":u32::MAX})
+    }
+    fn check(&self, _: &str, _: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl ArgumentType for super::BTreeMap<String, u32> {
+    fn schema(method: &str, field: &str) -> Value {
+        json!({"type":"object","additionalProperties":u32::schema(method, field)})
+    }
+    fn check(&self, _: &str, field: &str) -> Result<()> {
+        for name in self.keys() {
+            crate::configuration::validate_configured_shard_name(name)
+                .map_err(|error| Error::invalid(field, error.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
 impl ArgumentType for u64 {
     fn schema(method: &str, field: &str) -> Value {
         let (min, max) = integer_bounds(method, field);
@@ -251,10 +273,10 @@ fn edit_pointer() -> Value {
     json!({"type":"string","pattern":"^/(cluster|policy)(/|$)"})
 }
 
-fn check_pointer(pointer: &str, value: &Value) -> Result<()> {
-    let parts = crate::rooms::edit_parts(pointer, value)
+fn check_pointer(pointer: &str, value: Option<&Value>) -> Result<()> {
+    let path = crate::rooms::edit_path(pointer, value)
         .map_err(|error| Error::invalid("pointer", error.to_string()))?;
-    if !matches!(parts[0].as_str(), "cluster" | "policy") {
+    if !crate::rooms::online_field(path) {
         return Err(Error::invalid(
             "pointer",
             "online edits only support cluster and policy fields; deployment and template changes require an inactive room service",
@@ -269,7 +291,7 @@ impl ArgumentType for Vec<(String, Value)> {
     }
     fn check(&self, _: &str, _: &str) -> Result<()> {
         self.iter()
-            .try_for_each(|(path, value)| check_pointer(path, value))
+            .try_for_each(|(path, value)| check_pointer(path, Some(value)))
     }
 }
 impl ArgumentType for Vec<String> {
@@ -277,8 +299,7 @@ impl ArgumentType for Vec<String> {
         json!({"type":"array","items":edit_pointer()})
     }
     fn check(&self, _: &str, _: &str) -> Result<()> {
-        self.iter()
-            .try_for_each(|path| check_pointer(path, &Value::Null))
+        self.iter().try_for_each(|path| check_pointer(path, None))
     }
 }
 

@@ -10,9 +10,7 @@ use super::*;
 use crate::{Error, files, model};
 
 fn read_text(path: &Path, limit: usize) -> anyhow::Result<String> {
-    let name = path.file_name().context("expected a configuration file")?;
-    let reader = files::RoomReader::open(path.parent().unwrap_or(Path::new(".")))?;
-    let file = reader.open_regular(name)?;
+    let file = files::open_regular(path)?;
     let bytes =
         files::read_bounded_file(&file, limit as u64, "configuration exceeds the byte limit")?;
     String::from_utf8(bytes).context("configuration is not UTF-8")

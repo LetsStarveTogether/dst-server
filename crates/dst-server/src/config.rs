@@ -16,6 +16,23 @@ pub use crate::{
     settings::types::*,
 };
 
+impl ClusterSettings {
+    pub(crate) fn edits(&self) -> Result<Vec<(String, Value)>> {
+        crate::validation::check(self)
+            .map_err(|e| crate::Error::invalid(&e.path, e.to_string()))?;
+        let Value::Object(fields) = self.to_value() else {
+            return Err(crate::Error::invalid(
+                "settings",
+                "cluster settings must be an object",
+            ));
+        };
+        Ok(fields
+            .into_iter()
+            .map(|(name, value)| (format!("/cluster/settings/{name}"), value))
+            .collect())
+    }
+}
+
 /// Native configuration files indexed by paths relative to the cluster root.
 /// These can include credentials. Do not use this representation for display.
 pub type ConfigFiles = BTreeMap<PathBuf, Vec<u8>>;
@@ -139,7 +156,7 @@ impl ClusterConfig {
 
     /// Render trusted, editable JSON with credentials.
     pub fn render(&self) -> Result<String> {
-        Ok(self.validated()?.into_value().to_string())
+        Ok(self.validated()?.to_value().to_string())
     }
 }
 

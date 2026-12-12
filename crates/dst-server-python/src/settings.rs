@@ -181,7 +181,7 @@ impl Configuration {
     }
 
     fn from_cluster(cluster: &native::ClusterConfig) -> Self {
-        let mut value = cluster.as_value();
+        let mut value = cluster.to_value();
         // An unset INI still exposes an editable ClusterSettings in Python.
         if cluster.data().settings.is_none() {
             value["settings"] = json!({});
@@ -210,7 +210,7 @@ impl Configuration {
     fn defaults(&self) -> PyResult<Value> {
         match self.model.as_str() {
             "Policy" => Ok(json!(self.typed::<config::Policy>()?)),
-            "DeploymentOptions" => Ok(self.typed::<config::DeploymentOptions>()?.as_value()),
+            "DeploymentOptions" => Ok(self.typed::<config::DeploymentOptions>()?.to_value()),
             "DailyWindow" | "PortMapping" => Ok(self.value.clone()),
             model => native::resolved(model, &self.value).map_err(error),
         }
@@ -406,7 +406,7 @@ impl Configuration {
             })
             .collect::<PyResult<Vec<_>>>()?;
         native::RoomPreset::compose(&parts)
-            .map(|preset| Self::snapshot("RoomPreset", preset.into_value()))
+            .map(|preset| Self::snapshot("RoomPreset", preset.to_value()))
             .map_err(error)
     }
 
@@ -491,12 +491,12 @@ impl Room {
     }
 
     fn to_dict(&self) -> PyJson {
-        PyJson(native::redact(self.inner.as_value()))
+        PyJson(native::redact(self.inner.to_value()))
     }
 
     fn _spec(&self) -> PyJson {
-        let mut data = self.inner.as_value();
-        data["cluster"] = self.inner.cluster.as_value();
+        let mut data = self.inner.to_value();
+        data["cluster"] = self.inner.cluster.to_value();
         data.as_object_mut().unwrap().remove("number");
         PyJson(data)
     }
@@ -506,23 +506,23 @@ impl Room {
         self.inner.get(pointer).map(PyJson).map_err(error)
     }
 
-    #[pyo3(signature = (pointer, value=None, *, unset=false))]
-    fn edit(&self, pointer: &str, value: Option<&Bound<'_, PyAny>>, unset: bool) -> PyResult<Self> {
+    fn with_field(&self, pointer: &str, value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let value = JsonInput::pointer(pointer).read(value)?;
         self.inner
-            .edit(
-                pointer,
-                value
-                    .map(|value| JsonInput::pointer(pointer).read(value))
-                    .transpose()?
-                    .unwrap_or(Value::Null),
-                unset,
-            )
+            .with_field(pointer, value)
+            .map(|inner| Self { inner })
+            .map_err(error)
+    }
+
+    fn without_field(&self, pointer: &str) -> PyResult<Self> {
+        self.inner
+            .without_field(pointer)
             .map(|inner| Self { inner })
             .map_err(error)
     }
 
     #[pyo3(signature = (changes=None, *, unset=None))]
-    fn edit_many(
+    fn edit_fields(
         &self,
         changes: Option<&Bound<'_, PySequence>>,
         unset: Option<Vec<String>>,
@@ -532,7 +532,7 @@ impl Room {
             .transpose()?
             .unwrap_or_default();
         self.inner
-            .edit_many(&edits, unset.as_deref().unwrap_or_default())
+            .edit_fields(&edits, unset.as_deref().unwrap_or_default())
             .map(|inner| Self { inner })
             .map_err(error)
     }

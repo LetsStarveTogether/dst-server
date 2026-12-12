@@ -363,7 +363,7 @@ impl<B: AsRef<[u8]>, R: FnMut(&Path) -> Result<Option<B>>> Source<R> {
         parse: impl FnOnce(&str) -> Result<T>,
     ) -> Result<Option<Option<T>>> {
         self.lua(&path, "invalid shard override", |s| {
-            (s != CLEAR_OVERRIDE).then(|| parse(s)).transpose()
+            (!is_clear_override(s)).then(|| parse(s)).transpose()
         })
     }
 

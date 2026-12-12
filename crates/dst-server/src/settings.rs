@@ -24,7 +24,12 @@ use types::Resolve;
 pub const PERMISSION_FIELDS: [&str; 3] = ["adminlist", "whitelist", "blocklist"];
 
 // An absent file means inherit. Only an explicit clear removes an override on application.
-pub(crate) const CLEAR_OVERRIDE: &str = "-- dst-server clear override\n";
+const CLEAR_OVERRIDE: &str = "-- dst-server clear override\n";
+
+pub(crate) fn is_clear_override(source: &str) -> bool {
+    source.lines().eq([CLEAR_OVERRIDE.trim_end()])
+}
+
 const CLEAR_INI_FIELD: &str = "; dst-server clear ";
 const CLEAR_LUA_FIELD: &str = "-- dst-server clear ";
 const AUTO_DOWNLOADS: &str = "-- dst-server enabled Mods only\n";
@@ -78,35 +83,46 @@ pub(crate) fn check_input(value: &Value) -> Result<()> {
 }
 
 pub fn redact(mut value: Value) -> Value {
-    fn walk(value: &mut Value) {
-        match value {
-            Value::Object(fields) => {
-                for (key, value) in fields {
-                    let secret =
-                        matches!(key.as_str(), "token" | "cluster_key" | "cluster_password")
-                            || PERMISSION_FIELDS.contains(&key.as_str())
-                            || key.starts_with("OTEL_EXPORTER_OTLP_") && key.ends_with("_HEADERS")
-                            || key
-                                .rsplit_once('_')
-                                .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("proxy"))
-                                && value.as_str().is_some_and(|proxy| proxy.contains('@'));
-                    if secret && !value.is_null() {
-                        *value = Value::String("**********".into());
-                    } else {
-                        walk(value);
-                    }
-                }
-            }
-            Value::Array(items) => {
-                for value in items {
-                    walk(value);
-                }
-            }
-            _ => {}
-        }
-    }
-    walk(&mut value);
+    redact_field("", "", &mut value);
     value
+}
+
+pub(crate) fn redact_field(parent: &str, field: &str, value: &mut Value) {
+    const MASK: &str = "**********";
+    let proxy = field.eq_ignore_ascii_case("proxy")
+        || field.eq_ignore_ascii_case("aws_proxy_url")
+        || field
+            .rsplit_once('_')
+            .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("proxy"));
+    let secret = parent == "/deployment/environment"
+        || matches!(field, "token" | "cluster_key" | "cluster_password")
+        || PERMISSION_FIELDS.contains(&field)
+        || field.starts_with("OTEL_EXPORTER_OTLP_") && field.ends_with("_HEADERS")
+        || proxy && value.as_str().is_some_and(|url| url.contains('@'));
+    if secret && !value.is_null() {
+        *value = Value::String(MASK.into());
+        return;
+    }
+    match value {
+        Value::Object(vars)
+            if field == "environment" && matches!(parent, "" | "deployment" | "/deployment") =>
+        {
+            for entry in vars.values_mut() {
+                *entry = Value::String(MASK.into());
+            }
+        }
+        Value::Object(fields) => {
+            for (key, item) in fields {
+                redact_field(field, key, item);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_field(field, "", item);
+            }
+        }
+        _ => {}
+    }
 }
 
 macro_rules! configuration_models {
@@ -153,20 +169,20 @@ macro_rules! configuration_models {
 
                 pub fn data(&self) -> &types::$name { &self.0 }
                 pub fn into_data(self) -> types::$name { self.0 }
-                pub fn as_value(&self) -> Value { self.0.to_value() }
-                pub fn into_value(self) -> Value { self.0.to_value() }
+                /// Editable configuration, including credentials. Serialize for display.
+                pub fn to_value(&self) -> Value { self.0.to_value() }
                 pub fn resolved(&self) -> Value { self.0.resolved() }
             }
 
             impl std::fmt::Debug for $name {
                 fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    redact(self.as_value()).fmt(formatter)
+                    redact(self.to_value()).fmt(formatter)
                 }
             }
 
             impl Serialize for $name {
                 fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-                    redact(self.as_value()).serialize(serializer)
+                    redact(self.to_value()).serialize(serializer)
                 }
             }
 
@@ -447,12 +463,12 @@ fn render_ini_fields(spec: &[(&str, &[&str])], value: Value) -> Result<String> {
 impl ClusterSettings {
     pub fn render(&self, multi: bool) -> Result<String> {
         let settings = Self(self.0.clone().for_shards(multi));
-        render_ini_fields(types::ClusterSettings::SECTIONS, settings.into_value())
+        render_ini_fields(types::ClusterSettings::SECTIONS, settings.to_value())
     }
 }
 impl ShardSettings {
     pub fn render(&self, multi: bool) -> Result<String> {
-        let mut value = self.as_value();
+        let mut value = self.to_value();
         value["encode_user_path"] = json!(self.0.encode_user_path());
         if multi {
             value["is_master"] = json!(self.0.is_master());
@@ -572,7 +588,7 @@ impl ModSettings {
             lua::render_string(name, &mut output)?;
             output.push_str(")\n");
         }
-        let fields = self.as_value();
+        let fields = self.to_value();
         for (function, field) in MOD_FUNCTIONS {
             if fields[field] == true {
                 writeln!(output, "{function}()")?;
@@ -858,7 +874,7 @@ impl LevelDataOverride {
         Self::from_value(value)
     }
     pub fn render(&self) -> Result<String> {
-        let mut table = self.as_value();
+        let mut table = self.to_value();
         table
             .as_object_mut()
             .context("configuration must be an object")?
@@ -1047,6 +1063,13 @@ impl ClusterConfig {
         permissions: files::PermissionFiles,
         complete: bool,
     ) -> Result<Vec<PathBuf>> {
+        for (name, shard) in &self.0.shards {
+            if let Some(Some(world)) = &shard.world {
+                for path in crate::archive::world_presets(name, world)? {
+                    crate::archive::require_preset(room, &path)?;
+                }
+            }
+        }
         let mut active = BTreeSet::new();
         for name in room.shard_directories()? {
             if room.has_file(&Path::new(&name).join("server.ini"))? {
@@ -1109,7 +1132,7 @@ impl ClusterConfig {
                 let path = Path::new(name).join(filename);
                 if files
                     .get(&path)
-                    .map_or(complete, |source| source == CLEAR_OVERRIDE)
+                    .map_or(complete, |source| is_clear_override(source))
                 {
                     files.remove(&path);
                     if room.has_file(&path)? {
@@ -1216,10 +1239,9 @@ fn native_key(path: &str, source: &str) -> Result<Option<String>> {
 }
 
 pub(crate) fn new_cluster_key() -> Result<String> {
-    use std::io::Read;
     let mut bytes = [0_u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(crate::hex_lower(&bytes))
+    getrandom::fill(&mut bytes)?;
+    Ok(hex::encode(bytes))
 }
 
 impl types::ModOverrides {

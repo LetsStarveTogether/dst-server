@@ -277,14 +277,21 @@ def model_identity(cluster: ClusterConfig) -> None:
     window = DailyWindow(start="12:00", end="18:00")
     policy = Policy(schedule=[window])
     room = Room(number=7, cluster=cluster, policy=policy)
+    assert room.without_field("/cluster/settings").cluster.settings == ClusterSettings()
+    path = "/cluster/settings/cluster_name"
+    cleared = room.with_field(path, None)
+    assert cleared.to_dict()["cluster"]["settings"]["cluster_name"] is None
     assert (
-        room.edit("/cluster/settings", unset=True).cluster.settings == ClusterSettings()
+        "cluster_name"
+        not in cleared.without_field(path).to_dict()["cluster"]["settings"]
     )
+    with assert_raises(TypeError):
+        room.with_field(path)
     wrong = ClusterSettings()
     with assert_raises(DstError, match="Policy"):
-        room.edit("/policy", wrong)
+        room.with_field("/policy", wrong)
     with assert_raises(DstError, match="Policy"):
-        room.edit_many([("/template", "late"), ("/policy", wrong)])
+        room.edit_fields([("/template", "late"), ("/policy", wrong)])
     assert room.get("/policy/schedule") == [window.to_dict()]
     for invalid in (
         partial(Room, number=7, cluster=cluster, policy=wrong),
@@ -293,12 +300,16 @@ def model_identity(cluster: ClusterConfig) -> None:
         partial(ClusterConfig.from_dict, {"shards": {"Surface": {"settings": wrong}}}),
         partial(RoomPreset, shards={"Surface": RoomPreset(settings=wrong)}),
         partial(ModOverrides, entries={"test": Policy()}),
-        partial(room.edit, "/cluster/shards/Surface/world", Policy()),
-        partial(room.edit, "/cluster", {"shards": {"Surface": {"settings": wrong}}}),
-        partial(room.edit, "/cluster/shards/Surface/mods/entries", {"test": wrong}),
-        partial(room.edit, "/deployment", wrong),
-        partial(room.edit, "/policy/schedule/0", wrong),
-        partial(room.edit, "/policy/schedule", [wrong]),
+        partial(room.with_field, "/cluster/shards/Surface/world", Policy()),
+        partial(
+            room.with_field, "/cluster", {"shards": {"Surface": {"settings": wrong}}}
+        ),
+        partial(
+            room.with_field, "/cluster/shards/Surface/mods/entries", {"test": wrong}
+        ),
+        partial(room.with_field, "/deployment", wrong),
+        partial(room.with_field, "/policy/schedule/0", wrong),
+        partial(room.with_field, "/policy/schedule", [wrong]),
         partial(Catalog, {"policy": wrong}),
         partial(Catalog, {"parts": {"example": wrong}}),
         partial(Catalog, {"templates": [{"name": "a", "preset": cluster}]}),
@@ -310,7 +321,7 @@ def model_identity(cluster: ClusterConfig) -> None:
     with assert_raises(TypeError):
         ModOverride(configuration_options={"test": Policy()})
 
-    updated = room.edit_many(
+    updated = room.edit_fields(
         deque([
             ("/policy", policy),
             ("/policy/schedule/-", window),
@@ -326,15 +337,15 @@ def model_identity(cluster: ClusterConfig) -> None:
         "kind": "forest",
         "values": {"day": "onlyday"},
     }
-    assert room.edit("/policy", {}).get("/policy/schedule") == []
+    assert room.with_field("/policy", {}).get("/policy/schedule") == []
     with assert_raises(DstError, match="limit"):
-        room.edit_many([("/policy", policy)] * 20_000)
+        room.edit_fields([("/policy", policy)] * 20_000)
     nested = []
     for _ in range(61):
         nested = [nested]
     mod = ModOverride(configuration_options={"x": nested})
     with assert_raises(DstError, match="nesting"):
-        updated.edit_many([("/cluster/shards/Surface/mods/entries/test", mod)])
+        updated.edit_fields([("/cluster/shards/Surface/mods/entries/test", mod)])
 
 
 def presets() -> None:
@@ -380,12 +391,12 @@ def presets() -> None:
 
 
 def room_spec(cluster: ClusterConfig) -> Room:
-    headers = "OTEL_EXPORTER_OTLP_HEADERS"
+    headers = "API_KEY"
     spec = RoomSpec(
         cluster=cluster,
         deployment=DeploymentOptions(environment={headers: "fixture-header"}),
     )
-    room = spec.room(250)
+    room = spec.to_room(250)
     assert "number" not in spec.to_dict()
     assert "fixture-header" not in repr(spec)
     assert spec.deployment.resolve().environment == {headers: "fixture-header"}
@@ -397,16 +408,25 @@ def room_spec(cluster: ClusterConfig) -> Room:
     copied = RoomSpec.from_room(room)
     assert copied.cluster.token == DUMMY_TOKEN
     assert copied.deployment.environment == {headers: "fixture-header"}
-    assert copied.room(249).number == 249
+    assert copied.to_room(249).number == 249
     assert "fixture-header" not in repr(room)
     assert room.get(f"/deployment/environment/{headers}") == "*" * 10
-    updated = room.edit_many([
+    updated = room.edit_fields([
         ("/template", "custom"),
         ("/cluster/settings/max_players", 10),
     ])
     assert updated.get("/template") == "custom"
     assert updated.get("/cluster/settings/max_players") == 10
     assert room.to_dict()["deployment"]["environment"][headers] == "*" * 10
+    named = RoomSpec(
+        cluster=ClusterConfig.from_dict({
+            "shards": {"environment": {"settings": {"server_port": 12345}}}
+        })
+    )
+    assert (
+        named.to_room(1).get("/cluster/shards/environment/settings/server_port")
+        == 12345
+    )
     return room
 
 
@@ -432,7 +452,7 @@ def rooms(cluster: ClusterConfig, root: Path) -> None:
                 operation()
     permissions = store.path(250) / "blocklist.txt"
     permissions.write_bytes(b"KU_NEW\r\n")
-    edited = store.load(250).edit("/cluster/settings/max_players", 10)
+    edited = store.load(250).with_field("/cluster/settings/max_players", 10)
     assert store.save(edited) == [store.path(250) / "cluster.ini"]
     assert permissions.read_bytes() == b"KU_NEW\r\n"
     assert "blocklist" not in store.load(250).to_dict()["cluster"]
@@ -448,7 +468,7 @@ def rooms(cluster: ClusterConfig, root: Path) -> None:
         lst.fleet_room(True)
     state = store.path(250) / ".dst-server.json"
     assert not state.exists()
-    store.save_policy(room.edit("/policy/mod_auto_update", False))
+    store.save_policy(room.with_field("/policy/mod_auto_update", False))
     assert json.loads(state.read_text()) == {"policy": {"mod_auto_update": False}}
     assert store.load(250).get("/policy/mod_auto_update") is False
     store.save_policy(room)
