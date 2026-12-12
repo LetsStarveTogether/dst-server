@@ -1,8 +1,9 @@
 //! Local transport fixture for Python cancellation and interpreter lifecycle checks.
 use dst_server::{
-    model::Request,
-    room::RoomReply,
-    rpc::{self, EventHub, Incoming, StreamKind},
+    ClusterConfig, Outcome,
+    runtime::model::{Request, ShardResult, Target},
+    runtime::room::{RoomConfiguration, RoomReply},
+    runtime::rpc::{self, EventHub, Incoming, StreamKind},
 };
 use serde_json::json;
 use std::{
@@ -27,7 +28,12 @@ async fn main() -> anyhow::Result<()> {
             let hub = EventHub::default();
             let events = hub.clone();
             tokio::spawn(async move {
+                let mut cluster = ClusterConfig::default().validated().unwrap();
                 while let Some(call) = incoming.recv().await {
+                    if let Request::Configure { configuration, .. } = &call.request.request {
+                        cluster = configuration.validated().unwrap();
+                    }
+                    let cluster = cluster.clone();
                     let accepted = accepted.clone();
                     let completed = completed.clone();
                     let release = release.clone();
@@ -49,8 +55,35 @@ async fn main() -> anyhow::Result<()> {
                             Request::Configure { .. } | Request::EditConfiguration { .. } => {
                                 RoomReply::Configured { changed: Vec::new(), policy_changed: false }
                             }
+                            Request::ReadConfiguration {} => RoomReply::Configuration(Box::new(
+                                RoomConfiguration { cluster, policy: Default::default(), template: None }
+                            )),
+                            Request::StartVote { target_userid: None, .. } => {
+                                RoomReply::Native(json!({"enabled": false}))
+                            }
+                            Request::GetVote {} | Request::StartVote { .. } => {
+                                RoomReply::Native(json!({"enabled":"false", "current":42, "extension":7}))
+                            }
+                            Request::ListPlayers {} => match call.request.target {
+                                Target::Room => RoomReply::Shards(vec![ShardResult {
+                                    shard: "Caves".into(),
+                                    result: Outcome::Success {
+                                        value: json!([{"userid":"KU_1", "position":{"x":1,"y":2,"z":3}}]),
+                                    },
+                                }]),
+                                Target::Shard(_) => RoomReply::Native(json!([{"userid":"KU_1","admin":"false"}])),
+                            },
                             Request::Regenerate { .. } => RoomReply::Done,
                             Request::Runtime {} => RoomReply::Native(json!({
+                                "session_id": "SESSION",
+                                "snapshot": 12,
+                                "shard_id": "1",
+                                "is_master_shard": true,
+                                "is_cave": false,
+                                "build_version": "765779",
+                                "level_id": "SURVIVAL_TOGETHER",
+                                "branch": "release",
+                                "app_version": "1",
                                 "accepted": accepted.load(Ordering::SeqCst),
                                 "completed": completed.load(Ordering::SeqCst),
                                 "exact": 9_007_199_254_740_993_u64,

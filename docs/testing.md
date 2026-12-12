@@ -21,8 +21,13 @@ Run the regular Rust and Lua suites with the same commands as CI.
 ```sh
 cargo nextest run --locked -p dst-server -p dst-worldgen --all-targets --profile ci
 cargo build --locked -p dst-server --bin dst-server --example rpc_fixture
+sh tests/consumer/check.sh
 uv run --locked --only-group dev pytest tests/lua
 ```
+
+The [Rust consumer](../tests/consumer/src/lib.rs) has its own workspace and depends only on `dst-server`.
+After the native build, it compiles offline with a temporary copy of the repository lockfile.
+The compiler checks public field types, default and `_with` calls, and the SDK error type for map operations.
 
 nextest runs four tests concurrently.
 Policy tests use explicit times for daily schedule changes.
@@ -33,7 +38,10 @@ Use `pytest tests/lua -k 'bootstrap and luajit'` in the development environment 
 `just test` also checks the Python bindings in the development environment.
 `just build` builds a source distribution, installs its wheel in isolation and runs the SDK checks against that package.
 Local builds, CI and releases use the same [SDK check script](../tests/rust/run_sdk_checks.sh).
-It exercises public Python calls, archive and log commands, and checks the installed console script against the native CLI.
+It runs `ty` on the [Python consumer](../tests/rust/consumer.py) with the selected interpreter and an empty project root.
+The wheel check then runs the same examples against disposable service and Agent fixtures.
+An unused `ty: ignore` fails the check if a misspelled keyword or invalid setting becomes valid.
+The script also checks lazy imports, archive and log commands, and the installed console script against the native CLI.
 `just verify` also runs the repository hooks.
 Run `cargo test --locked -p dst-server --doc` when changing executable documentation examples.
 
@@ -144,12 +152,14 @@ Set `DST_SERVER_MOD_PROXY` to include the configured proxy in that check.
 ## Native Verification
 
 [`tests/rust/native_acceptance.py`](../tests/rust/native_acceptance.py) checks native 1/2/5-world save, stop and restart.
-It checks both seeded shards from each engine and requires a single build per engine.
-On matching builds, generation attempts and companion `.meta` files must match.
+For [generation parity](native-parity.md), run the game and Rust engine on the same build with identical inputs.
+Compare both shards at generation time, including attempts, world records and companion `.meta` files.
+A missing game build or a build mismatch leaves parity unverified and cannot pass acceptance.
 The `map compare-generated` command must report no differences.
-When builds differ, the check warns and records `cross_build` without claiming generation parity.
-`two/map-comparison.json` and `summary.json` record both builds, attempts, metadata comparisons and world differences.
-In both cases the Agent opens the Rust room in the game and checks both sessions and their portal links.
+The matrix report is `map-comparison.json`.
+Exit status 1 indicates a mismatch and 2 means the check could not verify parity.
+The full native suite also writes `two/map-comparison.json` and `summary.json`.
+The Agent opens the Rust room in the game and checks both sessions and their portal links.
 It saves through the CLI and checks the native catalogs after restart.
 The probes also cover absolute and repeated restores, invalid sessions and synthetic player recovery.
 [`tests/rust/native_lifecycle.py`](../tests/rust/native_lifecycle.py) exercises Agent termination, child cleanup and recovery limits.

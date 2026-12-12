@@ -28,18 +28,22 @@ async def measure(
     finished = []
     start = perf_counter()
     batch = (
-        maps.surface_worlds(seeds, jobs=jobs)
+        maps.generate_many(
+            (maps.GenerateOptions.surface(seed) for seed in seeds), concurrency=jobs
+        )
         if stage == "complete"
-        else maps.surface_terrains(seeds, jobs=jobs, stage=stage)
+        else maps.seeds.preview_many(seeds, concurrency=jobs, stage=stage)
     )
     async with batch:
         async for index, result in batch:
             if isinstance(result, Exception):
                 errors[seeds[index]] = str(result)
             else:
-                if isinstance(result, dict):
-                    attempts[result["attempt"]] += 1
-                    view = result["map"]
+                if isinstance(result, maps.Generation):
+                    shard = result.shards["Master"]
+                    assert shard.attempts is not None
+                    attempts[shard.attempts.finished_attempts] += 1
+                    view = shard.map
                 else:
                     view = result
                 tiles = view.tiles
