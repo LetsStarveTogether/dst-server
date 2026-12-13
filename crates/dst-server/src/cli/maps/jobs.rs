@@ -11,7 +11,7 @@ use clap::{Args, ValueEnum};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use super::{MapSummary, SortedKeys, ViewOutput, shard_summaries, summary, write_map};
+use super::{MapSummary, SortedKeys, ViewOutput, shard_summaries, summary};
 use crate::{
     cli::{Output, input, until_signal},
     maps::{
@@ -188,7 +188,7 @@ impl OneMap {
         compact: bool,
         make: fn(Option<u32>) -> GenerateOptions,
     ) -> Result<()> {
-        let drawing = self.view.drawing.options(&mut fields)?;
+        let file = self.view.prepare(&mut fields)?;
         let mut options = make(self.seed);
         self.engine.configure(&mut options, fields)?;
         options.session = self.session;
@@ -201,8 +201,8 @@ impl OneMap {
                 .into_values()
                 .next()
                 .context("missing generated shard")?;
-            if let Some(output) = &self.view.output {
-                write_map(output, &shard.map, &drawing)?;
+            if let Some(file) = &file {
+                file.write(&shard.map)?;
             }
             Ok(Some(if self.view.full {
                 Record::Map(Box::new(shard))

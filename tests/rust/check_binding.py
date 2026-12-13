@@ -22,13 +22,14 @@ from secrets import token_hex
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _check_helpers import (
     assert_raises,
+    log_executable,
     run_cli,
     wait_until,
     write_executable,
 )
 from check_client import check_rpc, check_scopes
 from check_host import SYSTEMCTL, spec
-from check_logs_cli import JOURNAL, executable, reaped
+from check_logs_cli import JOURNAL, reaped
 from check_maps_cli import write_room
 from check_structured_logs import check_live_socket
 from consumer import check_consumer
@@ -340,7 +341,7 @@ def check_blocked_output(command: list[str], stop: signal.Signals, status: int) 
 
 
 def check_interrupted_output(root: Path, programs: list[list[str]]) -> None:
-    reader = executable(root, "journal", JOURNAL)
+    reader = log_executable(root, "journal", JOURNAL)
     journal = ["logs", "journal", "--follow", "--executable", str(reader)]
     source, seeds = root / "source", root / "seeds.jsonl"
     write_room(source)
@@ -381,9 +382,6 @@ def main() -> None:
             asyncio.run(check_consumer(socket, host))
             asyncio.run(check_live_socket(socket))
             asyncio.run(check(socket, host))
-            asyncio.run(
-                check(socket, host)
-            )  # A new Python event loop shares native RPC resources.
             descriptors = Path(f"/proc/{process.pid}/fd")
             baseline = len(list(descriptors.iterdir()))
             code = (

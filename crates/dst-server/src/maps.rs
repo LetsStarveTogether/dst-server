@@ -33,8 +33,9 @@ use crate::{
 };
 pub use dst_worldgen::{
     CellDifference, FieldDifference, GenerationDifference, GridLayer, ImageFormat, ImageOrigin,
-    Layer, MapDifference, MapEntity, MapFields, MapOrigin, MapStage, MapView as RawMapView,
-    PatchTiles, RenderOptions, Road, TerrainRegion, TilePatch, decode as decode_raw, grid_bytes,
+    Layer, MapDifference, MapEntity, MapFields, MapLayer, MapOrigin, MapStage,
+    MapView as RawMapView, PatchTiles, RenderOptions, Road, TerrainRegion, TilePatch,
+    decode as decode_raw, grid_bytes,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -344,7 +345,7 @@ pub fn export_snapshots(
     cancel: &CancellationToken,
 ) -> Result<()> {
     export_selected(selected, destination, cancel, |snapshot, output| {
-        completed_world(room, snapshot, &MapFields::default(), Some(output))
+        completed_world(room, snapshot, &MapFields::terrain(), Some(output))
     })
 }
 

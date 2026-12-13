@@ -65,11 +65,20 @@ def _configuration() -> None:
 
 async def _maps() -> None:
     world = b"""return {map={width=2,height=1,tiles="VlJTTgABAAAAAQACAA==",
-               world_tile_map={GRASS=1,FOREST=2}},ents={wormhole={{x=1,z=2}}}}"""
-    view = await maps.decode(world, fields={"prefabs": ["wormhole"]})
+               world_tile_map={GRASS=1,FOREST=2}},ents={wormhole={{x=-2,z=-2}}}}"""
+    layers: list[maps.MapLayer] = ["wormholes"]
+    view = await maps.decode(world, fields={"layers": layers})
     assert_type(view, maps.MapView)
-    png = await view.render("png")
+    png = await view.render("png", scale=2, layers=[], prefabs=["wormhole"])
     assert assert_type(png, bytes).startswith(b"\x89PNG\r\n\x1a\n")
+    terrain = await view.render("png", scale=2, layers=layers, exclude=["wormholes"])
+    assert png != terrain
+    assert terrain == await view.render(
+        "png",
+        layers=[],
+        prefabs=[],
+        options=b'{"scale":2,"layers":["wormholes"],"prefabs":["wormhole"]}',
+    )
     difference = await view.compare(view)
     assert_type(difference, maps.MapDifference)
     assert difference.terrain is not None

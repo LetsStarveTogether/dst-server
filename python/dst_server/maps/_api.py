@@ -30,12 +30,31 @@ type MapStage = Literal[
     "after_startup",
 ]
 type GridLayer = Literal["tiledata", "nav", "nodeidtilemap"]
+type MapLayer = Literal[
+    "default",
+    "navigation",
+    "ocean",
+    "terrain",
+    "roads",
+    "connections",
+    "portals",
+    "wormholes",
+    "resurrection",
+    "landmarks",
+    "bosses",
+    "structures",
+    "resources",
+    "creatures",
+    "items",
+    "raw",
+]
 type Path = str | PathLike[str]
 type Source = Path | ClusterConfig | saves.Save
 type Engine = Literal["rust"] | GameEngine
 
 
 class MapFields(TypedDict, total=False, closed=True):
+    layers: list[MapLayer] | tuple[MapLayer, ...]
     roads: bool
     grids: list[GridLayer] | tuple[GridLayer, ...]
     topology: bool
@@ -188,9 +207,21 @@ class MapView:
         self,
         format: Literal["svg", "png", "jpeg", "jpg"],
         *,
+        scale: int | None = None,
+        layers: list[MapLayer] | tuple[MapLayer, ...] | None = None,
+        exclude: list[MapLayer] | tuple[MapLayer, ...] | None = None,
+        prefabs: list[str] | tuple[str, ...] | None = None,
         options: Mapping[str, Any] | bytes | None = None,
     ) -> Awaitable[bytes]:
-        return self._native.render(format, options=options)
+        """Render with +z up and standard markers. Use layers=[] for terrain alone."""
+        return self._native.render(
+            format,
+            scale=scale,
+            layers=layers,
+            exclude=exclude,
+            prefabs=prefabs,
+            options=options,
+        )
 
     def compare(
         self, other: MapView, *, fields: MapFields | None = None

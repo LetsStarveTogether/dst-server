@@ -14,7 +14,7 @@ use serde::{
 
 use crate::{
     files::RoomReader,
-    maps::{self, ImageFormat, MapFields, RenderOptions, seeds},
+    maps::{self, ImageFormat, MapFields, MapLayer, RenderOptions, seeds},
 };
 use dst_worldgen::{GeneratedWorld, MapView, WorldKey, WorldValue};
 
@@ -164,8 +164,20 @@ struct ViewOutput {
     full: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default, PartialEq)]
 struct Drawing {
+    /// Pixels per world unit for PNG and JPEG (minimum and default 1).
+    #[arg(long, requires = "output")]
+    scale: Option<u32>,
+    /// Comma-separated layers, e.g. default,bosses or terrain for terrain alone.
+    #[arg(long, requires = "output", value_delimiter = ',')]
+    layers: Option<Vec<MapLayer>>,
+    /// Comma-separated layers to hide, e.g. roads,wormholes.
+    #[arg(long, requires = "output", value_delimiter = ',')]
+    exclude: Option<Vec<MapLayer>>,
+    /// Comma-separated prefab names to mark.
+    #[arg(long, requires = "output", value_delimiter = ',')]
+    prefabs: Option<Vec<String>>,
     /// Render options for the output image, as JSON or @file.
     #[arg(long, requires = "output")]
     overlays: Option<String>,
@@ -175,9 +187,16 @@ struct Drawing {
 }
 
 impl ViewOutput {
-    fn write(&self, map: MapView, options: &RenderOptions, compact: bool) -> Result<()> {
-        if let Some(path) = &self.output {
-            write_map(path, &map, options)?;
+    fn prepare(&self, fields: &mut MapFields) -> Result<Option<MapFile>> {
+        self.output
+            .as_ref()
+            .map(|path| self.drawing.prepare(path.clone(), fields))
+            .transpose()
+    }
+
+    fn write(&self, map: MapView, file: Option<MapFile>, compact: bool) -> Result<()> {
+        if let Some(file) = file {
+            file.write(&map)?;
         }
         if self.full {
             super::emit(&map, compact)
@@ -265,28 +284,36 @@ struct ExportReceipt {
     snapshots: Vec<maps::SnapshotRef>,
 }
 
-fn write_map(output: &Path, map: &MapView, options: &RenderOptions) -> Result<()> {
-    let extension = output
-        .extension()
-        .and_then(|s| s.to_str())
-        .context("output must end in .cbor, .svg, .png, .jpg or .jpeg")?;
-    let bytes = if extension.eq_ignore_ascii_case("cbor") {
-        ensure!(
-            !options.embed_map
-                && options.patch.is_none()
-                && !options.roads
-                && options.prefabs.is_empty(),
-            "select CBOR map data with --fields. Drawing options require image output"
-        );
-        map.to_cbor()?
-    } else {
-        map.render(extension.parse::<ImageFormat>()?, options)?
-    };
-    std::fs::write(output, bytes).with_context(|| format!("write map {}", output.display()))
+struct MapFile {
+    path: PathBuf,
+    image: Option<(ImageFormat, RenderOptions)>,
+}
+
+impl MapFile {
+    fn write(&self, map: &MapView) -> Result<()> {
+        let bytes = match &self.image {
+            Some((format, options)) => map.render(*format, options)?,
+            None => map.to_cbor()?,
+        };
+        std::fs::write(&self.path, bytes)
+            .with_context(|| format!("write map {}", self.path.display()))
+    }
 }
 
 impl Drawing {
-    fn options(&self, fields: &mut MapFields) -> Result<RenderOptions> {
+    fn prepare(&self, path: PathBuf, fields: &mut MapFields) -> Result<MapFile> {
+        let extension = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .context("output must end in .cbor, .svg, .png, .jpg or .jpeg")?;
+        if extension.eq_ignore_ascii_case("cbor") {
+            ensure!(
+                self == &Self::default(),
+                "select CBOR map data with --fields. Drawing options require image output"
+            );
+            return Ok(MapFile { path, image: None });
+        }
+        let format = extension.parse()?;
         // A full-map tile preview can exceed the room RPC envelope's size.
         let mut options: RenderOptions =
             super::read_input(self.overlays.as_deref().unwrap_or("{}"), |reader| {
@@ -295,10 +322,23 @@ impl Drawing {
                     reader.take(dst_worldgen::MAX_SAVE_BYTES as u64),
                 )?)
             })?;
+        options.scale = self.scale.or(options.scale);
         options.embed_map |= self.embed_map;
-        fields.roads |= options.roads;
-        fields.prefabs.extend(options.prefabs.iter().cloned());
-        Ok(options)
+        if let Some(layers) = &self.layers {
+            options.layers = Some(layers.iter().copied().collect());
+        }
+        if let Some(exclude) = &self.exclude {
+            options.exclude = exclude.iter().copied().collect();
+        }
+        if let Some(prefabs) = &self.prefabs {
+            options.prefabs = prefabs.iter().cloned().collect();
+        }
+        dst_worldgen::validate_render_options(format, &options)?;
+        options.select_fields(fields);
+        Ok(MapFile {
+            path,
+            image: Some((format, options)),
+        })
     }
 }
 
@@ -356,9 +396,9 @@ pub(super) async fn run(args: Arguments, compact: bool) -> Result<()> {
     let mut fields: MapFields = super::input(&args.fields)?;
     match args.command {
         Command::Read { source, view } => {
-            let options = view.drawing.options(&mut fields)?;
+            let file = view.prepare(&mut fields)?;
             let map = source.read(fields).await?;
-            tokio::task::spawn_blocking(move || view.write(map, &options, compact)).await?
+            tokio::task::spawn_blocking(move || view.write(map, file, compact)).await?
         }
         Command::Render {
             source,
@@ -366,10 +406,11 @@ pub(super) async fn run(args: Arguments, compact: bool) -> Result<()> {
             drawing,
         } => {
             super::json_path(&output)?;
-            let overlays = drawing.options(&mut fields)?;
+            let file = drawing.prepare(output, &mut fields)?;
             let map = source.read(fields).await?;
             let receipt = tokio::task::spawn_blocking(move || {
-                write_map(&output, &map, &overlays).map(|()| RenderReceipt { output })
+                file.write(&map)
+                    .map(|()| RenderReceipt { output: file.path })
             })
             .await??;
             super::emit(&receipt, compact)
@@ -388,11 +429,12 @@ pub(super) async fn run(args: Arguments, compact: bool) -> Result<()> {
             right_snapshot,
             region,
         } => {
-            let projection = if region.is_some() {
-                MapFields::default()
+            let mut projection = if region.is_some() {
+                MapFields::terrain()
             } else {
                 fields.clone()
             };
+            projection.layers.get_or_insert_default();
             let (left, right) = tokio::try_join!(
                 maps::read_path(left, left_shard, left_snapshot, projection.clone()),
                 maps::read_path(right, right_shard, right_snapshot, projection),
@@ -502,11 +544,11 @@ impl SeedCommand {
                 if let Some(stage) = stage {
                     options.stage = stage;
                 }
-                let drawing = view.drawing.options(&mut options.fields)?;
+                let file = view.prepare(&mut options.fields)?;
                 tokio::task::spawn_blocking(move || {
                     view.write(
                         seeds::preview_with(seed, options)?.into_inner(),
-                        &drawing,
+                        file,
                         compact,
                     )
                 })

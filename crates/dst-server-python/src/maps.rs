@@ -184,11 +184,16 @@ impl MapView {
         future_into_py(py, blocking(move || encode(&map)))
     }
 
-    #[pyo3(signature = (format, *, options=None))]
+    #[pyo3(signature = (format, *, scale=None, layers=None, exclude=None, prefabs=None, options=None))]
+    #[allow(clippy::too_many_arguments)]
     fn render<'py>(
         &self,
         py: Python<'py>,
         format: &str,
+        scale: Option<&Bound<'_, PyAny>>,
+        layers: Option<&Bound<'_, PyAny>>,
+        exclude: Option<&Bound<'_, PyAny>>,
+        prefabs: Option<&Bound<'_, PyAny>>,
         options: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         enum Input {
@@ -197,6 +202,12 @@ impl MapView {
             Mapping(serde_json::Value),
         }
         let format = format.parse().map_err(anyhow_error)?;
+        let scale = scale
+            .map(|s| bounded_int(s, 1, u32::MAX.into(), "scale must be a positive integer"))
+            .transpose()?;
+        let layers = layers.map(deserialize_py).transpose()?;
+        let exclude = exclude.map(deserialize_py).transpose()?;
+        let prefabs = prefabs.map(deserialize_py).transpose()?;
         let options = match options {
             None => Input::Default,
             Some(value) => match value.cast::<PyBytes>() {
@@ -218,11 +229,15 @@ impl MapView {
         future_into_py(
             py,
             blocking(move || {
-                let settings = match options {
+                let mut settings = match options {
                     Input::Default => RenderOptions::default(),
                     Input::Bytes(bytes) => serde_json::from_slice(&bytes)?,
                     Input::Mapping(value) => serde_json::from_value(value)?,
                 };
+                settings.scale = scale.or(settings.scale);
+                settings.layers = layers.or(settings.layers);
+                settings.exclude = exclude.unwrap_or(settings.exclude);
+                settings.prefabs = prefabs.unwrap_or(settings.prefabs);
                 map.render(format, &settings)
             }),
         )

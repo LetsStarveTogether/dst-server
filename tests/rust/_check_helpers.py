@@ -62,16 +62,30 @@ def write_executable(directory: Path, name: str, body: str) -> Path:
     return path
 
 
+def log_executable(directory: Path, name: str, body: str) -> Path:
+    preamble = (
+        "import json, os, pathlib, sys, time\n"
+        "path = pathlib.Path(sys.argv[0])\n"
+        "path.with_suffix('.args').write_text(json.dumps(sys.argv[1:]))\n"
+        "tmp = path.with_suffix(f'.{os.getpid()}.tmp')\n"
+        "tmp.write_text(str(os.getpid()))\n"
+        "tmp.replace(path.with_suffix('.pid'))\n"
+    )
+    return write_executable(directory, name, preamble + body)
+
+
 def run_cli(
     command: list[str],
     *,
     check: bool = False,
+    stdin: str | None = None,
     cwd: Path | None = None,
     timeout: float = 30,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         command,
         cwd=cwd,
+        input=stdin,
         capture_output=True,
         text=True,
         check=check,
