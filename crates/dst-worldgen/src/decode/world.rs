@@ -335,21 +335,28 @@ impl<'a> GeneratedWorld<'a> {
 
 #[inline]
 pub(crate) fn quoted(out: &mut String, text: &str) -> Result<()> {
-    quoted_with_suffix(out, text, "")
+    quoted_with_affixes(out, "", text, "")
 }
 
 #[inline]
-fn quoted_with_suffix(out: &mut String, text: &str, suffix: &'static str) -> Result<()> {
+fn quoted_with_affixes(
+    out: &mut String,
+    prefix: &'static str,
+    text: &str,
+    suffix: &'static str,
+) -> Result<()> {
     let room = MAX_SAVE_BYTES.saturating_sub(out.len());
+    let extra = 2 + prefix.len() + suffix.len();
     if text
         .bytes()
         .all(|b| b >= 32 && b != b'"' && b != b'\\' && b != 127)
     {
         ensure!(
-            text.len().saturating_add(2 + suffix.len()) <= room,
+            text.len().saturating_add(extra) <= room,
             "native world exceeds the byte limit"
         );
         out.push('"');
+        out.push_str(prefix);
         out.push_str(text);
         out.push_str(suffix);
         out.push('"');
@@ -364,10 +371,11 @@ fn quoted_with_suffix(out: &mut String, text: &str, suffix: &'static str) -> Res
         })
         .sum::<usize>();
     ensure!(
-        escaped_len.saturating_add(2 + suffix.len()) <= room,
+        escaped_len.saturating_add(extra) <= room,
         "native world exceeds the byte limit"
     );
     out.push('"');
+    out.push_str(prefix);
     for ch in text.chars() {
         match ch {
             '"' | '\\' => {
@@ -467,8 +475,9 @@ impl RecordWriter {
         write: impl FnOnce(&mut String, &mut usize) -> Result<()>,
     ) -> Result<()> {
         let out = &mut self.out;
+        let prefix = if self.entities { "ents_" } else { "" };
         out.push_str("tablefunctions[");
-        quoted_with_suffix(out, name, "_fn")?;
+        quoted_with_affixes(out, prefix, name, "_fn")?;
         out.push_str("] = function()\nreturn ");
         write(out, &mut self.remaining).with_context(|| format!("write native record {name}"))?;
         out.push_str("\nend\nsavedata");
@@ -478,7 +487,7 @@ impl RecordWriter {
         out.push('[');
         quoted(out, name)?;
         out.push_str("] = tablefunctions[");
-        quoted_with_suffix(out, name, "_fn")?;
+        quoted_with_affixes(out, prefix, name, "_fn")?;
         out.push_str("]()\n");
         Ok(())
     }

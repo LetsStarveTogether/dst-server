@@ -44,7 +44,7 @@ impl MapOrigin {
     ) -> Result<()> {
         match name {
             "build_version" => {
-                self.build = Some(match read()? {
+                self.build_version = Some(match read()? {
                     Value::String(s) => s,
                     Value::Number(n) => n.to_string(),
                     _ => bail!("invalid build_version"),
@@ -67,17 +67,131 @@ impl MapOrigin {
     }
 }
 
-#[derive(Default)]
-struct Sections<'a> {
-    groups: BTreeMap<String, &'a [u8]>,
-    entities: Option<BTreeMap<String, &'a [u8]>>,
+/// Top-level raw Lua slices extracted from a Klei DataDumper world snapshot.
+///
+/// Untouched sections (including modded `loadstring(...)` records) stay as verbatim raw slices.
+#[derive(Clone, Debug, Default)]
+pub struct WorldSections<'a> {
+    pub groups: BTreeMap<String, &'a [u8]>,
+    pub entities: Option<BTreeMap<String, &'a [u8]>>,
+}
+
+/// One entity record projected from an `ents.<prefab>` raw table slice.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawEntity {
+    pub id: Option<u64>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub z: Option<f64>,
+    pub data: Option<Value>,
+}
+
+/// Count and optional records projected from one `ents.<prefab>` raw slice.
+#[derive(Clone, Debug, Default)]
+pub struct RawEntityGroup {
+    pub count: usize,
+    pub records: Vec<RawEntity>,
+}
+
+/// Parse a native world snapshot into its top-level raw Lua slices without evaluating Lua.
+pub fn parse_world_sections(bytes: &[u8]) -> Result<WorldSections<'_>> {
+    let mut budget = lua::MAX_VALUES;
+    sections(bytes, None, &mut budget)
+}
+
+fn lua_value(bytes: &[u8]) -> Result<&[u8]> {
+    ensure!(
+        bytes.len() <= MAX_SAVE_BYTES,
+        "native Lua payload exceeds {MAX_SAVE_BYTES} bytes"
+    );
+    let mut cursor = Cursor::new(bytes.strip_suffix(&[0]).unwrap_or(bytes));
+    let mut probe = cursor;
+    if probe.word() == Some(b"return") {
+        cursor = probe;
+    }
+    let value = cursor.value()?;
+    cursor.eat(b";");
+    ensure!(cursor.done(), "unexpected trailing Lua data");
+    Ok(value)
+}
+
+/// Parse a Klei DataDumper Lua value or `return <value>` chunk into JSON without evaluating Lua.
+pub fn parse_lua_json(bytes: &[u8]) -> Result<Value> {
+    let mut budget = lua::MAX_VALUES;
+    lua::json_value(lua_value(bytes)?, &mut budget)
+}
+
+/// Extract named fields from a Lua table or `return {…}` without decoding unrelated values.
+pub fn extract_table_fields<'a, const N: usize>(
+    table: &'a [u8],
+    names: [&str; N],
+) -> Result<[Option<&'a [u8]>; N]> {
+    let mut budget = lua::MAX_VALUES;
+    lua::fields(lua_value(table)?, names, &mut budget)
+}
+
+fn entity_records<'a>(raw: &'a [u8], budget: &mut usize) -> Result<Vec<(i64, &'a [u8])>> {
+    let mut records = Vec::new();
+    lua::projected(raw, budget, |key, record, _| {
+        let index = key.index()?;
+        ensure!(index > 0, "invalid prefab instance index");
+        ensure!(record.starts_with(b"{"), "expected an entity table");
+        records.push((index, record));
+        Ok(())
+    })?;
+    records.sort_unstable_by_key(|&(index, _)| index);
+    for &[(index, _), (next, _)] in records.array_windows() {
+        ensure!(index != next, "duplicate prefab instance index {index}");
+    }
+    Ok(records)
+}
+
+/// Count entries in one `ents.<prefab>` raw Lua slice and collect up to `limit` records.
+pub fn inspect_entity_group(
+    raw: &[u8],
+    include_data: bool,
+    limit: usize,
+) -> Result<RawEntityGroup> {
+    let mut budget = lua::MAX_VALUES;
+    let entries = entity_records(raw, &mut budget)?;
+    let count = entries.len();
+    let mut records = Vec::with_capacity(count.min(limit));
+    for (_, record) in entries.into_iter().take(limit) {
+        let [x, y, z, id, data] = lua::fields(record, ["x", "y", "z", "id", "data"], &mut budget)?;
+        let coord = |raw: Option<&[u8]>| -> Result<Option<f64>> {
+            raw.filter(|v| *v != b"nil")
+                .map(|v| lua::number(v)?.as_f64())
+                .transpose()
+        };
+        let id = id
+            .filter(|v| *v != b"nil")
+            .map(|v| lua::number(v)?.integer::<u64>())
+            .transpose()
+            .context("invalid entity ID")?;
+        let data = if include_data {
+            data.filter(|v| *v != b"nil")
+                .map(|v| lua::json_value(v, &mut budget))
+                .transpose()
+                .context("invalid entity data")?
+        } else {
+            None
+        };
+        records.push(RawEntity {
+            id,
+            x: coord(x).context("invalid entity x")?,
+            y: coord(y).context("invalid entity y")?,
+            z: coord(z).context("invalid entity z")?,
+            data,
+        });
+    }
+    Ok(RawEntityGroup { count, records })
 }
 
 fn sections<'a>(
     bytes: &'a [u8],
     prefabs: Option<&BTreeSet<String>>,
     budget: &mut usize,
-) -> Result<Sections<'a>> {
+) -> Result<WorldSections<'a>> {
     ensure!(
         bytes.len() <= MAX_SAVE_BYTES,
         "native world exceeds {MAX_SAVE_BYTES} bytes"
@@ -98,7 +212,7 @@ fn sections<'a>(
     };
     let mut cursor = Cursor::new(bytes.strip_suffix(&[0]).unwrap_or(bytes));
     let mut literal = cursor;
-    let mut result = Sections::default();
+    let mut result = WorldSections::default();
     if literal.next_word()? == b"return" {
         let root = literal.value()?;
         literal.eat(b";");
@@ -204,7 +318,7 @@ pub fn validate_save(bytes: &[u8], session: &str) -> Result<Option<f64>> {
 }
 
 fn check_load(
-    saved: &Sections<'_>,
+    saved: &WorldSections<'_>,
     mut budget: usize,
     session: Option<&str>,
 ) -> Result<Option<f64>> {
@@ -263,27 +377,20 @@ fn check_load(
     }
 
     // ipairs stops at the first hole. Keep Mod data opaque and never allocate by supplied index.
-    let mut indices = Vec::new();
     for (prefab, group) in saved
         .entities
         .as_ref()
         .context("missing native entity table")?
     {
         ensure!(!prefab.is_empty(), "empty prefab name");
-        indices.clear();
-        lua::projected(group, &mut budget, |key, value, budget| {
-            let index = key.index()?;
-            let [data] = lua::fields(value, ["data"], budget)?;
-            has_data(data).with_context(|| format!("record {index}.data"))?;
-            indices.push(index);
-            Ok(())
-        })
-        .with_context(|| format!("ents.{prefab}"))?;
-        indices.sort_unstable();
-        ensure!(
-            indices.iter().copied().eq(1..=indices.len() as i64),
-            "invalid entity indices in ents.{prefab}"
-        );
+        let records =
+            entity_records(group, &mut budget).with_context(|| format!("ents.{prefab}"))?;
+        for (expected, (index, value)) in (1..).zip(records) {
+            ensure!(index == expected, "invalid entity indices in ents.{prefab}");
+            let [data] = lua::fields(value, ["data"], &mut budget)
+                .with_context(|| format!("ents.{prefab}"))?;
+            has_data(data).with_context(|| format!("ents.{prefab} record {index}.data"))?;
+        }
     }
     Ok(version)
 }
@@ -629,10 +736,9 @@ fn roads(raw: &[u8], budget: &mut usize) -> Result<BTreeMap<u32, Road>> {
 }
 
 fn entities_in(raw: &[u8], budget: &mut usize) -> Result<Vec<MapEntity>> {
-    let mut group = BTreeMap::new();
-    lua::projected(raw, budget, |key, record, budget| {
-        let index = key.index()?;
-        ensure!(index > 0, "invalid prefab instance index");
+    let records = entity_records(raw, budget)?;
+    let mut group = Vec::with_capacity(records.len());
+    for (_, record) in records {
         let [x, z, id, mut target] = lua::fields(record, ["x", "z", "id", "data"], budget)?;
         for name in ["teleporter", "target"] {
             target = target.filter(|v| *v != b"nil");
@@ -641,7 +747,7 @@ fn entities_in(raw: &[u8], budget: &mut usize) -> Result<Vec<MapEntity>> {
             }
         }
         let integer = |raw| lua::number(raw)?.integer();
-        let entity = MapEntity {
+        group.push(MapEntity {
             x: lua::number(x.context("missing entity x")?)?.as_f64()?,
             z: lua::number(z.context("missing entity z")?)?.as_f64()?,
             id: id.map(integer).transpose().context("invalid entity ID")?,
@@ -649,12 +755,7 @@ fn entities_in(raw: &[u8], budget: &mut usize) -> Result<Vec<MapEntity>> {
                 .map(integer)
                 .transpose()
                 .context("invalid teleporter target")?,
-        };
-        ensure!(
-            group.insert(index, entity).is_none(),
-            "duplicate prefab instance index {index}"
-        );
-        Ok(())
-    })?;
-    Ok(group.into_values().collect())
+        });
+    }
+    Ok(group)
 }

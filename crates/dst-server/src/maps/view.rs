@@ -76,7 +76,7 @@ pub fn decode_with(bytes: &[u8], fields: &MapFields) -> Result<MapView> {
 #[derive(Clone, Debug, Default)]
 pub struct ReadOptions {
     pub shard: Option<String>,
-    pub snapshot_id: Option<u64>,
+    pub snapshot: Option<u64>,
     pub fields: MapFields,
 }
 
@@ -90,7 +90,7 @@ pub async fn read_with(source: impl Into<PathBuf>, options: ReadOptions) -> Resu
     Ok(super::read_path(
         source.into(),
         options.shard,
-        options.snapshot_id,
+        options.snapshot,
         options.fields,
     )
     .await?

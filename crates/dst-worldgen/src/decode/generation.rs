@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
 use super::{
-    Sections, WorldValue as Literal, lua, sections,
+    WorldSections as Sections, WorldValue as Literal, lua, sections,
     world::{key, take_budget},
 };
 use lua::Key;

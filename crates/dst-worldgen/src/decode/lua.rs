@@ -7,7 +7,9 @@ use serde_json::{Map, Number, Value};
 use super::WorldValue;
 
 pub(super) const MAX_DEPTH: usize = 128;
-pub(super) const MAX_VALUES: usize = 1_000_000;
+/// Large modded worlds (e.g. Hamlet / Shipwrecked) can exceed 750k values; keep `MAX_SAVE_BYTES`
+/// as the hard memory ceiling while giving full-save inspection plenty of headroom.
+pub(super) const MAX_VALUES: usize = 16_000_000;
 pub(super) const MAX_SAFE_INTEGER: f64 = ((1_u64 << f64::MANTISSA_DIGITS) - 1) as f64;
 
 #[derive(Copy, Clone)]
@@ -44,7 +46,7 @@ impl<'a> Cursor<'a> {
         Ok(())
     }
 
-    fn word(&mut self) -> Option<&'a [u8]> {
+    pub(super) fn word(&mut self) -> Option<&'a [u8]> {
         self.trim();
         let first = *self.rest.first()?;
         if !first.is_ascii_alphabetic() && first != b'_' {
@@ -116,25 +118,14 @@ impl<'a> Cursor<'a> {
 fn quoted_len(input: &[u8]) -> Result<usize> {
     let quote = input[0];
     let mut pos = 1;
-    // Check whole blocks without short-circuiting so long grid strings can be scanned with SIMD.
-    for block in input[1..].as_chunks::<32>().0 {
-        if block
-            .iter()
-            .fold(false, |found, &b| found | (b == quote) | (b == b'\\'))
-        {
-            break;
+    while pos < input.len()
+        && let Some(next) = memchr::memchr2(quote, b'\\', &input[pos..])
+    {
+        pos += next;
+        if input[pos] == quote {
+            return Ok(pos + 1);
         }
-        pos += block.len();
-    }
-    while pos < input.len() {
-        let byte = input[pos];
-        pos += 1;
-        if byte == quote {
-            return Ok(pos);
-        }
-        if byte == b'\\' {
-            pos += 1;
-        }
+        pos += 2; // Skip the escape and the escaped byte.
     }
     Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unterminated Lua string").into())
 }
