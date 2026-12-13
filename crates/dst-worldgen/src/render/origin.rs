@@ -1,16 +1,14 @@
-use std::{
-    fmt::Write,
-    io::{BufRead, Cursor, Seek},
-};
+use std::io::{BufRead, Cursor, Seek};
 
-use anyhow::{Context, Result, bail, ensure};
-use exif::{Field, In, Tag, Value, experimental::Writer};
-use image::{ExtendedColorType, ImageEncoder, RgbImage, codecs::jpeg::JpegEncoder};
+use anyhow::{Context, Result, ensure};
+use image::RgbImage;
+use image_webp::{ColorType, WebPDecoder, WebPEncoder};
 use serde::{Deserialize, Serialize};
 
 use crate::MapOrigin;
 
 const DESCRIPTION: &str = "Description";
+const MAX_XMP_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 enum Game {
@@ -18,7 +16,7 @@ enum Game {
     Dst,
 }
 
-/// The same JSON description travels in PNG, JPEG and SVG original files.
+/// PNG, WebP and SVG previews carry the same JSON description.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImageOrigin {
     game: Game,
@@ -42,29 +40,29 @@ impl ImageOrigin {
         Self::from_reader(Cursor::new(bytes))
     }
 
-    /// Read the metadata at the start of an original file without loading the image.
+    /// Read the metadata of an original file without decoding its pixels.
     pub fn from_reader(mut reader: impl BufRead + Seek) -> Result<Self> {
         let mut signature = [0; 8];
         reader.read_exact(&mut signature)?;
         reader.rewind()?;
         let description = if &signature == b"\x89PNG\r\n\x1a\n" {
             let reader = png::Decoder::new(reader).read_info()?;
-            reader
+            let mut chunk = reader
                 .info()
                 .utf8_text
                 .iter()
                 .find(|chunk| chunk.keyword == DESCRIPTION)
                 .context("PNG has no map description")?
-                .get_text()?
-        } else if signature.starts_with(b"\xff\xd8") {
-            let exif = exif::Reader::new().read_from_container(&mut reader)?;
-            let field = exif
-                .get_field(Tag::ImageDescription, In::PRIMARY)
-                .context("JPEG has no map description")?;
-            let Value::Ascii(parts) = &field.value else {
-                bail!("invalid JPEG ImageDescription")
-            };
-            std::str::from_utf8(parts.first().context("empty JPEG ImageDescription")?)?.to_owned()
+                .clone();
+            chunk.decompress_text()?;
+            chunk.get_text()?
+        } else if signature.starts_with(b"RIFF") {
+            let mut decoder = WebPDecoder::new(reader)?;
+            decoder.set_memory_limit(MAX_XMP_BYTES);
+            let xmp = decoder
+                .xmp_metadata()?
+                .context("WebP has no map description")?;
+            super::metadata::xmp_description(&xmp)?
         } else {
             super::metadata::description(reader.take(crate::MAX_SAVE_BYTES as u64))?
         };
@@ -85,40 +83,15 @@ pub(super) fn png_image(image: &RgbImage, description: String) -> Result<Vec<u8>
     Ok(bytes)
 }
 
-pub(super) fn jpeg_image(image: &RgbImage, description: &str) -> Result<Vec<u8>> {
-    // Exif ImageDescription uses ASCII. JSON escapes preserve arbitrary shard names and seeds.
-    let mut ascii = String::with_capacity(description.len());
-    for c in description.chars() {
-        if c.is_ascii() {
-            ascii.push(c);
-        } else {
-            for unit in c.encode_utf16(&mut [0; 2]) {
-                write!(ascii, "\\u{unit:04x}")?;
-            }
-        }
-    }
-    let field = Field {
-        tag: Tag::ImageDescription,
-        ifd_num: In::PRIMARY,
-        value: Value::Ascii(vec![ascii.into_bytes()]),
-    };
-    let mut writer = Writer::new();
-    writer.push_field(&field);
-    let mut tiff = Cursor::new(Vec::new());
-    writer.write(&mut tiff, false)?;
-    // The APP1 length includes its two length bytes and the six-byte Exif signature.
+pub(super) fn webp_image(image: &RgbImage, description: String) -> Result<Vec<u8>> {
+    let xmp = super::metadata::xmp(&description);
     ensure!(
-        tiff.get_ref().len() <= usize::from(u16::MAX) - 8,
-        "map description exceeds the JPEG APP1 limit"
+        xmp.len() <= MAX_XMP_BYTES,
+        "WebP map metadata exceeds 1 MiB"
     );
     let mut bytes = Vec::new();
-    let mut encoder = JpegEncoder::new_with_quality(&mut bytes, 90);
-    encoder.set_exif_metadata(tiff.into_inner())?;
-    encoder.encode(
-        image,
-        image.width(),
-        image.height(),
-        ExtendedColorType::Rgb8,
-    )?;
+    let mut encoder = WebPEncoder::new(&mut bytes);
+    encoder.set_xmp_metadata(xmp);
+    encoder.encode(image, image.width(), image.height(), ColorType::Rgb8)?;
     Ok(bytes)
 }

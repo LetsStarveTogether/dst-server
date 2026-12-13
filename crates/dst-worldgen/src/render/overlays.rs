@@ -1,9 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use anyhow::{Result, ensure};
 
 use super::{Overlay, RenderOptions, road_color};
-use crate::{Layer, MapEntity, MapLayer, MapView, layers::site};
+use crate::{
+    Layer, MapEntity, MapLayer, MapView,
+    landmarks::{MarkedSites, passage_pairs, site},
+};
 use MapLayer::*;
 
 impl MapView {
@@ -47,16 +50,22 @@ impl MapView {
         }
 
         let mut groups = BTreeMap::<MapLayer, Vec<(&str, &[MapEntity])>>::new();
-        let mut passages = BTreeMap::new();
+        let mut passages = BTreeMap::<_, Vec<_>>::new();
         for (name, layer) in &self.entities {
             let Layer::Present(entities) = layer else {
                 continue;
             };
+            if entities.is_empty() {
+                continue;
+            }
             let class = MapLayer::category(name);
             if class == Wormholes {
-                passages.extend(entities.iter().filter_map(|e| Some((e.id?, e))));
+                passages
+                    .entry(site(name))
+                    .or_default()
+                    .push(entities.as_slice());
             }
-            if entities.is_empty() || !options.draws(class, name) {
+            if !options.draws(class, name) {
                 continue;
             }
             // Pearl's house can move. Only an explicit prefab request follows it.
@@ -89,24 +98,13 @@ impl MapView {
         if connect {
             output.begin_layer(Connections);
         }
-        // IDs are reassigned on startup. Number pairs by the leftmost endpoint.
-        let mut ordered: Vec<_> = passages.iter().collect();
-        ordered.sort_by(|(_, a), (_, b)| a.x.total_cmp(&b.x).then_with(|| a.z.total_cmp(&b.z)));
-        for (&id, entity) in ordered {
-            let Some(target) = entity.target else {
-                continue;
-            };
-            let Some(peer) = passages.get(&target) else {
-                continue;
-            };
-            if id == target || numbers.contains_key(&id) || peer.target != Some(id) {
-                continue;
+        for (index, (name, a, b)) in passage_pairs(passages).into_iter().enumerate() {
+            for endpoint in [a, b] {
+                numbers.insert((name, endpoint.coordinate_key()), index + 1);
             }
-            let number = numbers.len() / 2 + 1;
-            numbers.extend([(id, number), (target, number)]);
             if connect {
                 output.line(
-                    &[project([entity.x, entity.z])?, project([peer.x, peer.z])?],
+                    &[project(a.position())?, project(b.position())?],
                     [245, 222, 134],
                 );
             }
@@ -115,29 +113,33 @@ impl MapView {
             output.end_group();
         }
 
-        let mut marked = BTreeSet::new();
+        let mut marked = MarkedSites::default();
         for (class, prefabs) in groups {
             output.begin_layer(class);
             for (name, entities) in prefabs {
                 output.begin_prefab(name);
+                let atrium = name == "tentacle_pillar_atrium";
+                let name = site(name);
                 for entity in entities {
-                    let point = project([entity.x, entity.z])?;
-                    if matches!(class, Portals | Wormholes | Bosses | Landmarks)
-                        && !marked.insert((site(name), point.map(f64::to_bits)))
-                    {
+                    if !marked.insert(class, name, entity) {
                         continue;
                     }
-                    let number = entity.id.and_then(|id| numbers.get(&id).copied());
+                    let point = project(entity.position())?;
+                    let number = if class == Wormholes {
+                        numbers.get(&(name, entity.coordinate_key())).copied()
+                    } else {
+                        None
+                    };
                     // At startup the game renames the Atrium pair to ordinary pillars.
-                    let symbol = if site(name) == "tentacle_pillar"
-                        && let Some(Layer::Present(fences)) = self.entities.get("atrium_fence")
-                        && fences
-                            .iter()
-                            .any(|f| (f.x - entity.x).hypot(f.z - entity.z) <= 12.0)
-                    {
+                    let near_fence = name == "tentacle_pillar"
+                        && matches!(
+                            self.entities.get("atrium_fence"), Some(Layer::Present(fences))
+                                if fences.iter().any(|f| f.distance_to(entity) <= 12.)
+                        );
+                    let symbol = if atrium || near_fence {
                         "tentacle_pillar_atrium"
                     } else {
-                        site(name)
+                        name
                     };
                     marker(output, point, class, symbol, number);
                 }

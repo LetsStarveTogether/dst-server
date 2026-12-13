@@ -6,15 +6,13 @@ use anyhow::{Context, Result, bail, ensure};
 use image::{Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 
-use crate::{MapLayer, MapView};
+use crate::{MapLayer, MapView, TILE_SCALE};
 
 mod metadata;
 mod origin;
 mod overlays;
 pub use origin::ImageOrigin;
 
-/// World units along one edge of a DST terrain tile.
-const TILE_SCALE: u32 = 4;
 const MAX_PIXELS: u64 = 64 * 1024 * 1024;
 // Even a single tile must fit the bitmap budget.
 const MAX_SCALE: u32 = MAX_PIXELS.isqrt() as u32 / TILE_SCALE;
@@ -24,8 +22,7 @@ const MAX_SCALE: u32 = MAX_PIXELS.isqrt() as u32 / TILE_SCALE;
 pub enum ImageFormat {
     Svg,
     Png,
-    #[serde(alias = "jpg")]
-    Jpeg,
+    WebP,
 }
 
 impl FromStr for ImageFormat {
@@ -35,7 +32,7 @@ impl FromStr for ImageFormat {
         match value.to_ascii_lowercase().as_str() {
             "svg" => Ok(Self::Svg),
             "png" => Ok(Self::Png),
-            "jpg" | "jpeg" => Ok(Self::Jpeg),
+            "webp" => Ok(Self::WebP),
             _ => bail!("unknown map image format {value:?}"),
         }
     }
@@ -44,7 +41,7 @@ impl FromStr for ImageFormat {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RenderOptions {
-    /// Pixels per world unit for PNG and JPEG. Defaults to 1, the minimum.
+    /// PNG or WebP pixels per world unit. Defaults to 1, the minimum.
     pub scale: Option<u32>,
     /// Omit for the default preset. An empty set draws just the terrain and named prefabs.
     pub layers: Option<BTreeSet<MapLayer>>,
@@ -68,7 +65,7 @@ pub fn validate_render_options(format: ImageFormat, options: &RenderOptions) -> 
     if let Some(scale) = options.scale {
         ensure!(
             format != ImageFormat::Svg,
-            "scale requires PNG or JPEG output"
+            "scale requires PNG or WebP output"
         );
         ensure!(scale > 0, "scale must be a positive integer");
         ensure!(scale <= MAX_SCALE, "image scale is too large");
@@ -311,6 +308,15 @@ impl MapView {
             u64::from(width) * u64::from(height) <= MAX_PIXELS,
             "scaled image exceeds 64 megapixels"
         );
+        let encode = if format == ImageFormat::WebP {
+            ensure!(
+                width.max(height) <= 16_384,
+                "WebP dimensions cannot exceed 16384 pixels"
+            );
+            origin::webp_image
+        } else {
+            origin::png_image
+        };
         let mut palette = vec![color(None); usize::from(u16::MAX) + 1];
         for (&id, name) in &self.tile_names {
             palette[usize::from(id)] = color(Some(name));
@@ -325,11 +331,7 @@ impl MapView {
         }
         let mut raster = Raster { image, scale };
         self.overlays(options, &mut raster)?;
-        match format {
-            ImageFormat::Png => origin::png_image(&raster.image, description),
-            ImageFormat::Jpeg => origin::jpeg_image(&raster.image, &description),
-            ImageFormat::Svg => unreachable!(),
-        }
+        encode(&raster.image, description)
     }
 }
 
@@ -409,6 +411,9 @@ impl Overlay for Raster {
 
     fn line(&mut self, points: &[[f64; 2]], color: [u8; 3]) {
         for &[mut a, mut b] in points.array_windows() {
+            if a == b {
+                continue;
+            }
             // Iterate only the visible part of the dominant axis, even for Mod coordinates far outside the map.
             let vertical = (b[1] - a[1]).abs() > (b[0] - a[0]).abs();
             let axis = usize::from(vertical);

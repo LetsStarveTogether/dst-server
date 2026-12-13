@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::{GridLayer, Layer, MapEntity, MapFields, MapView};
 
@@ -90,14 +89,7 @@ fn equality<T: PartialEq>(a: &T, b: &T) -> FieldDifference {
     }
 }
 
-type Point = [u64; 2];
-type Target<'a> = (&'a str, Point);
-
-impl MapEntity {
-    fn point(&self) -> Point {
-        [self.x, self.z].map(|v| if v == 0.0 { 0 } else { v.to_bits() })
-    }
-}
+type Target<'a> = (&'a str, [u64; 2]);
 
 impl MapView {
     fn entity_targets(&self) -> BTreeMap<u64, Target<'_>> {
@@ -106,7 +98,7 @@ impl MapView {
             if let Layer::Present(records) = records {
                 for entity in records {
                     if let Some(id) = entity.id {
-                        targets.insert(id, (prefab.as_str(), entity.point()));
+                        targets.insert(id, (prefab.as_str(), entity.coordinate_key()));
                     }
                 }
             }
@@ -189,7 +181,11 @@ impl MapView {
         if selected.is_some() && fields.want_hermit_island() {
             result.fields.insert(
                 "hermit_island".into(),
-                equality(&self.hermit_island, &other.hermit_island),
+                compare_layers(
+                    self.hermit_island.map(Layer::Present).as_ref(),
+                    other.hermit_island.map(Layer::Present).as_ref(),
+                    equality,
+                ),
             );
         }
         if fields.roads {
@@ -270,14 +266,6 @@ impl MapView {
             .take(height as usize)
             .map(move |row| &row[x as usize..(x + width) as usize]))
     }
-
-    fn node_ids(&self) -> Option<&Value> {
-        match &self.topology {
-            Layer::Present(topology) => topology.get("ids"),
-            _ => self.grid_node_ids.as_ref(),
-        }
-        .filter(|ids| ids.is_object() || ids.is_array())
-    }
 }
 
 fn terrain_symbols<'a>(map: &'a MapView, common: &mut BTreeMap<&'a str, u32>) -> Vec<u32> {
@@ -314,7 +302,7 @@ fn entity_difference(
                 }
                 None => None,
             };
-            *counts.entry((entity.point(), target)).or_default() += delta;
+            *counts.entry((entity.coordinate_key(), target)).or_default() += delta;
         }
     }
     let (mut added, mut removed) = (0, 0);

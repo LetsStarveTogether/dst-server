@@ -7,7 +7,10 @@ use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize, de::IntoDeserializer};
 
-use crate::{MapFields, RenderOptions};
+use crate::{
+    MapFields, RenderOptions,
+    landmarks::{site, variants},
+};
 use MapLayer::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
@@ -36,26 +39,6 @@ impl FromStr for MapLayer {
 
     fn from_str(s: &str) -> anyhow::Result<Self> {
         Self::deserialize(s.into_deserializer()).map_err(serde::de::value::Error::into)
-    }
-}
-
-// Aliases describe different stages of the same site. Keep the original names in saves.
-pub(crate) fn site(prefab: &str) -> &str {
-    match prefab {
-        "multiplayer_portal_moonrock" | "multiplayer_portal_moonrock_constr" => {
-            "multiplayer_portal"
-        }
-        "cave_entrance_open" => "cave_entrance",
-        "beequeenhivegrown" => "beequeenhive",
-        "minotaur_ruinsrespawner_inst" => "minotaur_spawner",
-        "hermithouse_construction1"
-        | "hermithouse_construction2"
-        | "hermithouse_construction3"
-        | "hermithouse2" => "hermithouse",
-        "tentacle_pillar_hole" => "tentacle_pillar",
-        "ancient_altar_spawner" => "ancient_altar",
-        "ancient_altar_broken_spawner" => "ancient_altar_broken",
-        _ => prefab,
     }
 }
 
@@ -170,42 +153,38 @@ impl MapFields {
 }
 
 static CATALOG: LazyLock<BTreeMap<&'static str, MapLayer>> = LazyLock::new(|| {
-    GROUPS
-        .iter()
-        .flat_map(|&(class, names)| {
-            names
-                .split_ascii_whitespace()
-                .map(move |name| (name, class))
-        })
-        .collect()
+    let mut catalog = BTreeMap::new();
+    for &(class, names) in GROUPS {
+        for name in names.split_ascii_whitespace() {
+            for &prefab in variants(name).unwrap_or(&[name]) {
+                catalog.insert(prefab, class);
+            }
+        }
+    }
+    catalog
 });
 
 const GROUPS: &[(MapLayer, &str)] = &[
     (
         Portals,
-        "cave_entrance cave_entrance_open cave_entrance_ruins cave_exit multiplayer_portal
-        multiplayer_portal_moonrock multiplayer_portal_moonrock_constr oceanwhirlbigportal
+        "cave_entrance cave_entrance_ruins cave_exit multiplayer_portal oceanwhirlbigportal
         oceanwhirlbigportalexit",
     ),
-    (
-        Wormholes,
-        "tentacle_pillar tentacle_pillar_atrium tentacle_pillar_hole wormhole wormhole_MARKER",
-    ),
+    (Wormholes, "tentacle_pillar wormhole wormhole_MARKER"),
     (Resurrection, "resurrectionstone"),
     (
         Landmarks,
-        "ancient_altar ancient_altar_broken ancient_altar_broken_spawner ancient_altar_spawner
-        archive_orchestrina_main archive_portal archive_switch_base atrium_gate balatro_machine
-        charlie_stage_post critterlab hermithouse hermithouse2 hermithouse_construction1
-        hermithouse_construction2 hermithouse_construction3 junk_pile_big monkeyisland_portal
+        "ancient_altar ancient_altar_broken archive_orchestrina_main archive_portal
+        archive_switch_base atrium_gate balatro_machine charlie_stage_post critterlab
+        hermithouse junk_pile_big monkeyisland_portal
         monkeyqueen moon_altar_rock_glass moon_altar_rock_idol moon_altar_rock_seed
         moon_fissure_plugged moonbase oasislake pigking sacred_chest statueglommer terrariumchest
         vault_lobby_exit vault_teleporter walrus_camp",
     ),
     (
         Bosses,
-        "antlion_spawner batbosscave beequeenhive beequeenhivegrown crabking_spawner
-        daywalkerspawningground dragonfly_spawner klaus_sack leif minotaur_ruinsrespawner_inst
+        "antlion_spawner batbosscave beequeenhive crabking_spawner
+        daywalkerspawningground dragonfly_spawner klaus_sack leif
         minotaur_spawner moose_nesting_ground toadstool_cap",
     ),
     (

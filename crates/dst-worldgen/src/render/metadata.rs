@@ -11,6 +11,8 @@ use quick_xml::{
 use crate::{MAX_SAVE_BYTES, MapView};
 
 const SVG: Namespace<'_> = Namespace("http://www.w3.org/2000/svg");
+const DC: Namespace<'_> = Namespace("http://purl.org/dc/elements/1.1/");
+const RDF: Namespace<'_> = Namespace("http://www.w3.org/1999/02/22-rdf-syntax-ns#");
 const ID: &str = "dst-map";
 const DATA_URI: &str = "data:application/cbor;base64,";
 
@@ -55,6 +57,9 @@ fn child(
         buf.clear();
         let (ns, event) = xml.read_resolved_event_into(&mut buf).context("read SVG")?;
         match event {
+            Event::Text(text) if !root && !text.trim_ascii().is_empty() => {
+                bail!("expected an SVG document");
+            }
             Event::Start(tag) if !root => {
                 ensure!(
                     ns == ResolveResult::Bound(SVG) && tag.local_name().as_ref() == "svg",
@@ -86,4 +91,44 @@ pub(super) fn description(reader: impl BufRead) -> Result<String> {
     let mut buf = Vec::new();
     let text = xml.read_text_into(start.name(), &mut buf)?;
     Ok(quick_xml::escape::unescape(&text)?.into_owned())
+}
+
+pub(super) fn xmp(description: &str) -> Vec<u8> {
+    let text = quick_xml::escape::partial_escape(description);
+    format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+<rdf:RDF xmlns:rdf="{RDF}">
+<rdf:Description rdf:about="" xmlns:dc="{DC}">
+<dc:description><rdf:Alt><rdf:li xml:lang="x-default">{text}</rdf:li></rdf:Alt></dc:description>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#
+    )
+    .into_bytes()
+}
+
+pub(super) fn xmp_description(bytes: &[u8]) -> Result<String> {
+    let mut xml = NsReader::from_reader(bytes);
+    let mut in_description = false;
+    loop {
+        match xml.read_resolved_event()? {
+            (ResolveResult::Bound(DC), Event::Start(tag))
+                if tag.local_name().as_ref() == "description" =>
+            {
+                in_description = true;
+            }
+            (ResolveResult::Bound(RDF), Event::Start(tag))
+                if in_description && tag.local_name().as_ref() == "li" =>
+            {
+                let text = xml.read_text(tag.name())?;
+                return Ok(quick_xml::escape::unescape(&text)?.into_owned());
+            }
+            (ResolveResult::Bound(DC), Event::End(tag))
+                if tag.local_name().as_ref() == "description" =>
+            {
+                break;
+            }
+            (_, Event::Eof) => break,
+            _ => {}
+        }
+    }
+    bail!("WebP has no map description")
 }

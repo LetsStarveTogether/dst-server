@@ -9,19 +9,28 @@ use serde_json::Value;
 mod codec;
 mod decode;
 mod diff;
+mod landmarks;
 mod layers;
 mod render;
+mod spatial;
 pub mod vanilla;
 
 pub use codec::{decode, grid_bytes};
 pub use decode::{
-    GeneratedWorld, GenerationDifference, MAX_SAVE_BYTES, WorldKey, WorldTable, WorldValue,
-    compare_generated, decode as decode_world, validate_save,
+    GeneratedWorld, GenerationDifference, MAX_SAVE_BYTES, RawEntity, RawEntityGroup, WorldKey,
+    WorldSections, WorldTable, WorldValue, compare_generated, decode as decode_world,
+    extract_table_fields, inspect_entity_group, parse_lua_json, parse_world_sections,
+    validate_save,
 };
 pub use diff::{CellDifference, FieldDifference, MapDifference, TerrainRegion};
+pub use landmarks::distance;
 pub use layers::MapLayer;
 pub use render::{
     ImageFormat, ImageOrigin, PatchTiles, RenderOptions, TilePatch, validate_render_options,
+};
+pub use spatial::{
+    Component, DistanceField, Grid, Link, LocationScore, Point, Region, Room, Square, TILE_SCALE,
+    Tile,
 };
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -100,8 +109,8 @@ pub enum MapStage {
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct MapOrigin {
-    #[serde(rename = "build_version", skip_serializing_if = "Option::is_none")]
-    pub build: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_version: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -131,6 +140,30 @@ pub struct MapEntity {
     pub z: f64,
     pub id: Option<u64>,
     pub target: Option<u64>,
+}
+
+impl MapEntity {
+    pub(crate) fn coordinate_key(&self) -> [u64; 2] {
+        self.position()
+            .map(|v| if v == 0. { 0 } else { v.to_bits() })
+    }
+
+    pub fn position(&self) -> Point {
+        [self.x, self.z]
+    }
+
+    /// Straight-line distance in world units (four per tile).
+    pub fn distance_to(&self, other: &Self) -> f64 {
+        distance(self.position(), other.position())
+    }
+
+    pub fn paired_with(&self, other: &Self) -> bool {
+        self.id.is_some()
+            && other.id.is_some()
+            && self.id != other.id
+            && self.target == other.id
+            && other.target == self.id
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -167,6 +200,14 @@ pub struct MapView {
 }
 
 impl MapView {
+    pub(crate) fn node_ids(&self) -> Option<&Value> {
+        match &self.topology {
+            Layer::Present(topology) => topology.get("ids"),
+            _ => self.grid_node_ids.as_ref(),
+        }
+        .filter(|ids| ids.is_object() || ids.is_array())
+    }
+
     fn validate_terrain(&self) -> Result<()> {
         ensure!(
             self.width > 0 && self.height > 0,
