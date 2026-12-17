@@ -610,7 +610,6 @@ mod tests {
             output: LogOutput {
                 pid: 0,
                 lines,
-                stop: None,
                 task: None,
                 diagnostics: Arc::default(),
             },

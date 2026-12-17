@@ -92,7 +92,8 @@ python-platform = "linux"
 include = ["python"]
 
 [tool.pytest]
-testpaths = ["tests/lua"]
+testpaths = ["tests"]
+pythonpath = ["."]
 addopts = ["--strict-config", "--strict-markers", "-ra"]
 
 [tool.rumdl]

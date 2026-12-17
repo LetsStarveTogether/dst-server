@@ -12,7 +12,9 @@ pub trait Check {
         Ok(())
     }
 
-    fn check(&self) -> Result<()>;
+    fn check(&self) -> Result<()> {
+        self.check_fields()
+    }
 }
 
 impl Check for ClusterSettings {
@@ -194,10 +196,6 @@ impl ClusterSettings {
 
 impl Check for RoomPreset {
     fn check_fields(&self) -> Result<()> {
-        self.check()
-    }
-
-    fn check(&self) -> Result<()> {
         if let Some(mods) = &self.mods {
             mods.check()?;
         }
@@ -214,10 +212,6 @@ impl Check for RoomPreset {
 
 impl Check for ModOverrides {
     fn check_fields(&self) -> Result<()> {
-        self.check()
-    }
-
-    fn check(&self) -> Result<()> {
         for name in self.entries.iter().flat_map(|entries| entries.keys()) {
             validate_mod_name(name)?;
         }
@@ -227,10 +221,6 @@ impl Check for ModOverrides {
 
 impl Check for ModSettings {
     fn check_fields(&self) -> Result<()> {
-        self.check()
-    }
-
-    fn check(&self) -> Result<()> {
         static LUA_NUMBER: LazyLock<regex::Regex> = LazyLock::new(|| {
             regex::Regex::new(r"(?i)^\s*[+-]?(?:nan|inf(?:inity)?|0x(?:[0-9a-f]+(?:\.[0-9a-f]*)?|\.[0-9a-f]+)(?:p[+-]?[0-9]+)?|(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?)\s*$").expect("numeric Mod name pattern")
         });
@@ -328,23 +318,13 @@ impl Check for LevelDataOverride {
     }
 }
 
-macro_rules! field_checks_only {
-    ($($model:ty),+ $(,)?) => {$(
-        impl Check for $model {
-            fn check(&self) -> Result<()> { Ok(()) }
-        }
-    )+};
-}
-
-field_checks_only!(
-    ModOverride,
-    WorkshopDownloads,
-    WorldOverrides,
-    ForestOverrides,
-    CaveOverrides,
-    QuagmireOverrides,
-    LavaArenaOverrides,
-    CustomWorldOverrides,
-    LoadedForestOverrides,
-    LoadedCaveOverrides
-);
+impl Check for ModOverride {}
+impl Check for WorkshopDownloads {}
+impl Check for WorldOverrides {}
+impl Check for ForestOverrides {}
+impl Check for CaveOverrides {}
+impl Check for QuagmireOverrides {}
+impl Check for LavaArenaOverrides {}
+impl Check for CustomWorldOverrides {}
+impl Check for LoadedForestOverrides {}
+impl Check for LoadedCaveOverrides {}

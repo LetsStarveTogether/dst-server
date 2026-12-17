@@ -71,9 +71,6 @@ use tools::{annotations, lua, probe, scripts};
 
 mod batch;
 mod bounded;
-#[cfg(test)]
-#[path = "../build_metadata.rs"]
-mod build_metadata;
 mod cli;
 mod configuration;
 mod operation;

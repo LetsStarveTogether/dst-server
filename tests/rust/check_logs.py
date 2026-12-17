@@ -14,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _check_helpers import (
     assert_raises,
-    write_executable,
+    log_executable,
 )
 from dst_server import DstError, _native
 from dst_server.logs import (
@@ -25,17 +25,6 @@ from dst_server.logs import (
     NetdataLogQuery,
     NetdataLogs,
 )
-
-
-def executable(directory: Path, name: str, body: str) -> Path:
-    preamble = (
-        "import json, os, pathlib, sys, time\n"
-        "path = pathlib.Path(sys.argv[0])\n"
-        "path.with_suffix('.args').write_text(json.dumps(sys.argv[1:]))\n"
-        "path.with_suffix('.pid.tmp').write_text(str(os.getpid()))\n"
-        "path.with_suffix('.pid.tmp').replace(path.with_suffix('.pid'))\n"
-    )
-    return write_executable(directory, name, preamble + body)
 
 
 async def reaped(pid: int) -> None:
@@ -90,7 +79,7 @@ print(f'matched=5 returned=1 window={since}..{until}', file=sys.stderr)
 
 
 async def check_journal(directory: Path) -> None:
-    journal = executable(directory, "journal", JOURNAL)
+    journal = log_executable(directory, "journal", JOURNAL)
     logs = JournalLogs(journal)
     request = JournalQuery(
         limit=2,
@@ -150,7 +139,7 @@ async def check_journal(directory: Path) -> None:
 
 
 async def check_streams(directory: Path) -> None:
-    journal = executable(directory, "follow", JOURNAL)
+    journal = log_executable(directory, "follow", JOURNAL)
     logs = JournalLogs(journal, user=True)
     async with logs.follow(None, JournalQuery(grep="players")) as stream:
         assert (await anext(stream)).cursor == "0"
@@ -192,7 +181,7 @@ async def check_streams(directory: Path) -> None:
     gc.collect()
     await reaped(pid)
 
-    cancelled = executable(directory, "cancel-query", "time.sleep(60)\n")
+    cancelled = log_executable(directory, "cancel-query", "time.sleep(60)\n")
     query = asyncio.create_task(JournalLogs(cancelled).query(None))
     pid_file = cancelled.with_suffix(".pid")
     async with asyncio.timeout(5):
@@ -206,7 +195,7 @@ async def check_streams(directory: Path) -> None:
     )
     await reaped(int(pid_file.read_text()))
 
-    hanging = executable(directory, "hanging", "time.sleep(60)\n")
+    hanging = log_executable(directory, "hanging", "time.sleep(60)\n")
     with assert_raises(
         DstError, message="native query timeout was not exposed"
     ) as raised:
@@ -217,7 +206,7 @@ async def check_streams(directory: Path) -> None:
 
 
 async def check_netdata(directory: Path) -> None:
-    plugin = executable(directory, "otel-plugin", PLUGIN)
+    plugin = log_executable(directory, "otel-plugin", PLUGIN)
     reader = NetdataLogs(
         plugin, stock_config=directory / "stock.yaml", config=directory / "otel.yaml"
     )

@@ -1999,29 +1999,6 @@ fn loaded_mod_fixture(cluster: &std::path::Path) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn equal_declared_versions_ignore_content_metadata_changes() {
-    use crate::steam::tests::{Server, response};
-    let (_directory, cluster, controller) = running_controller().await;
-    let mut body: Value = serde_json::from_slice(&loaded_mod_fixture(&cluster)).unwrap();
-    body["response"]["publishedfiledetails"][0]["tags"] = json!([{"tag":"version:1.0.50"}]);
-    for shard in ["Master", "Caves"] {
-        fs::write(
-            cluster.join(shard).join("enabled-mods.json"),
-            r#"[{"id":"workshop-2189004162","version":"1.0.50"}]"#,
-        )
-        .unwrap();
-    }
-    let server = Server::start(vec![response(200, "", &serde_json::to_vec(&body).unwrap())]).await;
-    controller.check_mods(&Ok(server.client())).await;
-    let outdated = controller.mod_check.lock().unwrap().targets.clone();
-    controller.room.shutdown_priority().await.unwrap();
-    assert!(
-        outdated.is_empty(),
-        "equal game versions must not restart the room"
-    );
-}
-
-#[tokio::test]
 async fn workshop_checks_feed_maintenance_and_report_network_failures_without_stopping_games() {
     use crate::steam::tests::{Server, response};
     let (_directory, cluster, controller) = running_controller().await;

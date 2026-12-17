@@ -8,14 +8,6 @@ pub(super) fn apply(resource: &mut Map<String, Value>, executable: Option<&Path>
         .entry("service.name")
         .or_insert_with(|| json!("dst-server"));
     resource.insert("service.version".into(), json!(env!("CARGO_PKG_VERSION")));
-    resource.remove("dst.build.revision");
-    if !env!("DST_BUILD_REVISION").is_empty() {
-        resource.insert(
-            "dst.build.revision".into(),
-            json!(env!("DST_BUILD_REVISION")),
-        );
-    }
-    resource.insert("dst.build.dirty".into(), json!(env!("DST_BUILD_DIRTY")));
     resource.insert(
         "dst.game.version".into(),
         json!(
@@ -103,13 +95,9 @@ mod tests {
         std::fs::remove_file(&version).unwrap();
         std::fs::create_dir(&version).unwrap();
         assert_eq!(game_version(&linked), None);
-        let mut resource = json!({"dst.build.revision":"old-image","dst.build.dirty":"false","dst.game.version":"old-game","service.version":"old-sdk"}).as_object().unwrap().clone();
+        let mut resource = Map::new();
         apply(&mut resource, Some(&linked));
         assert_eq!(resource["dst.game.version"], "unknown");
-        assert_ne!(
-            resource.get("dst.build.revision"),
-            Some(&json!("old-image"))
-        );
         assert_eq!(resource["service.version"], env!("CARGO_PKG_VERSION"));
         std::fs::remove_dir(&version).unwrap();
         let contents = directory.path().join("selected-version");

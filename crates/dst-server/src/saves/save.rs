@@ -272,7 +272,7 @@ impl Save {
             selected,
             destination,
             cancel,
-            |snapshot, output| self.completed_world(snapshot, &MapFields::default(), Some(output)),
+            |snapshot, output| self.completed_world(snapshot, &MapFields::terrain(), Some(output)),
         )?)
     }
 }

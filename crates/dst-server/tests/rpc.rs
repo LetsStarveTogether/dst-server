@@ -160,7 +160,13 @@ async fn native_commands_results_and_events_preserve_fields() {
                 .with_details(json!({"returncode":7})),
         ];
         let client = harness.connect().await;
+        let methods = client.describe().await.unwrap();
+        assert_eq!(methods.room, model::describe(Scope::Room));
+        assert_eq!(methods.shard, model::describe(Scope::Shard));
+        let exact = "[-0,0.10000000000000001,18446744073709551616]";
         let dynamic = json!({
+            "exact": serde_json::from_str::<serde_json::Value>(exact).unwrap(),
+            "text": "洞穴\u{0}🌲",
             "numbers": [i64::MIN, u64::MAX, 9_007_199_254_740_993_u64, 0.25, -0.0],
             "large": "123456789012345678901234567890".parse::<serde_json::Number>().unwrap(),
             "decimal": "0.12345678901234567890123456789".parse::<serde_json::Number>().unwrap(),
@@ -179,7 +185,14 @@ async fn native_commands_results_and_events_preserve_fields() {
                 "downloads":{"items":[u64::MAX]}
             },"replace_permissions":true})),
             ("edit_configuration", json!({"changes":[["/cluster/shards/Surface/mods/entries/local/configuration_options",dynamic]]})),
-            ("edit_configuration", json!({"changes":[["/cluster/settings/cluster_name","新名字"],["/cluster/settings/max_players",12]],"unset":["/policy/idle"]})),
+            ("edit_configuration", json!({
+                "changes":[
+                    ["/cluster/settings/cluster_name","新名字"],
+                    ["/cluster/settings/max_players",12],
+                    ["/cluster/settings/cluster_name",null]
+                ],
+                "unset":["/policy/schedule/1","/policy/schedule/0"]
+            })),
             ("set_policy", json!({"policy":{}})),
             ("set_policy", json!({"policy":{
                 "timezone":"UTC","schedule":[{"start":"23:59","end":"00:01"}],
@@ -250,7 +263,10 @@ async fn native_commands_results_and_events_preserve_fields() {
         }
         let envelope = Envelope::new(Target::Shard("Surface".into()), Request::Runtime {}).unwrap();
         let result = round_trip(&client, &mut incoming, envelope, Ok(RoomReply::Native(dynamic.clone()))).await.unwrap();
-        assert!(matches!(result, RoomReply::Native(value) if value == dynamic));
+        let RoomReply::Native(value) = result else { panic!("expected native data") };
+        assert_eq!(value, dynamic);
+        assert_eq!(value["exact"].to_string(), exact);
+        assert!(value["numbers"][4].as_f64().unwrap().is_sign_negative());
         let stream = client.subscribe(StreamKind::Events).await.unwrap();
         harness.hub.publish(StreamKind::Events, &dynamic);
         assert_eq!(stream.next(1).await.unwrap().records, vec![dynamic]);
@@ -375,47 +391,6 @@ async fn final_response_is_delivered_before_server_shutdown() {
             client.close().await.unwrap();
             client.close().await.unwrap();
         }
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn cancelled_client_calls_complete_on_server() {
-    with_local(async {
-        let (harness, mut incoming) = RpcHarness::start("agent.sock", 64).await;
-        let (accepted, ready) = oneshot::channel();
-        let (release, released) = oneshot::channel();
-        let actor = tokio::spawn(async move {
-            let save = incoming.recv().await.unwrap();
-            assert_eq!(save.request.request, Request::Save {});
-            accepted.send(()).unwrap();
-            released.await.unwrap();
-            let _ = save.reply.send(Ok(RoomReply::Bool(true)));
-        });
-        let client = harness.connect().await;
-        let methods = client.describe().await.unwrap();
-        assert_eq!(methods.room, model::describe(Scope::Room));
-        assert_eq!(methods.shard, model::describe(Scope::Shard));
-        let clone = client.clone();
-        let call = tokio::spawn(async move {
-            clone
-                .call(Envelope::new(Target::Room, Request::Save {}).unwrap())
-                .await
-        });
-        tokio::time::timeout(Duration::from_secs(2), ready)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!call.is_finished());
-        call.abort();
-        assert!(call.await.unwrap_err().is_cancelled());
-        client.close().await.unwrap();
-        release.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(1), actor)
-            .await
-            .unwrap()
-            .unwrap();
-        harness.finish().await;
     })
     .await;
 }

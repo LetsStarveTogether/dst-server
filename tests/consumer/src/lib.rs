@@ -10,8 +10,8 @@ use dst_server::{
     management::{GetStatus, HostStatus, LifecycleResult, RoomOutcome, StartOptions},
     maps::{
         self, CellDifference, FieldDifference, GenerateOptions, GeneratedShard, Generation,
-        ImageFormat, Layer, MapDifference, MapEntity, MapFields, MapView, RenderOptions, Road,
-        TerrainRegion,
+        ImageFormat, Layer, MapDifference, MapEntity, MapFields, MapLayer, MapView, RenderOptions,
+        Road, TerrainRegion,
     },
     rooms::{Catalog, TemplateOptions},
     saves::Save,
@@ -56,7 +56,16 @@ pub fn inspect(
     let _: &Layer<BTreeMap<u32, Road>> = &view.roads;
     let _: &BTreeMap<String, Layer<Vec<MapEntity>>> = &view.entities;
     let _: Result<Vec<u8>> = view.render(ImageFormat::Png);
-    let _: Result<Vec<u8>> = view.render_with(ImageFormat::Png, &RenderOptions::default());
+    let _: Result<Vec<u8>> = view.render_with(
+        ImageFormat::Png,
+        &RenderOptions {
+            scale: Some(1),
+            layers: Some([MapLayer::Default, MapLayer::Bosses].into()),
+            exclude: [MapLayer::Roads, MapLayer::Wormholes].into(),
+            prefabs: ["rock2".into()].into(),
+            ..Default::default()
+        },
+    );
     let difference: Result<MapDifference> = view.compare(other);
     let _: BTreeMap<String, FieldDifference> = difference?.fields;
     let _: Result<MapDifference> = view.compare_with(other, &MapFields::default());
@@ -64,7 +73,13 @@ pub fn inspect(
     let encoded: Result<Vec<u8>> = view.encode();
     let bytes = encoded?;
     let _: Result<MapView> = maps::decode(&bytes);
-    maps::decode_with(&bytes, &MapFields::default())
+    maps::decode_with(
+        &bytes,
+        &MapFields {
+            layers: Some([MapLayer::Wormholes].into()),
+            ..Default::default()
+        },
+    )
 }
 
 pub async fn generate(save: &Save) -> Result<Generation> {

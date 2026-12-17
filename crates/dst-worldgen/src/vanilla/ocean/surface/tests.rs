@@ -68,6 +68,8 @@ fn ocean_projection_keeps_every_prefab_in_spawn_order() -> Result<()> {
     }
     fields.topology = true;
     let full = surface_map(81_731, TerrainStage::Ocean, &fields)?;
+    assert!(map.hermit_island.is_some());
+    assert_eq!(map.hermit_island, full.hermit_island);
     let Layer::Present(topology) = full.topology else {
         panic!("missing ocean topology");
     };

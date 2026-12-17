@@ -87,17 +87,3 @@ pub(super) fn read(input: description::Reader<'_>) -> Result<Description> {
     }
     Ok(methods)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn description_round_trips_the_whole_registry() {
-        let mut message = capnp::message::TypedBuilder::<description::Owned>::new_default();
-        write(message.init_root()).unwrap();
-        let methods = read(message.get_root_as_reader().unwrap()).unwrap();
-        assert_eq!(methods.room, crate::model::describe(Scope::Room));
-        assert_eq!(methods.shard, crate::model::describe(Scope::Shard));
-    }
-}

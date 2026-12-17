@@ -18,6 +18,7 @@ fn terrain_previews_without_tiledata_preserve_other_layers() -> Result<()> {
     use crate::{GridLayer, Layer, MapFields};
 
     let all = MapFields {
+        layers: None,
         grids: GridLayer::ALL.into(),
         roads: true,
         topology: true,

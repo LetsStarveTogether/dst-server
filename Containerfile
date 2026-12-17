@@ -1,8 +1,3 @@
-ARG GAME_VERSION
-ARG BETA=""
-ARG SOURCE_REVISION=""
-ARG SOURCE_DIRTY="unknown"
-
 FROM docker.io/library/rust:latest AS rust-toolchain
 FROM ghcr.io/astral-sh/uv:latest AS uv
 
@@ -27,35 +22,27 @@ ENV CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:${PATH}
 WORKDIR /build
 COPY . .
-ARG GAME_VERSION
-ARG BETA
-ARG SOURCE_REVISION
-ARG SOURCE_DIRTY
-RUN SOURCE_REVISION="${SOURCE_REVISION}" SOURCE_DIRTY="${SOURCE_DIRTY}" cargo build --locked --release -p dst-server --bin dst-server
-RUN install -D target/release/dst-server /out/native/dst-server-linux-x86_64 && \
-    cp LICENSE /out/native/ && \
-    python3 tools/build_manifest.py --output /out/build-manifest.json \
-        --revision="${SOURCE_REVISION}" \
-        --game-version="${GAME_VERSION}" ${BETA:+--beta} \
-        --artifact /out/native/dst-server-linux-x86_64
+RUN cargo build --locked --release -p dst-server --bin dst-server && \
+    install -D target/release/dst-server /out/native/dst-server-linux-x86_64 && \
+    cp LICENSE /out/native/
 
 # Python wheel tools are used only while building distributions.
 FROM sdk-build AS distributions
 COPY --from=uv /uv /usr/local/bin/uv
 ENV UV_PYTHON_INSTALL_DIR=/opt/python UV_LINK_MODE=copy
+ARG SOURCE_REVISION
 RUN uv python install && \
-    SOURCE_REVISION="${SOURCE_REVISION}" SOURCE_DIRTY="${SOURCE_DIRTY}" uv build --out-dir /out/python --no-sources \
+    uv build --out-dir /out/python --no-sources \
         -C 'maturin.build-args=--compatibility pypi' && \
     python3 tools/build_manifest.py --output /out/build-manifest.json \
         --revision="${SOURCE_REVISION}" \
-        --game-version="${GAME_VERSION}" ${BETA:+--beta} \
         --artifact /out/native/dst-server-linux-x86_64 \
         --artifact /out/python/*.whl --artifact /out/python/*.tar.gz
 
 FROM game-base AS game
 # Install the DST server.
 USER steam
-ARG BETA
+ARG BETA=""
 ARG GAME_VERSION
 RUN set -e; \
     delay=10; \
@@ -96,11 +83,9 @@ RUN set -e; \
 # The Agent and Lua bundle are compiled from the same SDK source.
 USER root
 COPY --from=sdk-build /out/native/dst-server-linux-x86_64 /usr/local/bin/dst-server
-COPY --from=sdk-build /out/build-manifest.json /usr/local/share/dst-server/build-manifest.json
 COPY LICENSE /usr/local/share/licenses/dst-server/
 RUN dst-server scripts build /install/data/databundles/scripts.zip \
-        --output /install/data/databundles/scripts.zip && \
-    dst-server scripts verify /install/data/databundles/scripts.zip
+        --output /install/data/databundles/scripts.zip
 
 USER steam
 WORKDIR /

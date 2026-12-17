@@ -14,11 +14,7 @@ Use the same checkout to build the CLI, Python bindings and image.
 cargo build --locked --release -p dst-server --bin dst-server
 export PATH="$PWD/target/release:$PATH"
 uv sync --locked
-game_version=$(uv run --no-sync python -c '
-import asyncio
-from dst_server import KleiClient
-print(asyncio.run(KleiClient().get_latest_build(branch="release")))
-')
+game_version=$(python3 tools/image_versions.py)
 podman build --target game --build-arg GAME_VERSION="${game_version:?}" -t localhost/dst-server:rust .
 ```
 
@@ -243,23 +239,9 @@ Lua resources, the Cap'n Proto protocol schema and gameplay presets are compiled
 Container builds install the native Agent and patch the game script ZIP using that same revision.
 Certificate roots and timezone data are supplied by the runtime image and linked libraries.
 
-The release manifest identifies the SDK package, Git revision, game build and channel.
-It lists the size and SHA-256 of each downloadable artifact.
-Native and Python artifacts also compile `SOURCE_REVISION` and `SOURCE_DIRTY` into their telemetry resource identity.
-`SOURCE_REVISION` accepts a full 40- or 64-digit hexadecimal Git object ID.
-`SOURCE_DIRTY` accepts `true`, `false` or `unknown`.
-Absent revision yields no `dst.build.revision` and `dst.build.dirty="unknown"` regardless of the supplied clean flag.
-A dirty build names its source baseline, without claiming the artifact equals that commit.
-Container builds pass these inputs before compilation.
-CI only claims `false` after checking the selected checkout is clean.
-For a modified local build, pass the chosen baseline and `SOURCE_DIRTY=true` to both Cargo and maturin.
-No runtime Git lookup or previously installed image manifest supplies these facts.
-`dst.game.version` accepts at most 128 bytes from the canonical executable's `bin64/../version.txt`.
-It accepts ASCII digits with trailing CR/LF, which also counts toward the byte limit.
-The source must resolve to a regular file, including when accessed through a symbolic link.
-Missing, unreadable, malformed, overlong or nonregular sources yield `unknown`, as do nonstandard installation layouts.
-Writerless FIFOs are rejected without waiting for a writer, including when OTEL export is disabled.
-Build and game facts are applied after environment resource attributes, so those attributes cannot replace them.
+The release manifest identifies the SDK version and Git revision and lists the size and SHA-256 of the packaged artifacts.
+The image labels identify the revision, game build and channel.
+Telemetry reports the SDK version and reads `dst.game.version` from the game's `version.txt` when available.
 The `distributions` container target builds native and Python artifacts.
 The `game` target creates the room runtime image.
 CI checks Rust format/lints/tests, Lua 5.1 and LuaJIT contracts, and Python wrappers.

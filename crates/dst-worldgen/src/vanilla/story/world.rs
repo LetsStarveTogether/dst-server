@@ -1,5 +1,5 @@
 //! Complete survival worlds with direct map projection and native save encoding.
-use std::{collections::BTreeMap, mem, sync::LazyLock};
+use std::{collections::BTreeMap, fmt::Write, mem, sync::LazyLock};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, to_value};
@@ -15,7 +15,7 @@ use super::{
 };
 use crate::decode::record_tile_name;
 use crate::decode::world::{
-    MAX_WORLD_VALUES, RecordWriter, push_u64, quoted, saved_f64, take_budget, write_grid_unchecked,
+    MAX_WORLD_VALUES, RecordWriter, quoted, saved_f64, take_budget, write_grid_unchecked,
     write_json_value, write_json_value_raw, write_number, write_saved_f64, write_value,
 };
 use crate::vanilla::{
@@ -45,6 +45,7 @@ pub struct VanillaWorld {
     adjacency: Vec<Vec<u16>>,
     densities: Vec<(String, BTreeMap<&'static str, f64>)>,
     topology: SavedTopology,
+    hermit_island: Option<[f64; 2]>,
     roads: BTreeMap<u32, Road>,
     world_network: InitialWorldNetwork,
     meta: GenerationMetadata,
@@ -129,7 +130,7 @@ impl VanillaWorld {
                 if j != 0 {
                     out.push(',');
                 }
-                push_u64(out, u64::from(n));
+                write!(out, "{n}")?;
             }
             out.push('}');
         }
@@ -160,7 +161,7 @@ impl VanillaWorld {
         } else {
             out.push_str("}},[\"height\"]=");
         }
-        push_u64(out, u64::from(self.side));
+        write!(out, "{}", self.side)?;
         out.push_str(",[\"hideminimap\"]=false,[\"name\"]=");
         quoted(out, self.name)?;
         out.push_str(",[\"nav\"]=");
@@ -179,9 +180,7 @@ impl VanillaWorld {
             if key == implicit {
                 implicit = implicit.saturating_add(1);
             } else {
-                out.push('[');
-                push_u64(out, u64::from(key));
-                out.push_str("]=");
+                write!(out, "[{key}]=")?;
             }
             take_budget(budget, 2 + road.points.len() * 3)?;
             out.push('{');
@@ -203,7 +202,7 @@ impl VanillaWorld {
         out.push_str(",[\"topology\"]=");
         self.topology.write_lua(out, budget)?;
         out.push_str(",[\"width\"]=");
-        push_u64(out, u64::from(self.side));
+        write!(out, "{}", self.side)?;
         out.push_str(",[\"world_tile_map\"]=");
         out.push_str(&STOCK_TILE_MAP_LUA);
         out.push('}');
@@ -255,8 +254,9 @@ impl VanillaWorld {
     }
 
     /// Move the requested layers into the SDK map view directly from typed fields.
-    pub fn into_map(mut self, fields: &MapFields) -> Result<MapView> {
+    pub fn into_map(mut self, requested: &MapFields) -> Result<MapView> {
         self.validated_cells()?;
+        let fields = requested.for_view();
         let origin = MapOrigin {
             build: Some(self.meta.build_version),
             seed: Some(self.meta.seed.into()),
@@ -294,6 +294,11 @@ impl VanillaWorld {
             Layer::Present(self.roads)
         } else {
             Layer::NotRequested
+        };
+        let hermit_island = if fields.want_hermit_island() {
+            self.hermit_island
+        } else {
+            None
         };
         let (topology, grid_node_ids) = if fields.topology {
             (Layer::Present(self.topology.into_json(true)?), None)
@@ -333,6 +338,7 @@ impl VanillaWorld {
             roads,
             grids,
             grid_node_ids,
+            hermit_island,
             topology,
             adjacency,
             entities: projected,
@@ -557,6 +563,7 @@ impl WorldWriter<'_> {
             adjacency,
             densities,
             topology,
+            hermit_island: ground.hermit_island,
             roads,
             world_network: network,
             meta: self.metadata.clone(),
@@ -694,6 +701,7 @@ mod tests {
     #[test]
     fn direct_into_map_matches_decoded_save() -> Result<()> {
         let all_fields = MapFields {
+            layers: None,
             grids: GridLayer::ALL.into(),
             roads: true,
             topology: true,

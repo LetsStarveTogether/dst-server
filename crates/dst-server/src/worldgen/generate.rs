@@ -423,8 +423,8 @@ mod tests {
         };
         let surface = &surface.level["overrides"];
         let cave = &cave.level["overrides"];
-        assert_eq!(surface.as_object().unwrap().len(), 196);
-        assert_eq!(cave.as_object().unwrap().len(), 126);
+        assert_eq!(surface.as_object().unwrap().len(), 201);
+        assert_eq!(cave.as_object().unwrap().len(), 134);
         assert_eq!(surface["season_start"], "winter");
         assert_eq!(cave["season_start"], "default");
         assert_eq!(surface["roads"], "default");

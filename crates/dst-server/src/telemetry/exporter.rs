@@ -234,13 +234,6 @@ impl LogExporter {
         }
     }
 
-    pub(crate) fn health_counters_for(
-        &self,
-        transitions: bool,
-    ) -> std::collections::BTreeMap<health::HealthKey, u64> {
-        self.shared.health.counters_for(transitions)
-    }
-
     pub fn stats(&self) -> ExportStats {
         self.shared.stats.lock().unwrap().clone()
     }

@@ -155,9 +155,8 @@ fn native_data_reads_and_offline_writes_preserve_permissions() {
     );
     let ini = lock.read_ini("cluster.ini").unwrap();
     assert_eq!(
-        configuration::Ini::parse(Path::new("cluster.ini"), &render_ini(&ini).unwrap(), None)
-            .unwrap()
-            .into_sections(),
+        configuration::parse_ini(Path::new("cluster.ini"), &render_ini(&ini).unwrap(), None)
+            .unwrap(),
         ini
     );
     assert_eq!(

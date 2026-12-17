@@ -16,7 +16,7 @@ from .config import (
 from .events import GameEvent
 from .events import _WireBatch as SubscriptionBatch
 from .klei import KleiEndpoints, LobbyFilter, Platform, Region, RoomFilter
-from .maps import GenerateOptions, GridLayer, MapFields, TerrainStage
+from .maps import GenerateOptions, GridLayer, MapFields, MapLayer, TerrainStage
 from .maps.seeds import StartingVariety, TaskSet
 from .rooms import RoomInfo, RoomSchedule
 
@@ -102,6 +102,10 @@ class MapView:
         self,
         format: Literal["svg", "png", "jpeg", "jpg"],
         *,
+        scale: int | None = None,
+        layers: list[MapLayer] | tuple[MapLayer, ...] | None = None,
+        exclude: list[MapLayer] | tuple[MapLayer, ...] | None = None,
+        prefabs: list[str] | tuple[str, ...] | None = None,
         options: Mapping[str, Any] | bytes | None = None,
     ) -> Awaitable[bytes]: ...
     def compare(

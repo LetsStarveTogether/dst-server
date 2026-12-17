@@ -167,23 +167,6 @@ function values.entity_ref(inst)
     }
 end
 
-local function percent(inst, component)
-    local value = inst.components ~= nil and inst.components[component] or nil
-    if value == nil then return nil end
-    local ok, result = pcall(value.GetPercent, value)
-    return ok and values.is_finite(result) and result or nil
-end
-
-function values.item_condition(inst)
-    local condition = {
-        uses_percent = percent(inst, "finiteuses"),
-        fuel_percent = percent(inst, "fueled"),
-        freshness_percent = percent(inst, "perishable"),
-        armor_percent = percent(inst, "armor"),
-    }
-    return next(condition) ~= nil and condition or nil
-end
-
 function values.entity(inst)
     if not valid_entity(inst) then
         return json.null

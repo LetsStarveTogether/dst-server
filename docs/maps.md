@@ -26,24 +26,97 @@ With `pause_when_empty=true`, a player can join to resume the simulation before 
 dst-server map read /srv/dst/299 --shard Master
 dst-server map render room-299.7z --shard Master --output forest.svg
 dst-server map render saved-world --output forest.png \
-  --overlays '{"roads":true,"prefabs":["multiplayer_portal"]}'
+  --layers default,bosses --exclude roads --prefabs reeds
 dst-server map compare earlier-world later-world
 dst-server map compare left-world right-world --region '{"left":[0,2],"right":[1,0],"size":[10,20]}'
 ```
 
-The default view owns the terrain and its local ID dictionary.
-Use `fields` when reading a view to retain roads, named prefabs, topology or auxiliary grids.
+The default view retains terrain, the tile dictionary, roads, and positions and references for built-in map markers.
+You can render it repeatedly with different layers without reading the world again.
+Set `fields={"layers": []}` when reading or generating a world to keep just the terrain and tile dictionary.
+Use `fields={"layers": ["navigation"], "prefabs": ["my_mod_portal"]}` to keep a smaller selection plus a custom prefab.
+Topology, adjacency and auxiliary grids still require explicit selection.
 Reading `nodeidtilemap` also retains its node dictionary for comparing two views.
 In Python, `view.tiles` and `view.grid("tiledata")` return one grid as row-major little-endian u16 bytes.
 A selected auxiliary grid absent from the snapshot returns `None`.
 Use `view.entities("cave_entrance")` to read the selected prefab's positions and references on their own.
 The `view.roads`, `view.topology` and `view.adjacency` properties return individual selected layers.
 Roads retain their numeric keys, including gaps.
-The CLI render command selects the layers its overlays need.
-Map coordinates increase to the right along world x and down along world z.
-Each grid cell occupies one logical pixel.
-Roads show the saved control points and prefab markers show the saved world coordinates.
+The CLI adds the fields needed to draw an image when reading a native world.
+
+## Choose Visible Layers
+
+PNG, JPEG and SVG share the same selection rules.
+Omit `layers` for `default`, or pass `[]` for terrain alone (`--layers terrain` on the CLI).
+Combine presets, categories and individual `prefabs` by union.
+Then `exclude` removes matching layers, including explicitly named markers.
+Terrain is always visible.
+Each SVG category has its own group with an `id` and each entity group has a `data-prefab` name.
+Matching numbers identify paired passages.
+Gold Big Tentacles mark the Atrium route.
+After startup, the game renames these pillars, so the renderer uses nearby Atrium fencing to recognize them.
+Hermit Island uses its original location when the world has that topology node.
+Select the house prefab by name to show its current position.
+
+| Selection | Contents |
+| --- | --- |
+| `default` | Navigation and ocean sites, touch stones, Pig King, oasis, Glommer's statue, walrus camps, Moon Stone, Bee Queen, Dragonfly and Antlion sites, Ancient Gateway, Ancient Chest and the Ancient Orchestrina. |
+| `navigation` | Roads, portals and wormholes. |
+| `ocean` | Hermit Island, Moon Quay portal, Giant Whirlpool and Crab King site. |
+| `roads`, `portals`, `wormholes`, `resurrection` | Individual categories, including cave entrances and exits under portals and Big Tentacles under wormholes. |
+| `connections` | Lines between reciprocal wormhole or Big Tentacle pairs. Add `wormholes` to show their endpoints. |
+| `landmarks`, `bosses`, `structures`, `resources`, `creatures`, `items` | Broader categories, including less common sites and dense groups such as trees. |
+| `raw` | Other retained prefabs, including generation markers and explicitly requested Mod entities. |
+
+```python
+from dst_server import maps
+
+view = (await maps.generate_surface(694927)).map
+standard = await view.render("png")
+terrain = await view.render("jpeg", layers=[])
+detail = await view.render(
+    "svg",
+    layers=["default", "bosses", "connections"],
+    exclude=["roads"],
+    prefabs=["reeds"],
+)
+```
+
+Rust uses `RenderOptions` with `MapLayer` values, for example `layers: Some([MapLayer::Default, MapLayer::Bosses].into())`.
+The CLI also accepts JSON with `--overlays`.
+An explicit flag or Python keyword replaces the corresponding JSON option.
+A preview can draw only the layers retained in the view.
+Naming an unavailable prefab explicitly reports an error.
+An embedded SVG retains the source view, including data hidden in the preview.
+
+## Image Coordinates and Scale
+
+All image formats draw world +x to the right and +z up.
+This matches the game map at a camera heading of 270°.
+The client's initial heading is normally 45°, so the map may still need rotation to line up.
+Map dimensions, grids, patches and comparison regions use native tiles in save order.
+Each tile spans 4 × 4 world units.
+Native row `y` appears in tile row `height - 1 - y` from the top.
+Road control points and entities use world coordinates `(x, z)`.
+The center of native tile `(i, j)` is at `(4 * i - 2 * width, 4 * j - 2 * height)`.
+The image extends half a tile beyond the outermost tile centers.
+Rust's `world_to_image(x, z)` returns continuous coordinates `(2 * width + 2 + x, 2 * height - 2 - z)` at 1×.
+Multiply both coordinates by the output scale before drawing.
+At 1×, a point `(u, v)` lands on zero-based pixel `(floor(u), ceil(v) - 1)`.
+This assigns pixel boundaries to the right or above, toward +x or +z.
+For example, on a 425 × 425 map the origin projects to `(852, 848)` and marks pixel `(852, 847)` at 1×.
 PNG preserves the preview colors, SVG preserves the terrain runs, and JPEG provides a compact image for sharing.
+
+PNG and JPEG default to 1×, the minimum of one pixel per world unit.
+A 425 × 425 tile map produces a 1700 × 1700 image at 1× and a 3400 × 3400 image at 2×.
+Only the terrain expands in tile blocks.
+Roads and entities keep their fractional positions until drawing at the final resolution.
+Two objects within one tile can appear separately, though objects within one pixel can still overlap.
+Use a positive integer such as `--scale 2` in the CLI, `scale=2` in Python or `scale: Some(2)` in Rust.
+The explicit Python argument or CLI flag overrides `scale` in the rendering options.
+The raster limit is 67,108,864 pixels.
+SVG uses one drawing unit per world unit and the same default dimensions as a 1× bitmap.
+Omit `scale` for SVG and CBOR.
 
 ```python
 from pathlib import Path
@@ -61,6 +134,7 @@ Rendering, encoding and comparison run off the Python event loop.
 A patch uses names in the map's dictionary or an explicit `{"palette":{"1":"GRASS"},"indices":[1,1]}` as its `tiles`.
 It affects only the preview.
 Terrain comparisons match tile names across files and report unknown cells separately.
+Comparisons start with terrain and include explicitly requested fields or layers.
 A wormhole comparison resolves file-local entity IDs to their endpoints.
 `map compare-generated LEFT RIGHT` compares two initial world files from the same build.
 Add `--details` to include each world's metadata, starting season and effective overrides.
@@ -80,8 +154,8 @@ Reading a stored view restores all the fields it contains.
 Select the fields when reading the original world or generating its map.
 
 ```sh
-dst-server map read saved-room --shard Master --fields '{"roads":true,"prefabs":["wormhole"]}' --output forest.cbor
-dst-server map render forest.cbor --output forest.svg --embed-map --overlays '{"roads":true}'
+dst-server map read saved-room --shard Master --fields '{"layers":["navigation"]}' --output forest.cbor
+dst-server map render forest.cbor --output forest.svg --embed-map --layers roads
 dst-server map read forest.svg --output recovered.cbor
 ```
 
@@ -125,7 +199,7 @@ Use `--playable` when the recipient needs a room the game can open.
 
 ## Vanilla Generation in Rust
 
-Without a source, `map generate` creates a survival world with the client's menu defaults for PC build `765779`.
+Without a source, `map generate` creates a survival world with the client's menu defaults for PC build `768513`.
 Each shard starts in autumn unless its own `season_start` says otherwise.
 For example, a winter start on `Master` alone leaves the first cave save in autumn.
 After startup the game synchronizes seasons to the master.
@@ -433,4 +507,4 @@ A set of starting seasons takes one draw from the generation attempt after the m
 `add_world_entities` supplies the two pocket dimension containers after generation succeeds.
 
 The [terrain benchmarks](../crates/dst-worldgen/tests/fixtures/README.md#rust-terrain-throughput)
-give the first-attempt reference seeds and the timing boundaries for land connection.
+compare throughput and memory use for a fixed range of seeds.

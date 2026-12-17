@@ -545,17 +545,35 @@ async fn invalid_batches_are_rejected_before_network_io() {
         assert_eq!(error.code, ErrorCode::Invalid);
         assert_eq!(error.details()["field"], "ids");
     }
-    for invalid in [Duration::ZERO, Duration::MAX] {
-        let options = QueryOptions {
-            timeout: Some(invalid),
-            ..QueryOptions::default()
-        };
+    for (field, options) in [
+        (
+            "timeout",
+            QueryOptions {
+                timeout: Some(Duration::ZERO),
+                ..Default::default()
+            },
+        ),
+        (
+            "timeout",
+            QueryOptions {
+                timeout: Some(Duration::MAX),
+                ..Default::default()
+            },
+        ),
+        (
+            "request_timeout",
+            QueryOptions {
+                request_timeout: Some(Duration::ZERO),
+                ..Default::default()
+            },
+        ),
+    ] {
         let error = client
             .get_published_file_details_with(&IDS, options)
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::Invalid);
-        assert_eq!(error.details()["field"], "timeout");
+        assert_eq!(error.details()["field"], field);
     }
     assert_eq!(server.count(), 0);
 }

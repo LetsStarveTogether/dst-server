@@ -4,103 +4,47 @@ on:
   workflow_call:
     inputs:
       revision:
-        description: 'Commit to test; defaults to the triggering commit'
-        required: false
+        description: Commit to test, defaults to the triggering commit
         type: string
-      real_game_tests:
-        description: 'Build the current game and run native acceptance checks'
-        required: false
+      real_game_tests: &real-game-tests
+        description: Build the current game and run native acceptance checks
         default: false
         type: boolean
   workflow_dispatch:
     inputs:
-      real_game_tests:
-        description: 'Build the current game and run native acceptance checks'
-        required: false
-        default: false
-        type: boolean
+      real_game_tests: *real-game-tests
 
-permissions: {}
-
-env:
-  CARGO_TERM_COLOR: always
+permissions:
+  contents: read
 
 jobs:
   test:
     name: Native SDK and Python bindings
     runs-on: ubuntu-26.04
     timeout-minutes: 60
-    permissions:
-      contents: read
+    env:
+      CARGO_TERM_COLOR: always
     steps:
-      - name: Checkout
+      - &checkout
         uses: actions/checkout@v7
         with:
           ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
           submodules: true
+      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,nextest
 
-      - name: Setup uv and Python
-        uses: astral-sh/setup-uv@v10.3.3
-
-      - name: Install native build and Lua dependencies
+      - name: Prepare SDK build
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends capnproto pkg-config libarchive-dev lua5.1 luajit
-          rustup show
           uv sync --locked --only-group dev
           printf 'PYO3_PYTHON=%s\n' "$(uv python find)" >> "$GITHUB_ENV"
 
-      - name: Record verified build identity
-        run: |
-          test -z "$(git status --porcelain)"
-          printf 'SOURCE_REVISION=%s\nSOURCE_DIRTY=false\n' "$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-
-      - name: Check Rust formatting and lints
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-
-      - name: Compile standalone Rust SDK consumer
-        run: sh tests/consumer/check.sh
-
-      - name: Install nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: nextest
-
-      - name: Test native SDK
-        run: |
-          cargo nextest run --locked -p dst-server -p dst-worldgen --all-targets --profile ci
-          cargo build --locked -p dst-server --bin dst-server --example rpc_fixture
-
-      - name: Check Python facade and build tools
-        run: |
-          uv run --locked --no-sync ruff format --check .
-          uv run --locked --no-sync ruff check .
-          uv run --locked --no-sync ty check python
-
-      - name: Test Lua 5.1 and LuaJIT contracts
-        run: uv run --locked --no-sync pytest tests/lua
-
-      - name: Build wheel from source distribution
-        run: |
-          test -z "$(git status --porcelain)"
-          uv build --clear --out-dir dist --no-sources -C 'maturin.build-args=--compatibility pypi'
-
-      - name: Type-check and run SDK consumers against the isolated wheel
-        shell: bash
-        run: |
-          set -euo pipefail
-          uv venv .wheel-check
-          uv pip install --python .wheel-check/bin/python --no-deps dist/*.whl
-          sh tests/rust/run_sdk_checks.sh .wheel-check/bin/python "$PWD/target/debug/examples/rpc_fixture" "$PWD/target/debug/dst-server"
-
-      - name: Verify release manifest generation
-        run: |
-          uv run --locked --no-sync python tools/build_manifest.py \
-            --output "$RUNNER_TEMP/build-manifest.json" \
-            --artifact target/debug/dst-server --artifact dist/*.whl --artifact dist/*.tar.gz
+      - name: Check the SDK and test the installed wheel
+        run: just ci
 
   native-game:
     name: Native game acceptance
@@ -108,76 +52,20 @@ jobs:
     needs: test
     runs-on: ubuntu-26.04
     timeout-minutes: 90
-    permissions:
-      contents: read
     env:
       DST_SERVER_IMAGE: localhost/dst-native-acceptance
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.revision || github.sha }}
-          persist-credentials: false
-          submodules: true
-
-      - name: Setup uv and Python
-        uses: astral-sh/setup-uv@v10.3.3
-
-      - name: Resolve current native game version
-        id: game
+      - *checkout
+      - name: Build the game image
         run: |
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json
-          import urllib.request
-          with urllib.request.urlopen("https://s3.amazonaws.com/dstbuilds/builds.json", timeout=30) as response:
-              builds = json.load(response)
-          versions = [int(value) for value in builds["release"] if str(value).isascii() and str(value).isdigit()]
-          print(f"version={max(versions)}")
-          PY
-
-      - name: Build native game image
-        env:
-          GAME_VERSION: ${{ steps.game.outputs.version }}
-        run: |
-          test -z "$(git status --porcelain)"
+          version=$(python3 tools/image_versions.py)
           sudo podman build --layers --network host --target game --file Containerfile \
-            --build-arg GAME_VERSION="$GAME_VERSION" \
-            --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" \
-            --build-arg SOURCE_DIRTY=false \
+            --build-arg GAME_VERSION="$version" \
             --tag "$DST_SERVER_IMAGE" .
 
-      - name: Verify native image Lua contracts
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends libarchive13t64 lua5.1 luajit
-          native_directory="$RUNNER_TEMP/native-image"
-          mkdir "$native_directory"
-          native_container=$(sudo podman create "$DST_SERVER_IMAGE")
-          trap 'sudo podman rm --volumes "$native_container"' EXIT
-          sudo podman cp "$native_container:/install/data/databundles/scripts.zip" "$native_directory/scripts.zip"
-          sudo podman cp "$native_container:/usr/local/bin/dst-server" "$native_directory/dst-server"
-          sudo podman cp "$native_container:/usr/local/share/dst-server/build-manifest.json" "$native_directory/build-manifest.json"
-          "$native_directory/dst-server" scripts verify "$native_directory/scripts.zip"
-          python3 -m zipfile -e "$native_directory/scripts.zip" "$native_directory/source"
-          uv run --locked --only-group dev pytest tests/lua --scripts "$native_directory/source/scripts" --binary "$native_directory/dst-server"
-
-      - name: Check generation parity, native recovery and player saves
-        timeout-minutes: 60
-        run: |
-          sudo -E "$(uv python find)" tests/rust/native_acceptance.py --image "$DST_SERVER_IMAGE" \
-            --binary "$RUNNER_TEMP/native-image/dst-server" \
-            --source-scripts "$RUNNER_TEMP/native-image/scripts.zip" \
-            --output "$RUNNER_TEMP/native-acceptance"
-
-      - name: Upload native acceptance reports
-        if: ${{ always() }}
-        uses: actions/upload-artifact@v7
+      - name: Verify the image and run native acceptance
+        uses: ./.github/actions/verify-image
         with:
-          name: native-acceptance-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/native-image/build-manifest.json
-            ${{ runner.temp }}/native-acceptance/**/*.json
-            ${{ runner.temp }}/native-acceptance/**/*.log
-          if-no-files-found: warn
+          image: ${{ env.DST_SERVER_IMAGE }}
+          real-game-tests: true
+          report: native-acceptance-${{ github.run_attempt }}

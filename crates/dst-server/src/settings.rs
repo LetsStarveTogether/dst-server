@@ -350,7 +350,7 @@ pub(crate) fn workshop_id(value: &str) -> Result<u64> {
 }
 
 macro_rules! ini_file {
-    ($($name:ident => $path:literal, $shard:literal);+) => {$(
+    ($($name:ident => $path:literal);+) => {$(
         impl $name {
             pub fn parse(source: &str) -> Result<Self> {
                 let settings = Self::parse_fields(source)?;
@@ -359,8 +359,8 @@ macro_rules! ini_file {
             }
 
             pub(crate) fn parse_fields(source: &str) -> Result<types::$name> {
-                let ini = configuration::Ini::parse(Path::new($path), source, Some($shard))?;
-                types::$name::from_ini_fields(ini.into_sections())?.with_clears(source)
+                let ini = configuration::parse_room_ini(Path::new($path), source)?;
+                types::$name::from_ini_fields(ini)?.with_clears(source)
             }
         }
 
@@ -383,7 +383,7 @@ macro_rules! ini_file {
         }
     )+};
 }
-ini_file!(ClusterSettings => "cluster.ini", false; ShardSettings => "server.ini", true);
+ini_file!(ClusterSettings => "cluster.ini"; ShardSettings => "server.ini");
 
 macro_rules! lua_file {
     ($($name:ident),+ $(,)?) => {$(
@@ -1209,8 +1209,7 @@ impl ClusterConfig {
 }
 
 fn native_key(path: &str, source: &str) -> Result<Option<String>> {
-    Ok(configuration::Ini::parse(Path::new(path), source, None)?
-        .into_sections()
+    Ok(configuration::parse_ini(Path::new(path), source, None)?
         .get("shard")
         .and_then(|fields| fields.get("cluster_key"))
         .cloned())

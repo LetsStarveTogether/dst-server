@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, bail, ensure};
 
 use super::{
-    codec::{Budget, read_error_code, read_value_with_budget, write_error_code, write_value},
+    codec::{Budget, read_value_with_budget, write_value},
     reply::{read_exit, read_stop, write_exit, write_stop},
 };
 use crate::{
@@ -171,7 +171,7 @@ pub(crate) fn write_error(
 ) -> Result<()> {
     budget.take(24)?;
     budget.text(&error.message)?;
-    out.set_code(write_error_code(error.code));
+    out.set_code(error.code.into());
     out.set_message(error.message.as_str());
     write_context(out.init_context(), &error.context, budget)
 }
@@ -287,7 +287,7 @@ pub(crate) fn read_error(input: error::Reader<'_>, budget: &mut Budget) -> Resul
     budget.take(24)?;
     let message = input.get_message()?.to_str()?;
     budget.text(message)?;
-    let code = read_error_code(input.get_code()?);
+    let code = ErrorCode::from(input.get_code()?);
     Ok(Error::new(code, message).with_context(read_context(input.get_context()?, budget)?))
 }
 

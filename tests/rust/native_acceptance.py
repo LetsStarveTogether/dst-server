@@ -178,25 +178,19 @@ def main() -> None:  # ruff: ignore[too-many-locals, too-many-statements]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True)
     parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--source-scripts", type=Path, required=True)
+    parser.add_argument(
+        "--scripts",
+        type=Path,
+        required=True,
+        help="Packaged scripts.zip from the image",
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     root = args.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
     binary = args.binary.resolve()
     check_image(root, args.image)
-    bundle = root / "scripts.zip"
-    subprocess.run(
-        [
-            str(binary),
-            "scripts",
-            "build",
-            str(args.source_scripts.resolve()),
-            "--output",
-            str(bundle),
-        ],
-        check=True,
-    )
+    bundle = args.scripts.resolve()
 
     def container(room: str, profile: str = "play") -> list[str]:
         return podman_run_command(

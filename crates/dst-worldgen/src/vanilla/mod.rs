@@ -45,7 +45,7 @@ pub use story::{
 };
 
 /// Game build whose world generation rules are compiled into this module.
-pub const GAME_BUILD: u32 = 765_779;
+pub const GAME_BUILD: u32 = 768_513;
 
 /// Effective value of the game's `task_set` world generation setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]

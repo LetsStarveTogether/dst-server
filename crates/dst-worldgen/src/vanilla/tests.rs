@@ -20,9 +20,9 @@ fn client_defaults_follow_the_shard_role() -> Result<()> {
     let master = default_cave_level(true);
     let cave = default_cave_level(false);
     for (level, preset, task_set, roads, count) in [
-        (&surface, "SURVIVAL_TOGETHER", "default", "default", 196),
-        (&master, "DST_CAVE", "cave_default", "never", 130),
-        (&cave, "DST_CAVE", "cave_default", "never", 126),
+        (&surface, "SURVIVAL_TOGETHER", "default", "default", 201),
+        (&master, "DST_CAVE", "cave_default", "never", 138),
+        (&cave, "DST_CAVE", "cave_default", "never", 134),
     ] {
         assert_eq!(level["id"], preset);
         let overrides = &level["overrides"];
@@ -121,7 +121,7 @@ pub(super) fn story_fixture<T: serde::de::DeserializeOwned>() -> T {
 }
 
 pub(super) fn native_fixture<T: serde::de::DeserializeOwned>() -> T {
-    serde_json::from_str(include_str!("../../tests/fixtures/native-765779.json")).unwrap()
+    serde_json::from_str(include_str!("../../tests/fixtures/native-768513.json")).unwrap()
 }
 
 pub(super) fn cave_fixture<T: serde::de::DeserializeOwned>() -> T {

@@ -415,21 +415,25 @@ pub(crate) fn read_countdown(reader: wire::countdown::Reader<'_>) -> Result<Coun
     })
 }
 
-macro_rules! error_codes {
-    ($($variant:ident),* $(,)?) => {
-        pub(crate) fn write_error_code(code: ErrorCode) -> wire::ErrorCode {
-            match code { $(ErrorCode::$variant => wire::ErrorCode::$variant),* }
-        }
-        pub(crate) fn read_error_code(code: wire::ErrorCode) -> ErrorCode {
-            match code { $(wire::ErrorCode::$variant => ErrorCode::$variant),* }
-        }
-    };
-}
-
-error_codes! {
-    Invalid, NotReady, Busy, Unsupported, NotFound, Conflict, PartialFailure, Unknown,
-    Transport, Timeout, Overflow, StaleReference, Lua, Protocol, Internal,
-}
+crate::remote::wire_enum!(
+    ErrorCode,
+    wire::ErrorCode,
+    Invalid,
+    NotReady,
+    Busy,
+    Unsupported,
+    NotFound,
+    Conflict,
+    PartialFailure,
+    Unknown,
+    Transport,
+    Timeout,
+    Overflow,
+    StaleReference,
+    Lua,
+    Protocol,
+    Internal,
+);
 
 /// A decoded application error confirms a reply just as a decoded value does.
 pub(super) fn read_outcome(reader: outcome::Reader<'_>) -> Result<Result<RoomReply>> {
@@ -827,26 +831,7 @@ mod tests {
     }
 
     #[test]
-    fn numbers_and_empty_values_survive_native_encoding() {
-        let exact = "[-0,0.10000000000000001,18446744073709551616]";
-        let value = json!({
-            "empty": [null, false, 0, "", [], {}],
-            "numbers": [i64::MIN, u64::MAX, 9_007_199_254_740_993_u64, 0.25, -0.0],
-            "exact": serde_json::from_str::<Value>(exact).unwrap(),
-            "large": "123456789012345678901234567890".parse::<Number>().unwrap(),
-            "decimal": "0.12345678901234567890123456789".parse::<Number>().unwrap(),
-            "text": "洞穴\u{0}🌲",
-        });
-        let encoded = encode_value(&value, MAX_MESSAGE).unwrap();
-        let bytes = capnp::serialize::write_message_to_words(encoded.message.borrow_inner());
-        let reader =
-            capnp::serialize::read_message(&bytes[..], super::super::reader_options(MAX_MESSAGE))
-                .unwrap();
-        let restored = read_value(reader.get_root().unwrap()).unwrap();
-        assert_eq!(restored, value);
-        assert_eq!(restored["exact"].to_string(), exact);
-        assert!(restored["numbers"][4].as_f64().unwrap().is_sign_negative());
-
+    fn scalar_numbers_use_native_wire_types() {
         let scalar = encode_value(&json!(0.25), MAX_MESSAGE).unwrap();
         assert!(matches!(
             scalar
@@ -1054,27 +1039,6 @@ mod tests {
                 .unwrap_err()
                 .code,
             ErrorCode::Invalid
-        );
-    }
-
-    #[test]
-    fn configuration_edits_preserve_order_duplicates_and_explicit_nulls() {
-        let edit = Request::EditConfiguration {
-            changes: vec![
-                ("/cluster/settings/cluster_name".into(), json!("森林")),
-                (
-                    "/policy/schedule/-".into(),
-                    json!({"start":"01:00","end":"08:00"}),
-                ),
-                ("/cluster/settings/cluster_name".into(), Value::Null),
-            ],
-            unset: vec!["/policy/schedule/1".into(), "/policy/schedule/0".into()],
-        };
-        let envelope = Envelope::new(Target::Room, edit).unwrap();
-        let encoded = encode_envelope(&envelope).unwrap();
-        assert_eq!(
-            read_envelope(encoded.get_root_as_reader().unwrap()).unwrap(),
-            envelope
         );
     }
 

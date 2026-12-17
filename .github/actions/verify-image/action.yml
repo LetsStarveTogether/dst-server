@@ -1,0 +1,56 @@
+name: Verify game image
+description: Check the packaged CLI and Lua scripts, then optionally exercise real worlds.
+inputs:
+  image:
+    description: Local image tag
+    required: true
+  real-game-tests:
+    description: Run the native suite using an image in rootful Podman
+    default: 'false'
+  report:
+    description: Name of the verification artifact
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: astral-sh/setup-uv@v10.3.3
+    - name: Check the packaged CLI and Lua scripts
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        REAL_GAME_TESTS: ${{ inputs.real-game-tests }}
+      run: |
+        sudo apt-get update
+        sudo apt-get install --yes --no-install-recommends libarchive13t64 lua5.1 luajit
+        engine=(podman)
+        if [[ "$REAL_GAME_TESTS" == true ]]; then engine=(sudo podman); fi
+        dir="$RUNNER_TEMP/native-image"
+        mkdir "$dir"
+        container=$("${engine[@]}" create "$IMAGE")
+        trap '"${engine[@]}" rm --volumes "$container"' EXIT
+        "${engine[@]}" cp "$container:/install/data/databundles/scripts.zip" "$dir/scripts.zip"
+        "${engine[@]}" cp "$container:/usr/local/bin/dst-server" "$dir/dst-server"
+        "$dir/dst-server" scripts verify "$dir/scripts.zip"
+        python3 -m zipfile -e "$dir/scripts.zip" "$dir/source"
+        uv run --locked --only-group dev pytest tests/lua --scripts "$dir/source/scripts" --binary "$dir/dst-server"
+        "${engine[@]}" run --rm --entrypoint /usr/local/bin/dst-server "$IMAGE" --version
+
+    - name: Check map generation, recovery and player saves
+      if: inputs.real-game-tests == 'true'
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+      run: |
+        sudo -E timeout 60m "$(uv python find)" tests/rust/native_acceptance.py --image "$IMAGE" \
+          --binary "$RUNNER_TEMP/native-image/dst-server" \
+          --scripts "$RUNNER_TEMP/native-image/scripts.zip" \
+          --output "$RUNNER_TEMP/native-acceptance"
+
+    - uses: actions/upload-artifact@v7
+      if: always() && inputs.real-game-tests == 'true'
+      with:
+        name: ${{ inputs.report }}
+        path: |
+          ${{ runner.temp }}/native-acceptance/**/*.json
+          ${{ runner.temp }}/native-acceptance/**/*.log
+        if-no-files-found: warn

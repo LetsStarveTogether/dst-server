@@ -1,5 +1,5 @@
 //! Graph:SaveEncode and the static island nodes added during ocean population.
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt::Write};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
@@ -13,8 +13,7 @@ use super::{
     world::{saved_array, saved_value},
 };
 use crate::decode::world::{
-    lua_number, push_i64, push_u64, quoted, saved_f64, take_budget, write_json_value,
-    write_saved_f64,
+    lua_number, quoted, saved_f64, take_budget, write_json_value, write_saved_f64,
 };
 
 type Colour = [f64; 4];
@@ -59,6 +58,10 @@ pub(super) struct SavedTopology {
     overrides: Value,
 }
 
+fn island_center(map_side: u32, origin: [u32; 2], size: u32) -> [i32; 2] {
+    origin.map(|v| v as i32 * 4 + (size as i32 - map_side as i32) * 2)
+}
+
 impl SavedTopologyNode {
     fn island(
         map_side: u32,
@@ -67,12 +70,10 @@ impl SavedTopologyNode {
         poly_points: &mut Vec<[i32; 2]>,
         tags_pool: &mut Vec<&'static str>,
     ) -> Self {
-        let [left, top] = origin.map(|v| v as i32 * 4 - map_side as i32 * 2);
-        let side = (size * 4) as i32;
-        let x = left + side / 2;
-        let y = top + side / 2;
-        let right = left + side;
-        let bottom = top + side;
+        let [x, y] = island_center(map_side, origin, size);
+        let half = (size * 2) as i32;
+        let (left, right) = (x - half, x + half);
+        let (top, bottom) = (y - half, y + half);
         let poly_start = poly_points.len();
         poly_points.extend([[left, top], [right, top], [right, bottom], [left, bottom]]);
         let tags_start = tags_pool.len();
@@ -149,6 +150,9 @@ impl GroundPlacement {
     ) -> Result<u16> {
         // AddSquareTopology counts every story node, including loop connectors without tile IDs.
         let index = u16::try_from(self.node_names.len() + 1)?;
+        if id == crate::decode::HERMIT_ISLAND {
+            self.hermit_island = Some(island_center(side, origin, size).map(f64::from));
+        }
         if let Some(topology) = &mut self.topology {
             let mut points = Vec::new();
             let mut tags = Vec::new();
@@ -233,13 +237,7 @@ impl SavedTopology {
             if i != 0 {
                 out.push(',');
             }
-            out.push_str("{[\"c\"]=");
-            push_u64(out, c as u64);
-            out.push_str(",[\"n1\"]=");
-            push_u64(out, n1 as u64);
-            out.push_str(",[\"n2\"]=");
-            push_u64(out, n2 as u64);
-            out.push('}');
+            write!(out, "{{[\"c\"]={c},[\"n1\"]={n1},[\"n2\"]={n2}}}")?;
         }
 
         out.push_str("},[\"ids\"]={");
@@ -261,11 +259,11 @@ impl SavedTopology {
             // Count the node table, its fields and both centroid coordinates.
             let fields = 8 + node.island_fields().len();
             take_budget(budget, 1 + fields + 2 + poly.len() * 3 + tags.len())?;
-            out.push_str("{[\"area\"]=");
-            push_u64(out, u64::from(node.area));
-            out.push_str(",[\"c\"]=");
-            push_u64(out, node.colour as u64);
-            out.push_str(",[\"cent\"]={");
+            write!(
+                out,
+                "{{[\"area\"]={},[\"c\"]={},[\"cent\"]={{",
+                node.area, node.colour
+            )?;
             write_saved_f64(out, node.cent[0])?;
             out.push(',');
             write_saved_f64(out, node.cent[1])?;
@@ -278,11 +276,7 @@ impl SavedTopology {
                 if j != 0 {
                     out.push(',');
                 }
-                out.push('{');
-                push_i64(out, i64::from(px));
-                out.push(',');
-                push_i64(out, i64::from(py));
-                out.push('}');
+                write!(out, "{{{px},{py}}}")?;
             }
             out.push_str("},[\"tags\"]={");
             for (j, &tag) in tags.iter().enumerate() {
@@ -296,16 +290,13 @@ impl SavedTopology {
                 }
             }
             out.push_str("},[\"type\"]=");
-            push_u64(out, u64::from(node.kind));
+            write!(out, "{}", node.kind)?;
             if node.is_ocean_island {
                 out.push_str(",[\"validedges\"]={},[\"x\"]=");
             } else {
                 out.push_str(",[\"x\"]=");
             }
-            push_i64(out, i64::from(node.x));
-            out.push_str(",[\"y\"]=");
-            push_i64(out, i64::from(node.y));
-            out.push('}');
+            write!(out, "{},[\"y\"]={}}}", node.x, node.y)?;
         }
 
         out.push_str("},[\"overrides\"]=");
@@ -317,7 +308,7 @@ impl SavedTopology {
             if i != 0 {
                 out.push(',');
             }
-            push_i64(out, i64::from(d));
+            write!(out, "{d}")?;
         }
         out.push_str("}}");
         Ok(())

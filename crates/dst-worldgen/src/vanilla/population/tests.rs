@@ -25,6 +25,16 @@ struct Sample {
 }
 
 #[test]
+fn marshes_allow_mushrooms_but_exclude_flowers() {
+    for mushroom in ["red_mushroom", "green_mushroom", "blue_mushroom"] {
+        let choices = super::Choices::on_tile_entries([(mushroom, 1.0), ("flower", 1.0)], 8);
+        for roll in [0.0, 1.0] {
+            assert_eq!(choices.pick(&mut || roll), Some(mushroom));
+        }
+    }
+}
+
+#[test]
 fn whole_population_matches_native_order_counts_positions_and_next_word() -> Result<()> {
     let reference: Reference = crate::vanilla::tests::native_fixture();
     for sample in reference.population {

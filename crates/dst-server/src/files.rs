@@ -352,7 +352,7 @@ impl RoomReader {
         let source = self
             .read_text(relative)
             .with_context(|| format!("read {}", path.display()))?;
-        Ok(configuration::Ini::parse(&path, &source, ini_kind(relative))?.into_sections())
+        configuration::parse_room_ini(&path, &source)
     }
 
     /// Static data only: executable Lua produces an error here without affecting
@@ -872,7 +872,7 @@ fn validate_changes(
             );
         }
         if path.extension().is_some_and(|extension| extension == "ini") {
-            configuration::Ini::parse(path, contents, ini_kind(path))?;
+            configuration::parse_room_ini(path, contents)?;
         }
     }
     for path in removed {
@@ -925,7 +925,7 @@ pub fn render_ini(document: &IniDocument) -> Result<String> {
         }
         source.push('\n');
     }
-    configuration::Ini::parse(Path::new("configuration.ini"), &source, None)?;
+    configuration::parse_ini(Path::new("configuration.ini"), &source, None)?;
     Ok(source)
 }
 
@@ -934,14 +934,6 @@ pub fn render_lua_table(value: &Value) -> Result<String> {
     let source = format!("return {}\n", lua::render_literal(value)?);
     lua::parse_return_table(&source)?;
     Ok(source)
-}
-
-fn ini_kind(path: &Path) -> Option<bool> {
-    match path.file_name().and_then(OsStr::to_str) {
-        Some("cluster.ini") => Some(false),
-        Some("server.ini") => Some(true),
-        _ => None,
-    }
 }
 
 fn identifier(value: &str) -> bool {

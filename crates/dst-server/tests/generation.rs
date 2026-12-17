@@ -61,7 +61,7 @@ async fn configured_sources_share_one_projection_and_keep_zero_seeds() -> Result
     let Layer::Present(topology) = &shard.map.topology else {
         panic!("missing requested topology")
     };
-    assert_eq!(topology["overrides"].as_object().unwrap().len(), 196);
+    assert_eq!(topology["overrides"].as_object().unwrap().len(), 201);
     assert_eq!(topology["overrides"]["season_start"], "winter");
     let selected = shard.playable_snapshot.as_ref().unwrap();
     let saved = Save::open(&playable)

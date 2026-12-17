@@ -254,7 +254,6 @@ pub(crate) fn validate_context<'a>(
                 "dst.shard.name": shard,
                 "log.record.uid": "7ZZZZZZZZZZZZZZZZZZZZZZZZZ",
                 "dst.game.attempt.id": "7ZZZZZZZZZZZZZZZZZZZZZZZZZ",
-                "dst.room.attempt.id": "7ZZZZZZZZZZZZZZZZZZZZZZZZZ",
                 "dst.operation.id": "7ZZZZZZZZZZZZZZZZZZZZZZZZZ",
                 "dst.operation.parent_id": "7ZZZZZZZZZZZZZZZZZZZZZZZZZ",
                 "dst.operation.source": "agent_shutdown",

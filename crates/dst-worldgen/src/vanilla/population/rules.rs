@@ -1,4 +1,4 @@
-//! Stock room population with the default special event disabled.
+//! Stock room population with Hallowed Nights inactive.
 //! The arrays keep the insertion order of the Lua literals in map/rooms.
 use std::{collections::BTreeMap, sync::LazyLock};
 
@@ -265,13 +265,11 @@ pub(super) fn allows(prefab: &str, tile: u16) -> bool {
         "beequeenhive" => matches!(tile, 3..=5 | 7 | 8 | 31 | 263),
         "deerspawningground" => matches!(tile, 5 | 8),
         "beefalo" | "beehive" | "wasphive" => matches!(tile, 3 | 8),
-        "berrybush" | "berrybush_juicy" | "blue_mushroom" | "flower" | "green_mushroom"
-        | "red_mushroom" => matches!(tile, 3 | 4 | 8 | 31 | 263),
+        "berrybush" | "berrybush_juicy" | "flower" => matches!(tile, 3 | 4 | 8 | 31 | 263),
         "bullkelp_beachedroot" | "grass" => matches!(tile, 3 | 4 | 31 | 43 | 263),
         "carrot_planted" => matches!(tile, 3..=5 | 8 | 31 | 263),
-        "deciduoustree" | "evergreen" | "evergreen_sparse" | "moon_tree" | "twiggytree" => {
-            matches!(tile, 3 | 4 | 31 | 263)
-        }
+        "blue_mushroom" | "green_mushroom" | "red_mushroom" | "deciduoustree" | "evergreen"
+        | "evergreen_sparse" | "moon_tree" | "twiggytree" => matches!(tile, 3 | 4 | 31 | 263),
         "driftwood_log" => matches!(tile, 3 | 43),
         "flint" | "rock1" | "rock2" => tile == 43,
         "marsh_bush" | "marsh_tree" | "pond" | "pond_mos" => matches!(tile, 3 | 263),

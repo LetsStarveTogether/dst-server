@@ -14,21 +14,8 @@ import time
 from contextlib import suppress
 from pathlib import Path
 
-
-def executable(directory: Path, name: str, body: str) -> Path:
-    path = directory / name
-    path.write_text(
-        f"#!{sys.executable}\n"
-        "import json, os, pathlib, sys, time\n"
-        "path = pathlib.Path(sys.argv[0])\n"
-        "path.with_suffix('.args').write_text(json.dumps(sys.argv[1:]))\n"
-        "tmp = path.with_suffix(f'.{os.getpid()}.tmp')\n"
-        "tmp.write_text(str(os.getpid()))\n"
-        "tmp.replace(path.with_suffix('.pid'))\n" + body,
-        encoding="utf-8",
-    )
-    path.chmod(0o755)
-    return path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _check_helpers import log_executable, run_cli
 
 
 def command(*arguments: str) -> list[str]:
@@ -63,7 +50,7 @@ else:
 
 
 def check_journal(directory: Path) -> None:
-    reader = executable(directory, "journal", JOURNAL)
+    reader = log_executable(directory, "journal", JOURNAL)
     query = {
         "limit": 1,
         "direction": "forward",
@@ -72,7 +59,7 @@ def check_journal(directory: Path) -> None:
         "namespace": "games",
         "grep": "--literal",
     }
-    result = subprocess.run(
+    result = run_cli(
         command(
             "journal",
             "--executable",
@@ -83,10 +70,7 @@ def check_journal(directory: Path) -> None:
             "--query",
             "-",
         ),
-        input=json.dumps(query),
-        text=True,
-        capture_output=True,
-        check=False,
+        stdin=json.dumps(query),
         timeout=10,
     )
     assert result.returncode == 0, result.stderr
@@ -138,7 +122,7 @@ def check_journal(directory: Path) -> None:
 
 
 def check_history(directory: Path) -> None:
-    reader = executable(
+    reader = log_executable(
         directory,
         "history",
         """
@@ -179,17 +163,13 @@ for n, player in enumerate(('other', 'KU_a.b'), start=1):
     )
 
     def page(*extra: str) -> dict:
-        result = subprocess.run(
-            [*args, *extra], capture_output=True, text=True, check=True, timeout=10
-        )
+        result = run_cli([*args, *extra], check=True, timeout=10)
         return json.loads(result.stdout)
 
     first = page()
     assert first["has_more"]
     assert first["checkpoint"]["cursor"] == "1"
-    unbound = subprocess.run(
-        [*args, "--cursor", "1"], capture_output=True, check=False, timeout=10
-    )
+    unbound = run_cli([*args, "--cursor", "1"], timeout=10)
     assert unbound.returncode != 0
     assert first["observations"] == []
     assert first["candidates_read"] == 1
@@ -203,7 +183,7 @@ for n, player in enumerate(('other', 'KU_a.b'), start=1):
 
 
 def check_netdata(directory: Path) -> None:
-    reader = executable(
+    reader = log_executable(
         directory,
         "otel-plugin",
         """
@@ -227,7 +207,7 @@ print('matched=5 returned=1 window=1..2', file=sys.stderr)
         }),
         encoding="utf-8",
     )
-    result = subprocess.run(
+    result = run_cli(
         command(
             "telemetry",
             f"@{query}",
@@ -240,9 +220,6 @@ print('matched=5 returned=1 window=1..2', file=sys.stderr)
             "--concurrency",
             "2",
         ),
-        capture_output=True,
-        text=True,
-        check=False,
         timeout=10,
     )
     assert result.returncode == 0, result.stderr
@@ -264,7 +241,7 @@ print('matched=5 returned=1 window=1..2', file=sys.stderr)
 
 
 def check_structured_search(directory: Path) -> None:
-    reader = executable(
+    reader = log_executable(
         directory,
         "projected",
         """
@@ -354,9 +331,7 @@ print('matched=5 returned=4 window=1..2', file=sys.stderr)
             str(reader),
             *extra,
         )
-        result = subprocess.run(
-            args, capture_output=True, text=True, check=False, timeout=10
-        )
+        result = run_cli(args, timeout=10)
         assert result.returncode == status, result.stderr
         return json.loads(result.stdout)
 
@@ -411,7 +386,7 @@ print('matched=5 returned=4 window=1..2', file=sys.stderr)
 
     request["since"] = "2016-12-31T23:59:60.2Z"
     request["until"] = "2017-01-01T00:00:01Z"
-    invalid = subprocess.run(
+    invalid = run_cli(
         command(
             "telemetry",
             "--structured",
@@ -419,9 +394,6 @@ print('matched=5 returned=4 window=1..2', file=sys.stderr)
             "--executable",
             str(reader),
         ),
-        capture_output=True,
-        text=True,
-        check=False,
         timeout=10,
     )
     assert invalid.returncode == 1
@@ -429,7 +401,7 @@ print('matched=5 returned=4 window=1..2', file=sys.stderr)
 
 
 def check_cancelled_queries(directory: Path) -> None:
-    reader = executable(directory, "hanging", "time.sleep(60)\n")
+    reader = log_executable(directory, "hanging", "time.sleep(60)\n")
     marker = reader.with_suffix(".pid")
     for options in (("journal",), ("telemetry", '{"since":1}')):
         for stop in (signal.SIGINT, signal.SIGTERM):

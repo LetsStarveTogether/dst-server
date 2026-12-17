@@ -1,6 +1,6 @@
 # Native World Generation Parity
 
-Run the [parity check](../tests/rust/native_parity.py) on Linux with the official dedicated server for build 765779.
+Run the [parity check](../tests/rust/native_parity.py) on Linux with the official dedicated server for build 768513.
 Use a trusted installation with its matching scripts and a new output directory.
 The SDK works in disposable offline clusters and publishes both sets of first saves under the output directory.
 
@@ -23,9 +23,9 @@ No saved output from a previous run serves as a reference.
 
 - `defaults` omits the source and generates `Master` with seed 694927 and `Caves` with seed 4827569.
   Both maps must measure 425 × 425 tiles.
-  The check compares every setting with the [client menu](../crates/dst-worldgen/src/vanilla/menu-765779.json)
+  The check compares every setting with the [client menu](../crates/dst-worldgen/src/vanilla/menu-768513.json)
   and the stock location defaults.
-  The forest saves 196 settings and the secondary cave saves 126 because the master controls season lengths.
+  The forest saves 201 settings and the secondary cave saves 134 because the master controls season lengths.
 - `winter` changes only the starting season on the surface.
   The first saves must contain winter above ground and autumn underground.
   The running cave can synchronize with the master later.
