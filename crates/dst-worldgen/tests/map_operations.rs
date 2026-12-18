@@ -1,18 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dst_worldgen::{
-    FieldDifference, GridLayer, ImageFormat, ImageOrigin, Layer, MapEntity, MapFields, MapOrigin,
-    MapView, PatchTiles, RenderOptions, TerrainRegion, TilePatch,
+    FieldDifference, GridLayer, ImageFormat, ImageOrigin, Layer, MapEntity, MapFields, MapLayer,
+    MapOrigin, MapView, PatchTiles, RenderOptions, Road, TerrainRegion, TilePatch,
 };
-
-fn portal() -> MapEntity {
-    MapEntity {
-        x: 6.0,
-        z: -2.0,
-        id: None,
-        target: None,
-    }
-}
 
 #[test]
 fn aligned_rectangles_report_coordinates_in_the_left_grid() {
@@ -82,16 +73,29 @@ fn removing_an_initial_loop_node_invalidates_raw_node_numbers_in_the_same_sessio
 }
 
 #[test]
-fn an_odd_size_map_uses_one_coordinate_system_and_previews_only_the_patch() {
+fn previews_keep_terrain_and_overlays_together_with_positive_z_up() -> anyhow::Result<()> {
+    let portal = MapEntity {
+        x: 4.0,
+        z: 0.0,
+        id: None,
+        target: None,
+    };
+    let road = Road {
+        weight: 3.0,
+        points: vec![[-8.0, -8.0], [3.0, -8.0], [3.0, -2.0], [0.0, 0.0]],
+    };
     let map = MapView {
         width: 5,
         height: 3,
-        tiles: vec![2; 15],
+        tiles: vec![42, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
         tile_names: BTreeMap::from([(2, "GRASS".into()), (42, "MARSH".into())]),
-        entities: BTreeMap::from([("portal".into(), Layer::Present(vec![portal()]))]),
+        entities: BTreeMap::from([("portal".into(), Layer::Present(vec![portal]))]),
+        roads: Layer::Present(BTreeMap::from([(1, road)])),
         ..MapView::default()
     };
     let mut options = RenderOptions {
+        scale: Some(1),
+        layers: Some([MapLayer::Roads].into()),
         prefabs: BTreeSet::from(["portal".into()]),
         patch: Some(TilePatch {
             x: 1,
@@ -105,28 +109,116 @@ fn an_odd_size_map_uses_one_coordinate_system_and_previews_only_the_patch() {
         }),
         ..RenderOptions::default()
     };
-    let png = image::load_from_memory(&map.render(ImageFormat::Png, &options).unwrap())
-        .unwrap()
-        .to_rgb8();
-    assert_eq!(png.get_pixel(4, 1).0, [221, 62, 46]);
-    assert_eq!(png.get_pixel(1, 2).0, png.get_pixel(2, 2).0);
-    assert_ne!(png.get_pixel(1, 2).0, png.get_pixel(0, 2).0);
-    assert_eq!(map.tiles, vec![2; 15]);
-    let svg = String::from_utf8(map.render(ImageFormat::Svg, &options).unwrap()).unwrap();
-    assert!(svg.contains(r#"data-tile-id="42""#));
-    assert!(svg.contains(r#"<rect x="4" y="1""#));
+    assert_eq!(map.world_to_image(0.0, 0.0), [12.0, 4.0]);
+    let png = image::load_from_memory(&map.render(ImageFormat::Png, &options)?)?.to_rgb8();
+    assert_eq!(png.dimensions(), (20, 12));
+    assert_eq!(png.get_pixel(16, 3).0, [221, 62, 46]); // portal on a tile boundary
+    assert!((4..=15).all(|x| png.get_pixel(x, 11).0 == [215, 189, 139]));
+    assert_eq!(png.get_pixel(12, 3).0, [215, 189, 139]); // diagonal ends on the origin
+    assert_eq!(png.get_pixel(0, 11).0, [112, 80, 107]); // original marsh
+    assert_eq!(png.get_pixel(4, 0), png.get_pixel(0, 11)); // patch in native row 2
+    assert_eq!(png.get_pixel(11, 3), png.get_pixel(0, 11));
+    assert_eq!(png.get_pixel(11, 4).0, [113, 152, 73]);
+    assert_eq!(map.tiles[11], 2);
+
+    assert!(map.render(ImageFormat::Svg, &options).is_err());
+    options.scale = None;
+    let jpeg = map.render(ImageFormat::Jpeg, &options)?;
+    assert!(ImageOrigin::read(&jpeg)?.preview_patch);
+    assert_eq!(
+        image::load_from_memory(&jpeg)?.to_rgb8().dimensions(),
+        (20, 12)
+    );
+
+    let svg = String::from_utf8(map.render(ImageFormat::Svg, &options)?)?;
+    assert!(svg.contains(r#"width="20" height="12" viewBox="0 0 20 12""#));
+    assert!(svg.contains(r#"transform="scale(4)""#));
+    assert!(svg.contains("M1 0h2v1h-2z"));
+    assert!(svg.contains(r#"points="4,12 15,12 15,6 12,4"#));
+    assert!(svg.contains(r#"<rect x="15.5" y="3.5""#));
     assert!(!svg.contains("<metadata"));
     assert!(MapView::from_svg(svg.as_bytes()).is_err());
-    let jpeg = image::load_from_memory(&map.render(ImageFormat::Jpeg, &options).unwrap()).unwrap();
-    assert_eq!((jpeg.width(), jpeg.height()), (5, 3));
     options.embed_map = true;
-    let embedded = map.render(ImageFormat::Svg, &options).unwrap();
-    assert!(ImageOrigin::read(&embedded).unwrap().preview_patch);
-    assert_eq!(MapView::from_svg(&embedded).unwrap(), map);
+    let embedded = map.render(ImageFormat::Svg, &options)?;
+    assert!(ImageOrigin::read(&embedded)?.preview_patch);
+    assert_eq!(MapView::from_svg(&embedded)?, map);
     assert!(map.render(ImageFormat::Png, &options).is_err());
     options.embed_map = false;
+    for scale in [0, 600, u32::MAX] {
+        assert!(
+            map.render(
+                ImageFormat::Png,
+                &RenderOptions {
+                    scale: Some(scale),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+    }
     options.patch.as_mut().unwrap().y = 3;
     assert!(map.render(ImageFormat::Png, &options).is_err());
+    Ok(())
+}
+
+#[test]
+fn overlays_keep_world_positions_inside_a_single_tile() -> anyhow::Result<()> {
+    let entity = |x, z| MapEntity {
+        x,
+        z,
+        id: None,
+        target: None,
+    };
+    let map = MapView {
+        width: 1,
+        height: 1,
+        tiles: vec![2],
+        tile_names: BTreeMap::from([(2, "GRASS".into())]),
+        entities: BTreeMap::from([(
+            "tree".into(),
+            Layer::Present(vec![entity(-3.75, -0.25), entity(-0.75, -2.25)]),
+        )]),
+        roads: Layer::Present(BTreeMap::from([(
+            1,
+            Road {
+                weight: 3.0,
+                points: vec![[-2.75, -3.5], [-2.75, -0.5]],
+            },
+        )])),
+        ..Default::default()
+    };
+    let render = |scale| -> anyhow::Result<_> {
+        let options = RenderOptions {
+            scale: Some(scale),
+            prefabs: BTreeSet::from(["tree".into()]),
+            layers: Some([MapLayer::Roads].into()),
+            ..Default::default()
+        };
+        Ok(image::load_from_memory(&map.render(ImageFormat::Png, &options)?)?.to_rgb8())
+    };
+    let base = render(1)?;
+    assert_eq!(base.dimensions(), (4, 4));
+    assert_eq!(base.get_pixel(0, 0).0, [221, 62, 46]);
+    assert_eq!(base.get_pixel(3, 2).0, [221, 62, 46]);
+    assert_eq!(base.get_pixel(3, 3).0, [113, 152, 73]);
+    let zoom = render(4)?;
+    assert_eq!(zoom.dimensions(), (16, 16));
+    assert_eq!(zoom.get_pixel(3, 8).0, [215, 189, 139]);
+    assert_eq!(zoom.get_pixel(14, 10).0, [221, 62, 46]);
+    assert_eq!(zoom.get_pixel(15, 11).0, [113, 152, 73]);
+    Ok(())
+}
+
+#[test]
+fn dock_post_projects_inside_its_native_tile() {
+    // Seed 694927. GetTileCoordsAtPoint(392.2, 0, 554) returns (311, 351).
+    let map = MapView {
+        width: 425,
+        height: 425,
+        ..Default::default()
+    };
+    let [x, y] = map.world_to_image(392.2, 554.0);
+    assert_eq!((x as u32 / 4, y as u32 / 4), (311, 425 - 1 - 351));
 }
 
 #[test]
@@ -193,8 +285,7 @@ fn renamed_numeric_tiles_and_renumbered_wormhole_guids_keep_their_meaning() {
     let mut right = view([2, 1], [11, 88]);
     right.tiles[1] = 1;
     let fields = MapFields {
-        prefabs: BTreeSet::from(["wormhole".into()]),
-        roads: true,
+        layers: Some([MapLayer::Navigation].into()),
         ..MapFields::default()
     };
     let diff = left.compare(&right, &fields).unwrap();
@@ -226,4 +317,97 @@ fn renamed_numeric_tiles_and_renumbered_wormhole_guids_keep_their_meaning() {
             removed: 1
         }
     );
+}
+
+#[test]
+fn map_layers_share_presets_and_connect_only_reciprocal_passages() -> anyhow::Result<()> {
+    let point = |x, id, target| MapEntity {
+        x,
+        z: 0.0,
+        id,
+        target,
+    };
+    let map = MapView {
+        width: 24,
+        height: 8,
+        tiles: vec![2; 24 * 8],
+        tile_names: BTreeMap::from([(2, "GRASS".into())]),
+        hermit_island: Some([-32.0, 0.0]),
+        entities: BTreeMap::from([
+            (
+                "wormhole".into(),
+                Layer::Present(vec![
+                    point(-16.0, Some(5), Some(8)),
+                    point(16.0, Some(8), Some(5)),
+                    point(32.0, Some(9), Some(5)),
+                ]),
+            ),
+            (
+                "hermithouse".into(),
+                Layer::Present(vec![point(0.0, None, None)]),
+            ),
+            (
+                "pighouse".into(),
+                Layer::Present(vec![point(40.0, None, None)]),
+            ),
+        ]),
+        ..Default::default()
+    };
+    let svg = |options: &RenderOptions| -> anyhow::Result<_> {
+        Ok(String::from_utf8(map.render(ImageFormat::Svg, options)?)?)
+    };
+    let mut options = RenderOptions::default();
+    let standard = svg(&options)?;
+    assert!(standard.contains(r#"data-prefab="hermit_island""#));
+    assert!(standard.contains(r#"id="wormholes""#));
+    assert!(!standard.contains("hermithouse") && !standard.contains("pighouse"));
+    assert!(!standard.contains("<polyline"));
+    options.layers = Some([MapLayer::Default, MapLayer::Wormholes].into());
+    options.prefabs.insert("wormhole".into());
+    assert_eq!(standard, svg(&options)?);
+    options.exclude.insert(MapLayer::Wormholes);
+    options.layers = Some([MapLayer::Connections, MapLayer::Ocean].into());
+    let connected = svg(&options)?;
+    assert!(connected.contains("hermit_island") && !connected.contains("wormhole"));
+    assert_eq!(connected.matches("<polyline").count(), 1);
+    assert!(connected.contains(r#"points="34,14 66,14 "#));
+
+    options.layers = Some(BTreeSet::new());
+    assert!(!svg(&options)?.contains("data-prefab"));
+    options.prefabs.insert("hermithouse".into());
+    let named = svg(&options)?;
+    assert!(named.contains("hermithouse") && !named.contains("hermit_island"));
+    options.prefabs.insert("not_retained".into());
+    assert!(svg(&options).is_err());
+    options.prefabs.clear();
+    options.exclude.insert(MapLayer::Terrain);
+    assert!(svg(&options).is_err());
+    Ok(())
+}
+
+#[test]
+fn passage_numbers_survive_startup_id_changes() -> anyhow::Result<()> {
+    let render = |first, second| {
+        let mut pillars = Vec::new();
+        for (x, id) in [(-12.0, first), (12.0, second)] {
+            for (z, from, to) in [(-7.0, id, id + 1), (7.0, id + 1, id)] {
+                pillars.push(MapEntity {
+                    x,
+                    z,
+                    id: Some(from),
+                    target: Some(to),
+                });
+            }
+        }
+        MapView {
+            width: 10,
+            height: 8,
+            tiles: vec![2; 80],
+            entities: BTreeMap::from([("tentacle_pillar".into(), Layer::Present(pillars))]),
+            ..Default::default()
+        }
+        .render(ImageFormat::Png, &RenderOptions::default())
+    };
+    assert_eq!(render(20, 30)?, render(210, 110)?);
+    Ok(())
 }

@@ -7,7 +7,8 @@ A useful regression test fails when the visible result, saved data or process li
 
 Build the SDK with the stable Rust toolchain, Cap'n Proto and libarchive.
 The Lua suite also needs the checked out `dst-scripts/scripts` submodule, Lua 5.1 and LuaJIT.
-Install the Python development tools with `uv sync --locked --only-group dev` and install [cargo-nextest][nextest-install].
+Install `just` and [cargo-nextest][nextest-install].
+Run `uv sync --locked --only-group dev` for the Python development tools.
 
 During an edit, select the relevant Rust target or behavior.
 
@@ -16,13 +17,11 @@ cargo nextest run --locked -p dst-server -E 'binary(lua_data)'
 cargo nextest run --locked -p dst-server -E 'test(recovery)'
 ```
 
-Run the regular Rust and Lua suites with the same commands as CI.
+Run the SDK checks and test the packaged wheel as in CI.
+This rebuilds `dist/`.
 
 ```sh
-cargo nextest run --locked -p dst-server -p dst-worldgen --all-targets --profile ci
-cargo build --locked -p dst-server --bin dst-server --example rpc_fixture
-sh tests/consumer/check.sh
-uv run --locked --only-group dev pytest tests/lua
+just ci
 ```
 
 The [Rust consumer](../tests/consumer/src/lib.rs) has its own workspace and depends only on `dst-server`.
@@ -75,6 +74,10 @@ Point pytest at the scripts and executable extracted from the image.
 ```sh
 uv run --locked --only-group dev pytest tests/lua --scripts /tmp/native/source/scripts --binary /tmp/native/dst-server
 ```
+
+The typed settings follow the release menu.
+For the older Beta image, run the same command with `DST_IMAGE_TAG=beta-758848`.
+The older menu omits some release fields and uses custom overrides for the two extra `walrus` choices.
 
 Check the active Lua listeners for each gameplay profile and validate their event names and payloads through Rust.
 Exercise an accepted and a rejected action through the native component.

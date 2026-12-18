@@ -99,13 +99,13 @@ pub(super) fn from_files(files: &FileChanges) -> Result<VanillaRoom> {
 }
 
 pub(super) fn file_inis(files: &FileChanges) -> Result<configuration::RoomInis> {
-    let ini = |path: &Path, shard| -> Result<_> {
+    let ini = |path: &Path| -> Result<_> {
         let text = files
             .get(path)
             .with_context(|| format!("missing {}", path.display()))?;
-        Ok(configuration::Ini::parse(path, text, Some(shard))?.into_sections())
+        configuration::parse_room_ini(path, text)
     };
-    let cluster = ini(Path::new("cluster.ini"), false)?;
+    let cluster = ini(Path::new("cluster.ini"))?;
     let mut shards = BTreeMap::new();
     for path in files
         .keys()
@@ -115,7 +115,7 @@ pub(super) fn file_inis(files: &FileChanges) -> Result<configuration::RoomInis> 
             .parent()
             .and_then(Path::to_str)
             .context("invalid shard name")?;
-        shards.insert(name.to_owned(), ini(path, true)?);
+        shards.insert(name.to_owned(), ini(path)?);
     }
     Ok(configuration::RoomInis { cluster, shards })
 }

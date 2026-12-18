@@ -9,7 +9,7 @@ from collections import UserDict, UserList
 from collections.abc import Generator, Iterator
 from contextvars import ContextVar
 from pathlib import Path
-from struct import iter_unpack
+from struct import iter_unpack, unpack_from
 from typing import Literal
 from zipfile import ZipFile
 
@@ -209,7 +209,15 @@ async def check_preview(memory: MapView, expected_png: bytes) -> None:
         "game": "Don't Starve Together",
         "preview_patch": True,
     }
-    assert image.startswith(b"\x89PNG")
+    assert image == await memory.render("png", scale=1, options=PREVIEW)
+    assert unpack_from(">II", image, 16) == (8, 4)
+    scaled = await memory.render("png", scale=3, options=PREVIEW)
+    assert unpack_from(">II", scaled, 16) == (24, 12)
+    assert scaled == await memory.render("png", options={**PREVIEW, "scale": 3})
+    assert await read_image_origin(scaled) == await read_image_origin(image)
+    for scale in (0, -1, True, 0.5, 1.5):
+        with assert_raises(DstError, match="scale"):
+            await memory.render("png", scale=scale)  # ty: ignore[invalid-argument-type]
     for key in ("3", "03"):
         conflict = preview_options({3: "GRASS", key: "FOREST"})
         with assert_raises(DstError, match="duplicate" if key == "3" else None):
@@ -277,6 +285,38 @@ async def check_default_world(root: Path) -> None:
     cli = json.loads(await map_cli("generate-cave", str(seeds["Caves"])))
     assert cli["requested_seed"] == cave.requested_seed
     assert cli["map"]["width"] == cave.map.width
+    svg = await cave.map.render("svg")
+    assert b'data-prefab="atrium_gate"' in svg
+    assert b'data-prefab="tentacle_pillar_atrium"' in svg
+    assert b'data-prefab="cave_exit"' in svg
+    assert b'id="connections"' not in svg
+    paths = await cave.map.render("svg", layers=["connections"])
+    assert paths.count(b"<polyline") == 5
+    assert b"data-prefab" not in paths
+    assert await cave.map.render(
+        "svg", layers=[], prefabs=["pigking"]
+    ) == await cave.map.render("svg", layers=[])
+    surface = result.shards["Master"].map
+    default = await surface.render("svg")
+    for site in (
+        "moonbase",
+        "dragonfly_spawner",
+        "antlion_spawner",
+        "hermit_island",
+        "monkeyisland_portal",
+        "crabking_spawner",
+    ):
+        assert f'data-prefab="{site}"'.encode() in default
+    for hidden in (
+        "lava_pond",
+        "pighouse",
+        "moose_nesting_ground",
+        "deerspawningground",
+    ):
+        assert f'data-prefab="{hidden}"'.encode() not in default
+    bosses = await surface.render("svg", layers=["bosses"])
+    assert b'data-prefab="moose_nesting_ground"' in bosses
+    assert b'id="portals"' not in bosses
 
 
 async def check_generation(root: Path) -> None:
@@ -338,6 +378,41 @@ async def check_portable_map(
     assert await render_cli(
         root / "embedded.svg", root / "original.png"
     ) == await view.render("png")
+    jpeg = await render_cli(
+        path, root / "scaled.jpg", "--scale", "2", "--overlays", '{"scale":1}'
+    )
+    assert jpeg == await view.render("jpeg", options=b'{"scale":2}')
+    assert jpeg == await view.render("jpg", scale=2, options={"scale": 1})
+    assert jpeg != await view.render("jpeg")
+    selected = await render_cli(
+        path,
+        root / "selected.svg",
+        "--layers",
+        "default,structures",
+        "--exclude",
+        "roads",
+        "--prefabs",
+        "wormhole",
+    )
+    assert selected == await view.render(
+        "svg", layers=("default", "structures"), exclude=["roads"], prefabs=["wormhole"]
+    )
+    assert b'id="wormholes"' in selected
+    assert b'id="roads"' not in selected
+    assert await render_cli(
+        path, root / "terrain.jpg", "--layers", "terrain"
+    ) == await view.render("jpeg", layers=[])
+    with assert_raises(DstError, match="unknown variant"):
+        await view.render("png", layers=["bogus"])  # ty: ignore[invalid-argument-type]
+    await map_cli(
+        "render",
+        str(path),
+        "--output",
+        str(root / "scaled.cbor"),
+        "--scale",
+        "4",
+        error=b"Drawing options require image output",
+    )
 
 
 async def check_node_grid(original: Path, left: MapView, right: MapView) -> None:
@@ -455,7 +530,7 @@ async def check_menu_options(root: Path) -> None:
         playable=playable,
     )
     reopened = await asyncio.to_thread(ClusterConfig.from_dir, playable)
-    for name, season, count in (("Master", "winter", 196), ("Caves", "autumn", 126)):
+    for name, season, count in (("Master", "winter", 201), ("Caves", "autumn", 134)):
         shard = result.shards[name]
         selected = shard.playable_snapshot
         assert selected is not None
@@ -520,7 +595,7 @@ async def check_vanilla_room(root: Path) -> None:
     result = await generate(
         source=source, seeds=seeds, fields=fields, playable=playable
     )
-    assert all(shard.map.origin.build == "765779" for shard in result.shards.values())
+    assert all(shard.map.origin.build == "768513" for shard in result.shards.values())
     assert result.shards.keys() == seeds.keys()
     sessions = set()
     for name, seed in seeds.items():
@@ -711,6 +786,23 @@ async def check_configured_batch(root: Path) -> None:
     source = root / "roads"
     image = root / "roads.png"
     await asyncio.to_thread(write_room, source, "default")
+    output = root / "generated-maps"
+    for name, scale, error in (
+        ("invalid.svg", "2", b"scale requires PNG or JPEG output"),
+        ("invalid.png", "4096", b"image scale is too large"),
+    ):
+        await map_cli(
+            "generate-surface",
+            "694927",
+            "--maps",
+            str(output),
+            "--output",
+            str(root / name),
+            "--scale",
+            scale,
+            error=error,
+        )
+        assert not output.exists()
     await map_cli(
         "generate-surface",
         "12346",
@@ -718,8 +810,10 @@ async def check_configured_batch(root: Path) -> None:
         str(source),
         "--output",
         str(image),
-        "--overlays",
-        '{"roads":true}',
+        "--layers",
+        "roads",
+        "--scale",
+        "2",
     )
     generator = maps.Generator(source=source, fields={"roads": True})
     async with generator.generate_many([GenerateOptions.surface(12_346)] * 2) as batch:
@@ -730,7 +824,7 @@ async def check_configured_batch(root: Path) -> None:
         assert view.roads is not None
         assert len(view.roads) == 12
         assert await asyncio.to_thread(image.read_bytes) == await view.render(
-            "png", options={"roads": True}
+            "png", scale=2, layers=["roads"]
         )
         await asyncio.to_thread(source.rename, root / "moved")
         index, second = await anext(batch)

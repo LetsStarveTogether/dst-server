@@ -7,7 +7,7 @@ import json
 import resource
 import sys
 from collections import Counter
-from time import monotonic_ns, perf_counter
+from time import perf_counter
 from typing import Literal
 
 from dst_server import maps
@@ -18,14 +18,11 @@ async def measure(
     count: int,
     jobs: int,
     stage: maps.TerrainStage | Literal["complete"],
-    *,
-    completion_times: bool = False,
 ) -> dict:
     seeds = range(first, first + count)
     hashes = [b""] * count
     errors = {}
     attempts: Counter[int] = Counter()
-    finished = []
     start = perf_counter()
     batch = (
         maps.generate_many(
@@ -46,10 +43,7 @@ async def measure(
                     view = shard.map
                 else:
                     view = result
-                tiles = view.tiles
-                if completion_times:
-                    finished.append(monotonic_ns())
-                hashes[index] = hashlib.sha256(tiles).digest()
+                hashes[index] = hashlib.sha256(view.tiles).digest()
     seconds = perf_counter() - start
     report = {
         "stage": stage,
@@ -65,8 +59,6 @@ async def measure(
     }
     if stage == "complete":
         report["successes_by_attempt"] = dict(sorted(attempts.items()))
-    if completion_times:
-        report["success_monotonic_ns"] = finished
     return report
 
 
@@ -75,11 +67,6 @@ def main() -> None:
     parser.add_argument("--first", type=int, default=20000)
     parser.add_argument("--count", type=int, default=16)
     parser.add_argument("--jobs", type=int, default=1)
-    parser.add_argument(
-        "--completion-times",
-        action="store_true",
-        help="include the monotonic clock time of each successful grid, in nanoseconds",
-    )
     parser.add_argument(
         "--stage",
         choices=(
@@ -100,15 +87,7 @@ def main() -> None:
         or not 0 <= args.first < args.first + args.count <= 2**32
     ):
         parser.error("use a nonempty range of u32 seeds and at least one worker")
-    report = asyncio.run(
-        measure(
-            args.first,
-            args.count,
-            args.jobs,
-            args.stage,
-            completion_times=args.completion_times,
-        )
-    )
+    report = asyncio.run(measure(args.first, args.count, args.jobs, args.stage))
     json.dump(report, sys.stdout)
     sys.stdout.write("\n")
 
