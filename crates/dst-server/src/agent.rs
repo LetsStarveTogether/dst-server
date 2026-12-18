@@ -12,11 +12,11 @@ use std::{
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::{
     signal::unix::{Signal, SignalKind, signal},
     sync::{Notify, Semaphore, mpsc, oneshot, watch},
-    task::JoinSet,
+    task::{JoinSet, spawn_local},
     time::Instant,
 };
 
@@ -158,11 +158,8 @@ impl Controller {
         let policy = self.room.with_lock(|lock| {
             lock.update_state(|document| {
                 let (policy, _) = policy::decode(document)?;
-                recovery::upgrade(document)?;
+                recovery::decode(document)?;
                 policy.write_to(document)?;
-                if document.get("template").is_some_and(Value::is_null) {
-                    document.remove("template");
-                }
                 Ok(policy)
             })
             .with_context(|| {
@@ -175,9 +172,6 @@ impl Controller {
             .map_err(Into::into)
         })?;
         self.update_policy("agent_started", None, |lock, state| {
-            if state.has_legacy_activity() {
-                crate::configuration::launch_topology(lock)?;
-            }
             state.resume_after_restart(Utc::now())?;
             if policy.mod_auto_update {
                 Self::inspect_mod_setup(lock, &mut state.mods);
@@ -224,9 +218,7 @@ impl Controller {
                 Error::new(ErrorCode::NotReady, "Agent has not initialized room status")
             })?
         };
-        if status.phase == Phase::Stopped
-            && (control.recovery.closed.is_some() || control.maintenance.phase == ModPhase::Failed)
-        {
+        if status.phase == Phase::Stopped && control.maintenance.phase == ModPhase::Failed {
             status.phase = Phase::Failed;
         }
         Ok(GameStatus {
@@ -444,8 +436,14 @@ async fn recv_signal(termination: &mut Signal, interrupt: &mut Signal) {
 }
 
 /// Return the supervisor's exit status after reaping every game process.
-/// The outer LocalSet is shared with the Cap'n Proto server.
+/// Await this at the runtime entry point. The Agent drives its own local RPC tasks.
 pub async fn run(options: Options) -> Result<u8> {
+    tokio::task::LocalSet::new()
+        .run_until(run_local(options))
+        .await
+}
+
+async fn run_local(options: Options) -> Result<u8> {
     let mut termination = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let events = EventHub::default();
@@ -458,7 +456,8 @@ pub async fn run(options: Options) -> Result<u8> {
         options.driver,
         events.clone(),
         crate::telemetry::TelemetryConfig::for_agent(|name| std::env::var(name).ok())?,
-    )?;
+    )
+    .await?;
     if let Some(ports) = std::env::var_os(crate::deployment::PUBLISHED_PORTS_ENV) {
         let ports = ports
             .to_str()
@@ -477,12 +476,17 @@ pub async fn run(options: Options) -> Result<u8> {
     let controller = Controller::new(room.clone());
     controller.initialize()?;
     let monitor_controller = controller.clone();
-    let mut monitor_task = tokio::spawn(async move {
+    let mut monitor_task = spawn_local(async move {
         let client = crate::mods::proxy_from_env()
+            .and_then(|proxy| {
+                crate::SteamClient::new_with(crate::steam::SteamConfig {
+                    proxy: proxy.map(crate::Proxy::Url),
+                    ..Default::default()
+                })
+            })
             .map_err(|_| {
                 crate::steam::Error::Transport(crate::steam::TransportError::Configuration)
-            })
-            .and_then(|proxy| crate::steam::SteamClient::with_explicit_proxy(proxy.as_deref()));
+            });
         let mut interval = tokio::time::interval(crate::mods::monitor::INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -496,9 +500,10 @@ pub async fn run(options: Options) -> Result<u8> {
     let (dispatch, mut requests) = mpsc::channel::<rpc::Incoming>(64);
     let (shutdown, receive_shutdown) = oneshot::channel();
     let server_socket = socket.clone();
-    let mut server = tokio::task::spawn_local(async move {
-        rpc::serve(&server_socket, dispatch, events, receive_shutdown).await
-    });
+    let mut server =
+        spawn_local(
+            async move { rpc::serve(&server_socket, dispatch, events, receive_shutdown).await },
+        );
     let mut room_changes = room.watch();
     let mut requested_exit = controller.exit.subscribe();
     let mut workers = JoinSet::new();
@@ -513,7 +518,7 @@ pub async fn run(options: Options) -> Result<u8> {
     loop {
         if policy_pending && policy_task.is_none() {
             let controller = controller.clone();
-            policy_task = Some(tokio::spawn(async move { controller.tick().await }));
+            policy_task = Some(spawn_local(async move { controller.tick().await }));
             policy_pending = false;
         }
         tokio::select! {

@@ -83,7 +83,7 @@ class Fixture:
         # Keep PID 1 alive after killing the Agent so OCI container teardown
         # cannot hide a missing native parent monitor or unreaped descendants.
         command = (
-            "/test/dst-server agent --cluster /cluster --offline --profile play "
+            "/test/dst-server agent --cluster /cluster --offline "
             f">/cluster/acceptance-agent-{self.boot}.log 2>&1 & "
             f"wait $!; printf '%s\\n' $? >/cluster/acceptance-exit-{self.boot}; "
             "exec sleep infinity"
@@ -194,7 +194,7 @@ class Fixture:
         )
         assert native_processes(self.init_pid) == {}
         control = json.loads((self.cluster / ".dst-server.json").read_text())
-        assert "agent_run" not in control and not control.get("recovery"), control
+        assert not control.get("recovery"), control
         return {
             "agent_pid": agents[0],
             "game_pids": games,

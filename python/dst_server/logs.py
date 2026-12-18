@@ -17,7 +17,7 @@ from ._native import (
     NETDATA_CONCURRENCY,
     NETDATA_LIMIT,
 )
-from ._records import Record, error
+from ._records import Record, _utc, error
 lazy from . import _native, history
 lazy from ._native import JournalCursorError, LogProcessError
 
@@ -36,13 +36,6 @@ __all__ = [
 ]
 
 
-def _utc(value: datetime) -> datetime:
-    if value.utcoffset() is None:
-        message = "log query datetimes must include a timezone"
-        raise error(code="invalid", message=message)
-    return value.astimezone(UTC)
-
-
 @dataclass(frozen=True, slots=True)
 class JournalQuery(Record):
     """Queries default to 100 recent records. Following starts at the live tail."""
@@ -55,7 +48,7 @@ class JournalQuery(Record):
     namespace: str | None = None
     grep: str | None = None
 
-    def to_native(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         value = asdict(self)
         if (
             isinstance(self.since, datetime)
@@ -67,7 +60,10 @@ class JournalQuery(Record):
         for name in ("since", "until"):
             if isinstance(value[name], datetime):
                 value[name] = _utc(value[name]).strftime("%Y-%m-%d %H:%M:%S.%f UTC")
-        return {key: item for key, item in value.items() if item is not None}
+        return value
+
+    def to_native(self) -> dict[str, Any]:
+        return {key: item for key, item in self.to_dict().items() if item is not None}
 
 
 @dataclass(frozen=True, slots=True)

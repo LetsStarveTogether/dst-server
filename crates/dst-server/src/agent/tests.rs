@@ -3,10 +3,27 @@ use crate::{
     policy::{Action, Inputs, ModSource, StopReason},
     settings::ClusterConfig,
 };
+use serde_json::Value;
 use std::{fs, os::unix::fs::MetadataExt};
 
 fn room_request(request: Request) -> Envelope {
     Envelope::new(Target::Room, request).unwrap()
+}
+
+#[track_caller]
+fn assert_room_busy(room: &Arc<Room>) {
+    use futures::FutureExt;
+    let request = Envelope::new(
+        Target::Shard("Master".into()),
+        Request::Evaluate {
+            source: "true".into(),
+        },
+    )
+    .unwrap();
+    let Some(Err(error)) = room.invoke(request).now_or_never() else {
+        panic!("a competing mutation must be rejected immediately")
+    };
+    assert_eq!(error.code, ErrorCode::Busy);
 }
 
 fn configure_request(configuration: &Value) -> Envelope {
@@ -40,6 +57,7 @@ async fn queries_read_the_open_room_while_a_writer_holds_its_lock() {
         EventHub::default(),
         Default::default(),
     )
+    .await
     .unwrap();
     let controller = test_controller(room.clone());
     fs::rename(&cluster, directory.path().join("moved")).unwrap();
@@ -109,6 +127,7 @@ async fn room_replacement_keeps_configuration_on_the_open_room_and_blocks_launch
         EventHub::default(),
         Default::default(),
     )
+    .await
     .unwrap();
     let topology = room.launch_topology().unwrap();
     fs::rename(&cluster, &moved).unwrap();
@@ -160,11 +179,7 @@ async fn request_history_survives_wait_timeout_and_keeps_start_parent_and_privac
             ..Default::default()
         };
         let (_directory, _cluster, controller) = running_controller_with(telemetry).await;
-        let mut events = controller
-            .room
-            .local_log()
-            .events
-            .subscribe_for_test(crate::rpc::StreamKind::Lifecycle);
+        let mut events = controller.room.lifecycle_events();
         let error = controller
             .invoke(Envelope {
                 target: Target::Shard("Master".into()),
@@ -232,7 +247,7 @@ async fn request_history_survives_wait_timeout_and_keeps_start_parent_and_privac
         controller.stop(None, None, None).await.unwrap();
         let mut configuration = controller
             .room
-            .with_lock(|lock| Ok(ClusterConfig::load(lock)?.into_value()))
+            .with_lock(|lock| Ok(ClusterConfig::load(lock)?.to_value()))
             .unwrap();
         configuration["settings"]["cluster_name"] = json!("PRIVATE_CONFIGURATION_TOKEN");
         controller
@@ -336,11 +351,7 @@ async fn request_history_survives_wait_timeout_and_keeps_start_parent_and_privac
 async fn policy_interruption_finishes_its_parent_before_the_retained_room_result() {
     let (_directory, _cluster, controller) = running_controller().await;
     let action = enable_idle_regeneration(&controller).await;
-    let mut events = controller
-        .room
-        .local_log()
-        .events
-        .subscribe_for_test(crate::rpc::StreamKind::Lifecycle);
+    let mut events = controller.room.lifecycle_events();
     let running = controller.clone();
     let interrupted = controller.interrupted.subscribe();
     let task = tokio::spawn(async move { running.action(action, interrupted).await });
@@ -385,11 +396,7 @@ async fn health_cleanup_keeps_its_parent_and_first_trigger_when_tick_is_aborted(
         controller.health_generations(),
         Instant::now() - Duration::from_secs(301),
     ));
-    let mut events = controller
-        .room
-        .local_log()
-        .events
-        .subscribe_for_test(crate::rpc::StreamKind::Lifecycle);
+    let mut events = controller.room.lifecycle_events();
     let running = controller.clone();
     let tick = tokio::spawn(async move { running.tick().await });
     let mut records = Vec::new();
@@ -549,6 +556,7 @@ async fn reopened_controller(retryable: bool) -> (tempfile::TempDir, PathBuf, Ar
         EventHub::default(),
         Default::default(),
     )
+    .await
     .unwrap();
     assert!(room.driver_states().is_empty());
     (directory, cluster, test_controller(room))
@@ -619,13 +627,11 @@ async fn new_room_maintenance_and_stop_preserve_the_previous_run() {
                 _ => unreachable!(),
             }
             let after = controller.room.with_lock(|lock| lock.read_state()).unwrap();
-            for key in ["agent_run", "recovery"] {
-                assert_eq!(
-                    after.get(key),
-                    before.get(key),
-                    "{operation}, retryable={retryable}"
-                );
-            }
+            assert_eq!(
+                after.get("recovery"),
+                before.get("recovery"),
+                "{operation}, retryable={retryable}"
+            );
             assert!(!cluster.join("Master/catalog-calls").exists());
             controller.room.close_telemetry().await.unwrap();
         }
@@ -659,7 +665,6 @@ async fn catalog_cancellation_preserves_unowned_run() {
         assert!(starting.await.unwrap().unwrap_err().is_shutdown());
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         let after = controller.room.with_lock(|lock| lock.read_state()).unwrap();
-        assert_eq!(after.get("agent_run"), before.get("agent_run"));
         assert_eq!(after["recovery"], before["recovery"]);
         controller.room.close_telemetry().await.unwrap();
     }
@@ -841,7 +846,10 @@ async fn service_cancellation_after_rollback_cannot_rearm_it_across_reopen() {
         .room
         .with_lock(|lock| {
             lock.update_state(|doc| {
-                doc.insert("recovery".into(), json!({"used":true}));
+                doc.insert(
+                    "recovery".into(),
+                    json!({"phase":"used","shards":["Master","Caves"]}),
+                );
                 Ok(())
             })
         })
@@ -899,6 +907,7 @@ async fn service_cancellation_after_rollback_cannot_rearm_it_across_reopen() {
         EventHub::default(),
         Default::default(),
     )
+    .await
     .unwrap();
     let controller = test_controller(room);
     controller.recover(None).await.unwrap();
@@ -1031,11 +1040,7 @@ async fn accepted_stop_intents_survive_service_shutdown_before_the_worker_runs()
     for request in stopping_requests(None) {
         let (_directory, cluster, controller) = running_controller().await;
         let updating = matches!(request, Request::UpdateMods { .. });
-        let mut records = controller
-            .room
-            .local_log()
-            .events
-            .subscribe_for_test(crate::rpc::StreamKind::Lifecycle);
+        let mut records = controller.room.lifecycle_events();
         let mut invocation = Box::pin(controller.invoke(room_request(request)));
         assert!(futures::poll!(&mut invocation).is_pending());
         let accepted = controller
@@ -1198,22 +1203,7 @@ async fn accepted_stop_requests_own_room_resources_before_child_admission() {
         let restart = matches!(request, Request::Restart { .. });
         let mut invocation = Box::pin(controller.invoke(room_request(request)));
         assert!(futures::poll!(&mut invocation).is_pending());
-        let mut competing = Box::pin(
-            controller.room.invoke(
-                Envelope::new(
-                    Target::Shard("Master".into()),
-                    Request::Evaluate {
-                        source: "true".into(),
-                    },
-                )
-                .unwrap(),
-            ),
-        );
-        let std::task::Poll::Ready(Err(error)) = futures::poll!(&mut competing) else {
-            panic!("a retained parent must already own Room mutation")
-        };
-        assert_eq!(error.code, ErrorCode::Busy);
-        drop(competing);
+        assert_room_busy(&controller.room);
         let response = tokio::time::timeout(Duration::from_secs(3), invocation)
             .await
             .unwrap()
@@ -1247,11 +1237,7 @@ async fn accepted_stop_requests_own_room_resources_before_child_admission() {
 async fn direct_room_kill_interrupts_a_stop_reserved_before_child_admission() {
     for request in stopping_requests(None) {
         let (_directory, _cluster, controller) = running_controller().await;
-        let mut records = controller
-            .room
-            .local_log()
-            .events
-            .subscribe_for_test(crate::rpc::StreamKind::Lifecycle);
+        let mut records = controller.room.lifecycle_events();
         let mut invocation = Box::pin(controller.invoke(room_request(request)));
         assert!(futures::poll!(&mut invocation).is_pending());
         let parent = controller
@@ -1312,11 +1298,7 @@ async fn rejected_stop_requests_do_not_publish_acceptance_or_clear_pending_start
         let pending = OperationContext::new(Source::Rpc, Layer::Request, None);
         *controller.pending_start.lock().unwrap() = Some(pending.clone());
         let previous = controller.operations.lock().unwrap().clone();
-        let mut records = controller
-            .room
-            .local_log()
-            .events
-            .subscribe_for_test(crate::rpc::StreamKind::Lifecycle);
+        let mut records = controller.room.lifecycle_events();
         let permit = (scenario == "controller_busy")
             .then(|| controller.mutation.clone().try_acquire_owned().unwrap());
         let mut room_work = if scenario == "room_busy" {
@@ -1428,11 +1410,7 @@ async fn busy_controller_requests_preserve_an_existing_room_stop_notice() {
     let (_directory, cluster, controller) = running_controller().await;
     let hold = cluster.join("Master/hold-announce");
     fs::write(&hold, "").unwrap();
-    let mut records = controller
-        .room
-        .local_log()
-        .events
-        .subscribe_for_test(crate::rpc::StreamKind::Lifecycle);
+    let mut records = controller.room.lifecycle_events();
     let notice = model::Countdown {
         template: "original {remaining}".into(),
         delay: 0.15,
@@ -1580,22 +1558,7 @@ async fn dropping_the_caller_keeps_the_accepted_stop_owned_through_handoff() {
         .clone()
         .unwrap();
     drop(invocation);
-    let mut competing = Box::pin(
-        controller.room.invoke(
-            Envelope::new(
-                Target::Shard("Master".into()),
-                Request::Evaluate {
-                    source: "true".into(),
-                },
-            )
-            .unwrap(),
-        ),
-    );
-    let std::task::Poll::Ready(Err(error)) = futures::poll!(&mut competing) else {
-        panic!("caller cancellation must not release the retained reservation")
-    };
-    assert_eq!(error.code, ErrorCode::Busy);
-    drop(competing);
+    assert_room_busy(&controller.room);
     wait_for(|| {
         controller.mutation.available_permits() == 1
             && controller
@@ -1720,22 +1683,7 @@ async fn cancelling_parent_wait_after_handoff_preserves_child_ownership_and_noti
         .interrupted
         .send_modify(|revision| *revision += 1);
     assert_eq!(invocation.await.unwrap_err().code, ErrorCode::Unknown);
-    let mut competing = Box::pin(
-        controller.room.invoke(
-            Envelope::new(
-                Target::Shard("Master".into()),
-                Request::Evaluate {
-                    source: "true".into(),
-                },
-            )
-            .unwrap(),
-        ),
-    );
-    let std::task::Poll::Ready(Err(error)) = futures::poll!(&mut competing) else {
-        panic!("the child must retain its own Room permit")
-    };
-    assert_eq!(error.code, ErrorCode::Busy);
-    drop(competing);
+    assert_room_busy(&controller.room);
     controller.closing.store(true, Ordering::Release);
     let deadlines = ShutdownDeadlines::new(Instant::now());
     controller.room.begin_service_shutdown(deadlines);
@@ -1806,11 +1754,7 @@ async fn controller_and_room_share_handoff_and_reap_a_cancelled_updater() {
     deadlines.handoff = start + Duration::from_millis(220);
     controller.closing.store(true, Ordering::Release);
     controller.room.begin_service_shutdown(deadlines);
-    let mut records = controller
-        .room
-        .local_log()
-        .events
-        .subscribe_for_test(crate::rpc::StreamKind::Lifecycle);
+    let mut records = controller.room.lifecycle_events();
     let context = OperationContext::new(Source::Signal, Layer::Policy, None);
     let mut shutting = Box::pin(controller.shutdown_game(Some(deadlines), &context));
     assert!(futures::poll!(&mut shutting).is_pending());
@@ -1962,6 +1906,7 @@ if '-only_update_server_mods' in sys.argv:
         EventHub::default(),
         telemetry,
     )
+    .await
     .unwrap();
     let controller = test_controller(room);
     controller.start(None).await.unwrap();
@@ -2298,7 +2243,10 @@ async fn a_fresh_closed_agent_can_download_without_repeating_forbidden_starts() 
         .with_lock(|lock| {
             one_hour_window(180).save(lock)?;
             lock.update_state(|doc| {
-                doc.insert("recovery".into(), json!({"used":true}));
+                doc.insert(
+                    "recovery".into(),
+                    json!({"phase":"used","shards":["Master","Caves"]}),
+                );
                 Ok(())
             })?;
             Ok(())
@@ -2314,6 +2262,7 @@ async fn a_fresh_closed_agent_can_download_without_repeating_forbidden_starts() 
         EventHub::default(),
         Default::default(),
     )
+    .await
     .unwrap();
     let controller = test_controller(room);
     assert!(!controller.room.requires_container_restart());
@@ -2340,11 +2289,7 @@ async fn a_fresh_closed_agent_can_download_without_repeating_forbidden_starts() 
         fs::read_to_string(cluster.join("mods/downloads")).unwrap(),
         "download\n"
     );
-    let mut events = controller
-        .room
-        .local_log()
-        .events
-        .subscribe_for_test(crate::rpc::StreamKind::Lifecycle);
+    let mut events = controller.room.lifecycle_events();
     let control = cluster.join(crate::files::STATE_FILE);
     let saved = fs::File::open(&control).unwrap();
     for _ in 0..3 {
@@ -2515,7 +2460,7 @@ async fn direct_room_configuration_cancels_targets_and_partial_agent_errors_clea
         seed_verification(&controller, 1);
         let mut configuration = controller
             .room
-            .with_lock(|lock| Ok(ClusterConfig::load(lock)?.into_value()))
+            .with_lock(|lock| Ok(ClusterConfig::load(lock)?.to_value()))
             .unwrap();
         configuration["shards"]["Caves"]["mods"] = json!({});
         configuration["shards"]["Master"]["mods"] = json!({});
@@ -2524,11 +2469,7 @@ async fn direct_room_configuration_cancels_targets_and_partial_agent_errors_clea
             controller.mod_check.lock().unwrap().targets = target("2");
             *controller.pending_start.lock().unwrap() =
                 Some(OperationContext::new(Source::Rpc, Layer::Policy, None));
-            let mut events = controller
-                .room
-                .local_log()
-                .events
-                .subscribe_for_test(crate::rpc::StreamKind::Lifecycle);
+            let mut events = controller.room.lifecycle_events();
             fs::create_dir(cluster.join("Master/.dst-config-write.tmp")).unwrap();
             let error = controller.invoke(request).await.unwrap_err();
             assert!(error.to_string().contains("Master/modoverrides.lua"));
@@ -2648,11 +2589,7 @@ async fn maintenance_origin_survives_restart_and_download_failure_then_links_man
     loaded_mod_fixture(&cluster);
     controller.stop(None, None, None).await.unwrap();
     seed_verification(&controller, 2);
-    let mut events = controller
-        .room
-        .local_log()
-        .events
-        .subscribe_for_test(crate::rpc::StreamKind::Lifecycle);
+    let mut events = controller.room.lifecycle_events();
     let automatic = controller.policy_state().unwrap().mods.origin.unwrap();
     assert_eq!(automatic.source, ModSource::ModAuto);
     controller.initialize().unwrap();
@@ -2754,7 +2691,7 @@ async fn only_explicit_configuration_removal_cancels_expected_participants() {
     assert_eq!(controller.policy_state().unwrap().mods.targets, target("2"));
     let mut configuration = controller
         .room
-        .with_lock(|lock| Ok(ClusterConfig::load(lock)?.into_value()))
+        .with_lock(|lock| Ok(ClusterConfig::load(lock)?.to_value()))
         .unwrap();
     configuration["settings"]["cluster_name"] = json!("unrelated change");
     controller
@@ -3073,6 +3010,7 @@ async fn automatic_regeneration_rechecks_recent_visits_observation_and_current_d
         // An administrator asking for an empty room may regenerate immediately.
         controller
             .invoke(room_request(Request::Regenerate {
+                seeds: Default::default(),
                 expected_session_id: Some("S_Master".into()),
                 require_empty: Some(true),
             }))
@@ -3269,7 +3207,10 @@ async fn policy_discards_observations_when_a_generation_changes_in_the_same_sess
         .room
         .with_lock(|lock| {
             lock.update_state(|document| {
-                document.insert("recovery".into(), json!({"used":true}));
+                document.insert(
+                    "recovery".into(),
+                    json!({"phase":"used","shards":["Master","Caves"]}),
+                );
                 Ok(())
             })
         })

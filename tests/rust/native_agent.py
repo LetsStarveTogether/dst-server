@@ -78,7 +78,21 @@ def ready(
     raise TimeoutError(message)
 
 
-def exercise_profile(binary: Path, root: Path, report: dict, profile: str) -> None:
+def recording(mode: str) -> dict[str, bool]:
+    return {
+        "statistics": mode in {"both", "statistics"},
+        "game_logs": mode in {"both", "logs"},
+    }
+
+
+def recording_env(mode: str) -> dict[str, str]:
+    return {
+        f"DST_SERVER_{name.upper()}": str(value).lower()
+        for name, value in recording(mode).items()
+    }
+
+
+def exercise_mode(binary: Path, root: Path, report: dict, mode: str) -> None:
     def lua(source: str) -> object:
         return call(
             binary, root, report, "execute_json", {"source": source}, shard="surface"
@@ -86,10 +100,10 @@ def exercise_profile(binary: Path, root: Path, report: dict, profile: str) -> No
 
     health = call(binary, root, report, "health", shard="surface")
     assert health["control_ready"], health
-    assert health["profile"] == profile, health
-    assert health["telemetry_status"] == (
-        "disabled" if profile == "off" else "active"
-    ), health
+    assert health["recording"] == recording(mode), health
+    assert health["telemetry_status"] == ("disabled" if mode == "off" else "active"), (
+        health
+    )
     # The native join task attaches observers on the next tick.
     assert lua(
         "TheWorld.TraceProbePlayer=SpawnPrefab('wilson');"
@@ -161,8 +175,8 @@ return ate
     presence = call(binary, root, report, "presence", shard="surface")
     assert presence["reliable"], presence
     assert "trace_probe" in presence["outdated_mods"], presence
-    report["profile_health"] = call(binary, root, report, "health", shard="surface")
-    assert report["profile_health"]["errors"] == 0, report["profile_health"]
+    report["mode_health"] = call(binary, root, report, "health", shard="surface")
+    assert report["mode_health"]["errors"] == 0, report["mode_health"]
 
 
 def records(log: Path) -> Iterator[dict]:
@@ -172,14 +186,15 @@ def records(log: Path) -> Iterator[dict]:
                 yield json.loads(line.removeprefix(b"DST_RECORD|"))
 
 
-def check_profile_log(log: Path, profile: str) -> None:
+def check_mode_log(log: Path, mode: str) -> None:
+    logs = recording(mode)["game_logs"]
     # A clean stop drains the Agent's output, so missing events can be tested here.
     messages, meals, actions, walls, bindings, contacts = [], [], [], [], [], []
     for record in records(log):
         if "dst.event.sequence" not in record["attributes"]:
             continue
         name, body = record["event_name"], record["body"]
-        assert profile != "off", name
+        assert logs, name
         if body.get("userid") == "KU_TRACE_PROBE" and "message" in body:
             messages.append((name, body["message"]))
         if name == "dst.player.combat_contact" and "KU_TRACE_PROBE" in {
@@ -205,14 +220,12 @@ def check_profile_log(log: Path, profile: str) -> None:
         elif name == "dst.player.revival_bound":
             bindings.append(body["source"])
     assert messages == (
-        [] if profile == "off" else [("dst.player.public_chat", "public trace probe")]
+        [] if not logs else [("dst.player.public_chat", "public trace probe")]
     ), messages
-    assert meals == (["berries"] if profile == "play" else []), meals
-    assert actions == ([("ADDFUEL", "firepit", "log")] if profile == "play" else []), (
-        actions
-    )
-    assert walls == (["wall_wood_item"] if profile == "play" else []), walls
-    assert bindings == ([] if profile == "off" else ["resurrectionstatue"]), bindings
+    assert meals == (["berries"] if logs else []), meals
+    assert actions == ([("ADDFUEL", "firepit", "log")] if logs else []), actions
+    assert walls == (["wall_wood_item"] if logs else []), walls
+    assert bindings == ([] if not logs else ["resurrectionstatue"]), bindings
     assert contacts == (
         [
             ("KU_TRACE_PROBE", "spider", "ordinary", "spear"),
@@ -220,7 +233,7 @@ def check_profile_log(log: Path, profile: str) -> None:
             ("KU_TRACE_PROBE", "wall_wood", "ordinary", "spear"),
             ("KU_TRACE_PROBE", "KU_TRACE_PEER", "pvp", "spear"),
         ]
-        if profile == "play"
+        if logs
         else []
     ), contacts
 

@@ -16,9 +16,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-from native_agent import call, check_profile_log, exercise_profile, ready, stop
+from native_agent import call, check_mode_log, exercise_mode, ready, recording_env, stop
 from native_common import digest, podman_run_command
-from native_parity import BUILD, execute, run_matrix, unverified
+from native_parity import BUILD, compare_generated, execute, run_matrix, unverified
 from native_portals import check_portals
 from prepare_probe import prepare
 
@@ -73,29 +73,63 @@ def check_save(binary: Path, fixture: Path, state: dict, report: dict) -> None:
     report["saved"] = saved
 
 
+def run_map(binary: Path, *arguments: str | Path) -> dict:
+    result = subprocess.run(
+        [binary, "--json", "map", *arguments],
+        capture_output=True,
+        check=True,
+        timeout=150,
+    )
+    return json.loads(result.stdout)
+
+
 def check_regeneration(binary: Path, fixture: Path, report: dict) -> None:
     cluster = fixture / "cluster"
-    call(binary, fixture, report, "regenerate", {"require_empty": True}, timeout=180)
+    reference = fixture / "regeneration"
+    seeds = {name: runtime["seed"] for name, runtime in report["saved"].items()}
+    # Klei drops preset defaults from worldgenoverride.lua when saving.
+    # Reproduce the settings the running room will actually load.
+    run_map(
+        binary,
+        "generate",
+        "--engine",
+        "rust",
+        "--source",
+        cluster,
+        "--seeds",
+        json.dumps(seeds),
+        "--snapshots",
+        reference,
+    )
+    call(
+        binary,
+        fixture,
+        report,
+        "regenerate",
+        {"require_empty": True, "seeds": seeds},
+        timeout=180,
+    )
     for name, runtime in report["saved"].items():
         old_session = runtime["session_id"]
         assert not (cluster / name / "save/session" / old_session).exists()
         (retired,) = (cluster / "trash").glob(f"*_{old_session}")
         assert any(file.name.isdigit() for file in retired.iterdir())
+        current = call(binary, fixture, report, "runtime", shard=name)
+        assert current["seed"] == seeds[name]
+        (original,) = (reference / name / "save/session").glob("*/0000000002")
+        generated = (
+            cluster / name / "save/session" / current["session_id"] / original.name
+        )
+        diff = compare_generated(binary, original, generated)
+        assert not diff["sections"], diff
+        assert not diff["prefabs"], diff
+        assert diff["left"]["companion"] == diff["right"]["companion"]
 
 
 def check_map_refresh(binary: Path, fixture: Path, report: dict) -> None:
-    def maps(*arguments: str | Path) -> dict:
-        result = subprocess.run(
-            [binary, "--json", "map", *arguments],
-            capture_output=True,
-            check=True,
-            timeout=150,
-        )
-        return json.loads(result.stdout)
-
     cluster = fixture / "cluster"
     exported = fixture / "map-refresh"
-    views = maps("refresh", cluster, "--snapshots", exported)
+    views = run_map(binary, "refresh", cluster, "--snapshots", exported)
     assert set(views) == set(report["saved"])
     assert len({view["origin"]["snapshot_id"] for view in views.values()}) == 1
     for name, view in views.items():
@@ -112,7 +146,7 @@ def check_map_refresh(binary: Path, fixture: Path, report: dict) -> None:
         assert (exported / metadata).exists() == (cluster / metadata).exists()
         if (exported / metadata).exists():
             assert digest(exported / metadata) == digest(cluster / metadata)
-        reread = maps("read", exported / world)
+        reread = run_map(binary, "read", exported / world)
         reread["origin"].update(shard=name, snapshot_id=snapshot)
         assert reread == view
     report["map_refresh"] = {name: view["origin"] for name, view in views.items()}
@@ -192,7 +226,7 @@ def main() -> None:  # ruff: ignore[too-many-locals, too-many-statements]
     check_image(root, args.image)
     bundle = args.scripts.resolve()
 
-    def container(room: str, profile: str = "play") -> list[str]:
+    def container(room: str, mode: str = "both") -> list[str]:
         return podman_run_command(
             name=container_name(room),
             cluster=root / room / "cluster",
@@ -202,7 +236,7 @@ def main() -> None:  # ruff: ignore[too-many-locals, too-many-statements]
             binary_target="/p0/dst-server",
             env={
                 "OTEL_SDK_DISABLED": "true",
-                "DST_SERVER_TELEMETRY_PROFILE": profile,
+                **recording_env(mode),
             },
             extra_flags=("--network", "none"),
             entrypoint="/p0/dst-server",
@@ -255,13 +289,13 @@ def main() -> None:  # ruff: ignore[too-many-locals, too-many-statements]
         json.dumps({"policy": {"mod_auto_update": False}})
     )
     lifecycle = None
-    for profile in ("play", "off", "timeline"):
-        agent_log = fixture / f"{profile}.log"
+    for mode in ("both", "off", "statistics", "logs"):
+        agent_log = fixture / f"{mode}.log"
         with (
             agent_log.open("wb") as log,
             subprocess.Popen(
                 [
-                    *container("agent", profile),
+                    *container("agent", mode),
                     "agent",
                     "--cluster",
                     "/p0/cluster",
@@ -274,15 +308,15 @@ def main() -> None:  # ruff: ignore[too-many-locals, too-many-statements]
             try:
                 report = {"calls": [], "exits": []}
                 state = ready(binary, fixture, report, process)
-                exercise_profile(binary, fixture, report, profile)
-                if profile in {"play", "off"}:
+                exercise_mode(binary, fixture, report, mode)
+                if mode in {"both", "off"}:
                     lifecycle = check_world_lifecycle(
                         binary, fixture, state, report, lifecycle
                     )
                 stop(binary, fixture, report, process)
             finally:
                 remove("agent")
-        check_profile_log(agent_log, profile)
+        check_mode_log(agent_log, mode)
     assert lifecycle is not None
     assert lifecycle["portals"][0]["sessions"] == {
         name: shard["map"]["origin"]["session"]
@@ -416,7 +450,7 @@ def main() -> None:  # ruff: ignore[too-many-locals, too-many-statements]
         "normal_world_counts": [1, 2, 5],
         "normal_rounds": 2,
         "map_generation": generation,
-        "profiles": ["off", "timeline", "play"],
+        "modes": ["off", "statistics", "logs", "both"],
         "agent_saved_shards": sorted(lifecycle["saved"]),
         "recovery_fixed_targets": targets,
         "recovery_repeat_changed": False,

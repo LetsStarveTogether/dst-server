@@ -440,7 +440,7 @@ impl Observability {
         }
     }
 
-    /// Use the control poll already made by the room policy, including in the off profile.
+    /// Use the control poll already made by the room policy, even when recording is disabled.
     pub fn observe_presence(
         &self,
         cluster: &str,

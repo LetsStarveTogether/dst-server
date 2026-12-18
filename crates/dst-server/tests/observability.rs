@@ -519,7 +519,7 @@ async fn final_log_metrics(cancel_wait: bool) -> anyhow::Result<()> {
         drain_timeout: Duration::from_secs(2),
         ..Default::default()
     });
-    let (_directory, room) = stopped_room::open(config)?;
+    let (_directory, room) = stopped_room::open(config).await?;
     let error = room
         .invoke(Envelope::new(Target::Room, Request::Save {})?)
         .await
@@ -622,7 +622,7 @@ async fn room_exports_metrics_when_another_exporter_cannot_start() -> anyhow::Re
     let collector = Collector::start().await?;
     let mut config = collector.config()?;
     config.traces.as_mut().unwrap().queue_capacity = 0;
-    let (_directory, room) = stopped_room::open(config)?;
+    let (_directory, room) = stopped_room::open(config).await?;
     let failure = room
         .invoke(Envelope::new(Target::Room, Request::Save {})?)
         .await
@@ -655,7 +655,7 @@ async fn sdk_partial_success_preserves_call_semantics_and_logs_link_to_real_span
         schedule_delay: Duration::from_secs(60),
         ..Default::default()
     });
-    let (_directory, room) = stopped_room::open(config)?;
+    let (_directory, room) = stopped_room::open(config).await?;
     room.invoke(Envelope::new(
         Target::Room,
         Operation::Ban {

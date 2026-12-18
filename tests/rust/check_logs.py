@@ -90,6 +90,7 @@ async def check_journal(directory: Path) -> None:
         grep="--help",
     )
     units = ("dst-007-*.service",)
+    assert JournalQuery.from_dict(request.to_dict()).to_native() == request.to_native()
     assert logs.timeout == 120
     with assert_raises(DstError) as timeout:
         await logs.query(units, request, timeout=0)
@@ -118,6 +119,7 @@ async def check_journal(directory: Path) -> None:
         await logs.query(units, JournalQuery(cursor="expired"))
     assert isinstance(stale.value, DstError)
     assert stale.value.code == "stale_reference"
+    assert stale.value.submitted is None
     assert stale.value.details["cursor"] == stale.value.cursor == "expired"
     with assert_raises(
         DstError,
@@ -131,6 +133,7 @@ async def check_journal(directory: Path) -> None:
         await logs.query(None, JournalQuery(grep="failure"))
     assert isinstance(raised.value, DstError)
     assert raised.value.code == "internal"
+    assert raised.value.submitted is None
     assert raised.value.details["returncode"] == raised.value.returncode == 7
     assert raised.value.message == str(raised.value)
     assert raised.value.diagnostics == "permission denied"
@@ -211,6 +214,8 @@ async def check_netdata(directory: Path) -> None:
         plugin, stock_config=directory / "stock.yaml", config=directory / "otel.yaml"
     )
     since = datetime(2026, 9, 1, 8, 0, 0, 123456, timezone(timedelta(hours=8)))
+    mixed = NetdataLogQuery(since, int(since.timestamp()) + 60)
+    assert NetdataLogQuery.from_dict(mixed.to_dict()).to_native() == mixed.to_native()
     result = await reader.query(
         NetdataLogQuery(
             since=since,

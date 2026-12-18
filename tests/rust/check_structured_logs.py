@@ -66,7 +66,7 @@ async def check_search(directory: Path) -> None:
     plugin.write_text(f"#!{sys.executable}\n{PLUGIN}")
     plugin.chmod(0o755)
     reader = NetdataLogs(plugin)
-    host = journal_host(directory, [])
+    host = journal_host(directory, [], node="north")
     predicate = EventFilter(
         events=("dst.player.ate",), shards=("Caves,East",), userid="KU_a.b"
     )

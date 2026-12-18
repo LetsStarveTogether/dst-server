@@ -10,21 +10,24 @@ pub use journal::{
 pub use netdata::{NetdataLogQuery, NetdataLogRecord, NetdataLogResult, NetdataLogs};
 
 use anyhow::{Context, Result, ensure};
+use rustix::process::Signal;
 use std::{
     collections::BTreeSet,
     ffi::OsString,
     os::unix::process::ExitStatusExt,
-    process::{ExitStatus, Stdio},
+    process::ExitStatus,
     sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
-    process::{Child, Command},
+    process::Command,
     sync::{OwnedSemaphorePermit, mpsc},
     task::JoinHandle,
     time::timeout,
 };
+
+use crate::process::ProcessGroup;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 pub const NETDATA_LIMIT: usize = 200;
@@ -95,18 +98,13 @@ impl LogOutput {
             max_record > 0 && max_output != Some(0),
             "log output byte limits must be positive integers"
         );
-        let mut child = Command::new(&command[0])
-            .args(&command[1..])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()
+        let mut reader = Command::new(&command[0]);
+        reader.args(&command[1..]);
+        let mut group = ProcessGroup::spawn(reader)
             .with_context(|| format!("start {}", command[0].to_string_lossy()))?;
-        let pid = child.id().expect("spawned child has a PID");
-        let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
-        let mut stderr = child.stderr.take().expect("stderr is piped");
+        let pid = group.pid();
+        let mut stdout = BufReader::new(group.child.stdout.take().expect("stdout is piped"));
+        let mut stderr = group.child.stderr.take().expect("stderr is piped");
         // One queued line and one pending send bound memory under backpressure.
         let (sender, lines) = mpsc::channel(1);
         let diagnostics = Arc::new(Mutex::new(Diagnostics::default()));
@@ -122,7 +120,7 @@ impl LogOutput {
                         read_lines(&mut stdout, &sender, max_record, max_output, max_lines),
                         read_diagnostics(&mut stderr, &captured),
                         async {
-                            exit_status = Some(reap(&mut child, pid).await?);
+                            exit_status = Some(reap(&mut group).await?);
                             Ok::<_, anyhow::Error>(())
                         },
                     )?;
@@ -136,7 +134,7 @@ impl LogOutput {
                         match exit_status {
                             // Buffered lines can outlive the reaped process group.
                             Some(status) => Ok((status, false)),
-                            None => terminate_and_reap(&mut child, pid).await,
+                            None => terminate_and_reap(&mut group).await,
                         }
                     },
                     drain_output(&mut stdout, &mut stderr, &captured),
@@ -204,40 +202,22 @@ async fn read_lines<R: AsyncRead + Unpin>(
     max_output: Option<usize>,
     max_lines: Option<usize>,
 ) -> Result<()> {
-    let mut received = 0usize;
+    let mut remaining = max_output.unwrap_or(usize::MAX);
     for _ in 0..max_lines.unwrap_or(usize::MAX) {
         let mut line = Vec::new();
-        loop {
-            let available = reader.fill_buf().await?;
-            if available.is_empty() {
-                break;
-            }
-            let size = available
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map_or(available.len(), |at| at + 1);
-            ensure!(
-                size <= max_record.saturating_sub(line.len()),
-                "log record exceeds the configured byte limit"
-            );
-            received = received
-                .checked_add(size)
-                .context("log query byte count overflow")?;
-            ensure!(
-                max_output.is_none_or(|limit| received <= limit),
-                "log query exceeds the configured output byte limit"
-            );
-            let ended = available[size - 1] == b'\n';
-            line.extend_from_slice(&available[..size]);
-            reader.consume(size);
-            if ended {
-                break;
-            }
-        }
-        if line.is_empty() {
-            return Ok(());
-        }
-        if sender.send(line).await.is_err() {
+        let limit = max_record.min(remaining).saturating_add(1);
+        let read = (&mut *reader)
+            .take(limit as u64)
+            .read_until(b'\n', &mut line)
+            .await?;
+        ensure!(
+            read <= max_record,
+            "log record exceeds the configured byte limit"
+        );
+        remaining = remaining
+            .checked_sub(read)
+            .context("log query exceeds the configured output byte limit")?;
+        if read == 0 || sender.send(line).await.is_err() {
             break;
         }
     }
@@ -264,24 +244,24 @@ async fn read_diagnostics<R: AsyncRead + Unpin>(
     }
 }
 
-async fn reap(child: &mut Child, pid: u32) -> Result<ExitStatus> {
-    let status = child.wait().await?;
+async fn reap(group: &mut ProcessGroup) -> Result<ExitStatus> {
+    let status = group.child.wait().await?;
     // Descendants must not survive the leader or keep its output pipes open.
-    let _ = crate::process::signal_group(pid, libc::SIGKILL);
+    group.signal(Signal::KILL);
     Ok(status)
 }
 
-async fn terminate_and_reap(child: &mut Child, pid: u32) -> Result<(ExitStatus, bool)> {
-    if let Some(status) = child.try_wait()? {
-        let _ = crate::process::signal_group(pid, libc::SIGKILL);
+async fn terminate_and_reap(group: &mut ProcessGroup) -> Result<(ExitStatus, bool)> {
+    if let Some(status) = group.child.try_wait()? {
+        group.signal(Signal::KILL);
         return Ok((status, false));
     }
-    let _ = crate::process::signal_group(pid, libc::SIGTERM);
-    let status = match timeout(CLOSE_TIMEOUT, reap(child, pid)).await {
+    group.signal(Signal::TERM);
+    let status = match timeout(CLOSE_TIMEOUT, reap(group)).await {
         Ok(result) => result?,
         Err(_) => {
-            let _ = crate::process::signal_group(pid, libc::SIGKILL);
-            child.wait().await?
+            group.signal(Signal::KILL);
+            group.child.wait().await?
         }
     };
     Ok((status, true))

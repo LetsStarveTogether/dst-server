@@ -17,7 +17,15 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from native_agent import call, check_profile_log, exercise_profile, ready, records, stop
+from native_agent import (
+    call,
+    check_mode_log,
+    exercise_mode,
+    ready,
+    recording_env,
+    records,
+    stop,
+)
 from native_common import IDMAP, digest, podman_run_command, write_report
 from prepare_probe import prepare
 
@@ -83,7 +91,7 @@ def command(args: argparse.Namespace, root: Path, name: str) -> list[str]:
         binary_target="/probe/dst-server",
         env={
             "OTEL_SDK_DISABLED": "true",
-            "DST_SERVER_TELEMETRY_PROFILE": args.profile,
+            **recording_env(args.mode),
         },
         extra_flags=(
             "--http-proxy=false",
@@ -294,14 +302,14 @@ def exercise(
         "actual_clients": 0,
         "actual_players": 0,
     }
-    exercise_profile(args.binary, root, report, args.profile)
-    expected_health = report["profile_health"]["telemetry_status"]
+    exercise_mode(args.binary, root, report, args.mode)
+    expected_health = report["mode_health"]["telemetry_status"]
     lua(args, root, report, "TheWorld.R2_clients(64); return true")
     presence = call(args.binary, root, report, "presence", shard="surface")
     assert presence["client_count"] == 64, presence
-    if args.profile == "off":
-        assert report["profile_health"]["events_emitted"] == 0
-    else:
+    if args.mode == "off":
+        assert report["mode_health"]["events_emitted"] == 0
+    elif args.mode != "statistics":
         record = wait_record(
             log,
             lambda item: (
@@ -324,7 +332,7 @@ def exercise(
         report,
         "GetPlayerClientTable=TheWorld.R2_original_clients; return true",
     )
-    if args.profile == "play":
+    if args.mode == "both":
         check_frames(args, root, report, log)
         pressure(args, root, report)
     report["telemetry"] = call(args.binary, root, report, "status")["agent"][
@@ -357,7 +365,7 @@ def main() -> None:
     parser.add_argument("--name", required=True)
     parser.add_argument("--game-version", required=True)
     parser.add_argument(
-        "--profile", choices=("off", "timeline", "play"), default="play"
+        "--mode", choices=("off", "statistics", "logs", "both"), default="both"
     )
     args = parser.parse_args()
     assert re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", args.image), (
@@ -376,7 +384,7 @@ def main() -> None:
     )
     report = {
         "passed": False,
-        "profile": args.profile,
+        "mode": args.mode,
         "image": args.image,
         "binary_sha256": digest(args.binary),
         "bundle_sha256": digest(args.scripts),
@@ -401,7 +409,7 @@ def main() -> None:
             process = subprocess.Popen(run, stdout=output, stderr=output)
         exercise(args, root, report, root / "agent.log", process)
         stop(args.binary, root, report, process)
-        check_profile_log(root / "agent.log", args.profile)
+        check_mode_log(root / "agent.log", args.mode)
     except (Exception, KeyboardInterrupt) as error:
         report["error"] = repr(error)
         raise

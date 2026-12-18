@@ -379,8 +379,6 @@ def main() -> None:
             "--cluster",
             "/cluster",
             "--offline",
-            "--profile",
-            "play",
         ]
         with (root / "agent.log").open("w", encoding="utf-8") as log:
             process = subprocess.Popen(command, stdout=log, stderr=log)

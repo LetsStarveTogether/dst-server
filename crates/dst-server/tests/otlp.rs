@@ -237,7 +237,8 @@ async fn admin_operations_export_targets_results_and_failures_while_games_are_st
     let (_directory, room) = stopped_room::open(dst_server::runtime::telemetry::TelemetryConfig {
         logs: Some(collector.config()),
         ..Default::default()
-    })?;
+    })
+    .await?;
     for (request, succeeded) in [
         (
             Request::Ban {

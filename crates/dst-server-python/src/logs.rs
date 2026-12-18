@@ -37,12 +37,7 @@ pub(crate) fn error(error: anyhow::Error) -> PyErr {
         } else {
             return crate::anyhow_error(error);
         };
-        let failure = dst_server::Error::from(error);
-        let value = result.value(py);
-        let _ = value.setattr("code", PyJson(serde_json::json!(failure.code)));
-        let _ = value.setattr("details", PyJson(failure.details()));
-        let _ = value.setattr("message", failure.message);
-        result
+        crate::error_fields(py, result, error.into())
     })
 }
 
@@ -385,7 +380,7 @@ pub(super) fn decode_room_message(
 }
 
 pub(super) fn live_batch(
-    batch: dst_server::runtime::rpc::Batch,
+    batch: dst_server::runtime::rpc::SubscriptionBatch,
     filter: &history::EventFilter,
     stream: dst_server::runtime::rpc::StreamKind,
 ) -> PyResult<PyJson> {
