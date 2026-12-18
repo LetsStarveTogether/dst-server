@@ -3,27 +3,34 @@
 The fixtures record observed outputs from unmodded Linux dedicated servers.
 Keep the build number with each measurement because seasonal events can change generation for the same seed.
 
-## Build 765779
+## Build 768513
 
-The Linux x86-64 reference used `quay.io/wh2099/dst-server@sha256:aed7154f8cbba22a0ebda4d6baaa1fe9e15efa276cb50ce7ec4377307e18f09c`.
-The installation reported `765779` in `version.txt` and the script checkout was `7694d415`.
-Hallowed Nights is inactive by default.
-The starting flower, room contents and four resource boons all affect subsequent random draws.
-The cave generator shares those boon definitions.
+The Linux dedicated server reported `768513` in `version.txt` and the script checkout was `ea08010c`.
+The active event is Winter's Feast.
+The stock opening season is still autumn.
+The default menu adds five settings to forests and eight to caves.
+The terrain filter allows red, green and blue mushrooms on marsh tiles.
 
-`menu-765779.json` records the extra defaults written by the world creation menu.
+`native-768513.json` includes fresh forest population and density measurements for seeds 12346, 81731, 20261118 and 240731.
+It also records the combined entity groups after dock placement for seeds 12346 and 580927.
+Ground layouts, ocean-only population data and other unchanged measurements come from build 765779.
+For cave seeds 12346 and 318735 the maze, custom tiles and layouts still match the previous measurements.
+`cave.json` records the new ordinary room population for both seeds.
+`opening-state.json` uses metadata from the new forest save for seed 694927.
+The season and injected world entity samples are unchanged.
+
+`menu-768513.json` records the extra defaults written by the world creation menu.
 Use the private script procedure below with `reference_probe.py` in `menu` mode.
 Each `WORLDGEN_MENU` line reports the location, key and JSON value for a stock master shard.
 Remove only the keys already in the stock level's overrides.
 Use a fresh unmodified bundle for actual world comparisons.
-With only `leveldataoverride.lua`, the full menu samples contained 196 forest overrides.
-The master cave had 130 overrides and the secondary cave had 126.
+With only `leveldataoverride.lua`, the full menu samples contained 201 forest overrides.
+The master cave had 138 overrides and the secondary cave had 134.
 The secondary cave inherits the master's shared settings and omits the four seasonal lengths.
 `CaveOptions::default()` describes the secondary cave.
 For a cave that is its own master, use `CaveOptions::from_overrides(&default_cave_overrides(true))?`.
 
-`native-765779.json` contains ground layout, population and ocean observations for the offline algorithm tests.
-These observations were collected on explicitly small, roadless forests.
+The forest population probes use explicitly small, roadless forests.
 Previews and complete worlds use the client menu defaults.
 The forest has roads and both shards have a minimum side of 425 tiles.
 
@@ -51,6 +58,14 @@ Excluding that ID, all keys and values matched, including indices within each pr
 The order in which `pairs` visited different prefabs varied between saves.
 Changing the starting edge can also renumber saved adjacency rows even when tiles and entities are identical.
 
+## Build 765779
+
+The Linux x86-64 reference used `quay.io/wh2099/dst-server@sha256:aed7154f8cbba22a0ebda4d6baaa1fe9e15efa276cb50ce7ec4377307e18f09c`.
+The installation reported `765779` in `version.txt` and the script checkout was `7694d415`.
+Hallowed Nights is inactive by default.
+The starting flower, room contents and four resource boons all affect subsequent random draws.
+The cave generator shares those boon definitions.
+
 Earlier checks of build 765779 covered 2,247 inputs, including 1,345 successful forests and 800 successful caves.
 Both engines exhausted the first five attempts on the other 102 inputs, as confirmed by native retry counters.
 These inputs include targeted cases and do not estimate the failure rate for arbitrary seeds.
@@ -70,53 +85,7 @@ These cases distinguish a missing entry that Lua skips from a missing entry that
 
 `cave.json` retains the earlier story and terrain observations.
 The maze, custom tiles, ground layouts and population for 12346 and 318735 were rechecked on 765779.
-`opening-state.json` uses the current build stamps and retains the earlier observations of initial seasons and world entities.
 The unchanged early generation stages still use `native-763928.json`.
-
-### Build 765779 Timings
-
-Both release binaries targeted 765779 with Rust 1.100.1 on one pinned Ryzen 9 9950X core.
-The baseline already included the new seasonal event settings and resource tables.
-After one discarded pair, 31 paired runs alternated execution order, starting a fresh process for each binary.
-The table gives medians in milliseconds for each stage.
-Each six-world row sums the six measurements in a run before taking its median.
-The set includes small roadless forests 12346, 81731 and 947801, and small forest 12346 with roads.
-The two small caves use seeds 318735 and 12346.
-The separate cave 20011 spends much of its time solving a layout with coincident sites.
-
-| Stage | Before | After |
-| --- | ---: | ---: |
-| Generate six worlds, including retries | 184.228 | 177.418 |
-| Encode six saves | 5.323 | 5.149 |
-| Generate and encode six worlds | 189.522 | 182.630 |
-| Project six maps directly | 9.365 | 2.471 |
-| Read six saved maps | 17.171 | 15.528 |
-| Generate cave 20011, including retries | 239.446 | 67.047 |
-
-Both projections requested all three auxiliary grids, topology and roads.
-Each read measurement averages four decodes of a save in memory.
-The encoding results include the first allocation of the output buffer.
-For roadless forest 81731, encoding alone rose from 0.700 to 0.901 ms.
-Generation plus encoding fell from 15.323 to 15.070 ms.
-A separate nine-pair test ran five rounds per process.
-Median encoding times for that forest over rounds two through five were 0.662 and 0.580 ms.
-
-An export of 24 copies of the same native forest save and its metadata wrote 60,604,776 bytes on tmpfs.
-Across 11 paired CLI runs, median peak RSS fell from 75.13 to 23.21 MiB and time fell from 49.994 to 38.869 ms.
-The SHA-256 hashes of all 48 files matched their sources.
-
-The layout solver was checked independently against its previous implementation.
-We recorded the starting positions, graph, pass count and final positions for 6,443 layouts from 2,032 inputs.
-All 1,829,043 final positions agreed bit for bit with the scalar, AVX2 and AVX-512 solvers.
-On 36 seeds we also compared the selected site, updated position, gradient and energy after each of 887,954 selections.
-All agreed.
-The 34 layouts that originally took over 40 ms ran in 3.12 s combined, down from 5.57 s across nine paired trials.
-These deliberately slow cases overrepresent repeated moves at a single site.
-Ordinary layouts benefit much less.
-
-For caves 20006 and 20019, the longest intervals between cancellation checks were 2.63 and 2.83 ms of thread CPU time.
-These are the maxima over eight complete runs per seed, including retries.
-They do not bound elapsed time on a busy worker.
 
 ## Build 763928
 
@@ -300,15 +269,6 @@ The encoder repaired one terrain cell outside the docks on exit.
 The two first attempts also sampled rocks, markers and their target prefabs before and after `Graph:GlobalPostPopulate`.
 Seeds 12346 and 81731 each added eight wormholes, plus 83 and 67 rocks respectively.
 Positions, saved properties and order within each prefab matched, and neither run consumed a random draw in this phase.
-
-## Offline Map Reads and Rendering
-
-The release Python wheel read the native 2,542,165-byte forest snapshot for seed 12346 on Xeon Platinum 8268 core 40.
-After one warmup, 15 reads from tmpfs took a median of 7.23 ms for terrain alone.
-Selecting all four grids, roads, topology, adjacency, the multiplayer portal and wormholes took 10.66 ms.
-Rendering the selected 441 × 441 view with roads and both prefab markers took 2.37 ms for SVG, 1.80 ms for PNG
-and 7.70 ms for JPEG, including image encoding.
-The three outputs used 213,442, 49,189 and 64,559 bytes respectively.
 
 ## Surface Roads
 
@@ -494,212 +454,7 @@ On build 763928, four retry messages and one give-up message precede `RESTARTING
 The dedicated server starts another `GenerateNew` call and continues until the job deadline.
 The number of outer restarts observed depends on when the process stops.
 
-## Simulation Tick Intervals
-
-Copy the same offline surface snapshot afresh for each trial.
-Set `pause_when_empty = false` under `[GAMEPLAY]`.
-Install `tests/worldgen/tick_sample.lua` as the `modmain.lua` of a local server-only mod and enable it on that shard.
-The sampler skips 120 ticks, then records 900 adjacent intervals using the engine profiler's `walltime()`.
-It writes the data to the game log after the window ends.
-The interval includes scheduler wait and simulation work.
-
-Run each generation worker in an independent offline server process, using the same small forest seed and settings.
-Give it a fresh cluster and restart generation after every complete world snapshot.
-Let each worker finish a world before starting the measured room.
-Keep workers active until the room prints `WORLDGEN_TICK_END`.
-Use worker counts 0, 1, 2, 2, 1, 0 and aggregate logs from trials with the same worker count.
-
-```sh
-python3 tests/worldgen/tick_intervals.py ./trial-A/surface/server_log.txt ./trial-B/surface/server_log.txt
-```
-
-The report uses nearest-rank percentiles and counts intervals longer than 1.5 nominal tick periods.
-
-On build 763928, the room and workers shared two physical cores on one host.
-The room had a quota of one CPU and each worker had a quota of half a CPU.
-The room used the original seed 12346 small forest snapshot and had zero players.
-The two trials per workload yielded 1,800 intervals per row at a nominal 33.333 ms per tick.
-
-| Workers | p95 (ms) | p99 (ms) | Intervals over 50 ms | Completed worlds/min |
-| ------: | -------: | -------: | -------------------: | -------------------: |
-|       0 |   33.705 |   34.660 |                    1 |                    0 |
-|       1 |   34.605 |   35.820 |                    2 |                 2.11 |
-|       2 |   35.358 |   37.442 |                    1 |                 4.83 |
-
-All tick numbers were consecutive.
-Throughput counts every completed forest, including warmup, from first job start to last completion in each trial.
-One worker completed six forests in 170.68 seconds and two workers completed twelve in 149.21 seconds.
-
-### Concurrent Rust Terrain Generation
-
-The optimized CPython 3.15 wheel generated connected land in a second container while the offline room ran.
-The measured wheel had SHA-256 `97d58aa11eb005e1547281e59b61ce28b2e38501e7d6aed25bbef4dfdcb972ff`.
-Each of the six starts used an identical copy of the seed 12346 save.
-Both containers had affinity to physical cores 10 and 46 on the same NUMA node of a shared host.
-The room had a quota of one CPU.
-The Rust process had a quota of half a CPU for one worker thread and one CPU for two threads.
-Each process started at seed 20000, generated successive seeds, and hashed the bytes of every successful grid.
-
-| Threads | Tick p95 (ms) | Tick p99 (ms) | Intervals over 50 ms | Successful grids | Window (s) | Grids/s |
-| ------: | ------------: | ------------: | -------------------: | ---------------: | ---------: | ------: |
-|       0 |        33.916 |        34.977 |                    1 |                0 |     59.976 |   0.000 |
-|       1 |        34.475 |        36.154 |                    2 |               24 |     59.975 |   0.400 |
-|       2 |        35.704 |        36.797 |                    0 |               95 |     60.024 |   1.583 |
-
-Each row covers 1,800 consecutive intervals in two trials with zero players.
-Every completed seed inside the measured windows yielded a grid.
-
-Use the same 0, 1, 2, 2, 1, 0 trial order and provide enough seeds to keep the workers busy.
-Start the room after the batch produces its first grid.
-Timestamp the room's begin and end log markers with the host's monotonic clock.
-Count the worker's published completion times inside that window.
-
-```sh
-python tests/worldgen/bench_terrain.py --stage connected --first 20000 --count 256 --jobs 2 --completion-times
-```
-
-### Concurrent Complete World Generation
-
-These tick trials used the wheel from before the spring force cache,
-with SHA-256 `45aee38a2d983317243ae477ff913673bdd21e133a7cad521c3bf731499fe534`.
-With `--stage complete`, the same command generated small roadless forests starting at seed 20000.
-Each job ran through population and any retries, then returned a map whose tiles were hashed in memory.
-Six fresh copies of the same empty room ran on CPUs 10 and 46 with the same order and quotas as the connected case.
-Each row pools 1,800 consecutive tick intervals and counts successful worlds returned inside the two sampling windows.
-
-| Threads | Tick p95 (ms) | Tick p99 (ms) | Intervals over 50 ms | Successful worlds | Window (s) | Worlds/s |
-| ------: | ------------: | ------------: | -------------------: | ----------------: | ---------: | -------: |
-|       0 |        34.258 |        35.467 |                    1 |                 0 |     60.017 |    0.000 |
-|       1 |        34.437 |        35.702 |                    1 |                28 |     60.012 |    0.467 |
-|       2 |        34.946 |        37.022 |                    3 |                49 |     60.016 |    0.816 |
-
-## Complete Forest Generation
-
-The original comparison ran each stock 763928 small roadless forest twice per backend on CPU 40 of a Xeon Platinum 8268
-with a one-CPU quota.
-The second run reversed the backend order for each seed.
-Every field and entity matched the first native snapshot with its session ID supplied to Rust.
-The native repeats also matched after normalizing the session ID.
-
-| Seed | Successful attempt | Dedicated server (s) | Release Rust (s) |
-| ---: | ---: | ---: | ---: |
-| 12346 | 1 | 4.180–4.308 | 0.368–0.372 |
-| 81731 | 1 | 3.159–3.192 | 0.245–0.259 |
-| 947801 | 4 | 15.046–15.112 | 1.196–1.208 |
-
-Time the native stdout pipe with a monotonic clock from `GenerateNew` entry to the log after `AddWorldEntities`.
-For this benchmark, use `SurfaceOptions::from_overrides(&small_surface_overrides())?`.
-Time `vanilla::surface_world(seed, session, &options)` and `world.to_bytes()` separately.
-The game packs the rasters during generation and returns formatted records from `DataDumper` after entity injection.
-Rust packs the rasters and assembles the complete file in `to_bytes()`.
-Including these steps, the four first-attempt runs took 15.197 s in the game and 1.286 s in Rust (11.82×).
-The two fourth-attempt runs took 30.376 s and 2.431 s respectively (12.49×).
-Native startup to the first marker took 4.52–7.77 s.
-The complete snapshot appeared on tmpfs 0.17–0.22 s after `GenerateNew` reached its return, sampled every 20 ms.
-The table excludes process startup, final record encoding, snapshot readback and verification.
-
-The following runs include all attempts, entity placement and final encoding, through `DataDumper` or `world.to_bytes()`.
-The game column retains the two original dedicated runs per seed and excludes startup.
-The Rust columns give medians from six measurements per seed on CPU 40 of the same Xeon Platinum 8268.
-The previous and updated Rust 1.100.1 release binaries ran in the order A, B, B, A.
-Each invocation warmed all five worlds once before three measured rounds.
-The ratio divides the mean game time by the updated Rust median.
-
-| Map and seed | Attempt | Game (s) | Previous Rust (s) | Updated Rust (s) | Game / updated Rust |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Forest 694927, roads | 1 | 4.829–4.834 | 0.221 | 0.148 | 32.6× |
-| Cave 318735 | 1 | 2.134–2.632 | 0.217 | 0.182 | 13.1× |
-| Cave 12346 | 2 | 4.287–4.509 | 0.379 | 0.315 | 14.0× |
-
-Small roadless forests 12346 and 947801 improved from 0.258 to 0.175 s and from 0.783 to 0.534 s, on attempts one and four.
-Both Rust binaries produced identical complete save bytes for all five timed worlds.
-All 19 canonical game save digests and attempt counts for build 763928 matched.
-In 70 additional configurations, 68 complete save digests covering 858,800 entities matched the previous implementation.
-Two exhausted all five attempts with the same errors.
-All 7,062 site positions in 16 additional layout cases matched at double precision.
-The portable solver also reproduced all coordinates in 15 captured graph inputs.
-Across six rounds of the five timed worlds, spring layout accounted for 1,443 of 2,285 CPU samples before the change
-and 1,202 of 1,661 after it.
-
-The installed Python 3.15 SDK generated batches of 24 and 64 small roadless forests starting at seed 20000.
-Four fresh processes per configuration ran in the order previous, updated, updated, previous.
-One worker used CPU 40, four used 32, 34, 36 and 38, and eight used the even-numbered physical cores from 16 to 30.
-Each process consumed the default in-memory views and hashed their terrain in input order.
-Both installed extensions matched the libraries inside their respective wheels.
-All digests, attempt counts and errors matched for each input range.
-Seed 20016 exhausted all five attempts in every batch and its CPU time is included in throughput.
-
-| Seeds | Workers | Previous worlds/s | Updated worlds/s | Previous peak (MiB) | Updated peak (MiB) |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 24 | 1 | 2.09–2.14 | 2.95–2.98 | 61.7–61.9 | 55.5 |
-| 24 | 4 | 6.27–6.38 | 6.14–7.74 | 95.8–97.5 | 74.4–75.7 |
-| 64 | 4 | 6.58–6.94 | 8.84–9.34 | 105.8–107.0 | 75.1–76.0 |
-| 64 | 8 | 10.35–11.18 | 12.71–13.67 | 147.8–152.5 | 104.6–105.0 |
-
-Training a separate wheel on 12 worlds and applying the profile to `dst-worldgen` saved a median 1.07% of process CPU.
-Eight paired runs alternated the ordinary and profiled wheels on eight other worlds, with a range of 0.20–2.69%.
-The training and optimized builds took 256 and 241 seconds with warm dependencies.
-The tables use the ordinary release build. [Rust compiler PGO workflow](https://doc.rust-lang.org/rustc/profile-guided-optimization.html).
-
-```sh
-python tests/worldgen/bench_terrain.py --stage complete --first 20000 --count 24 --jobs 4
-```
-
-For seed 20016, the SDK cancelled one in-flight surface after it had consumed 75 ms of process CPU.
-In two runs on one core, the worker consumed a further 872–881 ms with the previous implementation and 72–73 ms
-with the updated one.
-Both returned after the worker stopped and left the requested snapshot directory absent.
-
-### Generating a Forest and Cave Together
-
-The release CLI generated forest seed 694927 with roads and wrote both initial snapshots to tmpfs on CPUs 32 and 36.
-Each time below is the median of four runs per build after warmup on the same Xeon Platinum 8268.
-
-| Cave seed | Cave attempt | Sequential shards | Parallel shards |
-| ---: | ---: | ---: | ---: |
-| 318735 | 1 | 392 ms | 227 ms |
-| 12346 | 2 | 517 ms | 369 ms |
-
-Both builds produced identical complete snapshots after normalizing the session ID.
-For the first pair, peak process memory rose from 43.5 to 60.8 MiB across two runs per build.
-On CPU 44 alone, computing four exact gradient lengths together reduced total generation time for the five worlds above
-from 1.281 to 1.253 s, or from 1.331 to 1.303 s including save encoding.
-
-### Searching for Two Cave Regions
-
-On one core, the Python SDK checked the task lists for seeds 0 through 249999 in 1.72 s.
-Of those, 45,476 contained both `MilitaryPits` and `Residential2`.
-The task list is fixed before the first generation attempt.
-
-For seeds 150000 through 150063, an exhaustive run generated each cave through success or exhaustion
-and checked the saved topology for both regions.
-The Rust checkpoint checked the same condition on the selected tasks, dropped 56 seeds before layout,
-and continued normal generation for the eight candidates.
-Two runs per method in the order A, B, B, A on CPU 4 took 43.98–45.30 s with exhaustive generation
-and 12.35–12.67 s with the checkpoint.
-Both returned the same eight seeds, successful attempt numbers and byte-identical complete saves.
-
 ## Rust Terrain Throughput
-
-The terrain measurements below predate the spring force cache.
-On build 763928, small roadless forest seeds 12346, 81731 and 947801 each ran twice in alternating backend order.
-Both backends used CPU 40 of a Xeon Platinum 8268 under a quota of one CPU.
-The first attempt in each backend produced the reference tile SHA-256 for every seed.
-The worldgen VM's `GetTimeReal()` advanced by 1,000 ms about once per second.
-Native timing used monotonic timestamps on the same log pipe at `GenerateNew` entry and just after `ForceConnectivity`.
-The release wheel was timed around `await maps.surface_terrain(seed, stage="connected")` after warmup.
-Native took 1.050–1.281 s per grid and Rust took 0.183–0.281 s, totaling 7.006 s and 1.325 s respectively (5.29×).
-The timings exclude script preparation, native startup to the first probe (4.63–4.76 s), tile readback and hashing.
-
-The release Python extension generated connected land for 24 seeds starting at 20000.
-Each result was hashed as little-endian terrain IDs. All four runs produced the same ordered SHA-256.
-The worker process had affinity to four physical cores on one Linux host.
-Each row covers two runs in the order 1, 4, 4, 1. Resident memory includes Python and the Rust worker threads.
-
-| Workers | Successful land grids/s | Peak process memory |
-| ---: | ---: | ---: |
-| 1 | 4.11–4.15 | 41.8–42.4 MiB |
-| 4 | 14.93–15.03 | 45.6–45.9 MiB |
 
 With the release SDK installed, run each worker count in a fresh process.
 
@@ -707,3 +462,7 @@ With the release SDK installed, run each worker count in a fresh process.
 python tests/worldgen/bench_terrain.py --first 20000 --count 24 --jobs 1
 python tests/worldgen/bench_terrain.py --first 20000 --count 24 --jobs 4
 ```
+
+The default stage stops after land connection.
+Use `--stage complete` for full surface generation with retries.
+Compare the error list and ordered tile digest before comparing throughput and peak process memory.

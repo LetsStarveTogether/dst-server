@@ -43,9 +43,10 @@ impl SurfaceTerrain {
 
     pub(super) fn into_map_with_initial_entities(
         self,
-        fields: &MapFields,
+        requested: &MapFields,
         initial: Vec<GroundEntity>,
     ) -> Result<MapView> {
+        let fields = requested.for_view();
         let tiledata = if fields.grids.contains(&GridLayer::TileData) {
             Layer::Present(self.tiledata)
         } else {
@@ -55,7 +56,11 @@ impl SurfaceTerrain {
         let mut topology = unavailable(fields.topology);
         let mut node_grid = unavailable(want_node_ids);
         let mut grid_node_ids = None;
+        let mut island = None;
         let layouts = if let Some(ground) = self.ground {
+            if fields.want_hermit_island() {
+                island = ground.hermit_island;
+            }
             if fields.topology {
                 topology = Layer::Present(
                     ground
@@ -146,6 +151,7 @@ impl SurfaceTerrain {
             topology,
             adjacency: unavailable(fields.adjacency),
             grid_node_ids,
+            hermit_island: island,
             entities,
         })
     }

@@ -29,7 +29,7 @@
       "entities": 7826,
       "next_word": 303430686,
       "rooms": 224,
-      "sha256": "a98f3297b4e043227bbdb254a1d12053a4f316c4aee9ff220fdb0fa8bacab0e6"
+      "sha256": "8e583053e1acfbbe416a56b472323784c98567a1f55930eab91f007287622a53"
     },
     "side": 432,
     "terrain": {
@@ -67,10 +67,10 @@
     },
     "node_grid_sha256": "284a1103a82bbe558b87e114946efd944c228518c66accc5240a9b782974cb7f",
     "population": {
-      "entities": 7992,
-      "next_word": 1071434475,
+      "entities": 8002,
+      "next_word": 2607745824,
       "rooms": 211,
-      "sha256": "91022994465854f5b28d29f5c5c1999bb983491039e1e9b5e9d20589502ca3f9"
+      "sha256": "6f1f0b7a5688357145746efc158cf3894bf2e6a5e2e80d7ee034e44300f77862"
     },
     "side": 391
   },

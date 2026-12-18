@@ -157,6 +157,54 @@ fn reads_sparse_roads_and_file_local_entity_links() {
 }
 
 #[test]
+fn display_layers_select_existing_groups_and_keep_explicit_requests() -> Result<()> {
+    for roads in ["roads=nil", "roads=false"] {
+        let view = decode(&fixture(roads, true), &MapFields::default())?;
+        assert_eq!(view.roads, Layer::Missing);
+        assert!(view.entities.contains_key("wormhole"));
+        assert_eq!(view.entities["pigking"], Layer::Present(Vec::new()));
+    }
+    let fields = MapFields {
+        prefabs: ["absent".into()].into(),
+        ..MapFields::terrain()
+    };
+    let no_data = SAVE.replace("data={teleporter={target=20}}", "data=nil");
+    decode(no_data.as_bytes(), &MapFields::default())?;
+    let view = decode(&fixture("roads=1", true), &fields)?;
+    assert_eq!(view.roads, Layer::NotRequested);
+    assert_eq!(view.entities.len(), 1);
+    assert_eq!(view.entities["absent"], Layer::Present(Vec::new()));
+    Ok(())
+}
+
+#[test]
+fn hermit_island_survives_without_a_house_or_full_topology() -> Result<()> {
+    let topology = r#"topology={ids={"other",[3]="StaticLayoutIsland:HermitcrabIsland"},
+        nodes={{x=1,y=2},[3]={x=-11.5,y=7}},extra=loadstring("opaque")}"#;
+    let fields = MapFields {
+        layers: Some([crate::MapLayer::Ocean].into()),
+        ..Default::default()
+    };
+    let bytes = fixture(topology, true);
+    let ocean = decode(&bytes, &fields)?;
+    assert_eq!(ocean.hermit_island, Some([-11.5, 7.0]));
+    assert_eq!(ocean.topology, Layer::NotRequested);
+    assert!(!ocean.entities.contains_key("wormhole"));
+    assert_eq!(MapView::from_cbor(&ocean.to_cbor()?)?, ocean);
+    let moved = decode(&fixture(&topology.replace("y=7", "y=8"), true), &fields)?;
+    assert_eq!(
+        ocean.compare(&moved, &fields)?.fields["hermit_island"],
+        crate::FieldDifference::Different
+    );
+    let mut terrain = MapFields::terrain();
+    assert_eq!(decode(&bytes, &terrain)?.hermit_island, None);
+    terrain.topology = true;
+    let plain = fixture(&topology.replace(r#"loadstring("opaque")"#, "0"), false);
+    assert_eq!(decode(&plain, &terrain)?.hermit_island, ocean.hermit_island);
+    Ok(())
+}
+
+#[test]
 fn validates_only_selected_rasters_and_requires_the_complete_envelope() {
     let bytes = fixture(r#"nav="damaged""#, false);
     let fields = MapFields {
@@ -206,6 +254,7 @@ fn standalone_world_literal_uses_the_same_projection() {
         r#"return {{ents={{}}, meta={{seed="007",build_version="763928",session_identifier="test-session"}}, map={{roads={{}}, width=2, height=1,tiles="{grid}", world_tile_map={{GRASS=1, ["MOD TILE"]=258}}}}}}"#
     );
     let fields = MapFields {
+        layers: Some(BTreeSet::new()),
         roads: true,
         prefabs: BTreeSet::from(["absent".into()]),
         ..MapFields::default()
@@ -546,6 +595,7 @@ fn installing_checks_game_load_fields_and_ordered_entity_lists() -> Result<()> {
         "nodes={},edges={},colours={},overrides={},level_type='SURVIVAL',weight",
     );
     let load = |s: &str| validate_save(s.as_bytes(), session);
+    let terrain = MapFields::terrain();
     assert_eq!(load(&world)?, Some(5.27));
     let snapshot = GeneratedWorld::from_snapshot(world.as_bytes())?.to_bytes()?;
     for bytes in [world.as_bytes(), &snapshot] {
@@ -562,7 +612,7 @@ fn installing_checks_game_load_fields_and_ordered_entity_lists() -> Result<()> {
         "nodeidtilemap='broken'",
     ] {
         let damaged = world.replace("width=", &format!("{field},width="));
-        decode(damaged.as_bytes(), &MapFields::default())?;
+        decode(damaged.as_bytes(), &terrain)?;
         assert!(load(&damaged).is_err(), "{field}");
         assert!(
             GeneratedWorld::from_snapshot(damaged.as_bytes()).is_err(),

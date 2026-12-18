@@ -31,6 +31,8 @@ pub struct GroundPlacement {
     /// Full native topology when requested by the map projection.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topology: Option<Value>,
+    #[serde(skip)]
+    pub(in crate::vanilla) hermit_island: Option<[f64; 2]>,
     /// Deferred ocean static islands when full topology is built only after validation succeeds.
     #[serde(skip)]
     pub(in crate::vanilla) ocean_islands: Vec<([u32; 2], u32)>,
@@ -49,6 +51,7 @@ impl EncodedTopology<'_> {
         GroundPlacement {
             node_names: self.node_names(),
             node_id_tiles: std::mem::take(&mut self.node_id_tiles),
+            hermit_island: None,
             ocean_islands: Vec::new(),
             layouts,
             topology,
