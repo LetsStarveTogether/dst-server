@@ -7,10 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
-use serde::{
-    Serialize, Serializer,
-    de::{DeserializeOwned, IntoDeserializer},
-};
+use serde::{Serialize, Serializer};
 
 use crate::{
     files::RoomReader,
@@ -55,16 +52,18 @@ enum Command {
         #[command(flatten)]
         view: ViewOutput,
     },
-    /// Export the map or its preview. The file extension selects the format.
+    /// Render a PNG, lossless WebP or SVG preview. Use map read to export CBOR.
     Render {
         #[command(flatten)]
         source: Source,
         #[arg(long)]
         output: PathBuf,
+        #[arg(long)]
+        overwrite: bool,
         #[command(flatten)]
         drawing: Drawing,
     },
-    /// Read the source description from a PNG, JPEG or SVG.
+    /// Read the source description from a PNG, WebP or SVG.
     ImageOrigin { image: PathBuf },
     /// Compare two world files, rooms or cluster archives.
     Compare {
@@ -142,11 +141,11 @@ enum SeedCommand {
 #[derive(Args)]
 struct Terrain {
     seed: u32,
-    /// Preview the cave instead of the surface.
-    #[arg(long)]
-    cave: bool,
+    /// Preview the surface or a cave.
+    #[arg(long, value_parser = super::parse_enum::<maps::Location>, default_value = "surface")]
+    location: maps::Location,
     /// The world generation stage at which to take the map.
-    #[arg(long, value_parser = parse_option::<seeds::TerrainStage>)]
+    #[arg(long, value_parser = super::parse_enum::<seeds::TerrainStage>)]
     stage: Option<seeds::TerrainStage>,
     #[command(flatten)]
     view: ViewOutput,
@@ -154,9 +153,11 @@ struct Terrain {
 
 #[derive(Args)]
 struct ViewOutput {
-    /// Write a CBOR map or an SVG, PNG or JPEG preview.
+    /// Write the map as CBOR or preview it as PNG, lossless WebP or SVG.
     #[arg(long)]
     output: Option<PathBuf>,
+    #[arg(long, requires = "output")]
+    overwrite: bool,
     #[command(flatten)]
     drawing: Drawing,
     /// Include every terrain cell in the JSON output.
@@ -166,7 +167,7 @@ struct ViewOutput {
 
 #[derive(Args, Default, PartialEq)]
 struct Drawing {
-    /// Pixels per world unit for PNG and JPEG (minimum and default 1).
+    /// PNG or WebP pixels per world unit (minimum and default 1).
     #[arg(long, requires = "output")]
     scale: Option<u32>,
     /// Comma-separated layers, e.g. default,bosses or terrain for terrain alone.
@@ -174,13 +175,13 @@ struct Drawing {
     layers: Option<Vec<MapLayer>>,
     /// Comma-separated layers to hide, e.g. roads,wormholes.
     #[arg(long, requires = "output", value_delimiter = ',')]
-    exclude: Option<Vec<MapLayer>>,
+    exclude: Vec<MapLayer>,
     /// Comma-separated prefab names to mark.
     #[arg(long, requires = "output", value_delimiter = ',')]
-    prefabs: Option<Vec<String>>,
-    /// Render options for the output image, as JSON or @file.
+    prefabs: Vec<String>,
+    /// Preview a rectangular tile patch as JSON, @file or - for stdin.
     #[arg(long, requires = "output")]
-    overlays: Option<String>,
+    patch: Option<String>,
     /// Embed the source map as CBOR in the SVG output.
     #[arg(long, requires = "output")]
     embed_map: bool,
@@ -188,10 +189,28 @@ struct Drawing {
 
 impl ViewOutput {
     fn prepare(&self, fields: &mut MapFields) -> Result<Option<MapFile>> {
-        self.output
-            .as_ref()
-            .map(|path| self.drawing.prepare(path.clone(), fields))
-            .transpose()
+        let Some(path) = &self.output else {
+            return Ok(None);
+        };
+        dst_assets::io::check_output(path, self.overwrite)?;
+        if path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cbor"))
+        {
+            ensure!(
+                self.drawing == Drawing::default(),
+                "drawing options require PNG, WebP or SVG output"
+            );
+            return Ok(Some(MapFile {
+                path: path.clone(),
+                image: None,
+                overwrite: self.overwrite,
+            }));
+        }
+        self.drawing
+            .prepare(path.clone(), fields, self.overwrite)
+            .map(Some)
     }
 
     fn write(&self, map: MapView, file: Option<MapFile>, compact: bool) -> Result<()> {
@@ -209,9 +228,9 @@ impl ViewOutput {
 #[derive(Args)]
 struct VanillaOptions {
     seed: u32,
-    #[arg(long, value_parser = parse_option::<seeds::TaskSet>)]
+    #[arg(long, value_parser = super::parse_enum::<seeds::TaskSet>)]
     task_set: Option<seeds::TaskSet>,
-    #[arg(long, value_parser = parse_option::<seeds::StartingVariety>)]
+    #[arg(long, value_parser = super::parse_enum::<seeds::StartingVariety>)]
     starting_variety: Option<seeds::StartingVariety>,
 }
 
@@ -227,10 +246,6 @@ impl VanillaOptions {
         };
         super::emit(&select(self.seed, options)?, compact)
     }
-}
-
-fn parse_option<T: DeserializeOwned>(value: &str) -> Result<T, serde::de::value::Error> {
-    T::deserialize(value.into_deserializer())
 }
 
 #[derive(Serialize)]
@@ -281,12 +296,13 @@ struct RenderReceipt {
 #[derive(Serialize)]
 struct ExportReceipt {
     path: PathBuf,
-    snapshots: Vec<maps::SnapshotRef>,
+    snapshots: Vec<crate::saves::SnapshotRef>,
 }
 
 struct MapFile {
     path: PathBuf,
     image: Option<(ImageFormat, RenderOptions)>,
+    overwrite: bool,
 }
 
 impl MapFile {
@@ -295,49 +311,47 @@ impl MapFile {
             Some((format, options)) => map.render(*format, options)?,
             None => map.to_cbor()?,
         };
-        std::fs::write(&self.path, bytes)
+        dst_assets::io::write_atomic(&self.path, &bytes, self.overwrite)
             .with_context(|| format!("write map {}", self.path.display()))
     }
 }
 
 impl Drawing {
-    fn prepare(&self, path: PathBuf, fields: &mut MapFields) -> Result<MapFile> {
-        let extension = path
+    fn prepare(&self, path: PathBuf, fields: &mut MapFields, overwrite: bool) -> Result<MapFile> {
+        let format = path
             .extension()
             .and_then(|s| s.to_str())
-            .context("output must end in .cbor, .svg, .png, .jpg or .jpeg")?;
-        if extension.eq_ignore_ascii_case("cbor") {
-            ensure!(
-                self == &Self::default(),
-                "select CBOR map data with --fields. Drawing options require image output"
-            );
-            return Ok(MapFile { path, image: None });
-        }
-        let format = extension.parse()?;
-        // A full-map tile preview can exceed the room RPC envelope's size.
-        let mut options: RenderOptions =
-            super::read_input(self.overlays.as_deref().unwrap_or("{}"), |reader| {
-                use std::io::Read;
-                Ok(serde_json::from_reader(
-                    reader.take(dst_worldgen::MAX_SAVE_BYTES as u64),
-                )?)
-            })?;
-        options.scale = self.scale.or(options.scale);
-        options.embed_map |= self.embed_map;
-        if let Some(layers) = &self.layers {
-            options.layers = Some(layers.iter().copied().collect());
-        }
-        if let Some(exclude) = &self.exclude {
-            options.exclude = exclude.iter().copied().collect();
-        }
-        if let Some(prefabs) = &self.prefabs {
-            options.prefabs = prefabs.iter().cloned().collect();
-        }
+            .context("image output must end in .png, .webp or .svg")?
+            .parse()?;
+        // A full-map patch can exceed the room RPC envelope's size.
+        let patch = self
+            .patch
+            .as_deref()
+            .map(|source| {
+                super::read_input(source, |reader| {
+                    let bytes = crate::files::read_bounded(
+                        reader,
+                        dst_worldgen::MAX_SAVE_BYTES as u64,
+                        "tile patch exceeds the file size limit",
+                    )?;
+                    Ok(serde_json::from_slice(&bytes)?)
+                })
+            })
+            .transpose()?;
+        let options = RenderOptions {
+            scale: self.scale,
+            layers: self.layers.as_ref().map(|v| v.iter().copied().collect()),
+            exclude: self.exclude.iter().copied().collect(),
+            prefabs: self.prefabs.iter().cloned().collect(),
+            patch,
+            embed_map: self.embed_map,
+        };
         dst_worldgen::validate_render_options(format, &options)?;
         options.select_fields(fields);
         Ok(MapFile {
             path,
             image: Some((format, options)),
+            overwrite,
         })
     }
 }
@@ -356,7 +370,8 @@ fn generation_details(path: &Path, bytes: &[u8]) -> Result<serde_json::Value> {
         .as_deref()
         .map(crate::lua::parse_return_table)
         .transpose()?;
-    let mut world = GeneratedWorld::from_bytes(bytes)?;
+    let payload = crate::saves::klei::payload(bytes)?;
+    let mut world = GeneratedWorld::from_bytes(&payload)?;
     let meta = world
         .fields
         .remove("meta")
@@ -403,10 +418,12 @@ pub(super) async fn run(args: Arguments, compact: bool) -> Result<()> {
         Command::Render {
             source,
             output,
+            overwrite,
             drawing,
         } => {
             super::json_path(&output)?;
-            let file = drawing.prepare(output, &mut fields)?;
+            dst_assets::io::check_output(&output, overwrite)?;
+            let file = drawing.prepare(output, &mut fields, overwrite)?;
             let map = source.read(fields).await?;
             let receipt = tokio::task::spawn_blocking(move || {
                 file.write(&map)
@@ -486,9 +503,10 @@ pub(super) async fn run(args: Arguments, compact: bool) -> Result<()> {
             selected,
         } => {
             super::json_path(&destination)?;
-            let selected: Vec<maps::SnapshotRef> = super::input(&selected)?;
+            let selected: Vec<crate::saves::SnapshotRef> = super::input(&selected)?;
+            let save = crate::saves::Save::open(room).await?;
             let export = crate::worldgen_batch::GenerationBatch::single(move |cancel| {
-                maps::export_snapshots(&RoomReader::open(room)?, &selected, &destination, &cancel)?;
+                save.export_snapshots_with(&selected, &destination, &cancel)?;
                 Ok(ExportReceipt {
                     path: destination,
                     snapshots: selected,
@@ -532,18 +550,15 @@ impl SeedCommand {
             }
             Self::Preview(Terrain {
                 seed,
-                cave,
+                location,
                 stage,
                 view,
             }) => {
                 let mut options = seeds::PreviewOptions {
-                    cave,
+                    location,
                     fields,
-                    ..Default::default()
+                    stage: stage.unwrap_or_default(),
                 };
-                if let Some(stage) = stage {
-                    options.stage = stage;
-                }
                 let file = view.prepare(&mut options.fields)?;
                 tokio::task::spawn_blocking(move || {
                     view.write(

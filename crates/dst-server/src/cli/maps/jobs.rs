@@ -18,6 +18,7 @@ use crate::{
         self, Engine, GameEngine, GameStage, GenerateOptions, GeneratedShard, Generation, MapFields,
     },
     model::{self, Error, ErrorCode},
+    saves::SnapshotRef,
     worldgen_batch::{GenerationBatch, try_generate_worlds, try_search_seeds},
 };
 
@@ -114,7 +115,7 @@ impl Record {
 struct ShardSummary {
     requested_seed: Option<u32>,
     attempts: Option<maps::GenerationAttempts>,
-    playable_snapshot: Option<maps::SnapshotRef>,
+    playable_snapshot: Option<SnapshotRef>,
     map: MapSummary,
 }
 
@@ -220,7 +221,7 @@ pub(super) struct Batch {
     engine: EngineArgs,
     /// A local JSON Lines file, with one object of shard seeds on each line.
     seeds_file: PathBuf,
-    #[arg(long, default_value_t = maps::DEFAULT_CONCURRENCY)]
+    #[arg(long, default_value_t = maps::DEFAULT_GENERATION_CONCURRENCY)]
     concurrency: NonZeroUsize,
     /// Include all projected map data.
     #[arg(long)]
@@ -231,13 +232,22 @@ pub(super) struct Batch {
 pub(super) struct Search {
     /// A regular JSON Lines file with one integer seed per line.
     seeds_file: PathBuf,
-    #[arg(long, value_parser = super::parse_option::<maps::seeds::TaskSet>)]
+    #[arg(long, value_parser = super::super::parse_enum::<maps::seeds::TaskSet>)]
     task_set: Option<maps::seeds::TaskSet>,
+    #[arg(long, value_parser = super::super::parse_enum::<maps::seeds::StartingVariety>)]
+    starting_variety: Option<maps::seeds::StartingVariety>,
+    #[arg(long, value_parser = maps::seeds::PrefabSwaps::GRASS)]
+    grass: Option<String>,
+    #[arg(long, value_parser = maps::seeds::PrefabSwaps::TWIGS)]
+    twigs: Option<String>,
+    #[arg(long, value_parser = maps::seeds::PrefabSwaps::BERRIES)]
+    berries: Option<String>,
     #[arg(long = "require-task")]
     required_tasks: Vec<String>,
     #[arg(long = "require-layout")]
     required_layouts: Vec<String>,
-    #[arg(long, default_value_t = maps::DEFAULT_CONCURRENCY)]
+    /// Maximum seeds in flight. Defaults to the available CPU parallelism.
+    #[arg(long, default_value_t = maps::default_search_concurrency())]
     concurrency: NonZeroUsize,
 }
 
@@ -250,8 +260,15 @@ impl Search {
         let rows = seed_rows(BufReader::new(File::open(self.seeds_file)?));
         let options = maps::seeds::SearchOptions {
             task_set: self.task_set.unwrap_or_default(),
-            required_tasks: self.required_tasks,
-            required_layouts: self.required_layouts,
+            starting_variety: self.starting_variety.unwrap_or_default(),
+            seed_filter: maps::SeedFilter {
+                tasks: self.required_tasks,
+                assigned_layouts: self.required_layouts,
+                grass: self.grass,
+                twigs: self.twigs,
+                berries: self.berries,
+                ..Default::default()
+            },
             concurrency: self.concurrency,
         };
         let batch = try_search_seeds(rows, options);
@@ -392,12 +409,14 @@ pub(super) async fn consume<T, R: Serialize + Send + 'static>(
 #[test]
 fn summary_keeps_generation_fields_and_omits_cells() -> Result<()> {
     let shard = GeneratedShard {
+        placements: None,
+        swaps: None,
         requested_seed: Some(0),
         attempts: None,
-        playable_snapshot: Some(maps::SnapshotRef {
+        playable_snapshot: Some(SnapshotRef {
             shard: "Master".into(),
             session: "up".into(),
-            snapshot: 2,
+            snapshot_id: 2,
         }),
         map: dst_worldgen::MapView {
             width: 2,
