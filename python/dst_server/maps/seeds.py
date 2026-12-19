@@ -1,23 +1,35 @@
 """Select seeds before generating complete worlds."""
 
 from dataclasses import dataclass
-from typing import Literal, SupportsIndex
-lazy from collections.abc import Iterable, Sequence
+from typing import Any, Literal, SupportsIndex
+lazy from collections.abc import Callable, Iterable
+lazy from heapq import heappush_max, heappushpop_max
+lazy from inspect import isawaitable, iscoroutine
+lazy from math import isfinite
 
-from dst_server._records import Record
+from dst_server._records import Record, error
 lazy from dst_server import _native
+lazy from dst_server._native import GenerationExhaustedError
 
-from ._api import MapBatch, MapFields, MapView, TerrainStage, _single
+from ._api import (
+    Berries,
+    GeneratedShard,
+    Grass,
+    Location,
+    MapBatch,
+    MapFields,
+    MapView,
+    PrefabSwaps,
+    Source,
+    TerrainStage,
+    Twigs,
+    _generated_shard,
+    _single,
+)
 
 type TaskSet = Literal["default", "classic", "cave_default"]
 type StartingVariety = Literal["default", "classic", "highly random"]
-
-
-@dataclass(frozen=True, slots=True)
-class PrefabSwaps(Record):
-    grass: str
-    twigs: str
-    berries: str
+type _Names = list[str] | tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,12 +45,61 @@ class TaskLayouts(Record):
     random_set_pieces: list[str]
     set_pieces: list[str]
 
+    def has_layout(self, name: str) -> bool:
+        return name in self.set_pieces or name in self.random_set_pieces
+
+    def count_layout(self, name: str) -> int:
+        return self.set_pieces.count(name) + self.random_set_pieces.count(name)
+
 
 @dataclass(frozen=True, slots=True)
 class LayoutSelection(Record):
     seed: int
     prefab_swaps: PrefabSwaps
     tasks: list[TaskLayouts]
+
+    def has_task(self, task_id: str) -> bool:
+        return any(task.id == task_id for task in self.tasks)
+
+    def has_layout(self, name: str) -> bool:
+        return any(task.has_layout(name) for task in self.tasks)
+
+    def count_layout(self, name: str) -> int:
+        return sum(task.count_layout(name) for task in self.tasks)
+
+
+def _synchronous[T](value: T) -> T:
+    if isawaitable(value):
+        if iscoroutine(value):
+            value.close()
+        msg = "map callbacks must return synchronously"
+        raise TypeError(msg)
+    return value
+
+
+def _boolean(result: object) -> bool:
+    if isinstance(result, bool):
+        return result
+    _synchronous(result)
+    msg = "search predicates must return a bool synchronously"
+    raise TypeError(msg)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SeedFilter:
+    """All conditions apply before the first terrain attempt."""
+
+    tasks: _Names = ()
+    assigned_layouts: _Names = ()
+    grass: Grass | None = None
+    twigs: Twigs | None = None
+    berries: Berries | None = None
+    accept: Callable[[LayoutSelection], bool] | None = None
+
+    def _accept(self, level: dict[str, Any]) -> bool:
+        return self.accept is None or _boolean(
+            self.accept(LayoutSelection.from_dict(level))
+        )
 
 
 def choose_tasks(
@@ -65,61 +126,158 @@ def choose_layouts(
     )
 
 
-class SeedSearch(MapBatch[int | None]):
-    """Matching seeds and errors retain their original input indices."""
+class SearchBatch[T](MapBatch[T]):
+    """Search in parallel by default, retaining input indices for hits and errors.
+
+    Compute costly scores in maps.select. The key for best runs on the event loop.
+    """
 
     __slots__ = ()
 
-    async def __anext__(self) -> tuple[int, int | Exception]:
+    async def __anext__(self) -> tuple[int, T | Exception]:
         while True:
-            index, result = await super().__anext__()
-            if result is not None:
-                return index, result
+            index, value = await super().__anext__()
+            if value is not None:
+                return index, value
+
+    async def best(
+        self, limit: int, *, key: Callable[[T], float]
+    ) -> list[tuple[int, T]]:
+        """Keep the lowest scores in input tie order, skipping exhausted seeds."""
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            msg = "limit must be a positive integer"
+            raise error(code="invalid", message=msg)
+        hits: list[tuple[float, int, T]] = []
+        async with self:
+            async for index, value in self:
+                if isinstance(value, GenerationExhaustedError):
+                    continue
+                if isinstance(value, Exception):
+                    raise value
+                score = _synchronous(key(value))
+                if not isfinite(score):
+                    msg = "scores must be finite"
+                    raise error(code="invalid", message=msg)
+                hit = score, index, value
+                if len(hits) < limit:
+                    heappush_max(hits, hit)
+                else:
+                    heappushpop_max(hits, hit)
+        return [(index, value) for _, index, value in sorted(hits)]
 
 
 def search(
     seeds: Iterable[SupportsIndex],
     *,
     task_set: TaskSet | None = None,
-    required_tasks: Sequence[str] = (),
-    required_layouts: Sequence[str] = (),
+    starting_variety: StartingVariety | None = None,
+    seed_filter: SeedFilter | None = None,
     concurrency: int | None = None,
-) -> SeedSearch:
-    """Yield matching seeds as they finish. Only test layouts after tasks match."""
+) -> SearchBatch[int]:
+    """Select seeds by their assigned level without generating terrain."""
     native = _native.search_batch(
         seeds,
+        seed_filter or SeedFilter(),
         task_set=task_set,
-        required_tasks=required_tasks,
-        required_layouts=required_layouts,
+        starting_variety=starting_variety,
         concurrency=concurrency,
     )
-    return SeedSearch(native)
+    return SearchBatch(native)
+
+
+def _search_maps(
+    seeds: Iterable[SupportsIndex],
+    *,
+    source: Source | None = None,
+    location: Location = "surface",
+    seed_filter: SeedFilter | None = None,
+    placed_layouts: _Names = (),
+    accept: Callable[[MapView], bool] | None = None,
+    fields: MapFields | None = None,
+    concurrency: int | None = None,
+) -> SearchBatch[GeneratedShard]:
+    """Search one stock shard. Only a successful generation reaches accept."""
+
+    def match(shard: GeneratedShard) -> GeneratedShard | None:
+        if accept is None or _boolean(accept(shard.map)):
+            return shard
+        return None
+
+    return _select_maps(
+        seeds,
+        match,
+        source=source,
+        location=location,
+        seed_filter=seed_filter,
+        placed_layouts=placed_layouts,
+        fields=fields,
+        concurrency=concurrency,
+    )
+
+
+def _select_maps[T](
+    seeds: Iterable[SupportsIndex],
+    select: Callable[[GeneratedShard], T | None],
+    *,
+    source: Source | None = None,
+    location: Location = "surface",
+    seed_filter: SeedFilter | None = None,
+    placed_layouts: _Names = (),
+    fields: MapFields | None = None,
+    concurrency: int | None = None,
+) -> SearchBatch[T]:
+    """Run in a generation worker. None skips a hit. Exceptions indicate failure."""
+
+    def project(item: dict[str, Any]) -> T | None:
+        return _synchronous(select(_generated_shard(item)))
+
+    batch = _native.map_search_batch(
+        seeds,
+        seed_filter or SeedFilter(),
+        placed_layouts,
+        project,
+        source=source,
+        location=location,
+        fields=fields,
+        concurrency=concurrency,
+    )
+
+    return SearchBatch(batch)
 
 
 async def preview(
     seed: SupportsIndex,
     *,
-    cave: bool = False,
+    location: Location = "surface",
     stage: TerrainStage | None = None,
     fields: MapFields | None = None,
 ) -> MapView:
     """Project terrain from the first attempt, before retrying failed generation."""
     return MapView(
-        await _single(_native.terrain(seed, cave=cave, stage=stage, fields=fields))
+        await _single(
+            _native.preview_batch(
+                (seed,), location=location, stage=stage, fields=fields
+            )
+        )
     )
 
 
 def preview_many(
     seeds: Iterable[SupportsIndex],
     *,
-    concurrency: int | None = None,
+    location: Location = "surface",
     stage: TerrainStage | None = None,
     fields: MapFields | None = None,
+    concurrency: int | None = None,
 ) -> MapBatch[MapView]:
-    """Preview first-attempt surfaces in completion order."""
+    """Preview first-attempt terrain in completion order."""
     return MapBatch(
-        _native.terrain_batch(
-            seeds, concurrency=concurrency, stage=stage, fields=fields
+        _native.preview_batch(
+            seeds,
+            location=location,
+            stage=stage,
+            fields=fields,
+            concurrency=concurrency,
         ),
         MapView,
     )

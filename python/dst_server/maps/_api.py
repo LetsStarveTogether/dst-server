@@ -3,7 +3,7 @@
 
 from dataclasses import dataclass
 from typing import Any, Literal, Self, SupportsIndex, TypedDict, Unpack
-lazy from asyncio import CancelledError, Future, Lock, ensure_future, shield
+lazy from asyncio import Future, Lock, ensure_future, shield
 lazy from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 lazy from contextvars import Context, copy_context
 lazy from os import PathLike
@@ -11,10 +11,17 @@ lazy from os import PathLike
 from dst_server._records import Record, error
 lazy from dst_server import _native, saves
 lazy from dst_server._cleanup import finish
-lazy from dst_server._native import GameEngine
+lazy from dst_server._native import GameEngine, Region, distance
+lazy from dst_server._native import MapView as _NativeMapView
 lazy from dst_server.archive import ImportedCluster
 lazy from dst_server.config import ClusterConfig
 
+type Grass = Literal["regular grass", "grass gekko"]
+type Twigs = Literal["regular twigs", "twiggy trees"]
+type Berries = Literal["regular berries", "juicy berries"]
+type Point = tuple[float, float]
+type Tile = tuple[int, int]
+type Link = tuple[Point, Point]
 type TerrainStage = Literal[
     "converted", "separated", "connected", "ground", "populated", "ocean"
 ]
@@ -50,6 +57,7 @@ type MapLayer = Literal[
 ]
 type Path = str | PathLike[str]
 type Source = Path | ClusterConfig | saves.Save
+type Location = Literal["surface", "cave"]
 type Engine = Literal["rust"] | GameEngine
 
 
@@ -62,6 +70,19 @@ class MapFields(TypedDict, total=False, closed=True):
     prefabs: list[str] | tuple[str, ...]
 
 
+class IndexedTiles(TypedDict, closed=True):
+    palette: Mapping[int, str] | Mapping[str, str] | Mapping[int | str, str]
+    indices: list[int] | tuple[int, ...]
+
+
+class TilePatch(TypedDict, closed=True):
+    x: int
+    y: int
+    width: int
+    height: int
+    tiles: list[str] | tuple[str, ...] | IndexedTiles
+
+
 class TerrainRegion(TypedDict, closed=True):
     left: Sequence[int]
     right: Sequence[int]
@@ -71,15 +92,11 @@ class TerrainRegion(TypedDict, closed=True):
 @dataclass(frozen=True, slots=True)
 class MapOrigin(Record):
     stage: MapStage
-    build: str | None = None
+    build_version: str | None = None
     seed: int | float | str | None = None
     shard: str | None = None
     session: str | None = None
     snapshot_id: int | None = None
-
-    @classmethod
-    def _from_native(cls, data: dict[str, Any]) -> Self:
-        return cls(build=data.pop("build_version", None), **data)
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +111,22 @@ class MapEntity(Record):
     z: float
     id: int | None
     target: int | None
+
+    @property
+    def position(self) -> Point:
+        return self.x, self.z
+
+    def distance_to(self, other: MapEntity) -> float:
+        """Straight-line world distance. Four world units span one tile."""
+        return distance(self.position, other.position)
+
+
+@dataclass(frozen=True, slots=True)
+class Room(Record):
+    id: int
+    name: str
+    task: str
+    tags: list[str] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,12 +177,12 @@ async def _difference[T: Record](
     return model.from_dict(await pending)
 
 
-class MapView:
+class MapView:  # ruff: ignore[too-many-public-methods]
     """An in-memory projection that remains valid after the source is closed."""
 
     __slots__ = ("_native",)
 
-    def __init__(self, view: _native.MapView) -> None:
+    def __init__(self, view: _NativeMapView) -> None:
         self._native = view
 
     @property
@@ -162,7 +195,7 @@ class MapView:
 
     @property
     def origin(self) -> MapOrigin:
-        return MapOrigin._from_native(self._native.origin)
+        return MapOrigin.from_dict(self._native.origin)
 
     @property
     def tile_names(self) -> dict[int, str]:
@@ -192,9 +225,79 @@ class MapView:
         """Read a selected auxiliary grid in the same format as tiles."""
         return self._native.grid(name)
 
-    def entities(self, prefab: str) -> list[MapEntity] | None:
-        items = self._native.entities(prefab)
-        return None if items is None else [MapEntity(**item) for item in items]
+    def world_to_tile(self, point: Point) -> Tile:
+        return self._native.world_to_tile(point)
+
+    def tile_to_world(self, tile: Tile) -> Point:
+        """Return the world coordinates of the tile center."""
+        return self._native.tile_to_world(tile)
+
+    def tile_at(self, point: Point) -> int:
+        return self._native.tile_at(point)
+
+    def land(self) -> Region:
+        return self._native.land()
+
+    def ocean(self) -> Region:
+        return self._native.ocean()
+
+    def terrain(self, names: Sequence[str]) -> Region:
+        """Select terrain by names in this map's tile dictionary."""
+        return self._native.terrain(names)
+
+    def points(self, points: Sequence[Point] | str) -> Region:
+        """Select the tiles under explicit positions or a named group of sites."""
+        return self._native.points(points)
+
+    def road_region(self) -> Region:
+        """Select the tiles along road centerlines."""
+        return self._native.road_region()
+
+    def rooms(self) -> list[Room]:
+        return [Room(**item) for item in self._native.rooms()]
+
+    def room_at(self, point: Point) -> Room | None:
+        room = self._native.room_at(point)
+        return None if room is None else Room(**room)
+
+    def room_region(self, ids: Sequence[int]) -> Region:
+        return self._native.room_region(ids)
+
+    def sites(self, name: str) -> list[Point]:
+        """Collapse landmark states at the same position."""
+        return self._native.sites(name)
+
+    def passages(self, name: str) -> list[Link]:
+        """Return each reciprocal passage once, across landmark states."""
+        return self._native.passages(name)
+
+    def nearest(self, a: str, b: str) -> tuple[MapEntity, MapEntity] | None:
+        """Closest distinct instances of two exact prefabs."""
+        pair = self._native.nearest(a, b)
+        return None if pair is None else (MapEntity(**pair[0]), MapEntity(**pair[1]))
+
+    def entities(self, prefab: str) -> list[MapEntity]:
+        """Return all instances, raising DstError if the group is unavailable."""
+        return [MapEntity(**item) for item in self._native.entities(prefab)]
+
+    def count(self, prefab: str, *, within: Region | None = None) -> int:
+        """Count each instance, even when several occupy one tile."""
+        return self._native.count(prefab, within=within)
+
+    def near(self, a: str, b: str, radius: float) -> bool:
+        """Whether two distinct entities are at most radius world units apart."""
+        return self._native.near(a, b, radius)
+
+    def count_within(
+        self, center: Point | MapEntity, prefab: str, radius: float
+    ) -> int:
+        """Include the center if it belongs to the group."""
+        point = center.position if isinstance(center, MapEntity) else center
+        return self._native.count_within(point, prefab, radius)
+
+    def links(self, prefab: str) -> list[tuple[MapEntity, MapEntity]]:
+        """Return both directions of each reciprocal pair in this group."""
+        return [(MapEntity(**a), MapEntity(**b)) for a, b in self._native.links(prefab)]
 
     def to_dict(self) -> dict[str, Any]:
         return self._native.to_dict()
@@ -205,22 +308,24 @@ class MapView:
 
     def render(
         self,
-        format: Literal["svg", "png", "jpeg", "jpg"],
+        format: Literal["png", "webp", "svg"] = "png",
         *,
         scale: int | None = None,
         layers: list[MapLayer] | tuple[MapLayer, ...] | None = None,
         exclude: list[MapLayer] | tuple[MapLayer, ...] | None = None,
         prefabs: list[str] | tuple[str, ...] | None = None,
-        options: Mapping[str, Any] | bytes | None = None,
+        patch: TilePatch | None = None,
+        embed_map: bool = False,
     ) -> Awaitable[bytes]:
-        """Render with +z up and standard markers. Use layers=[] for terrain alone."""
+        """Render PNG, WebP or SVG with +z up. Use layers=[] for terrain alone."""
         return self._native.render(
             format,
             scale=scale,
             layers=layers,
             exclude=exclude,
             prefabs=prefabs,
-            options=options,
+            patch=patch,
+            embed_map=embed_map,
         )
 
     def compare(
@@ -260,6 +365,9 @@ async def read(
 
 async def decode(data: bytes, *, fields: MapFields | None = None) -> MapView:
     """Decode a native world, portable CBOR or an embedded SVG."""
+    if not isinstance(data, bytes):
+        message = "decode expects bytes. Use read() for paths."
+        raise TypeError(message)
     return MapView(await _native.read_map(data, fields=fields))
 
 
@@ -278,7 +386,7 @@ async def refresh(
 
 
 async def read_image_origin(source: Path | bytes) -> ImageOrigin:
-    return ImageOrigin._from_native(await _native.read_image_origin(source))
+    return ImageOrigin.from_dict(await _native.read_image_origin(source))
 
 
 async def compare_generated(
@@ -297,11 +405,35 @@ class GenerationAttempts(Record):
 
 
 @dataclass(frozen=True, slots=True)
+class PrefabSwaps(Record):
+    grass: Grass
+    twigs: Twigs
+    berries: Berries
+
+
+@dataclass(frozen=True, slots=True)
+class Placement(Record):
+    """A ground layout with the lower left tile of its reserved square."""
+
+    name: str
+    room: str
+    tile: Tile
+    position: Point
+
+
+@dataclass(frozen=True, slots=True)
 class GeneratedShard(Record):
     map: MapView
     requested_seed: int | None
     attempts: GenerationAttempts | None
     playable_snapshot: saves.SnapshotRef | None
+    placements: list[Placement] | None
+    swaps: PrefabSwaps | None
+
+
+def _generated_shard(item: dict[str, Any]) -> GeneratedShard:
+    item["map"] = MapView(item["map"])
+    return GeneratedShard.from_dict(item)
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,16 +442,15 @@ class Generation(Record):
 
     @classmethod
     def _from_native(cls, values: dict[str, dict[str, Any]]) -> Self:
-        for item in values.values():
-            item["map"] = MapView(item["map"])
-        return cls.from_dict({"shards": values})
+        return cls({name: _generated_shard(item) for name, item in values.items()})
 
 
 class MapBatch[T]:
     """Iterate by completion order. Use async with to await cleanup on early exit.
 
     The batch has exclusive use of generators it starts and closes them in the
-    same context used for iteration. The caller owns all other iterators.
+    same context used for iteration. Consume an already-started generator in
+    the task that started it.
     """
 
     __slots__ = ("_batch", "_closing", "_context", "_convert", "_pending", "_reading")
@@ -339,21 +470,24 @@ class MapBatch[T]:
     def __aiter__(self) -> Self:
         return self
 
+    def _call[R](self, call: Callable[[], R]) -> R:
+        return call() if self._context is None else self._context.run(call)
+
     async def __anext__(self) -> tuple[int, T | Exception]:
         async with self._reading:
             if self._closing is not None:
                 raise StopAsyncIteration
             if self._pending is None:
-                if self._context is None:
+                if self._context is None and self._batch.claim_input():
                     self._context = copy_context()
-                self._pending = ensure_future(self._context.run(self._batch.next))
-            # Cancelling this read leaves the same result for the next reader.
+                self._pending = ensure_future(self._call(self._batch.next))
+            read = shield(self._pending)
             try:
-                result = await shield(self._pending)
-            except CancelledError:
-                raise
-            except BaseException:
-                self._pending = None
+                result = await read
+            except BaseException as exc:
+                # Consume a worker error, but keep a result if the reader was cancelled.
+                if read.done() and not read.cancelled() and read.exception() is exc:
+                    self._pending = None
                 raise
             self._pending = None
             if result is None or self._closing is not None:
@@ -372,13 +506,8 @@ class MapBatch[T]:
             if self._pending is not None:
                 self._pending.cancel()
                 self._pending = None
-            context, self._context = self._context, None
-            cleanup = (
-                self._batch.close()
-                if context is None
-                else context.run(self._batch.close)
-            )
-            self._closing = ensure_future(cleanup)
+            self._closing = ensure_future(self._call(self._batch.close))
+            self._context = None
         return self._closing
 
     async def __aenter__(self) -> Self:
@@ -424,17 +553,9 @@ class GenerateOptions:
     snapshots: Path | None = None
     playable: Path | None = None
     maps: Path | None = None
-    location: Literal["surface", "cave"] | None = None
+    location: Location | None = None
     seed: SupportsIndex | None = None
     session: str | None = None
-
-    @property
-    def _source(self) -> _native.Configuration | _native.Save | Path | None:
-        if self.source is not None and isinstance(
-            self.source, (ClusterConfig, saves.Save)
-        ):
-            return self.source._native
-        return self.source
 
     @classmethod
     def surface(

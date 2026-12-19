@@ -1,6 +1,15 @@
 """World generation, saved maps and seed selection."""
 
-lazy from dst_server._native import GameEngine
+lazy from dst_server._native import (
+    Component,
+    DistanceField,
+    GameEngine,
+    GenerationExhaustedError,
+    LocationScore,
+    Region,
+    Square,
+    distance,
+)
 
 from ._api import (
     CellDifference,
@@ -14,6 +23,9 @@ from ._api import (
     Generator,
     GridLayer,
     ImageOrigin,
+    IndexedTiles,
+    Link,
+    Location,
     MapBatch,
     MapDifference,
     MapEntity,
@@ -23,9 +35,15 @@ from ._api import (
     MapRoad,
     MapStage,
     MapView,
+    Placement,
+    Point,
+    PrefabSwaps,
+    Room,
     Source,
     TerrainRegion,
     TerrainStage,
+    Tile,
+    TilePatch,
     compare_generated,
     decode,
     generate,
@@ -39,9 +57,15 @@ from ._api import (
 )
 from ._api import _single as _single
 lazy from . import seeds
+lazy from ._migrations import migrations
+lazy from .seeds import SearchBatch, SeedFilter
+lazy from .seeds import _search_maps as search
+lazy from .seeds import _select_maps as select
 
 __all__ = [
     "CellDifference",
+    "Component",
+    "DistanceField",
     "Engine",
     "FieldDifference",
     "GameEngine",
@@ -50,9 +74,14 @@ __all__ = [
     "Generation",
     "GenerationAttempts",
     "GenerationDifference",
+    "GenerationExhaustedError",
     "Generator",
     "GridLayer",
     "ImageOrigin",
+    "IndexedTiles",
+    "Link",
+    "Location",
+    "LocationScore",
     "MapBatch",
     "MapDifference",
     "MapEntity",
@@ -62,18 +91,32 @@ __all__ = [
     "MapRoad",
     "MapStage",
     "MapView",
+    "Placement",
+    "Point",
+    "PrefabSwaps",
+    "Region",
+    "Room",
+    "SearchBatch",
+    "SeedFilter",
     "Source",
+    "Square",
     "TerrainRegion",
     "TerrainStage",
+    "Tile",
+    "TilePatch",
     "compare_generated",
     "decode",
+    "distance",
     "generate",
     "generate_cave",
     "generate_many",
     "generate_surface",
     "generate_with",
+    "migrations",
     "read",
     "read_image_origin",
     "refresh",
+    "search",
     "seeds",
+    "select",
 ]
