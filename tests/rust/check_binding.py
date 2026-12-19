@@ -84,7 +84,7 @@ async def observed_arguments(
     async with client.subscribe("events") as stream:
         reply = await client.call(method, arguments)
         assert reply == expected
-        [request] = (await stream.next()).events
+        [request] = (await stream.next()).records
         assert request["method"] == method
         return request["arguments"]
 
@@ -128,7 +128,7 @@ async def check_configuration(client: AgentClient, host: LocalHost) -> None:
         assert (
             await client.replace_config(model["configuration"])
         ).to_dict() == configured
-        assert (await stream.next()).events == [
+        assert (await stream.next()).records == [
             {"method": "configure", "arguments": received}
         ]
     saved = ClusterConfig(token=token_hex(), max_players=13)
@@ -153,10 +153,10 @@ async def check_configuration(client: AgentClient, host: LocalHost) -> None:
             payload.clear()
         assert call.result() == configured
         assert batch.result()[0].value == configured
-        assert (await stream.next(1)).events == [
+        assert (await stream.next(1)).records == [
             {"method": "configure", "arguments": received}
         ]
-        assert (await stream.next(1)).events == [
+        assert (await stream.next(1)).records == [
             {"method": "edit_configuration", "arguments": edits}
         ]
 
@@ -173,16 +173,33 @@ async def check_configuration(client: AgentClient, host: LocalHost) -> None:
         )
 
 
+async def check_regeneration(client: AgentClient) -> None:
+    for require_empty in (None, False, True):
+        received = await observed_arguments(
+            client, "regenerate", {"require_empty": require_empty}, None
+        )
+        assert received["require_empty"] is require_empty
+    async with client.subscribe("events") as stream:
+        seeds = {"Surface": 0, "Caves": 2**32 - 1}
+        assert await client.regenerate(seeds=seeds, require_empty=True)
+        assert (await stream.next()).records[0]["arguments"]["seeds"] == seeds
+        await client.regenerate_shard(shard="Caves", seed=0)
+        assert (await stream.next()).records[0]["arguments"]["seed"] == 0
+    for invalid in (-1, 2**32, True):
+        with assert_raises(DstError):
+            await client.regenerate(seeds={"Surface": invalid})
+
+
 async def check(socket: str, host: LocalHost) -> None:
     async with asyncio.timeout(5):
-        client = await AgentClient.connect(socket)
-        assert await client.describe() == {
-            "room": describe("room"),
-            "shard": describe("shard"),
-        }
+        client = await host.connect(1)
+        assert client.command_timeout is None
         runtime = await client.get_runtime(shard="Surface")
         assert runtime.session_id == "SESSION"
         assert runtime.snapshot == 12
+        assert runtime.seed == 12346
+        assert runtime.seeded_regeneration
+        assert (runtime.save_version, runtime.generated_on_save_version) == (5.27, 5.26)
         value = await fixture_state(client)
         assert value["exact"] == 9_007_199_254_740_993
         assert value["unsigned"] == 2**64 - 1
@@ -191,11 +208,7 @@ async def check(socket: str, host: LocalHost) -> None:
         assert value["nested"] == [None, False, 0, "", {"float": 0.25}]
         await check_configuration(client, host)
         await check_rpc(client)
-        for require_empty in (None, False, True):
-            received = await observed_arguments(
-                client, "regenerate", {"require_empty": require_empty}, None
-            )
-            assert received["require_empty"] is require_empty
+        await check_regeneration(client)
         operation = asyncio.create_task(client.save())
         while (state := await fixture_state(client))["accepted"] == value["accepted"]:
             await asyncio.sleep(0.01)
@@ -213,7 +226,7 @@ async def check(socket: str, host: LocalHost) -> None:
             announcement = await anext(
                 event
                 async for batch in stream
-                for event in batch.events
+                for event in batch.records
                 if event["method"] == "announce"
             )
             assert announcement["arguments"]["interval"] == 15
@@ -235,20 +248,27 @@ def check_socket_paths(directory: str, program: list[str]) -> None:
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(path)
         listener.listen(1)
-        result = run_cli([
-            *program,
-            "--json",
-            "call",
-            "start",
-            "--timeout",
-            "0.2",
-            "--socket",
-            path,
-            "--socket",
-            os.fsdecode(b"invalid-\xff"),
-        ])
-        assert result.returncode == 1, result.stderr
-        assert "valid UTF-8" in json.loads(result.stderr)["error"]["message"]
+        alias = Path(directory) / "alias.sock"
+        alias.symlink_to(path)
+        for other, message in (
+            (os.fsdecode(b"invalid-\xff"), "valid UTF-8"),
+            (path, "duplicate target socket"),
+            (str(alias), "duplicate target socket"),
+        ):
+            result = run_cli([
+                *program,
+                "--json",
+                "call",
+                "start",
+                "--timeout",
+                "0.2",
+                "--socket",
+                path,
+                "--socket",
+                other,
+            ])
+            assert result.returncode == 1, result.stderr
+            assert message in json.loads(result.stderr)["error"]["message"]
         listener.setblocking(False)
         with assert_raises(BlockingIOError):
             listener.accept()
@@ -370,6 +390,7 @@ def main() -> None:
             root / "rooms",
             root / "units",
             systemctl=write_executable(root, "systemctl", SYSTEMCTL),
+            command_timeout=5,
         )
         asyncio.run(host.create(1, spec(1)))
         socket = str(root / "rooms/001/.dst-agent.sock")

@@ -12,17 +12,21 @@ use pyo3_async_runtimes::tokio::future_into_py;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Number, Value, json};
 
+mod activity;
 mod archive;
+mod assets;
 mod events;
 mod external;
 mod host;
 mod logs;
 mod maps;
 mod remote;
+mod saves;
 mod settings;
 mod steam;
 
 pyo3::create_exception!(_native, DstError, PyException);
+pyo3::create_exception!(_native, GenerationExhaustedError, DstError);
 
 fn invalid_argument(message: impl Into<String>) -> PyErr {
     py_error(model::Error::new(model::ErrorCode::Invalid, message))
@@ -87,6 +91,12 @@ pub(crate) fn deserialize_py<T: DeserializeOwned>(value: &Bound<'_, PyAny>) -> P
     JsonInput::Plain.deserialize(value)
 }
 
+pub(crate) fn parse_enum<T: DeserializeOwned>(value: &str) -> PyResult<T> {
+    use serde::de::IntoDeserializer;
+    T::deserialize(value.into_deserializer())
+        .map_err(|err: serde::de::value::Error| invalid_argument(err.to_string()))
+}
+
 pub(crate) fn bounded_int<T: TryFrom<u64>>(
     value: &Bound<'_, PyAny>,
     min: u64,
@@ -112,6 +122,23 @@ pub(crate) fn bounded_int<T: TryFrom<u64>>(
     Err(invalid_argument(message))
 }
 
+pub(crate) fn optional_uint<T: TryFrom<u64>>(
+    value: Option<&Bound<'_, PyAny>>,
+    max: u64,
+    field: &str,
+) -> PyResult<Option<T>> {
+    value
+        .map(|v| {
+            bounded_int(
+                v,
+                0,
+                max,
+                &format!("{field} must be a non-negative integer"),
+            )
+        })
+        .transpose()
+}
+
 pub(crate) async fn spawn_blocking<T: Send + 'static>(
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> PyResult<T> {
@@ -126,19 +153,22 @@ pub(crate) async fn spawn_blocking<T: Send + 'static>(
         .map_err(anyhow_error)
 }
 
+fn error_fields(py: Python<'_>, result: PyErr, error: model::Error) -> PyErr {
+    let instance = result.value(py);
+    let _ = instance.setattr("submitted", error.submitted());
+    let _ = instance.setattr("code", PyJson(serde_json::json!(error.code)));
+    let _ = instance.setattr("details", PyJson(error.details()));
+    let _ = instance.setattr("message", error.message);
+    result
+}
+
 pub(crate) fn py_error(error: model::Error) -> PyErr {
-    Python::attach(|py| {
-        let result = DstError::new_err(error.message.clone());
-        let instance = result.value(py);
-        let _ = instance.setattr("submitted", error.submitted());
-        let _ = instance.setattr("message", error.message);
-        let code = serde_json::to_value(error.code).unwrap();
-        let _ = instance.setattr("code", code.as_str().unwrap());
-        if let Ok(details) = PyJson::serialize(error.context) {
-            let _ = instance.setattr("details", details);
-        }
-        result
-    })
+    let exception = if error.is_generation_exhausted() {
+        GenerationExhaustedError::new_err(error.message.clone())
+    } else {
+        DstError::new_err(error.message.clone())
+    };
+    Python::attach(|py| error_fields(py, exception, error))
 }
 
 pub(crate) fn anyhow_error(error: impl Into<model::Error>) -> PyErr {
@@ -375,7 +405,7 @@ impl Client {
             let value = match reply {
                 // The editable SDK configuration is the only trusted readback.
                 dst_server::client::RoomReply::Configuration(config) if typed => json!({
-                    "cluster": config.cluster.as_value(),
+                    "cluster": config.cluster.to_value(),
                     "template": config.template,
                     "policy": config.policy,
                 }),
@@ -397,7 +427,7 @@ impl Client {
         let mut client = self.inner.clone();
         client.defaults.command_timeout = positive_duration(timeout, "timeout")?;
         future_into_py(py, async move {
-            client.patch_config(&settings).await.map_err(py_error)
+            PyJson::serialize(client.patch_config(&settings).await.map_err(py_error)?)
         })
     }
 
@@ -443,7 +473,7 @@ impl Subscription {
     ) -> PyResult<Bound<'py, PyAny>> {
         let subscription = self.inner.clone();
         future_into_py(py, async move {
-            let batch = subscription.next(max_items).await.map_err(py_error)?;
+            let batch = subscription.next_with(max_items).await.map_err(py_error)?;
             Ok(PyJson(Value::from_iter([
                 ("records", Value::Array(batch.records)),
                 ("dropped", batch.dropped.into()),
@@ -465,7 +495,7 @@ impl Subscription {
         let filter = logs::event_filter(filter)?;
         let subscription = self.inner.clone();
         future_into_py(py, async move {
-            let batch = subscription.next(max_items).await.map_err(py_error)?;
+            let batch = subscription.next_with(max_items).await.map_err(py_error)?;
             logs::live_batch(batch, &filter, kind)
         })
     }
@@ -505,6 +535,14 @@ fn run_cli(py: Python<'_>, arguments: Vec<std::ffi::OsString>) -> u8 {
     })
 }
 
+/// Set the proxy for future clients and uploads. None restores the environment.
+#[pyfunction]
+#[pyo3(signature = (proxy=None))]
+fn set_default_proxy(proxy: Option<String>) -> PyResult<()> {
+    dst_server::set_default_proxy(proxy.map_or(dst_server::Proxy::Environment, Into::into))
+        .map_err(py_error)
+}
+
 #[pymodule]
 mod _native {
     #[pymodule_export]
@@ -533,8 +571,15 @@ mod _native {
 
     #[pymodule_export]
     use super::{
-        Client, DstError, Subscription,
-        archive::{ClusterArchive, ImportedCluster, Save, Upload, export_archive, import_archive},
+        Client, DstError, GenerationExhaustedError, Subscription,
+        activity::{backup_activity, get_player_stats, read_activity, restore_activity},
+        archive::{ClusterArchive, ImportedCluster, Upload, export_archive, import_archive},
+        assets::{
+            AssetStore, PoCatalog, bitmap_to_ktex, extract_fsb, extract_scripts, inspect_anim,
+            inspect_fsb, inspect_ktex, ktex_to_bitmap, pack_atlas, parse_atlas, parse_characters,
+            parse_loading_screens, parse_loot_tables, parse_recipes, parse_scrapbook, parse_skins,
+            parse_tech_tree, render_anim, render_atlas_xml, slice_atlas, transcode_fsb,
+        },
         describe,
         events::{event_capture, event_names, validate_coverage, validate_event},
         external::{KleiClient, parse_room_data, parse_room_progress},
@@ -545,13 +590,19 @@ mod _native {
             decode_room_message, event_userid_fields, normalize_event_filter, reconcile_history,
         },
         maps::{
-            GameEngine, GenerationBatch, Generator, MapView, cave_story, choose_layouts,
-            choose_tasks, compare_generated, read_image_origin, read_map, refresh_maps,
-            search_batch, start_export, story_batch, surface_roads, surface_sites, surface_story,
-            terrain, terrain_batch,
+            Component, DistanceField, GameEngine, GenerationBatch, Generator, LocationScore,
+            MapView, Region, Square, cave_story, choose_layouts, choose_tasks, compare_generated,
+            map_distance, map_migrations, map_search_batch, preview_batch, read_image_origin,
+            read_map, refresh_maps, search_batch, start_export, story_batch, surface_roads,
+            surface_sites, surface_story,
         },
         remote::RemoteHost,
         run_cli,
+        saves::{
+            Save, decode_klei, encode_klei, inspect_save, inspect_world, list_players,
+            parse_player, parse_world, parse_world_entities, query_entities,
+        },
+        set_default_proxy,
         settings::{
             Catalog, Configuration, Room, RoomStore, build_bundle, generate_components,
             generate_modutil, parse_component, parse_lua_literal, parse_lua_return_table,

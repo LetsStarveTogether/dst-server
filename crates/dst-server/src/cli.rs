@@ -3,6 +3,8 @@ use std::{
     collections::BTreeSet,
     ffi::OsString,
     io::{BufRead, Read, Write},
+    num::NonZeroUsize,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -12,15 +14,24 @@ use clap_complete::Generator;
 use serde_json::json;
 
 use crate::{
-    AgentClient, driver::TelemetryProfile, model, room::RoomReply, rooms::Catalog, rpc::StreamKind,
+    AgentClient, driver::Recording, model, room::RoomReply, rooms::Catalog, rpc::StreamKind,
     settings,
 };
 
 mod archive;
+mod assets;
 mod host;
 mod logs;
 mod maps;
+mod saves;
 use crate::output::{Output, diagnostic, emit, send_json};
+
+pub(in crate::cli) fn parse_enum<T: serde::de::DeserializeOwned>(
+    raw: &str,
+) -> std::result::Result<T, serde::de::value::Error> {
+    use serde::de::IntoDeserializer;
+    T::deserialize(raw.into_deserializer())
+}
 
 const DEFAULT_CLUSTER: &str = "/cluster";
 
@@ -51,17 +62,24 @@ enum Command {
         executable: PathBuf,
         #[arg(long)]
         socket: Option<PathBuf>,
-        /// Select which game events each shard records (defaults to DST_SERVER_TELEMETRY_PROFILE or play).
-        #[arg(long, value_enum)]
-        profile: Option<TelemetryProfile>,
+        /// Record player activity (DST_SERVER_STATISTICS, default true).
+        #[arg(long)]
+        statistics: Option<bool>,
+        /// Publish structured events to logs and streams (DST_SERVER_GAME_LOGS, default true).
+        #[arg(long)]
+        game_logs: Option<bool>,
         #[arg(long)]
         offline: bool,
     },
     Host(host::Arguments),
     Archive(archive::Arguments),
+    /// Inspect, extract, render, or convert DST game assets and Lua scripts.
+    Assets(assets::Arguments),
     Logs(logs::Arguments),
     /// Inspect, render, compare or generate DST world maps.
     Map(maps::Arguments),
+    /// Inspect, query, or decode DST world and player saves offline.
+    Save(saves::Arguments),
     /// Call any room or player operation; describe lists methods and arguments.
     Call {
         method: String,
@@ -174,6 +192,18 @@ enum Scripts {
         path: PathBuf,
         #[arg(long)]
         source: Option<PathBuf>,
+    },
+    /// Extract clean vanilla DST Lua scripts (stripping any SDK bundle injections).
+    Extract {
+        source: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        overwrite: bool,
+        #[arg(long)]
+        keep_sdk: bool,
+        #[arg(long)]
+        lua_only: bool,
     },
 }
 
@@ -426,6 +456,17 @@ pub fn main(arguments: impl IntoIterator<Item = OsString>) -> u8 {
     }
 }
 
+// Configuration errors must stop service restarts, unlike command-line usage errors.
+fn recording_option(value: Option<bool>, key: &str) -> model::Result<bool> {
+    match (value, std::env::var_os(key)) {
+        (Some(value), _) => Ok(value),
+        (None, None) => Ok(true),
+        (None, Some(raw)) => raw.to_str().and_then(|s| s.parse().ok()).ok_or_else(|| {
+            model::Error::configuration(key, format!("{key} must be true or false"))
+        }),
+    }
+}
+
 async fn run(arguments: Arguments) -> Result<u8> {
     let compact = arguments.json;
     match arguments.command {
@@ -433,37 +474,30 @@ async fn run(arguments: Arguments) -> Result<u8> {
             cluster,
             executable,
             socket,
-            profile,
+            statistics,
+            game_logs,
             offline,
         } => {
-            let profile = match (profile, std::env::var_os("DST_SERVER_TELEMETRY_PROFILE")) {
-                (Some(profile), _) => profile,
-                (None, Some(value)) => value
-                    .to_str()
-                    .and_then(|value| TelemetryProfile::from_str(value, false).ok())
-                    .ok_or_else(|| {
-                        model::Error::configuration(
-                            "profile",
-                            "DST_SERVER_TELEMETRY_PROFILE must be off, timeline or play",
-                        )
-                    })?,
-                (None, None) => TelemetryProfile::default(),
-            };
+            if std::env::var_os("DST_SERVER_TELEMETRY_PROFILE").is_some() {
+                return Err(model::Error::configuration("recording", "replace DST_SERVER_TELEMETRY_PROFILE with DST_SERVER_STATISTICS and DST_SERVER_GAME_LOGS").into());
+            }
             let mut driver = crate::driver::DriverOptions {
-                profile,
+                recording: Recording {
+                    statistics: recording_option(statistics, "DST_SERVER_STATISTICS")?,
+                    game_logs: recording_option(game_logs, "DST_SERVER_GAME_LOGS")?,
+                },
                 ..Default::default()
             };
             if offline {
                 driver.extra_args.push("-offline".into());
             }
-            return tokio::task::LocalSet::new()
-                .run_until(crate::agent::run(crate::agent::Options {
-                    cluster,
-                    executable,
-                    socket,
-                    driver,
-                }))
-                .await;
+            return crate::agent::run(crate::agent::Options {
+                cluster,
+                executable,
+                socket,
+                driver,
+            })
+            .await;
         }
         Command::Host(arguments) => {
             return host::run(arguments, compact)
@@ -474,6 +508,10 @@ async fn run(arguments: Arguments) -> Result<u8> {
             archive::run(arguments, compact).await?;
             return Ok(0);
         }
+        Command::Assets(arguments) => {
+            assets::run(arguments, compact).await?;
+            return Ok(0);
+        }
         Command::Logs(arguments) => {
             return logs::run(arguments, compact)
                 .await
@@ -481,6 +519,10 @@ async fn run(arguments: Arguments) -> Result<u8> {
         }
         Command::Map(arguments) => {
             maps::run(arguments, compact).await?;
+            return Ok(0);
+        }
+        Command::Save(arguments) => {
+            saves::run(arguments, compact).await?;
             return Ok(0);
         }
         Command::Call {
@@ -501,10 +543,17 @@ async fn run(arguments: Arguments) -> Result<u8> {
                 socket.len() <= 1024,
                 "at most 1024 target sockets are allowed"
             );
+            let mut targets = BTreeSet::new();
             for path in &socket {
                 json_path(path)?;
+                if let Ok(file) = path.metadata() {
+                    ensure!(
+                        targets.insert((file.dev(), file.ino())),
+                        "duplicate target socket"
+                    );
+                }
             }
-            let results = crate::batch::collect(
+            let results = crate::batch::collect_in_order(
                 socket.into_iter().map(|socket| {
                     let envelope = envelope.clone();
                     async move {
@@ -512,7 +561,7 @@ async fn run(arguments: Arguments) -> Result<u8> {
                         (socket, result)
                     }
                 }),
-                8,
+                NonZeroUsize::new(8).unwrap(),
             )
             .await;
             let success = results.iter().all(|(_, result)| result.is_ok());
@@ -541,7 +590,7 @@ async fn run(arguments: Arguments) -> Result<u8> {
                 let subscription = client.subscribe(kind).await?;
                 let mut out = Output::stdout()?;
                 loop {
-                    let batch = subscription.next(512).await?;
+                    let batch = subscription.next().await?;
                     let closed = batch.closed;
                     out.send(batch, compact).await?;
                     if closed {
@@ -596,6 +645,28 @@ async fn run(arguments: Arguments) -> Result<u8> {
                 &crate::scripts::verify_bundle(path, source.as_deref())?,
                 compact,
             )?,
+            Scripts::Extract {
+                source,
+                output,
+                overwrite,
+                keep_sdk,
+                lua_only,
+            } => {
+                json_path(&output)?;
+                let report = tokio::task::spawn_blocking(move || {
+                    crate::assets::extract_scripts(
+                        &source,
+                        &output,
+                        &crate::assets::ExtractScriptsOptions {
+                            overwrite,
+                            strip_sdk_bundle: !keep_sdk,
+                            include_non_lua: !lua_only,
+                        },
+                    )
+                })
+                .await??;
+                emit(&report, compact)?;
+            }
         },
         Command::Annotations(command) => match command {
             Annotations::Components { source, output } => write_text(
@@ -620,14 +691,14 @@ async fn run(arguments: Arguments) -> Result<u8> {
                     if resolved {
                         room.resolved()
                     } else {
-                        room.as_value()
+                        room.to_value()
                     }
                 } else if model == "ClusterConfig" {
                     let cluster = crate::ClusterConfig::from_value(value)?.validated()?;
                     if resolved {
                         cluster.resolved()
                     } else {
-                        cluster.as_value()
+                        cluster.to_value()
                     }
                 } else if resolved {
                     settings::resolved(&model, &value)?

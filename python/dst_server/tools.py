@@ -60,7 +60,6 @@ def inspect(source: str | PathLike[str]) -> ClusterTopology:
 @dataclass(frozen=True, slots=True)
 class ScriptBundle(Record):
     path: str
-    sdk_version: str
     source_digest: str
     native_files: int
     sdk_files: int

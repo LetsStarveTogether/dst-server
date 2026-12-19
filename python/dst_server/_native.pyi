@@ -2,10 +2,22 @@ import builtins
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from os import PathLike
 from pathlib import Path
-from typing import Any, Literal, SupportsIndex
+from typing import Any, Literal, SupportsIndex, Unpack, overload
 
-from ._history import _Profile
 from ._operations import _WireOutcome
+from .assets import (
+    AlphaMode,
+    AudioFormat,
+    BitmapFormat,
+    Canvas,
+    Facing,
+    Frame,
+    PixelFormat,
+    RenderFormat,
+    RenderVariant,
+    Rgb,
+)
+from .client import Description, MethodDescription, Scope
 from .config import (
     ClusterConfig,
     ClusterSettings,
@@ -13,12 +25,25 @@ from .config import (
     Policy,
     RoomPreset,
 )
-from .events import GameEvent
-from .events import _WireBatch as SubscriptionBatch
-from .klei import KleiEndpoints, LobbyFilter, Platform, Region, RoomFilter
-from .maps import GenerateOptions, GridLayer, MapFields, MapLayer, TerrainStage
-from .maps.seeds import StartingVariety, TaskSet
+from .events import GameEvent, _WireBatch
+from .klei import KleiEndpoints, LobbyFilter, Platform, RoomFilter
+from .klei import Region as KleiRegion
+from .maps import (
+    GenerateOptions,
+    GridLayer,
+    Link,
+    Location,
+    MapFields,
+    MapLayer,
+    Point,
+    Source,
+    TerrainStage,
+    Tile,
+    TilePatch,
+)
+from .maps.seeds import SeedFilter, StartingVariety, TaskSet
 from .rooms import RoomInfo, RoomSchedule
+from .saves import EntityFilter, KleiEncoding
 
 DEFAULT_HISTORY_PAGE_SIZE: int
 DEFAULT_LOG_TIMEOUT: float
@@ -28,6 +53,8 @@ class DstError(Exception):
     message: str
     details: Any
     submitted: bool | None
+
+class GenerationExhaustedError(DstError): ...
 
 class Client:
     @staticmethod
@@ -43,21 +70,21 @@ class Client:
     ) -> Awaitable[Any]: ...
     def patch_config(
         self, settings: Configuration, *, timeout: float | None = None
-    ) -> Awaitable[None]: ...
-    def describe(self) -> Awaitable[dict[str, Any]]: ...
+    ) -> Awaitable[dict[str, Any]]: ...
+    def describe(self) -> Awaitable[Description]: ...
     def subscribe(
         self, kind: Literal["logs", "lifecycle", "events"]
     ) -> Awaitable[Subscription]: ...
     def close(self) -> Awaitable[None]: ...
 
 class Subscription:
-    def next(self, max_items: int = 512) -> Awaitable[SubscriptionBatch]: ...
+    def next(self, max_items: int = 512) -> Awaitable[_WireBatch]: ...
     def next_history(
         self, max_items: int, filter: Mapping[str, object]
     ) -> Awaitable[dict[str, Any]]: ...
     def close(self) -> Awaitable[None]: ...
 
-def describe(scope: Literal["room", "shard"] = "room") -> list[dict[str, Any]]: ...
+def describe(scope: Scope = "room") -> list[MethodDescription]: ...
 def inspect(directory: str | PathLike[str]) -> dict[str, Any]: ...
 def run_cli(arguments: list[str]) -> int: ...
 
@@ -76,6 +103,57 @@ class _OperationSnapshot:
     ) -> tuple[int, bool]: ...
 
 def _snapshot(value: Mapping[str, object], remote: bool) -> _OperationSnapshot: ...
+def distance(a: Point, b: Point) -> float: ...
+def map_migrations(
+    source_id: str,
+    source: list[dict[str, Any]],
+    target_id: str,
+    target: list[dict[str, Any]],
+) -> list[Link]: ...
+
+class Component:
+    @property
+    def area(self) -> int: ...
+    @property
+    def point(self) -> Point: ...
+
+class Square:
+    @property
+    def tile(self) -> Tile: ...
+    @property
+    def side(self) -> int: ...
+
+class LocationScore:
+    @property
+    def point(self) -> Point: ...
+    @property
+    def distances(self) -> list[float]: ...
+    @property
+    def total(self) -> float: ...
+
+class Region:
+    @property
+    def area(self) -> int: ...
+    def tiles(self) -> list[Tile]: ...
+    def contains(self, point: Point) -> bool: ...
+    def __and__(self, other: Region, /) -> Region: ...
+    def __or__(self, other: Region, /) -> Region: ...
+    def __sub__(self, other: Region, /) -> Region: ...
+    def boundary(self) -> Region: ...
+    def components(self) -> list[Component]: ...
+    def component(self, point: Point) -> Region: ...
+    def largest_square(self) -> Square | None: ...
+    def distances(self) -> DistanceField: ...
+    def walking(
+        self, through: Region, *, links: Sequence[Link] = ...
+    ) -> DistanceField: ...
+    def best(
+        self, fields: Sequence[DistanceField], *, weights: Sequence[float] | None = None
+    ) -> LocationScore | None: ...
+
+class DistanceField:
+    def at(self, point: Point) -> float | None: ...
+    def within(self, maximum: float, *, minimum: float = 0) -> Region: ...
 
 class MapView:
     @property
@@ -95,18 +173,37 @@ class MapView:
     @property
     def adjacency(self) -> Any: ...
     def grid(self, name: GridLayer) -> bytes | None: ...
-    def entities(self, prefab: str) -> list[dict[str, Any]] | None: ...
+    def world_to_tile(self, point: Point) -> Tile: ...
+    def tile_to_world(self, tile: Tile) -> Point: ...
+    def tile_at(self, point: Point) -> int: ...
+    def land(self) -> Region: ...
+    def ocean(self) -> Region: ...
+    def terrain(self, names: Sequence[str]) -> Region: ...
+    def points(self, points: Sequence[Point] | str) -> Region: ...
+    def road_region(self) -> Region: ...
+    def rooms(self) -> list[dict[str, Any]]: ...
+    def room_at(self, point: Point) -> dict[str, Any] | None: ...
+    def room_region(self, ids: Sequence[int]) -> Region: ...
+    def sites(self, name: str) -> list[Point]: ...
+    def passages(self, name: str) -> list[Link]: ...
+    def nearest(self, a: str, b: str) -> list[dict[str, Any]] | None: ...
+    def entities(self, prefab: str) -> list[dict[str, Any]]: ...
+    def count(self, prefab: str, *, within: Region | None = None) -> int: ...
+    def near(self, a: str, b: str, radius: float) -> bool: ...
+    def count_within(self, center: Point, prefab: str, radius: float) -> int: ...
+    def links(self, prefab: str) -> list[list[dict[str, Any]]]: ...
     def encode(self, format: Literal["cbor", "json"]) -> Awaitable[bytes]: ...
     def to_dict(self) -> dict[str, Any]: ...
     def render(
         self,
-        format: Literal["svg", "png", "jpeg", "jpg"],
+        format: Literal["png", "webp", "svg"],
         *,
         scale: int | None = None,
         layers: list[MapLayer] | tuple[MapLayer, ...] | None = None,
         exclude: list[MapLayer] | tuple[MapLayer, ...] | None = None,
         prefabs: list[str] | tuple[str, ...] | None = None,
-        options: Mapping[str, Any] | bytes | None = None,
+        patch: TilePatch | None = None,
+        embed_map: bool = False,
     ) -> Awaitable[bytes]: ...
     def compare(
         self, other: MapView, *, fields: MapFields | None = None
@@ -140,24 +237,37 @@ class Generator:
     ) -> GenerationBatch[dict[str, dict[str, Any]]]: ...
 
 class GenerationBatch[T]:
+    def claim_input(self) -> bool: ...
     def next(self) -> Awaitable[tuple[int, T | Exception] | None]: ...
     def acknowledge(self) -> None: ...
     def close(self) -> Awaitable[None]: ...
 
 def search_batch(
     seeds: Iterable[SupportsIndex],
+    filter: SeedFilter,
     *,
     task_set: TaskSet | None = None,
-    required_tasks: Sequence[str],
-    required_layouts: Sequence[str],
+    starting_variety: StartingVariety | None = None,
     concurrency: int | None = None,
 ) -> GenerationBatch[int | None]: ...
+def map_search_batch[T](
+    seeds: Iterable[SupportsIndex],
+    filter: SeedFilter,
+    placed_layouts: Sequence[str],
+    select: Callable[[dict[str, Any]], T | None],
+    *,
+    source: Source | None,
+    location: Location,
+    fields: MapFields | None = None,
+    concurrency: int | None = None,
+) -> GenerationBatch[T | None]: ...
 def story_batch(
     seeds: Iterable[SupportsIndex], *, concurrency: int | None = None
 ) -> GenerationBatch[dict[str, Any]]: ...
-def terrain_batch(
+def preview_batch(
     seeds: Iterable[SupportsIndex],
     *,
+    location: Location,
     concurrency: int | None = None,
     stage: TerrainStage | None = None,
     fields: MapFields | None = None,
@@ -180,7 +290,7 @@ def refresh_maps(
     snapshots: str | PathLike[str] | None = None,
 ) -> Awaitable[dict[str, MapView]]: ...
 def start_export(
-    room: str | PathLike[str] | Save,
+    save: Save,
     selected: Sequence[Mapping[str, Any]],
     destination: str | PathLike[str],
 ) -> GenerationBatch[None]: ...
@@ -197,13 +307,6 @@ def surface_story(seed: SupportsIndex) -> Awaitable[dict[str, Any]]: ...
 def cave_story(seed: SupportsIndex) -> Awaitable[dict[str, Any]]: ...
 def surface_roads(seed: SupportsIndex) -> GenerationBatch[dict[str, Any]]: ...
 def surface_sites(seed: SupportsIndex) -> GenerationBatch[dict[str, Any]]: ...
-def terrain(
-    seed: SupportsIndex,
-    *,
-    cave: bool,
-    stage: TerrainStage | None = None,
-    fields: MapFields | None = None,
-) -> GenerationBatch[MapView]: ...
 def choose_layouts(
     seed: SupportsIndex,
     *,
@@ -265,8 +368,9 @@ class Room:
     def to_dict(self) -> dict[str, Any]: ...
     def _spec(self) -> dict[str, Any]: ...
     def get(self, pointer: str = "") -> Any: ...
-    def edit(self, pointer: str, value: Any = None, *, unset: bool = False) -> Room: ...
-    def edit_many(
+    def with_field(self, pointer: str, value: Any) -> Room: ...
+    def without_field(self, pointer: str) -> Room: ...
+    def edit_fields(
         self,
         changes: Sequence[tuple[str, Any] | list[Any]] | None = None,
         *,
@@ -354,7 +458,7 @@ class RemoteHost:
         self,
         number: int,
         *,
-        stopped: bool = False,
+        require_stopped: bool = False,
         client_compatible: bool = False,
         compression_level: int | None = None,
     ) -> Awaitable[ClusterArchive]: ...
@@ -385,7 +489,7 @@ class Host:
         self,
         number: int,
         *,
-        stopped: bool = False,
+        require_stopped: bool = False,
         client_compatible: bool = False,
         compression_level: int | None = None,
     ) -> Awaitable[ClusterArchive]: ...
@@ -420,6 +524,7 @@ def parse_room_data(source: str) -> dict[str, object]: ...
 def parse_room_progress(
     data: str | None, season: str | None = None
 ) -> dict[str, Any]: ...
+def set_default_proxy(proxy: str | None = None) -> None: ...
 
 class KleiClient:
     def __init__(
@@ -427,8 +532,9 @@ class KleiClient:
         access_token: str | None = None,
         *,
         endpoints: KleiEndpoints | None = None,
+        proxy: str | None = None,
         branch: str | None = None,
-        regions: Sequence[Region] | None = None,
+        regions: Sequence[KleiRegion] | None = None,
         platforms: Sequence[Platform] | None = None,
         timeout: float | None = None,
         connect_timeout: float | None = None,
@@ -448,18 +554,18 @@ class KleiClient:
     def get_regions(self, *, timeout: float | None = None) -> Awaitable[list[str]]: ...
     def get_lobby(
         self,
-        region: Region,
+        region: KleiRegion,
         platform: Platform | None = None,
         *,
         timeout: float | None = None,
     ) -> Awaitable[dict[str, Any]]: ...
     def get_room(
-        self, row_id: str, region: Region, *, timeout: float | None = None
+        self, row_id: str, region: KleiRegion, *, timeout: float | None = None
     ) -> Awaitable[dict[str, Any] | None]: ...
     def get_lobbies(
         self,
         *,
-        regions: Sequence[Region] | None = None,
+        regions: Sequence[KleiRegion] | None = None,
         platforms: Sequence[Platform] | None = None,
         concurrency: int | None = None,
         timeout: float | None = None,
@@ -474,7 +580,7 @@ class KleiClient:
     def discover_rooms(
         self,
         *,
-        regions: Sequence[Region] | None = None,
+        regions: Sequence[KleiRegion] | None = None,
         platforms: Sequence[Platform] | None = None,
         concurrency: int | None = None,
         timeout: float | None = None,
@@ -483,7 +589,7 @@ class KleiClient:
         self,
         *,
         filter: LobbyFilter | None = None,
-        regions: Sequence[Region] | None = None,
+        regions: Sequence[KleiRegion] | None = None,
         platforms: Sequence[Platform] | None = None,
         concurrency: int | None = None,
         timeout: float | None = None,
@@ -492,7 +598,7 @@ class KleiClient:
         self,
         *,
         filter: RoomFilter | None = None,
-        regions: Sequence[Region] | None = None,
+        regions: Sequence[KleiRegion] | None = None,
         platforms: Sequence[Platform] | None = None,
         concurrency: int | None = None,
         timeout: float | None = None,
@@ -561,7 +667,21 @@ def reconcile_history(
     records: list[dict[str, Any]],
     projections: list[tuple[dict[str, Any], dict[str, Any]]],
 ) -> bool: ...
-def event_capture(name: str) -> tuple[_Profile, list[str]]: ...
+def get_player_stats(
+    hosts: list[tuple[str, Host | RemoteHost]],
+    survivor_id: str,
+    options: Mapping[str, object],
+) -> Awaitable[dict[str, Any]]: ...
+def read_activity(
+    host: Host | RemoteHost, number: int, options: Mapping[str, object]
+) -> Awaitable[dict[str, Any]]: ...
+def backup_activity(
+    host: Host | RemoteHost, number: int, destination: str | PathLike[str]
+) -> Awaitable[None]: ...
+def restore_activity(
+    host: Host, number: int, source: str | PathLike[str]
+) -> Awaitable[None]: ...
+def event_capture(name: str) -> tuple[bool, list[str]]: ...
 def event_names() -> list[str]: ...
 def validate_event(value: object) -> GameEvent: ...
 def validate_coverage(value: object) -> None: ...
@@ -584,6 +704,7 @@ class ClusterArchive:
         *,
         bucket: str | None = None,
         endpoint: str | None = None,
+        proxy: str | None = None,
         region: str | None = None,
         access_key_id: str | None = None,
         secret_access_key: str | None = None,
@@ -609,9 +730,11 @@ class Save:
     def open(source: str | PathLike[str]) -> Awaitable[Save]: ...
     @staticmethod
     def from_files(files: Mapping[str, bytes]) -> Save: ...
+    @property
+    def shards(self) -> list[str]: ...
     def config(self) -> Configuration: ...
     def has_worlds(self) -> bool: ...
-    def get_session(self, shard: str) -> str | None: ...
+    def active_session(self, shard: str) -> str | None: ...
     def list_snapshots(self, shard: str) -> list[dict[str, Any]]: ...
     def read_map(
         self,
@@ -626,6 +749,52 @@ class Save:
         *,
         fields: MapFields | None = None,
     ) -> Awaitable[MapView]: ...
+    def inspect(self) -> Awaitable[dict[str, Any]]: ...
+    def inspect_world(
+        self, shard: str, *, snapshot: int | None = None
+    ) -> Awaitable[dict[str, Any]]: ...
+    def list_players(
+        self, shard: str | None = None, *, include_raw: bool = False
+    ) -> Awaitable[list[dict[str, Any]]]: ...
+    def query_entities(
+        self,
+        shard: str,
+        *,
+        snapshot: int | None = None,
+        **filters: Unpack[EntityFilter],
+    ) -> Awaitable[dict[str, Any]]: ...
+
+def decode_klei(data: bytes) -> Awaitable[tuple[KleiEncoding, bytes]]: ...
+def encode_klei(
+    payload: bytes, *, encoding: KleiEncoding = "klei_1d"
+) -> Awaitable[bytes]: ...
+def parse_world(data: bytes) -> Awaitable[dict[str, Any]]: ...
+def parse_world_entities(
+    data: bytes, **filters: Unpack[EntityFilter]
+) -> Awaitable[dict[str, Any]]: ...
+def parse_player(
+    data: bytes, *, include_raw: bool = False
+) -> Awaitable[dict[str, Any]]: ...
+def inspect_save(source: str | PathLike[str]) -> Awaitable[dict[str, Any]]: ...
+def inspect_world(
+    source: str | PathLike[str],
+    *,
+    shard: str | None = None,
+    snapshot: int | None = None,
+) -> Awaitable[dict[str, Any]]: ...
+def list_players(
+    source: str | PathLike[str],
+    *,
+    shard: str | None = None,
+    include_raw: bool = False,
+) -> Awaitable[list[dict[str, Any]]]: ...
+def query_entities(
+    source: str | PathLike[str],
+    *,
+    shard: str | None = None,
+    snapshot: int | None = None,
+    **filters: Unpack[EntityFilter],
+) -> Awaitable[dict[str, Any]]: ...
 
 class ImportedCluster:
     def config(self) -> Configuration: ...
@@ -663,3 +832,214 @@ class SteamClient:
         timeout: float | None = None,
         request_timeout: float | None = None,
     ) -> Awaitable[list[dict[str, Any]]]: ...
+
+class PoCatalog:
+    @staticmethod
+    def parse(source: str) -> PoCatalog: ...
+    def __len__(self) -> int: ...
+    def get(self, msgctxt: str) -> dict[str, Any] | None: ...
+    def translate(self, msgctxt: str) -> str | None: ...
+    def search(
+        self, query: str = "", *, prefix: str | None = None, limit: int | None = None
+    ) -> list[dict[str, Any]]: ...
+
+class AssetStore:
+    @staticmethod
+    def open(source: str | PathLike[str]) -> Awaitable[AssetStore]: ...
+    @property
+    def info(self) -> dict[str, Any]: ...
+    @property
+    def build_version(self) -> str | None: ...
+    def is_stale(self) -> bool: ...
+    def contains(self, path: str) -> bool: ...
+    def entry(self, path: str) -> dict[str, Any] | None: ...
+    def list(
+        self,
+        *,
+        prefix: str | None = None,
+        glob: str | None = None,
+        extension: str | None = None,
+        limit: int | None = None,
+    ) -> builtins.list[dict[str, Any]]: ...
+    def read(self, path: str) -> Awaitable[bytes]: ...
+    def read_text(self, path: str) -> Awaitable[str]: ...
+    def extract(
+        self,
+        destination: str | PathLike[str],
+        *,
+        prefix: str | None = None,
+        glob: str | None = None,
+        extension: str | None = None,
+        limit: int | None = None,
+        overwrite: bool = False,
+        convert_tex: bool = False,
+        slice_atlases: bool = False,
+        format: BitmapFormat = "png",
+    ) -> Awaitable[dict[str, Any]]: ...
+    def find_atlas_element(self, element: str) -> Awaitable[dict[str, Any] | None]: ...
+    def read_po(self, locale: str = "chinese_s") -> Awaitable[PoCatalog]: ...
+    def read_recipes(self) -> Awaitable[dict[str, dict[str, Any]]]: ...
+    def read_tech_tree(self) -> Awaitable[dict[str, Any]]: ...
+    def read_loot_tables(self) -> Awaitable[dict[str, dict[str, Any]]]: ...
+    def read_skins(self) -> Awaitable[dict[str, dict[str, Any]]]: ...
+    def read_scrapbook(self) -> Awaitable[dict[str, dict[str, Any]]]: ...
+    def read_characters(self) -> Awaitable[builtins.list[str]]: ...
+    def read_loading_screens(self) -> Awaitable[dict[str, dict[str, Any]]]: ...
+    def catalog(self) -> Awaitable[dict[str, Any]]: ...
+    def search(
+        self,
+        query: str,
+        *,
+        kind: str | None = None,
+        limit: int | None = None,
+    ) -> Awaitable[builtins.list[dict[str, Any]]]: ...
+    def render(
+        self,
+        key: str,
+        *,
+        variant: RenderVariant = "auto",
+        state: str | None = None,
+        clip: str | None = None,
+        frame: Frame = 0,
+        canvas: Canvas = "native",
+        format: RenderFormat = "png",
+        backdrop: Rgb | None = None,
+    ) -> Awaitable[bytes]: ...
+    def inspect_audio(self, bank: str) -> Awaitable[dict[str, Any]]: ...
+    def transcode_audio(
+        self,
+        bank: str,
+        subsound: int | str,
+        *,
+        format: AudioFormat = "wav",
+        bitrate: int | None = None,
+    ) -> Awaitable[bytes]: ...
+    def extract_audio(
+        self,
+        bank: str,
+        destination: str | PathLike[str],
+        *,
+        format: AudioFormat = "wav",
+        bitrate: int | None = None,
+        overwrite: bool = False,
+    ) -> Awaitable[dict[str, Any]]: ...
+
+def inspect_ktex(data: bytes | bytearray) -> dict[str, Any]: ...
+def ktex_to_bitmap(
+    data: bytes,
+    *,
+    format: BitmapFormat = "png",
+    mipmap: int | None = None,
+    alpha: AlphaMode = "unpremultiply",
+    backdrop: Rgb | None = None,
+    flip_y: bool = True,
+) -> Awaitable[bytes]: ...
+def bitmap_to_ktex(
+    data: bytes,
+    *,
+    format: PixelFormat = "dxt5",
+    generate_mipmaps: bool = True,
+    premultiply_alpha: bool = True,
+    flip_y: bool = True,
+) -> Awaitable[bytes]: ...
+def parse_atlas(xml: str) -> dict[str, Any]: ...
+def render_atlas_xml(atlas: Mapping[str, Any]) -> str: ...
+@overload
+def slice_atlas(
+    xml: str,
+    tex_bytes: bytes,
+    *,
+    element: str,
+    format: BitmapFormat = "png",
+    mipmap: int | None = None,
+    alpha: AlphaMode = "unpremultiply",
+    backdrop: Rgb | None = None,
+    flip_y: bool = True,
+) -> Awaitable[bytes]: ...
+@overload
+def slice_atlas(
+    xml: str,
+    tex_bytes: bytes,
+    *,
+    element: None = None,
+    format: BitmapFormat = "png",
+    mipmap: int | None = None,
+    alpha: AlphaMode = "unpremultiply",
+    backdrop: Rgb | None = None,
+    flip_y: bool = True,
+) -> Awaitable[dict[str, bytes]]: ...
+@overload
+def slice_atlas(
+    xml: str,
+    tex_bytes: bytes,
+    *,
+    element: str | None = None,
+    format: BitmapFormat = "png",
+    mipmap: int | None = None,
+    alpha: AlphaMode = "unpremultiply",
+    backdrop: Rgb | None = None,
+    flip_y: bool = True,
+) -> Awaitable[bytes | dict[str, bytes]]: ...
+def pack_atlas(
+    inputs: Mapping[str, bytes],
+    texture_name: str,
+    *,
+    max_size: int | None = None,
+    padding: int | None = None,
+    half_texel_inset: bool = True,
+    format: PixelFormat = "dxt5",
+    generate_mipmaps: bool = True,
+    premultiply_alpha: bool = True,
+    flip_y: bool = True,
+) -> Awaitable[tuple[str, bytes, dict[str, Any]]]: ...
+def inspect_anim(
+    build_zip: bytes, *, anim_zip: bytes | None = None
+) -> Awaitable[dict[str, Any]]: ...
+def render_anim(
+    build_zip: bytes,
+    *,
+    anim_zip: bytes | None = None,
+    textures: bytes | None = None,
+    clip: str | None = None,
+    bank: str | None = None,
+    frame: Frame = 0,
+    facing: Facing = "down",
+    scale: float = 1.0,
+    padding: int = 16,
+    canvas: Canvas = "native",
+    format: RenderFormat = "png",
+    backdrop: Rgb | None = None,
+    hide_layers: list[str] | tuple[str, ...] | None = None,
+    hide_symbols: list[str] | tuple[str, ...] | None = None,
+) -> Awaitable[bytes]: ...
+def parse_recipes(source: str) -> dict[str, dict[str, Any]]: ...
+def parse_tech_tree(constants: str, tuning: str) -> dict[str, Any]: ...
+def parse_loot_tables(source_path: str, source: str) -> dict[str, dict[str, Any]]: ...
+def parse_skins(prefabs: str, clothing: str) -> dict[str, dict[str, Any]]: ...
+def parse_scrapbook(source: str) -> dict[str, dict[str, Any]]: ...
+def parse_characters(source: str) -> list[str]: ...
+def parse_loading_screens(source: str) -> dict[str, dict[str, Any]]: ...
+def extract_scripts(
+    source: str | PathLike[str],
+    output: str | PathLike[str],
+    *,
+    overwrite: bool = False,
+    strip_sdk_bundle: bool = True,
+    include_non_lua: bool = True,
+) -> Awaitable[dict[str, Any]]: ...
+def inspect_fsb(data: bytes | bytearray) -> dict[str, Any]: ...
+def transcode_fsb(
+    data: bytes,
+    subsound: int | str,
+    *,
+    format: AudioFormat = "wav",
+    bitrate: int | None = None,
+) -> Awaitable[bytes]: ...
+def extract_fsb(
+    source: bytes | str | PathLike[str],
+    destination: str | PathLike[str],
+    *,
+    format: AudioFormat = "wav",
+    bitrate: int | None = None,
+    overwrite: bool = False,
+) -> Awaitable[dict[str, Any]]: ...

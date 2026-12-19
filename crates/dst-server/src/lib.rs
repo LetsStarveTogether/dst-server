@@ -5,11 +5,15 @@
 
 pub use client::AgentClient;
 pub use config::ClusterConfig;
+pub use http::{Proxy, set_default_proxy};
 pub use klei::KleiClient;
 pub use management::{LocalHost, Manager, RemoteHost, RoomId, RoomSpec};
 pub use model::{Error, ErrorCode, Outcome, Result};
 pub use steam::SteamClient;
 
+pub use dst_assets as assets;
+
+pub mod activity;
 pub mod archive;
 pub mod client;
 pub mod config;
@@ -27,11 +31,15 @@ pub mod steam;
 #[path = "."]
 pub mod runtime {
     pub use crate::configuration::{Cluster, Shard, discover};
-    pub use crate::process::{OutputStats, ProcessSpec, StreamKind as ProcessStreamKind};
+    pub use crate::process::{
+        ExitReport, ExitSummary, NativeDiagnostic, NativeDiagnosticKind, NativeDiagnostics,
+        OutputStats, ProcessSpec, StreamKind as ProcessStreamKind,
+    };
     pub use crate::recovery::{
-        ClosedReason, ControlFailure, ControlFailureReason, FailedLoad, Failure, FailureCause,
-        FailureRecord, FailureStage, FailureTrigger, FailureTriggerKind, LegacyRecovery,
-        RecordedLoad, RecoveryErrorReason, RecoveryState, ShardCause, ShardFailure,
+        ControlFailure, ControlFailureReason, FailedFiles, FailedLoad, Failure, FailureCause,
+        FailureRecord, FailureStage, FailureTrigger, FailureTriggerKind, FixedTarget, RecordedLoad,
+        RecoveryErrorReason, RecoveryState, SavedRoom, SavedShard, ShardCause, ShardFailure,
+        ShardPlan,
     };
     pub use room::Room as RoomRuntime;
     pub mod agent;
@@ -73,6 +81,7 @@ mod batch;
 mod bounded;
 mod cli;
 mod configuration;
+mod http;
 mod operation;
 mod output;
 mod permissions;
@@ -82,54 +91,6 @@ mod recovery;
 #[cfg(test)]
 pub(crate) mod test_support;
 mod validation;
-
-pub(crate) fn hex_lower(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(&mut output, "{byte:02x}");
-    }
-    output
-}
-
-pub(crate) fn http_endpoint(endpoint: &str) -> Result<reqwest::Url> {
-    let url = reqwest::Url::parse(endpoint)
-        .map_err(|_| Error::invalid("endpoint", "endpoint must be an absolute HTTP URL"))?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(Error::invalid(
-            "endpoint",
-            "endpoint must be an HTTP URL without embedded credentials or fragments",
-        ));
-    }
-    Ok(url)
-}
-
-pub(crate) async fn read_http_body<E>(
-    mut response: reqwest::Response,
-    limit: usize,
-    on_transport: impl Fn(reqwest::Error) -> E,
-    on_too_large: impl FnOnce() -> E,
-) -> std::result::Result<Vec<u8>, E> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit as u64)
-    {
-        return Err(on_too_large());
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(&on_transport)? {
-        if chunk.len() > limit.saturating_sub(body.len()) {
-            return Err(on_too_large());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
-}
 
 macro_rules! schemas {
     ($($name:ident),* $(,)?) => {

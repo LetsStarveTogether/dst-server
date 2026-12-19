@@ -1,7 +1,9 @@
 """Build, run and observe Don't Starve Together worlds."""
 
 lazy from . import (
+    activity,
     archive,
+    assets,
     client,
     config,
     events,
@@ -15,7 +17,7 @@ lazy from . import (
     steam,
     tools,
 )
-lazy from ._native import DstError
+lazy from ._native import DstError, set_default_proxy
 lazy from ._records import Failure, Outcome
 lazy from .client import AgentClient
 lazy from .config import ClusterConfig
@@ -39,7 +41,9 @@ __all__ = [
     "RoomOutcome",
     "RoomSpec",
     "SteamClient",
+    "activity",
     "archive",
+    "assets",
     "client",
     "config",
     "events",
@@ -50,6 +54,7 @@ __all__ = [
     "maps",
     "rooms",
     "saves",
+    "set_default_proxy",
     "steam",
     "tools",
 ]
