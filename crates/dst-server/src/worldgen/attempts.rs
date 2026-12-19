@@ -5,7 +5,6 @@ use crate::{
     process::{self, MAX_LOG_LINE_BYTES},
 };
 use serde::Serialize;
-use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, Read},
@@ -34,9 +33,23 @@ impl NativeAttempts {
     }
 }
 
+/// Stock settings and the last rejection, as far as the native log reports them.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct GenerationRejection {
+    pub seed: Option<u32>,
+    pub build_version: Option<String>,
+    pub id: Option<String>,
+    pub world_size: Option<String>,
+    pub roads: Option<String>,
+    pub task_set: Option<String>,
+    pub season_start: Option<String>,
+    pub prefabswaps_start: Option<String>,
+    pub reason: Option<String>,
+}
+
 pub(super) struct Observed {
     pub counts: NativeAttempts,
-    pub exhaustion: Option<Value>,
+    pub exhaustion: Option<GenerationRejection>,
 }
 
 pub(super) type ByShard = BTreeMap<String, Option<Observed>>;
@@ -70,7 +83,7 @@ pub(super) async fn read(logs: Logs) -> ByShard {
                 let size = file.metadata().ok()?.len();
                 let mut observed = count(BufReader::new(file), size)?;
                 if let Some(record) = &mut observed.exhaustion {
-                    record["build_version"] = json!(logs.build);
+                    record.build_version = Some(logs.build.clone());
                 }
                 Some(observed)
             });
@@ -85,9 +98,10 @@ pub(super) async fn read(logs: Logs) -> ByShard {
 fn count(log: impl BufRead, size: u64) -> Option<Observed> {
     let mut log = log.take(size);
     let mut counts = NativeAttempts::default();
-    let mut record = Value::Null;
+    let mut record = GenerationRejection::default();
     let mut line = Vec::new();
     while log.limit() != 0 {
+        line.clear();
         let read = log
             .by_ref()
             .take(MAX_LOG_LINE_BYTES as u64 + 1)
@@ -104,22 +118,25 @@ fn count(log: impl BufRead, size: u64) -> Option<Observed> {
             if counts.exhausted_calls == 0 {
                 // Keep only the stock generation inputs and final rejection, never the full log.
                 if let Some(seed) = message.strip_prefix("SEED = ") {
-                    record["seed"] = seed.trim().parse::<u32>().ok()?.into();
+                    record.seed = Some(seed.trim().parse().ok()?);
                 } else if let Some(reason) = message.strip_prefix("PANIC: missing required prefab ")
                 {
-                    record["reason"] = format!("missing required prefab {reason}").into();
+                    record.reason = Some(format!("missing required prefab {reason}"));
                 } else if let Some((key, value)) = message
                     .trim_start()
                     .strip_prefix("K: ")
                     .and_then(|s| s.split_once(" V: "))
                 {
-                    match key.trim() {
-                        "id" | "world_size" | "roads" | "task_set" | "season_start"
-                        | "prefabswaps_start" => {
-                            record[key.trim()] = value.trim().into();
-                        }
-                        _ => {}
-                    }
+                    let field = match key.trim() {
+                        "id" => &mut record.id,
+                        "world_size" => &mut record.world_size,
+                        "roads" => &mut record.roads,
+                        "task_set" => &mut record.task_set,
+                        "season_start" => &mut record.season_start,
+                        "prefabswaps_start" => &mut record.prefabswaps_start,
+                        _ => continue,
+                    };
+                    *field = Some(value.trim().to_owned());
                 }
             }
             match message {
@@ -140,7 +157,7 @@ fn count(log: impl BufRead, size: u64) -> Option<Observed> {
                         ("An error occured during world gen we will retry! ", 1..=4) => {
                             counts.retries += 1;
                             if counts.exhausted_calls == 0 {
-                                record["reason"] = Value::Null;
+                                record.reason = None;
                             }
                         }
                         ("An error occured during world and we give up! ", 5) => {
@@ -153,7 +170,6 @@ fn count(log: impl BufRead, size: u64) -> Option<Observed> {
                 _ => {}
             }
         }
-        line.clear();
     }
     (counts != NativeAttempts::default()).then_some(Observed {
         counts,
@@ -176,16 +192,16 @@ pub(super) fn failure(error: anyhow::Error, attempts: &ByShard) -> anyhow::Error
     let mut exhausted = BTreeMap::new();
     for (name, observed) in attempts {
         counts.insert(name.clone(), observed.as_ref().map(|a| a.counts));
-        if let Some(record) = observed.as_ref().and_then(|a| a.exhaustion.as_ref()) {
-            exhausted.insert(name, record);
+        if failure.context.is_empty()
+            && let Some(record) = observed.as_ref().and_then(|a| a.exhaustion.as_ref())
+        {
+            exhausted.insert(name.clone(), record.clone());
         }
-    }
-    if !exhausted.is_empty() && failure.context.is_empty() {
-        failure = failure.with_details(json!({"exhaustion_by_shard": exhausted}));
     }
     failure.context = model::ErrorContext::Local(Box::new(model::LocalDiagnostic::Attempts {
         cause: failure.context,
         attempts_by_shard: counts,
+        exhaustion_by_shard: exhausted,
     }));
     failure.into()
 }
@@ -220,10 +236,13 @@ fn recognizes_only_native_outcomes_and_keeps_an_unfinished_retry_open() {
     let observed = count(input.as_bytes(), input.len() as u64).unwrap();
     assert_eq!(
         observed.exhaustion.unwrap(),
-        json!({
-            "seed": 4319701, "id": "SURVIVAL_TOGETHER", "world_size": "small",
-            "reason": "missing required prefab [charlie_stage_post]! Expected 1, got 0"
-        })
+        GenerationRejection {
+            seed: Some(4319701),
+            id: Some("SURVIVAL_TOGETHER".into()),
+            world_size: Some("small".into()),
+            reason: Some("missing required prefab [charlie_stage_post]! Expected 1, got 0".into()),
+            ..Default::default()
+        }
     );
     let malformed = input.replace("was \t3", "was \t2");
     assert!(count(malformed.as_bytes(), malformed.len() as u64).is_none());
@@ -318,6 +337,9 @@ async fn unusable_logs_leave_other_shards_and_the_generation_error_intact() -> a
         error.details()["attempts_by_shard"]["Master"]["outer_restarts"],
         1
     );
-    assert_eq!(error.details()["attempts_by_shard"]["Pipe"], Value::Null);
+    assert_eq!(
+        error.details()["attempts_by_shard"]["Pipe"],
+        serde_json::Value::Null
+    );
     Ok(())
 }

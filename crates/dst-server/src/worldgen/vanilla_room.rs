@@ -1,18 +1,59 @@
 use std::{
+    cell::Cell,
     collections::BTreeMap,
+    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
-use dst_worldgen::{MapFields, MapView};
-use serde_json::json;
+use dst_worldgen::MapFields;
 
 use super::{
     GenerationOutput, NativeAttempts, VanillaOptions, VanillaRoom, VanillaShard, attempts,
     delivery::{InitialShard, publish},
     vanilla,
 };
-use crate::maps::{GeneratedShard, Generation};
+use crate::maps::{GeneratedShard, Generation, Placement, SearchOptions, seeds::contains_layouts};
+use tokio_util::sync::CancellationToken;
+use vanilla::GenerationCheckpoint;
+
+// Layout selection can fail before the native retry loop even starts.
+pub(crate) fn check_regeneration(
+    directory: &Path,
+    seeds: &BTreeMap<String, u32>,
+) -> crate::Result<()> {
+    let Ok(room) = super::read_vanilla_room(directory) else {
+        return Ok(());
+    };
+    for shard in room.shards() {
+        if let Some(&seed) = seeds.get(&shard.name) {
+            shard
+                .generate(seed, "0000000000000000", |_| Ok(()))
+                .map_err(|error| {
+                    crate::Error::invalid("seeds", format!("{} seed {seed}: {error:#}", shard.name))
+                })?;
+        }
+    }
+    Ok(())
+}
+
+impl VanillaShard {
+    fn generate(
+        &self,
+        seed: u32,
+        session: &str,
+        visit: impl Fn(GenerationCheckpoint<'_>) -> Result<()>,
+    ) -> Result<(u8, vanilla::VanillaWorld)> {
+        match &self.options {
+            VanillaOptions::Surface(options) => {
+                vanilla::surface_world_checked(seed, session, options, visit)
+            }
+            VanillaOptions::Cave(options) => {
+                vanilla::cave_world_checked(seed, session, options, visit)
+            }
+        }
+    }
+}
 
 // worldgen_main.lua reverses os.time() and takes the first six decimal digits.
 fn clock_seed(now: SystemTime) -> Result<u32> {
@@ -36,12 +77,14 @@ pub(super) fn generate_room<'a>(
     let shards = source.shards();
     output.preflight(source)?;
     let generate = |shard: &'a VanillaShard| {
-        let seed = match seeds.get(&shard.name) {
-            Some(&seed) => seed,
-            None => clock_seed(SystemTime::now())?,
-        };
-        generate_shard(shard, seed, session, fields, output)
-            .with_context(|| format!("generate shard {:?} with seed {seed}", shard.name))
+        generate_shard(
+            shard,
+            seeds.get(&shard.name).copied(),
+            session,
+            fields,
+            output,
+            |_| Ok(()),
+        )
     };
     let generated = match shards {
         [first, second] if rayon::current_num_threads() > 1 => {
@@ -56,47 +99,17 @@ pub(super) fn generate_room<'a>(
     let mut failure = None;
     for (shard, generated) in shards.iter().zip(generated) {
         let record = match generated {
-            Ok((attempt, map, initial)) => {
-                let counts = NativeAttempts::rust(attempt, false);
-                let playable_snapshot = initial
-                    .as_ref()
-                    .filter(|_| output.playable.is_some())
-                    .map(|saved| saved.selected.clone());
+            Ok((generated, initial)) => {
+                let counts = generated.attempts;
                 snapshots.extend(initial);
-                result.insert(
-                    shard.name.clone(),
-                    GeneratedShard {
-                        map: map.into(),
-                        requested_seed: seeds.get(&shard.name).copied(),
-                        attempts: Some(counts),
-                        playable_snapshot,
-                    },
-                );
-                Some(attempts::Observed {
+                result.insert(shard.name.clone(), generated);
+                counts.map(|counts| attempts::Observed {
                     counts,
                     exhaustion: None,
                 })
             }
             Err(error) => {
-                let record = error
-                    .downcast_ref::<vanilla::GenerationExhausted>()
-                    .map(|e| {
-                        let settings = &shard.level["overrides"];
-                        attempts::Observed {
-                            counts: NativeAttempts::rust(e.attempts, true),
-                            exhaustion: Some(json!({
-                                "build_version": vanilla::GAME_BUILD.to_string(),
-                                "seed": e.seed,
-                                "id": shard.level["id"],
-                                "world_size": settings["world_size"],
-                                "roads": settings["roads"],
-                                "task_set": settings["task_set"],
-                                "season_start": settings["season_start"],
-                                "prefabswaps_start": settings["prefabswaps_start"],
-                                "reason": error.root_cause().to_string(),
-                            })),
-                        }
-                    });
+                let record = exhaustion(shard, &error);
                 failure.get_or_insert(error);
                 record
             }
@@ -112,6 +125,75 @@ pub(super) fn generate_room<'a>(
     Ok(Generation { shards: result })
 }
 
+fn exhaustion(shard: &VanillaShard, error: &anyhow::Error) -> Option<attempts::Observed> {
+    error
+        .downcast_ref::<vanilla::GenerationExhausted>()
+        .map(|e| {
+            let setting = |key: &str| shard.level["overrides"][key].as_str().map(String::from);
+            attempts::Observed {
+                counts: NativeAttempts::rust(e.attempts, true),
+                exhaustion: Some(attempts::GenerationRejection {
+                    build_version: Some(vanilla::GAME_BUILD.to_string()),
+                    seed: Some(e.seed),
+                    id: shard.level["id"].as_str().map(String::from),
+                    world_size: setting("world_size"),
+                    roads: setting("roads"),
+                    task_set: setting("task_set"),
+                    season_start: setting("season_start"),
+                    prefabswaps_start: setting("prefabswaps_start"),
+                    reason: Some(error.root_cause().to_string()),
+                }),
+            }
+        })
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("search conditions did not match")]
+struct NoMatch;
+
+pub(crate) fn search_shard(
+    room: &VanillaRoom,
+    seed: u32,
+    options: &SearchOptions,
+    cancel: &CancellationToken,
+) -> Result<Option<GeneratedShard>> {
+    let [shard] = room.shards() else {
+        anyhow::bail!("expected one shard for map search");
+    };
+    let output = GenerationOutput {
+        cancel: Some(cancel),
+        ..Default::default()
+    };
+    let visit = |point: GenerationCheckpoint<'_>| {
+        let matches = match point {
+            GenerationCheckpoint::Tasks(tasks) => options.seed_filter.matches_tasks(tasks)?,
+            GenerationCheckpoint::Level(level) => options.seed_filter.matches_layouts(level)?,
+            GenerationCheckpoint::GroundLayouts(layouts) => {
+                contains_layouts(&options.placed_layouts, |name| {
+                    layouts
+                        .iter()
+                        .filter(|entry| entry.layout == name && entry.site.is_some())
+                        .count()
+                })
+            }
+            GenerationCheckpoint::Progress => true,
+        };
+        anyhow::ensure!(matches, NoMatch);
+        Ok(())
+    };
+    match generate_shard(shard, Some(seed), None, &options.fields, output, visit) {
+        Ok((generated, _)) => Ok(Some(generated)),
+        Err(error) if error.is::<NoMatch>() => Ok(None),
+        Err(error) => match exhaustion(shard, &error) {
+            Some(record) => Err(attempts::failure(
+                error,
+                &[(shard.name.clone(), Some(record))].into(),
+            )),
+            None => Err(error),
+        },
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn game_clock_seed_preserves_reversed_leading_zeroes() -> Result<()> {
@@ -124,22 +206,44 @@ fn game_clock_seed_preserves_reversed_leading_zeroes() -> Result<()> {
 
 fn generate_shard<'a>(
     shard: &'a VanillaShard,
-    seed: u32,
+    requested_seed: Option<u32>,
     session: Option<&str>,
     fields: &MapFields,
     output: GenerationOutput<'_>,
-) -> Result<(u8, MapView, Option<InitialShard<'a>>)> {
+    visit: impl Fn(GenerationCheckpoint<'_>) -> Result<()>,
+) -> Result<(GeneratedShard, Option<InitialShard<'a>>)> {
     output.check()?;
+    let seed = match requested_seed {
+        Some(seed) => seed,
+        None => clock_seed(SystemTime::now())?,
+    };
     let game_session = session.map_or_else(|| format!("{:016X}", fastrand::u64(..)), str::to_owned);
-    let check = |_: vanilla::GenerationCheckpoint<'_>| output.check();
-    let (attempt, world) = match &shard.options {
-        VanillaOptions::Surface(options) => {
-            vanilla::surface_world_checked(seed, &game_session, options, check)
+    let swaps = Cell::new(None);
+    let placements = Cell::new(None);
+    let check = |point: GenerationCheckpoint<'_>| {
+        output.check()?;
+        visit(point)?;
+        match point {
+            GenerationCheckpoint::Level(level) => swaps.set(Some(level.prefab_swaps.clone())),
+            GenerationCheckpoint::GroundLayouts(layouts) => {
+                let placed = layouts.iter().filter_map(|entry| {
+                    let site = entry.site?;
+                    Some(Placement {
+                        tile: site.tile,
+                        position: site.position,
+                        name: entry.layout.into(),
+                        room: entry.room.clone(),
+                    })
+                });
+                placements.set(Some(placed.collect()));
+            }
+            _ => {}
         }
-        VanillaOptions::Cave(options) => {
-            vanilla::cave_world_checked(seed, &game_session, options, check)
-        }
-    }?;
+        Ok(())
+    };
+    let (attempt, world) = shard
+        .generate(seed, &game_session, check)
+        .with_context(|| format!("generate shard {:?} with seed {seed}", shard.name))?;
     output.check()?;
     let initial = if output.keeps_world() {
         let initial = InitialShard::new(shard, &game_session, &world)?;
@@ -151,9 +255,20 @@ fn generate_shard<'a>(
     let mut map = world.into_map(fields)?;
     map.origin.shard = Some(shard.name.clone());
     if let Some(saved) = &initial {
-        map.origin.snapshot_id = Some(saved.selected.snapshot);
+        map.origin.snapshot_id = Some(saved.selected.snapshot_id);
     } else if session.is_none() {
         map.origin.session = None;
     }
-    Ok((attempt, map, initial))
+    let generated = GeneratedShard {
+        map: map.into(),
+        requested_seed,
+        attempts: Some(NativeAttempts::rust(attempt, false)),
+        playable_snapshot: initial
+            .as_ref()
+            .filter(|_| output.playable.is_some())
+            .map(|saved| saved.selected.clone()),
+        placements: placements.into_inner(),
+        swaps: swaps.into_inner(),
+    };
+    Ok((generated, initial))
 }

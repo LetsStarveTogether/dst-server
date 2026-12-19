@@ -3,13 +3,14 @@
 use std::{num::NonZeroUsize, sync::Arc};
 
 use anyhow::{Context, Result};
-use dst_worldgen::vanilla::{SurfaceStory, TerrainStage, surface_map_checked, surface_story};
-use dst_worldgen::{MapFields, MapView};
+use dst_worldgen::MapView;
+use dst_worldgen::vanilla::{SurfaceStory, surface_story};
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use tokio::task::JoinHandle;
 pub use tokio_util::sync::CancellationToken;
 
 use crate::{
-    maps::{GenerateOptions, Generation, seeds::SearchOptions},
+    maps::{self, GenerateOptions, Generation},
     model,
     worldgen::WorldSource,
 };
@@ -47,10 +48,43 @@ pub fn try_generate_worlds(
 
 pub fn try_search_seeds(
     seeds: impl IntoIterator<Item = Result<u32>, IntoIter: Send + 'static>,
-    options: SearchOptions,
+    options: maps::seeds::SearchOptions,
 ) -> GenerationBatch<Option<u32>> {
     blocking_batch(options.concurrency, seeds, move |seed, _| {
-        Ok(options.matches(seed)?.then_some(seed))
+        Ok(options.check(seed)?.then_some(seed))
+    })
+}
+
+pub fn try_select_maps<T: Send + 'static>(
+    seeds: impl IntoIterator<Item = Result<u32>, IntoIter: Send + 'static>,
+    options: maps::SearchOptions,
+    select: impl Fn(maps::GeneratedShard) -> Result<Option<T>> + Send + Sync + 'static,
+) -> GenerationBatch<Option<T>> {
+    let source = Arc::new(WorldSource::new(&GenerateOptions {
+        source: options.source.clone(),
+        location: Some(options.location),
+        ..Default::default()
+    }));
+    let jobs = options.concurrency;
+    let work = Arc::new(
+        move |room: &crate::worldgen::VanillaRoom, seed, cancel: CancellationToken| {
+            let Some(shard) = crate::worldgen::search_shard(room, seed, &options, &cancel)? else {
+                return Ok(None);
+            };
+            check(&cancel)?;
+            select(shard)
+        },
+    );
+    GenerationBatch::new(jobs, seeds.into_iter(), move |seed, cancel| {
+        let source = source.clone();
+        let work = work.clone();
+        async move {
+            let seed = seed?;
+            check(&cancel)?;
+            let room = source.vanilla().await?;
+            check(&cancel)?;
+            tokio::task::spawn_blocking(move || work(&room, seed, cancel)).await?
+        }
     })
 }
 
@@ -61,14 +95,13 @@ pub fn try_surface_stories(
     blocking_batch(jobs, seeds, |seed, _| surface_story(seed))
 }
 
-pub fn try_surface_terrains(
+pub fn try_preview_maps(
     jobs: NonZeroUsize,
     seeds: impl IntoIterator<Item = Result<u32>, IntoIter: Send + 'static>,
-    stage: TerrainStage,
-    fields: MapFields,
+    options: maps::seeds::PreviewOptions,
 ) -> GenerationBatch<MapView> {
     blocking_batch(jobs, seeds, move |seed, cancel| {
-        surface_map_checked(seed, stage, &fields, || check(&cancel))
+        options.project(seed, || check(&cancel))
     })
 }
 
@@ -83,17 +116,12 @@ fn blocking_batch<S: Send + 'static, T: Send + 'static>(
     work: impl Fn(S, CancellationToken) -> Result<T> + Send + Sync + 'static,
 ) -> GenerationBatch<T> {
     let work = Arc::new(work);
-    GenerationBatch::new(jobs, inputs.into_iter(), move |input, cancel| {
+    GenerationBatch::from_tasks(jobs, inputs.into_iter(), move |input, cancel| {
         let work = work.clone();
-        async move {
-            let input = input?;
-            tokio::task::spawn_blocking(move || {
-                check(&cancel)?;
-                work(input, cancel)
-            })
-            .await
-            .context("join world generator")?
-        }
+        tokio::task::spawn_blocking(move || {
+            check(&cancel)?;
+            work(input?, cancel)
+        })
     })
 }
 
@@ -101,15 +129,27 @@ impl<T> GenerationBatch<T> {
     fn new<I, F, Fut>(jobs: NonZeroUsize, inputs: I, work: F) -> Self
     where
         I: Iterator + Send + 'static,
-        I::Item: Send + 'static,
         F: Fn(I::Item, CancellationToken) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        Self::from_tasks(jobs, inputs, move |item, cancel| {
+            tokio::spawn(work(item, cancel))
+        })
+    }
+
+    fn from_tasks<I: Iterator + Send + 'static>(
+        jobs: NonZeroUsize,
+        inputs: I,
+        spawn: impl Fn(I::Item, CancellationToken) -> JoinHandle<Result<T>> + Send + 'static,
+    ) -> Self
+    where
         T: Send + 'static,
     {
         let cancellation = CancellationToken::new();
         let parent = cancellation.clone();
         let inputs = inputs.enumerate().map(move |(index, input)| {
-            let task = tokio::spawn(work(input, parent.child_token()));
+            let task = spawn(input, parent.child_token());
             async move { (index, task.await.context("join generation task").flatten()) }.boxed()
         });
         Self {
@@ -160,7 +200,18 @@ impl<T> GenerationBatch<T> {
     /// Keep a cleanup failure for `close` if delivery to an asynchronous consumer is cancelled.
     /// Call `acknowledge` after delivery, before requesting the next item.
     pub async fn next_unacked(&mut self) -> Option<(usize, Result<T>)> {
-        let (index, result) = self.next().await?;
+        self.admit();
+        self.next_admitted().await
+    }
+
+    /// Poll completed work without consuming inputs on a background thread.
+    pub fn ready_unacked(&mut self) -> Option<(usize, Result<T>)> {
+        self.next_admitted().now_or_never().flatten()
+    }
+
+    /// Wait only for submitted work. The input iterator stays on the admitting thread.
+    pub async fn next_admitted(&mut self) -> Option<(usize, Result<T>)> {
+        let (index, result) = self.running.next().await?;
         if self.cleanup.is_none()
             && let Err(error) = &result
             && let Some(failure) = error.downcast_ref::<model::Error>()

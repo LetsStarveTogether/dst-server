@@ -80,7 +80,7 @@ async fn configured_sources_share_one_projection_and_keep_zero_seeds() -> Result
         GenerateOptions::from_source(&directory),
         GenerateOptions::from_source(&directory),
         GenerateOptions::from_source(&save),
-        GenerateOptions::from_source(Save::from_files(&files)?),
+        GenerateOptions::from_source(Save::from_files(files)?),
         GenerateOptions::from_source(&archive),
     ]);
     for index in 0..6 {
@@ -107,6 +107,10 @@ async fn configured_sources_share_one_projection_and_keep_zero_seeds() -> Result
 async fn single_map_validates_the_whole_source_before_selecting_or_expanding() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("cluster.json");
+    let error = maps::generate_shard(GenerateOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Invalid);
     for (field, value, reason) in [
         (
             "/shards/Master/world/overrides/kind",
@@ -122,11 +126,13 @@ async fn single_map_validates_the_whole_source_before_selecting_or_expanding() -
         let mut config = ClusterConfig::default().to_value();
         *config.pointer_mut(field).unwrap() = value;
         fs::write(&path, config.to_string())?;
-        for options in [
-            GenerateOptions::from_source(ClusterConfig::from_value(config)?),
-            GenerateOptions::from_source(&path),
-        ] {
-            let error = maps::generate_surface_with(0, options).await.unwrap_err();
+        for source in [ClusterConfig::from_value(config)?.into(), (&path).into()] {
+            let error = maps::generate_shard(GenerateOptions {
+                source: Some(source),
+                ..GenerateOptions::surface(Some(0))
+            })
+            .await
+            .unwrap_err();
             assert_eq!(error.code, ErrorCode::Invalid);
             assert!(error.message.contains(reason), "{error}");
         }
@@ -166,7 +172,7 @@ async fn rejected_inputs_are_indexed_and_do_not_start_a_game_or_publish() -> Res
 #[tokio::test]
 async fn generates_only_the_requested_cave_from_a_pair() -> Result<()> {
     let source = Save::from_files(
-        &[
+        [
             (
                 "Above/save/shardindex".into(),
                 b"return {server={},world={options={location='forest'}}}".to_vec(),
@@ -185,9 +191,10 @@ async fn generates_only_the_requested_cave_from_a_pair() -> Result<()> {
     let options = GenerateOptions {
         fields: Some(fields),
         session: Some("0123456789ABCDEF".into()),
-        ..GenerateOptions::from_source(source)
+        source: Some(source.into()),
+        ..GenerateOptions::cave(Some(4_827_569))
     };
-    let cave = maps::generate_cave_with(Some(4_827_569), options).await?;
+    let cave = maps::generate_shard(options).await?;
     assert_eq!(cave.map.origin.shard.as_deref(), Some("Lower"));
     assert_eq!(cave.map.origin.session.as_deref(), Some("0123456789ABCDEF"));
     assert_eq!(cave.map.origin.seed, Some(json!(4_827_569)));
@@ -231,10 +238,12 @@ async fn instance_defaults_distinguish_absent_empty_and_single_seeds() {
 async fn five_failed_attempts_include_the_shard_and_counts() -> Result<()> {
     let mut config = ClusterConfig::default().to_value();
     config["shards"]["Master"]["world"]["overrides"]["values"]["world_size"] = "small".into();
-    let options = GenerateOptions::from_source(ClusterConfig::from_value(config)?);
-    let error = maps::generate_surface_with(4_319_701, options)
-        .await
-        .unwrap_err();
+    let error = maps::generate_shard(GenerateOptions {
+        source: Some(ClusterConfig::from_value(config)?.into()),
+        ..GenerateOptions::surface(Some(4_319_701))
+    })
+    .await
+    .unwrap_err();
     assert_eq!(
         error.details()["attempts_by_shard"]["Master"],
         json!({

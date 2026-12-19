@@ -13,6 +13,7 @@ use crate::{
     scripts::{BundleSource, MAX_ARCHIVE_BYTES, ScriptBundle},
 };
 use anyhow::{Context, Result, bail, ensure};
+use once_cell::sync::OnceCell;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -26,7 +27,7 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 use tempfile::TempDir;
 
@@ -46,7 +47,7 @@ pub(crate) struct FrozenSource {
     pub(super) template: PathBuf,
     pub(super) updater: PathBuf,
     scripts: BundleSource,
-    natural: Mutex<Option<ScriptBundle>>,
+    natural: OnceCell<ScriptBundle>,
     pub(super) build: String,
     pub(super) required_mods: Option<super::mods::RequiredMods>,
 }
@@ -601,7 +602,7 @@ pub(super) fn freeze(job: &NativeJob) -> Result<FrozenSource> {
         template,
         updater,
         scripts,
-        natural: Mutex::new(None),
+        natural: OnceCell::new(),
         build,
         required_mods,
     })
@@ -682,19 +683,15 @@ pub(super) fn prepare(source: &FrozenSource, job: &NativeJob) -> Result<(TempDir
     for seed in variants {
         let name = seed.map_or_else(|| "natural".to_string(), |v| v.to_string());
         let bundle = if seed.is_some() {
-            source
+            &source
                 .scripts
                 .for_seed(&root.join(format!("{name}.zip")), seed)?
         } else {
-            let mut cached = source.natural.lock().unwrap();
-            if cached.is_none() {
-                *cached = Some(
-                    source
-                        .scripts
-                        .for_seed(&source.temporary.path().join("natural.zip"), None)?,
-                );
-            }
-            cached.as_ref().unwrap().clone()
+            source.natural.get_or_try_init(|| {
+                source
+                    .scripts
+                    .for_seed(&source.temporary.path().join("natural.zip"), None)
+            })?
         };
         views.insert(
             seed,

@@ -17,7 +17,7 @@ fn write_room(config: Value) -> Result<tempfile::TempDir> {
 fn paired_room() -> Result<tempfile::TempDir> {
     let mut config = Catalog::lst()
         .validated_template("pure_survival", 5, None, Some("test-key"), None)?
-        .into_value();
+        .to_value();
     let mut forest = config["shards"]["forest"].take();
     let mut cave = config["shards"]["cave"].take();
     for shard in [&mut forest, &mut cave] {
@@ -210,7 +210,7 @@ fn playable_room_uses_the_validated_files_after_the_source_is_moved() -> Result<
 fn reads_the_templates_shard_and_respects_native_file_precedence() -> Result<()> {
     let mut config = Catalog::lst()
         .validated_template("pure_survival", 5, None, Some("test-key"), None)?
-        .into_value();
+        .to_value();
     let mut forest = config["shards"]["forest"].take();
     forest["world"]["overrides"]["values"] = json!({"world_size":"small","roads":"never"});
     config["shards"] = json!({"Island":forest});
@@ -343,7 +343,7 @@ async fn cave_range_survives_a_native_room_edit() -> Result<()> {
     let imported = import_cluster(ImportSource::Path(temp.path().to_owned())).await?;
     let path = "/cluster/shards/world-2/level/name";
     let room =
-        Room::new(5, imported.configuration().clone())?.edit(path, "Hollows".into(), false)?;
+        Room::new(5, imported.configuration().clone())?.with_field(path, "Hollows".into())?;
 
     let mut lock = RoomLock::try_acquire(temp.path())?;
     room.cluster

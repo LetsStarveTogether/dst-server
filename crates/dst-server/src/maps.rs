@@ -1,50 +1,52 @@
 //! Read selected DST world snapshots on the host and keep the projection in memory.
 
 mod generate;
+mod migrations;
+mod search;
 pub mod seeds;
 mod view;
 
+pub use crate::saves::snapshot::read_world_bytes;
 pub use generate::*;
+pub use migrations::migrations;
+pub use search::*;
+pub use seeds::SeedFilter;
 pub use view::{MapView, ReadOptions, decode, decode_with, read, read_with};
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs::{File, Metadata},
-    io::{BufReader, ErrorKind, Read, Seek, SeekFrom},
+    io::{BufReader, Read, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::time::Instant;
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::task::TaskTracker;
 
 use crate::{
-    archive::{self, ImportedCluster},
+    archive::ImportedCluster,
     configuration::validate_configured_shard_name,
     files::{RoomReader, StagedDirectory},
     model::{Envelope, Error, ErrorCode, Request, Target},
     room::RoomReply,
-    saves,
+    saves::{
+        self, SnapshotRef, klei,
+        snapshot::{self, world_bytes},
+    },
 };
 pub use dst_worldgen::{
-    CellDifference, FieldDifference, GenerationDifference, GridLayer, ImageFormat, ImageOrigin,
-    Layer, MapDifference, MapEntity, MapFields, MapLayer, MapOrigin, MapStage,
-    MapView as RawMapView, PatchTiles, RenderOptions, Road, TerrainRegion, TilePatch,
-    decode as decode_raw, grid_bytes,
+    CellDifference, Component, DistanceField, FieldDifference, GenerationDifference, Grid,
+    GridLayer, ImageFormat, ImageOrigin, Layer, Link, LocationScore, MapDifference, MapEntity,
+    MapFields, MapLayer, MapOrigin, MapStage, MapView as RawMapView, PatchTiles, Point, Region,
+    RenderOptions, Road, Room, Square, TILE_SCALE, TerrainRegion, Tile, TilePatch, distance,
+    grid_bytes,
 };
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SnapshotRef {
-    pub shard: String,
-    pub session: String,
-    #[serde(rename = "snapshot_id")]
-    pub snapshot: u64,
-}
 
 impl TryFrom<&MapOrigin> for SnapshotRef {
     type Error = Error;
@@ -53,7 +55,7 @@ impl TryFrom<&MapOrigin> for SnapshotRef {
         let selected = Self {
             shard: origin.shard.clone().context("missing map shard")?,
             session: origin.session.clone().context("missing map session")?,
-            snapshot: origin.snapshot_id.context("missing map snapshot ID")?,
+            snapshot_id: origin.snapshot_id.context("missing map snapshot ID")?,
         };
         selected.world_file()?;
         Ok(selected)
@@ -61,88 +63,27 @@ impl TryFrom<&MapOrigin> for SnapshotRef {
 }
 
 impl SnapshotRef {
-    pub fn world_file(&self) -> crate::Result<PathBuf> {
-        validate_configured_shard_name(&self.shard)?;
-        let file = format!("session/{}/{:010}", self.session, self.snapshot);
-        Ok(saves::snapshot_file(&self.shard, &self.session, &file)?.1)
-    }
-
-    pub(crate) fn check_generated(&self, room: &RoomReader) -> Result<()> {
-        let path = self.world_file()?;
-        let check = || -> Result<()> {
-            let bytes = world_bytes(&room.open_regular(&path)?)?;
-            dst_worldgen::validate_save(&bytes, &self.session)?
-                .context("missing meta.saveversion")?;
-            Ok(())
-        };
-        check().with_context(|| format!("validate stopped world {}", path.display()))
-    }
-
     pub(crate) fn project_complete(
         &self,
         bytes: &[u8],
         fields: &MapFields,
     ) -> Result<Option<RawMapView>> {
-        let start = bytes.trim_ascii_start();
-        if b"local".starts_with(start)
-            || b"return".starts_with(start)
-            || (start.starts_with(b"local") && !has_native_footer(bytes, false))
-        {
-            return Ok(None);
-        }
-        match self.project(bytes, fields) {
-            Err(error)
-                if start.starts_with(b"return")
-                    && has_io_kind(&error, ErrorKind::UnexpectedEof) =>
-            {
-                Ok(None)
-            }
-            result => result.map(Some),
-        }
+        snapshot::parse_complete(bytes, |payload, _| self.project(payload, fields))
     }
 
     fn project(&self, bytes: &[u8], fields: &MapFields) -> Result<RawMapView> {
         let mut map = dst_worldgen::decode_world(bytes, fields).with_context(|| {
             format!(
                 "decode {} session {} snapshot {:010}",
-                self.shard, self.session, self.snapshot
+                self.shard, self.session, self.snapshot_id
             )
         })?;
-        ensure!(
-            map.origin
-                .session
-                .as_ref()
-                .is_none_or(|stored| stored == &self.session),
-            "world metadata disagrees with {} session {} snapshot {:010}",
-            self.shard,
-            self.session,
-            self.snapshot
-        );
+        self.check_session(map.origin.session.as_deref())?;
         map.origin.shard = Some(self.shard.clone());
         map.origin.session = Some(self.session.clone());
-        map.origin.snapshot_id = Some(self.snapshot);
+        map.origin.snapshot_id = Some(self.snapshot_id);
         Ok(map)
     }
-}
-
-fn has_io_kind(error: &anyhow::Error, kind: ErrorKind) -> bool {
-    error
-        .downcast_ref::<std::io::Error>()
-        .is_some_and(|e| e.kind() == kind)
-}
-
-fn has_native_footer(bytes: &[u8], sampled: bool) -> bool {
-    let tail = bytes.strip_suffix(&[0]).unwrap_or(bytes).trim_ascii_end();
-    let mut tail = tail.strip_suffix(b";").unwrap_or(tail);
-    for word in [b"savedata".as_slice(), b"return"] {
-        tail = tail.trim_ascii_end();
-        let Some(before) = tail.strip_suffix(word) else {
-            // Whitespace can push part or all of the token outside the sample.
-            return sampled && word.ends_with(tail);
-        };
-        tail = before;
-    }
-    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,44 +92,30 @@ pub struct SaveReceipt {
     pub sessions_by_shard: BTreeMap<String, String>,
 }
 
-fn world_bytes(file: &File) -> Result<Vec<u8>> {
-    let limit = dst_worldgen::MAX_SAVE_BYTES;
-    crate::files::read_bounded_file(
-        file,
-        limit as u64,
-        &format!("world file exceeds {limit} bytes"),
-    )
-}
-
-fn open_map_file(path: &Path) -> Result<File> {
-    let parent = RoomReader::open(
-        path.parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )?;
-    let name = path.file_name().context("map path must name a file")?;
-    parent.open_regular(Path::new(name))
-}
-
-pub fn read_world_bytes(path: &Path) -> Result<Vec<u8>> {
-    open_map_file(path)
-        .and_then(|file| world_bytes(&file))
-        .with_context(|| format!("read world file {}", path.display()))
-}
-
 pub fn read_image_origin(path: &Path) -> crate::Result<ImageOrigin> {
     Ok(
-        ImageOrigin::from_reader(BufReader::new(open_map_file(path)?))
+        ImageOrigin::from_reader(BufReader::new(crate::files::open_regular(path)?))
             .with_context(|| format!("read map image {}", path.display()))?,
     )
 }
 
 pub fn compare_generated(left: &[u8], right: &[u8]) -> crate::Result<GenerationDifference> {
-    Ok(dst_worldgen::compare_generated(left, right)?)
+    Ok(dst_worldgen::compare_generated(
+        &klei::payload(left)?,
+        &klei::payload(right)?,
+    )?)
+}
+
+pub fn decode_raw(bytes: &[u8], fields: &MapFields) -> Result<RawMapView> {
+    dst_worldgen::decode(&klei::payload(bytes)?, fields)
 }
 
 pub fn read_file(path: &Path, fields: &MapFields) -> Result<RawMapView> {
-    decode_raw(&read_world_bytes(path)?, fields)
+    read_open_file(path, &crate::files::open_regular(path)?, fields)
+}
+
+fn read_open_file(path: &Path, file: &File, fields: &MapFields) -> Result<RawMapView> {
+    decode_raw(&world_bytes(file)?, fields)
         .with_context(|| format!("decode map file {}", path.display()))
 }
 
@@ -200,34 +127,6 @@ pub fn read_snapshot(
     let path = selected.world_file()?;
     completed_world(room, selected, fields, None)?
         .with_context(|| format!("incomplete world snapshot {}", path.display()))
-}
-
-pub fn read_room(
-    room: &RoomReader,
-    shard: &str,
-    snapshot: Option<u64>,
-    fields: &MapFields,
-) -> Result<RawMapView> {
-    validate_configured_shard_name(shard)?;
-    ensure!(
-        room.has_file(&Path::new(shard).join("server.ini"))?,
-        "unknown room shard {shard}"
-    );
-    let session = saves::read_indexed_session(room, shard)?
-        .with_context(|| format!("shard {shard} has no saved session"))?;
-    select_snapshot(
-        shard,
-        session,
-        snapshot,
-        |directory| {
-            Ok(room
-                .list_directory(directory)?
-                .into_iter()
-                .map(|(name, _)| name)
-                .collect())
-        },
-        |source| completed_world(room, source, fields, None),
-    )
 }
 
 pub fn read_imported(
@@ -246,73 +145,18 @@ pub fn read_imported(
     let bytes = files
         .get(&index)
         .with_context(|| format!("missing {}", index.display()))?;
-    let session = crate::lua::shard_session_id(std::str::from_utf8(bytes)?)?
+    let session = saves::parse_shardindex_session(bytes)?
         .with_context(|| format!("shard {shard} has no saved session"))?;
-    select_snapshot(
+    snapshot::select(
         shard,
         session,
         snapshot,
-        |directory| {
-            Ok(files
-                .keys()
-                .filter(|path| path.parent() == Some(directory))
-                .filter_map(|path| path.file_name()?.to_str().map(str::to_owned))
-                .collect())
-        },
+        |directory| Ok(saves::Save::file_names(files, directory)),
         |source| match files.get(&source.world_file()?) {
             Some(bytes) => source.project_complete(bytes, fields),
             None => Ok(None),
         },
     )
-}
-
-/// The shard index identifies one session. Only an implicit snapshot may fall back while DST writes.
-pub(crate) fn select_snapshot(
-    shard: &str,
-    session: String,
-    snapshot: Option<u64>,
-    list: impl FnOnce(&Path) -> Result<Vec<String>>,
-    mut load: impl FnMut(&SnapshotRef) -> Result<Option<RawMapView>>,
-) -> Result<RawMapView> {
-    validate_configured_shard_name(shard)?;
-    let session = saves::checked_session(Some(session))?.context("missing world session")?;
-    let directory = Path::new(shard).join("save/session").join(&session);
-    let mut read = |id| {
-        load(&SnapshotRef {
-            shard: shard.into(),
-            session: session.clone(),
-            snapshot: id,
-        })
-    };
-    if let Some(id) = snapshot {
-        let name = format!("{id:010}");
-        ensure!(
-            saves::checked_snapshot_id(&name)?.is_some(),
-            "invalid world snapshot number {id}"
-        );
-        return read(id)?.with_context(|| {
-            format!(
-                "missing or incomplete world snapshot {}",
-                directory.join(name).display()
-            )
-        });
-    }
-
-    let mut ids = Vec::new();
-    for name in list(&directory)
-        .with_context(|| format!("list world snapshots in {}", directory.display()))?
-    {
-        if let Some(id) = saves::checked_snapshot_id(&name)? {
-            ids.push(id);
-        }
-    }
-    ids.sort_unstable();
-    for id in ids.into_iter().rev() {
-        if let Some(map) = read(id)? {
-            return Ok(map);
-        }
-    }
-    bail!("no complete world snapshot in {}", directory.display())
 }
 
 /// Read a standalone map file, or select a shard from a room or cluster archive.
@@ -322,60 +166,22 @@ pub async fn read_path(
     snapshot: Option<u64>,
     fields: MapFields,
 ) -> Result<RawMapView> {
-    if let Some(shard) = shard {
-        if tokio::fs::symlink_metadata(&source).await?.is_dir() {
-            let save = saves::Save::open(source).await?;
-            return Ok(save.read_map_with(&shard, snapshot, fields).await?.into());
-        }
-        return archive::read_map_archive(source, shard, snapshot, fields).await;
-    }
-    ensure!(snapshot.is_none(), "a snapshot number requires a shard");
-    ensure!(
-        !tokio::fs::symlink_metadata(&source).await?.is_dir(),
-        "reading a room requires a shard"
-    );
-    tokio::task::spawn_blocking(move || read_file(&source, &fields)).await?
-}
+    use saves::inspect::Source;
 
-/// Publish exact world files and any same-number metadata into a new directory.
-pub fn export_snapshots(
-    room: &RoomReader,
-    selected: &[SnapshotRef],
-    destination: &Path,
-    cancel: &CancellationToken,
-) -> Result<()> {
-    export_selected(selected, destination, cancel, |snapshot, output| {
-        completed_world(room, snapshot, &MapFields::terrain(), Some(output))
-    })
-}
-
-pub(crate) fn export_selected(
-    selected: &[SnapshotRef],
-    destination: &Path,
-    cancel: &CancellationToken,
-    mut capture: impl FnMut(&SnapshotRef, &StagedDirectory) -> Result<Option<RawMapView>>,
-) -> Result<()> {
-    ensure!(
-        !selected.is_empty(),
-        "select at least one snapshot to export"
-    );
-    let check = || -> Result<()> {
-        ensure!(!cancel.is_cancelled(), "snapshot export cancelled");
-        Ok(())
-    };
-    check()?;
-    let output = StagedDirectory::new(destination)?;
-    let mut written = BTreeSet::new();
-    for snapshot in selected {
-        check()?;
-        let path = snapshot.world_file()?;
-        if written.insert(path.clone()) {
-            capture(snapshot, &output)?
-                .with_context(|| format!("incomplete world snapshot {}", path.display()))?;
-        }
+    let input = Source::open(source, shard.as_deref(), snapshot).await?;
+    if let Source::File { path, file } = input {
+        return tokio::task::spawn_blocking(move || read_open_file(&path, &file, &fields)).await?;
     }
-    check()?;
-    output.publish()
+    let shard = shard.context("reading a room or archive requires a shard")?;
+    if let Source::Save(save) = input {
+        return Ok(save.read_map_with(&shard, snapshot, fields).await?.into());
+    }
+    input
+        .world(shard, snapshot, move |bytes, selected| {
+            selected.project_complete(bytes, &fields)
+        })
+        .await
+        .map_err(Into::into)
 }
 
 fn world_metadata(file: &File, path: &Path) -> Result<Metadata> {
@@ -434,19 +240,20 @@ pub(crate) fn completed_world(
     output: Option<&StagedDirectory>,
 ) -> Result<Option<RawMapView>> {
     let path = source.world_file()?;
-    let mut file = match room.open_regular(&path) {
-        Err(error) if has_io_kind(&error, ErrorKind::NotFound) => return Ok(None),
-        result => result.with_context(|| format!("open {}", path.display()))?,
+    let Some(mut file) = crate::files::optional(room.open_regular(&path))
+        .with_context(|| format!("open {}", path.display()))?
+    else {
+        return Ok(None);
     };
     let before = world_metadata(&file, &path)?;
     let size = before.len();
     let mut sample = [0; 64];
     if size > sample.len() as u64 {
         file.read_exact(&mut sample)?;
-        if sample.trim_ascii_start().starts_with(b"local") {
+        if snapshot::starts_local_statement(sample.trim_ascii_start()) {
             file.seek(SeekFrom::Start(size - sample.len() as u64))?;
             file.read_exact(&mut sample)?;
-            if !has_native_footer(&sample, true) {
+            if !snapshot::has_native_footer(&sample, true) {
                 return Ok(None);
             }
         }
@@ -510,7 +317,7 @@ pub(crate) async fn collect_snapshots(
                 let source = SnapshotRef {
                     shard: name.clone(),
                     session: session.clone(),
-                    snapshot: receipt.snapshot_id,
+                    snapshot_id: receipt.snapshot_id,
                 };
                 source.world_file()?;
                 Ok(source)
@@ -639,7 +446,7 @@ mod tests {
         let source = SnapshotRef {
             shard: "Master".into(),
             session: "up".into(),
-            snapshot: 2,
+            snapshot_id: 2,
         };
         let path = source.world_file()?;
         let world = tmp.path().join(&path);

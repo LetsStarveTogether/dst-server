@@ -3,9 +3,9 @@ use super::{NativeJob, NativeStage, prepare::Prepared, remaining};
 use crate::{
     driver::Driver,
     files::StagedDirectory,
-    maps::{self, SnapshotRef},
+    maps,
     room::Room,
-    saves,
+    saves::{self, SnapshotRef},
 };
 use anyhow::{Context, Result, ensure};
 use dst_worldgen::{MapFields, MapView};
@@ -151,7 +151,7 @@ async fn first_save(driver: &Driver, shard: &str) -> Result<SnapshotRef> {
             return Ok(SnapshotRef {
                 shard: shard.into(),
                 session,
-                snapshot,
+                snapshot_id: snapshot,
             });
         }
         ensure!(

@@ -65,14 +65,7 @@ impl WorldSource {
             (None, None) => true,
             (Some(GenerateSource::Path(a)), Some(GenerateSource::Path(b))) => a == b,
             (Some(GenerateSource::Config(a)), Some(GenerateSource::Config(b))) => a == b,
-            (Some(GenerateSource::Save(a)), Some(GenerateSource::Save(b))) => {
-                a.reader()
-                    .zip(b.reader())
-                    .is_some_and(|(a, b)| std::ptr::eq(a, b))
-                    || a.files()
-                        .zip(b.files())
-                        .is_some_and(|(a, b)| std::ptr::eq(a, b))
-            }
+            (Some(GenerateSource::Save(a)), Some(GenerateSource::Save(b))) => a.same_source(b),
             _ => false,
         }
     }
@@ -80,22 +73,28 @@ impl WorldSource {
     async fn prepare(&self) -> Result<Prepared> {
         let source = match self.source.clone() {
             Some(GenerateSource::Path(path)) => {
-                if tokio::fs::symlink_metadata(&path).await?.is_dir() {
-                    Some(GenerateSource::Save(Save::open(path).await?))
-                } else if path
-                    .extension()
-                    .is_none_or(|ext| ext.eq_ignore_ascii_case("json"))
-                {
-                    Some(GenerateSource::Path(path))
-                } else {
-                    Some(GenerateSource::Save(Save::open_archive(path).await?))
-                }
+                use saves::inspect::Source;
+
+                Some(match Source::open(path, None, None).await? {
+                    Source::Save(save) => GenerateSource::Save(save),
+                    Source::Archive(file) => {
+                        GenerateSource::Save(Save::from_archive_config(file).await?)
+                    }
+                    Source::File { path, .. } => GenerateSource::Path(path),
+                })
             }
             source => source,
         };
         let location = self.location;
         let game = self.install.is_some();
         spawn_blocking(move || resolve(source, location, game)).await?
+    }
+
+    pub(crate) async fn vanilla(&self) -> Result<Arc<VanillaRoom>> {
+        match self.ready.get_or_try_init(|| self.prepare()).await? {
+            Prepared::Rust(room) => Ok(room.clone()),
+            Prepared::Game { .. } => anyhow::bail!("map search requires the Rust generator"),
+        }
     }
 
     pub(crate) async fn generate(
@@ -243,7 +242,7 @@ fn resolve(
         }
         config
             .shards
-            .retain(|_, shard| shard_location(shard) == Some(location));
+            .retain(|_, shard| shard_location(shard, !existing) == Some(location));
         if config.shards.len() != 1 {
             return Err(
                 Error::invalid("source", format!("expected one {location:?} shard")).into(),
@@ -278,7 +277,7 @@ fn resolve(
     })
 }
 
-fn shard_location(shard: &ShardConfig) -> Option<Location> {
+fn shard_location(shard: &ShardConfig, fill_menu: bool) -> Option<Location> {
     let active = shard
         .world
         .as_ref()
@@ -290,10 +289,15 @@ fn shard_location(shard: &ShardConfig) -> Option<Location> {
         world.preset_kinds().next()?
     } else if let Some(Some(level)) = &shard.level {
         &level.location
-    } else if matches!(
-        active.and_then(|world| world.overrides.as_ref()),
-        Some(WorldValues::Cave(_) | WorldValues::LoadedCave(_))
-    ) {
+    } else if fill_menu
+        && let Some(world) = active
+        && world.worldgen_preset.is_none()
+        && world.settings_preset.is_none()
+        && matches!(
+            world.overrides,
+            Some(WorldValues::Cave(_) | WorldValues::LoadedCave(_))
+        )
+    {
         "cave"
     } else {
         "forest"
@@ -306,7 +310,7 @@ fn shard_location(shard: &ShardConfig) -> Option<Location> {
 }
 
 fn complete_menu(shard: &mut ShardConfig) -> Result<()> {
-    let Some(location) = shard_location(shard) else {
+    let Some(location) = shard_location(shard, true) else {
         return Ok(());
     };
     // Two active presets replace the whole level. A partial preset merges into it.
@@ -357,6 +361,38 @@ mod tests {
         config::{LevelDataOverride, SeasonStart, WorldValues},
         files::RoomReader,
     };
+
+    #[test]
+    fn cave_overrides_only_choose_the_preset_for_new_worlds() -> Result<()> {
+        let config = ClusterConfig::from_value(serde_json::json!({
+            "shards":{"Master":{"settings":{},"world":{
+                "enabled":true,"overrides":{"kind":"cave","values":{}}
+            }}}
+        }))?;
+        let mut files = config.to_files()?;
+        let fresh = Save::from_files(files.clone())?;
+        let Prepared::Rust(caves) = resolve(Some(fresh.into()), Some(Location::Cave), false)?
+        else {
+            unreachable!()
+        };
+        assert!(matches!(
+            caves.shards()[0].options,
+            inputs::VanillaOptions::Cave(_)
+        ));
+
+        files.insert(
+            "Master/save/shardindex".into(),
+            b"return {server={},session_id='existing'}".to_vec(),
+        );
+        let saved = Save::from_files(files)?;
+        assert!(resolve(Some((&saved).into()), Some(Location::Cave), false).is_err());
+        let Prepared::Rust(surface) = resolve(Some(saved.into()), Some(Location::Surface), false)?
+        else {
+            unreachable!()
+        };
+        surface.single_surface()?;
+        Ok(())
+    }
 
     #[test]
     fn known_locations_can_use_game_only_presets() -> Result<()> {
@@ -444,7 +480,7 @@ mod tests {
             "Master/save/shardindex".into(),
             b"return {server={},session_id='existing'}".to_vec(),
         );
-        let save = Save::from_files(&files)?;
+        let save = Save::from_files(files)?;
         let Prepared::Rust(room) = resolve(Some(save.into()), None, false)? else {
             panic!()
         };
@@ -625,7 +661,7 @@ mod tests {
         assert_eq!(fs::read(staging.path().join(world))?, script);
         let mut files = ClusterConfig::default().to_files()?;
         files.insert(world.into(), script.to_vec());
-        let save = Save::from_files(&files)?;
+        let save = Save::from_files(files.clone())?;
         let err = resolve(Some(save.into()), None, true).err().unwrap();
         assert_eq!(Error::from(err).code, ErrorCode::Unsupported);
         files.insert(
@@ -636,7 +672,7 @@ mod tests {
         let err = resolve(Some(config.into()), None, true).err().unwrap();
         assert!(err.to_string().contains("CUSTOM_FROST.wgp"));
         files.insert(preset.into(), script.to_vec());
-        let save = Save::from_files(&files)?;
+        let save = Save::from_files(files)?;
         let err = resolve(Some(save.into()), None, true).err().unwrap();
         assert_eq!(Error::from(err).code, ErrorCode::Unsupported);
         Ok(())

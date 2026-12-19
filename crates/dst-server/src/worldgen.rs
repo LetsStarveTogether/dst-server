@@ -2,7 +2,7 @@
 pub use dst_worldgen::vanilla;
 
 mod attempts;
-pub use attempts::NativeAttempts;
+pub use attempts::{GenerationRejection, NativeAttempts};
 mod delivery;
 mod generate;
 use delivery::{GenerationOutput, check_destinations};
@@ -15,14 +15,15 @@ mod sample;
 #[cfg(test)]
 mod tests;
 mod vanilla_room;
+pub(crate) use vanilla_room::{check_regeneration, search_shard};
 
 use crate::{
-    driver::{DriverOptions, TelemetryProfile},
-    maps::{GeneratedShard, Generation, SnapshotRef},
+    driver::{DriverOptions, Recording},
+    maps::{GeneratedShard, Generation},
     model::{self, Error, ErrorCode, Outcome, StopResult},
     room::Room,
     rpc::EventHub,
-    saves,
+    saves::{self, SnapshotRef},
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use dst_worldgen::{MapFields, MapStage};
@@ -133,7 +134,7 @@ async fn run_room(
 ) -> Result<Generation> {
     let name = prepared.cluster.master().name.clone();
     let options = DriverOptions {
-        profile: TelemetryProfile::Off,
+        recording: Recording::OFF,
         extra_args: vec![
             "-offline".into(),
             "-bind_ip".into(),
@@ -148,7 +149,8 @@ async fn run_room(
         options,
         EventHub::default(),
         Default::default(),
-    )?;
+    )
+    .await?;
     let executables = std::mem::take(&mut prepared.executables);
     let capture = job.stage == NativeStage::AtGeneration;
     Arc::get_mut(&mut room)
@@ -167,15 +169,23 @@ async fn run_room(
         result = sample => result,
     };
     copies.close();
-    let outcome = outcome.map_err(|error| {
-        error.context(format!(
-            "sample {:?}; shard states: {:?}",
-            job.stage,
-            room.driver_states()
-                .iter()
-                .map(|(name, state)| (name, &state.failure, &state.load_failure))
-                .collect::<Vec<_>>()
-        ))
+    let outcome = outcome.map_err(|mut error| {
+        for (name, state) in room.driver_states() {
+            if let Some(failure) = state.load_failure {
+                error = error.context(format!("{name} load failed: {failure:?}"));
+            }
+            if let Some(failure) = state.failure {
+                error = error.context(format!("{name}: {failure}"));
+            }
+            if let Some(code) = state.exit.and_then(|exit| exit.returncode) {
+                error = error.context(if code < 0 {
+                    format!("{name} terminated by signal {}", -code)
+                } else {
+                    format!("{name} exited with code {code}")
+                });
+            }
+        }
+        error.context(format!("sample {:?}", job.stage))
     });
     // Dropping a blocking task's handle does not stop it touching the private room.
     let stop = room.stop_priority(early || outcome.is_err(), None);
@@ -192,12 +202,16 @@ async fn run_room(
         } else {
             MapStage::AfterStartup
         };
-        map.origin.build.get_or_insert_with(|| frozen.build.clone());
+        map.origin
+            .build_version
+            .get_or_insert_with(|| frozen.build.clone());
         let shard = GeneratedShard {
             map: map.into(),
             requested_seed: job.seeds.get(&name).copied(),
             attempts: None,
             playable_snapshot: None,
+            placements: None,
+            swaps: None,
         };
         shards.insert(name, shard);
     }
@@ -234,7 +248,7 @@ fn publish(
             let latest = SnapshotRef {
                 shard: name.clone(),
                 session,
-                snapshot: saves::latest_world(&output.reader, &directory)?,
+                snapshot_id: saves::latest_world(&output.reader, &directory)?,
             };
             latest.check_generated(&output.reader)?;
             shard.playable_snapshot = Some(latest);

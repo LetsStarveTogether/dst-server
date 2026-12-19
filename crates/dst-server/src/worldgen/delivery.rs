@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::{VanillaRoom, VanillaShard};
-use crate::{files::publish_new_tree, lua, maps::SnapshotRef};
+use crate::{files::publish_new_tree, lua, saves::SnapshotRef};
 
 const INITIAL_SIDECAR: &[u8] = b"return {clock={},seasons={}}\0";
 
@@ -121,7 +121,7 @@ impl<'a> InitialShard<'a> {
         let selected = SnapshotRef {
             shard: name.clone(),
             session: session.into(),
-            snapshot: 2,
+            snapshot_id: 2,
         };
         let world_file = selected.world_file()?;
         ensure!(

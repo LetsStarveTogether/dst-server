@@ -6,6 +6,43 @@ use crate::{
 };
 use std::{fs, num::NonZeroUsize};
 
+#[tokio::test]
+async fn repeated_layout_filters_require_distinct_assignments_and_placements() -> Result<()> {
+    let mut required = vec!["WormholeGrass".to_owned(); 8];
+    required.insert(1, "tenticle_reeds".into());
+    let mut options = maps::SearchOptions {
+        seed_filter: maps::SeedFilter {
+            assigned_layouts: required.clone(),
+            ..Default::default()
+        },
+        placed_layouts: required,
+        ..Default::default()
+    };
+    let level = maps::seeds::choose_layouts(129)?;
+    assert_eq!(level.count_layout("WormholeGrass"), 8);
+    let mut hits = maps::search_with([129], options.clone(), |_| Ok(true));
+    let hit = hits.next().await.unwrap().1?;
+    assert_eq!(hit.attempts.unwrap().retries, 1);
+    assert_eq!(hit.swaps, Some(level.prefab_swaps.clone()));
+    let reeds = hit
+        .placements
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "tenticle_reeds")
+        .unwrap();
+    assert_eq!(reeds.room, "Squeltch:7:Marsh");
+    assert_eq!(reeds.tile, [98, 161]);
+    assert!(hit.map.count_within(reeds.position, "reeds", 20.)? > 5);
+    assert!(hits.next().await.is_none());
+
+    options.placed_layouts.push("tenticle_reeds".into());
+    let mut hits = maps::search_with([35], options.clone(), |_| Ok(true));
+    assert!(hits.next().await.is_none());
+    let filter = options.seed_filter.assigned("tenticle_reeds");
+    assert!(!filter.matches_layouts(&level)?);
+    Ok(())
+}
+
 pub(super) fn sleeping_game(tmp: &tempfile::TempDir) -> Result<(NativeJob, PathBuf)> {
     use std::io::Write;
     let install = tmp.path().join("install");
@@ -197,8 +234,8 @@ fn native_source_rejects_forced_mod_paths_outside_the_mod_directory() -> Result<
     Ok(())
 }
 
-#[test]
-fn playable_room_requires_a_complete_latest_snapshot_in_the_sampled_session() -> Result<()> {
+#[tokio::test]
+async fn playable_room_requires_a_complete_latest_snapshot_in_the_sampled_session() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let (mut job, _) = sleeping_game(&tmp)?;
     let selected = tmp.path().join("selected");
@@ -207,22 +244,28 @@ fn playable_room_requires_a_complete_latest_snapshot_in_the_sampled_session() ->
     job.playable = Some(playable.clone());
     let frozen = prepare::freeze(&job)?;
     let (_private, prepared) = prepare::prepare(&frozen, &job)?;
-    let room = RoomReader::open(&prepared.cluster.directory)?;
-    let save = room.directory().join("Master/save");
+    let save = prepared.cluster.directory.join("Master/save");
     let session = save.join("session/current");
     let index = save.join("shardindex");
     let world = r#"return {map={width=1,height=1,tiles="VlJTTgABAAAAAQA="}}"#;
     fs::create_dir_all(&session)?;
     fs::write(&index, "return {server={},session_id='current'}")?;
     fs::write(session.join("0000000001"), world)?;
-    let map = maps::read_room(&room, "Master", None, &MapFields::default())?;
+    let room = saves::Save::open(&prepared.cluster.directory).await?;
+    let map = room.read_map("Master").await?;
     let preview = SnapshotRef::try_from(&map.origin)?;
-    maps::pin_world(&room, &preview, prepared.selected.as_ref().unwrap())?;
+    maps::pin_world(
+        room.reader().unwrap(),
+        &preview,
+        prepared.selected.as_ref().unwrap(),
+    )?;
     let shard = GeneratedShard {
-        map: map.into(),
+        map,
         requested_seed: None,
         attempts: None,
         playable_snapshot: None,
+        placements: None,
+        swaps: None,
     };
     let publish_room = || {
         let result = Generation {
@@ -267,7 +310,7 @@ fn playable_room_requires_a_complete_latest_snapshot_in_the_sampled_session() ->
     assert_eq!(SnapshotRef::try_from(&shard.map.origin)?, preview);
     assert!(selected.join(preview.world_file()?).is_file());
     let stopped = shard.playable_snapshot.as_ref().unwrap();
-    assert_eq!(stopped.snapshot, 2);
+    assert_eq!(stopped.snapshot_id, 2);
     assert!(playable.join(stopped.world_file()?).is_file());
     Ok(())
 }
@@ -427,6 +470,10 @@ async fn native_rejection_after_a_timeout_keeps_attempts_without_a_cleanup_failu
     let (second, result) = batch.next().await.unwrap();
     assert_eq!(second, 1);
     let error = result.unwrap_err();
+    assert!(
+        error.message.contains("Master exited with code 1"),
+        "{error}"
+    );
     assert!(!error.cleanup_failed());
     assert_eq!(
         error.details()["attempts_by_shard"]["Master"]["generate_new_calls"],
@@ -531,6 +578,7 @@ async fn generate_and_reopen() -> Result<()> {
     for (name, shard) in &initial.shards {
         let expected = seeds[name];
         assert_eq!(shard.requested_seed, Some(expected));
+        assert!(shard.placements.is_none() && shard.swaps.is_none());
         assert_eq!(
             shard.map.origin.seed.as_ref().map(|v| v.to_string()),
             Some(expected.to_string())
@@ -632,7 +680,8 @@ async fn cold_boot<'a>(
         },
         EventHub::default(),
         Default::default(),
-    )?;
+    )
+    .await?;
     Arc::get_mut(&mut room)
         .unwrap()
         .set_generation_installations(BTreeMap::new(), false);

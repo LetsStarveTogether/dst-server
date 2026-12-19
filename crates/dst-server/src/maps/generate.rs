@@ -3,11 +3,16 @@ use std::{collections::BTreeMap, num::NonZeroUsize, path::PathBuf, sync::Arc, ti
 
 use serde::Serialize;
 
-use super::{MapFields, MapView, SnapshotRef};
+use super::{MapFields, MapView, seeds::PrefabSwaps};
 pub use crate::worldgen::{NativeAttempts as GenerationAttempts, NativeStage as GameStage};
-use crate::{Error, Result, config::ClusterConfig, saves::Save, worldgen_batch};
+use crate::{
+    Error, Result,
+    config::ClusterConfig,
+    saves::{Save, SnapshotRef},
+    worldgen_batch,
+};
 
-pub const DEFAULT_CONCURRENCY: NonZeroUsize = NonZeroUsize::MIN;
+pub const DEFAULT_GENERATION_CONCURRENCY: NonZeroUsize = NonZeroUsize::MIN;
 
 #[derive(Clone, Debug)]
 pub enum GenerateSource {
@@ -71,8 +76,10 @@ impl GameEngine {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Location {
+    #[default]
     Surface,
     Cave,
 }
@@ -126,12 +133,27 @@ pub struct Generation {
     pub shards: BTreeMap<String, GeneratedShard>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Placement {
+    pub name: String,
+    pub room: String,
+    /// Lower left tile of the square reserved for this ground layout.
+    pub tile: [i32; 2],
+    /// World position at zero layout offset.
+    pub position: super::Point,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct GeneratedShard {
     pub map: MapView,
     pub requested_seed: Option<u32>,
     pub attempts: Option<GenerationAttempts>,
     pub playable_snapshot: Option<SnapshotRef>,
+    /// Ground layouts that fit on the successful attempt, in placement order.
+    /// The game engine does not report these.
+    pub placements: Option<Vec<Placement>>,
+    /// Starting resource varieties selected by the Rust generator.
+    pub swaps: Option<PrefabSwaps>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -180,7 +202,7 @@ impl Generator {
         &self,
         inputs: impl IntoIterator<Item = GenerateOptions, IntoIter: Send + 'static>,
     ) -> GenerationBatch {
-        self.generate_many_with(inputs, DEFAULT_CONCURRENCY)
+        self.generate_many_with(inputs, DEFAULT_GENERATION_CONCURRENCY)
     }
 
     pub fn generate_many_with(
@@ -212,34 +234,21 @@ pub async fn generate_with(options: GenerateOptions) -> Result<Generation> {
 }
 
 pub async fn generate_surface(seed: u32) -> Result<GeneratedShard> {
-    generate_surface_with(Some(seed), GenerateOptions::default()).await
-}
-
-pub async fn generate_surface_with(
-    seed: impl Into<Option<u32>>,
-    options: GenerateOptions,
-) -> Result<GeneratedShard> {
-    single(Location::Surface, seed.into(), options).await
+    generate_shard(GenerateOptions::surface(Some(seed))).await
 }
 
 pub async fn generate_cave(seed: u32) -> Result<GeneratedShard> {
-    generate_cave_with(Some(seed), GenerateOptions::default()).await
+    generate_shard(GenerateOptions::cave(Some(seed))).await
 }
 
-pub async fn generate_cave_with(
-    seed: impl Into<Option<u32>>,
-    options: GenerateOptions,
-) -> Result<GeneratedShard> {
-    single(Location::Cave, seed.into(), options).await
-}
-
-async fn single(
-    location: Location,
-    seed: Option<u32>,
-    mut options: GenerateOptions,
-) -> Result<GeneratedShard> {
-    options.location = Some(location);
-    options.seed = seed.or(options.seed);
+/// Generate one surface or cave. Use [generate_with] for a whole world.
+pub async fn generate_shard(options: GenerateOptions) -> Result<GeneratedShard> {
+    if options.location.is_none() {
+        return Err(Error::invalid(
+            "location",
+            "select a surface or cave to generate one shard",
+        ));
+    }
     generate_with(options)
         .await?
         .shards
@@ -268,7 +277,7 @@ impl GenerationBatch {
 pub fn generate_many(
     inputs: impl IntoIterator<Item = GenerateOptions, IntoIter: Send + 'static>,
 ) -> GenerationBatch {
-    generate_many_with(inputs, DEFAULT_CONCURRENCY)
+    generate_many_with(inputs, DEFAULT_GENERATION_CONCURRENCY)
 }
 
 pub fn generate_many_with(
