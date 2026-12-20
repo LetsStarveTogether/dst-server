@@ -61,6 +61,9 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      - name: Compile standalone Rust SDK consumer
+        run: sh tests/consumer/check.sh
+
       - name: Install nextest
         uses: taiki-e/install-action@v2
         with:
@@ -85,7 +88,7 @@ jobs:
           test -z "$(git status --porcelain)"
           uv build --clear --out-dir dist --no-sources -C 'maturin.build-args=--compatibility pypi'
 
-      - name: Check isolated wheel and native process ownership
+      - name: Type-check and run SDK consumers against the isolated wheel
         shell: bash
         run: |
           set -euo pipefail
@@ -160,7 +163,7 @@ jobs:
           python3 -m zipfile -e "$native_directory/scripts.zip" "$native_directory/source"
           uv run --locked --only-group dev pytest tests/lua --scripts "$native_directory/source/scripts" --binary "$native_directory/dst-server"
 
-      - name: Run native recovery, player and 1, 2, 5 world acceptance checks
+      - name: Check generation parity, native recovery and player saves
         timeout-minutes: 60
         run: |
           sudo -E "$(uv python find)" tests/rust/native_acceptance.py --image "$DST_SERVER_IMAGE" \
