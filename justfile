@@ -32,7 +32,7 @@ check: _types
 ci: check (_test-core "ci") _wheel
 
 _test-core profile="default":
-    cargo nextest run --locked -p dst-server -p dst-worldgen --all-targets --profile {{quote(profile)}}
+    cargo nextest run --locked -p dst-server -p dst-worldgen -p dst-assets --all-targets --profile {{quote(profile)}}
     cargo build --locked -p dst-server --bin dst-server --example rpc_fixture
     uv run --locked --only-group dev pytest
 
@@ -45,7 +45,7 @@ build: tc _test-core _wheel
 _wheel:
     #!/bin/sh
     set -eu
-    uv build --clear --out-dir dist --no-create-gitignore --no-sources -C 'maturin.build-args=--compatibility pypi'
+    uv build --clear --out-dir dist --no-create-gitignore --no-sources -C 'maturin.build-args=--locked --compatibility linux'
     venv=$(mktemp -d)
     trap 'rm -rf "$venv"' EXIT
     uv venv "$venv"
@@ -53,7 +53,7 @@ _wheel:
     sh tests/rust/run_sdk_checks.sh "$venv/bin/python" "$PWD/target/debug/examples/rpc_fixture" "$PWD/target/debug/dst-server"
     uv run --locked --only-group dev python tools/build_manifest.py \
         --output "$venv/build-manifest.json" \
-        --artifact target/debug/dst-server --artifact dist/*.whl --artifact dist/*.tar.gz
+        --binary target/debug/dst-server --artifact dist/*.whl --artifact dist/*.tar.gz
 
 # Verify the packaged wheel and repository hooks.
 verify: build

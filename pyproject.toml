@@ -4,7 +4,7 @@ dynamic = ["version"]
 description = "Native SDK and room agent for Don't Starve Together."
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE", "licenses/third-party/*"]
+license-files = ["LICENSE", "licenses/THIRD-PARTY.txt"]
 requires-python = ">=3.15"
 dependencies = []
 
@@ -21,19 +21,18 @@ dev = [
     "ruff>=0.17.7",
     "rumdl>=0.4",
     "ty>=1",
-    "maturin[patchelf]>=1.16",
+    "maturin>=1.16",
     "pytest>=9.2",
 ]
 
 [build-system]
-requires = ["maturin[patchelf]>=1.16"]
+requires = ["maturin>=1.16"]
 build-backend = "maturin"
 
 [tool.maturin]
 manifest-path = "crates/dst-server-python/Cargo.toml"
 python-source = "python"
 module-name = "dst_server._native"
-compatibility = "pypi"
 features = ["pyo3/extension-module"]
 include = [
     { path = "README.zh-Hans.md", format = "sdist" },

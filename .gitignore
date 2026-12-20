@@ -9,3 +9,4 @@ ref/
 cluster_token.txt
 /target/
 *.so
+/data.7z

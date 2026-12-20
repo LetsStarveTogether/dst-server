@@ -8,3 +8,4 @@ cluster_token.txt
 /dst-scripts
 /.wheel-check
 *.so
+data.7z

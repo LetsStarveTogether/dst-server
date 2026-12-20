@@ -1,45 +1,41 @@
-FROM docker.io/library/rust:latest AS rust-toolchain
 FROM ghcr.io/astral-sh/uv:latest AS uv
 
-FROM docker.io/cm2network/steamcmd:latest AS game-base
-LABEL maintainer="wh2099@pm.me"
-USER root
+# Bookworm keeps the CLI, Agent and wheel on the same glibc 2.36 baseline.
+FROM docker.io/library/rust:1-bookworm AS sdk-build
+ENV RUSTUP_TOOLCHAIN=${RUST_VERSION}
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates libcurl3t64-gnutls libarchive13t64 procps && \
-    rm -rf /var/lib/apt/lists/* && \
-    install -d -o steam -g steam /install
-
-# Compile against the same libc as the game and the final Agent image.
-FROM game-base AS sdk-build
-USER root
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends build-essential capnproto git python3 pkg-config libarchive-dev && \
+    apt-get install -y --no-install-recommends python3 && \
     rm -rf /var/lib/apt/lists/*
-COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo
-COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
-ENV CARGO_HOME=/usr/local/cargo \
-    RUSTUP_HOME=/usr/local/rustup \
-    PATH=/usr/local/cargo/bin:${PATH}
 WORKDIR /build
 COPY . .
 RUN cargo build --locked --release -p dst-server --bin dst-server && \
     install -D target/release/dst-server /out/native/dst-server-linux-x86_64 && \
-    cp LICENSE /out/native/
+    cp LICENSE licenses/THIRD-PARTY.txt /out/native/
 
 # Python wheel tools are used only while building distributions.
-FROM sdk-build AS distributions
+FROM sdk-build AS package-build
 COPY --from=uv /uv /usr/local/bin/uv
 ENV UV_PYTHON_INSTALL_DIR=/opt/python UV_LINK_MODE=copy
 ARG SOURCE_REVISION
 RUN uv python install && \
     uv build --out-dir /out/python --no-sources \
-        -C 'maturin.build-args=--compatibility pypi' && \
+        -C 'maturin.build-args=--locked --compatibility manylinux_2_36 --auditwheel check' && \
     python3 tools/build_manifest.py --output /out/build-manifest.json \
         --revision="${SOURCE_REVISION}" \
-        --artifact /out/native/dst-server-linux-x86_64 \
+        --binary /out/native/dst-server-linux-x86_64 \
         --artifact /out/python/*.whl --artifact /out/python/*.tar.gz
 
-FROM game-base AS game
+FROM scratch AS distributions
+COPY --from=package-build /out/ /
+
+FROM docker.io/cm2network/steamcmd:latest AS game
+LABEL maintainer="wh2099@pm.me"
+USER root
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates libcurl3t64-gnutls procps && \
+    rm -rf /var/lib/apt/lists/* && \
+    install -d -o steam -g steam /install
+
 # Install the DST server.
 USER steam
 ARG BETA=""
@@ -83,7 +79,7 @@ RUN set -e; \
 # The Agent and Lua bundle are compiled from the same SDK source.
 USER root
 COPY --from=sdk-build /out/native/dst-server-linux-x86_64 /usr/local/bin/dst-server
-COPY LICENSE /usr/local/share/licenses/dst-server/
+COPY LICENSE licenses/THIRD-PARTY.txt /usr/local/share/licenses/dst-server/
 RUN dst-server scripts build /install/data/databundles/scripts.zip \
         --output /install/data/databundles/scripts.zip
 
