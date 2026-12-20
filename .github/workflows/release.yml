@@ -85,7 +85,6 @@ jobs:
           podman build --target distributions --file Containerfile \
             --build-arg SOURCE_REVISION="$GITHUB_SHA" \
             --build-arg SOURCE_DIRTY=false \
-            --build-arg NATIVE_SCRIPTS_REVISION="$(git -C dst-scripts/scripts rev-parse HEAD)" \
             --tag dst-server-distributions .
           container=$(podman create dst-server-distributions /bin/true)
           trap 'podman rm "$container"' EXIT
