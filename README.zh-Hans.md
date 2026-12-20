@@ -2,44 +2,50 @@
 
 [English](README.md) · 简体中文 · [下载发行版](https://github.com/LetsStarveTogether/dst-server/releases)
 
-用 Rust Agent 运行饥荒联机版房间，通过 CLI 或 Python 管理游戏、查看玩家活动。
-每个房间使用一个容器，地表、洞穴等分片由同一个 Agent 管理。
-按日程闭房期间，仍可通过本机 Unix socket 查询状态。
+通过 CLI 或 Rust、Python SDK 托管饥荒联机版房间、生成世界和查看存档。
+每个房间在 systemd 管理的独立 Podman 容器中运行，由常驻 Agent 监管全部分片。
+SDK 还提供玩法统计、本地游戏资产工具以及 Klei 和 Steam 查询客户端。
 
 ```mermaid
 flowchart LR
-    Manager["Rust / Python Manager"] -->|本机| Host
-    Manager -->|RemoteHost · Cap'n Proto RPC + 双向 TLS| Node["host serve"]
-    Node --> Host
-    Host["Host 命令 / LocalHost"] -->|systemd + Podman| Agent
-    Client["CLI / AgentClient"] <-->|Cap'n Proto RPC · Unix socket| Agent
-    Agent <-->|命令和事件| Game["地表、洞穴等分片 · Lua"]
-    Agent -->|标准输出| Journal["systemd journal"]
+    Manager["Rust / Python Manager"] -->|本机| Host["Host CLI / LocalHost"]
+    Manager -->|RemoteHost · 双向 TLS| Node["host serve"] --> Host
+    Host -->|systemd + Podman| Agent
+    Client["CLI / AgentClient"] <-->|Unix socket| Agent
+    Agent <-->|命令和事件| Game["地表 / 洞穴分片"]
+    Agent -->|stdout| Journal["systemd journal"]
     Agent -->|可选 OTLP| Backend["遥测后端"]
+```
+
+## 安装
+
+- Linux x86_64 上使用 CPython 3.15，运行 `pip install dst-server` 安装 Python SDK 和 CLI。
+- 独立 CLI 可从 [GitHub Releases](https://github.com/LetsStarveTogether/dst-server/releases) 下载 `dst-server-linux-x86_64`。
+  CLI 和 wheel 需要 glibc 2.36 或更高版本，归档和压缩库均已静态链接。
+- 托管房间需用 `podman pull quay.io/wh2099/dst-server:latest` 拉取配套镜像。
+- Rust 项目可引入 `dst-server`，也可单独使用 `dst-worldgen` 或 `dst-assets`。
+  从源码构建 `dst-server` 需要 Rust 和用于构建 AWS-LC 的 C 工具链。
+  归档编解码和 Cap'n Proto 协议生成均由 Cargo 使用 Rust 实现完成。
+
+`just build` 构建并测试适用于本机的 wheel。
+使用发布容器可导出发行版 CLI、manylinux wheel 和源码包。
+
+```sh
+podman build --target distributions --output type=local,dest=dist .
 ```
 
 ## 离线生成地图
 
-安装 CPython 3.15 版 wheel 即可使用 `dst-server` 命令。
-默认的 Rust 引擎可以在未安装游戏、没有令牌的情况下生成生存世界。
-用 `map generate` 同时生成两个分片，也可以 [按种子生成单张地图](docs/maps.md#vanilla-generation-in-rust)。
+内置 Rust 引擎无需安装游戏或准备令牌。
 
 ```sh
 dst-server map generate-surface 694927 --output forest.png
 ```
 
-## 开一个房间
+## 启动房间
 
-宿主需要 Linux x86_64、systemd 和支持 Quadlet 的 Podman。
-在 CPython 3.15 环境安装与游戏镜像同一发行版的 wheel。
-本地编译 CLI 和配套镜像见 [源码构建说明](docs/deployment.md#build-from-source)。
-
-示例在 `/srv/dst` 下创建 299 号房间，使用默认的地表（`Master`）和洞穴（`Caves`）分片，交给系统级服务运行。
-用能管理系统 Quadlet 目录的账号执行，将 Klei 服务器令牌写入 `/run/secrets/dst_cluster_token`，首次开房前拉取镜像。
-
-```sh
-podman pull quay.io/wh2099/dst-server:latest
-```
+在 Linux x86_64 宿主机上安装 systemd 和支持 Quadlet 的 Podman。
+将 Klei 令牌写入 `/run/secrets/dst_cluster_token`。
 
 ```python
 import asyncio
@@ -49,16 +55,13 @@ from dst_server import ClusterConfig, LocalHost, RoomSpec
 from dst_server.config import DeploymentOptions
 
 token = Path("/run/secrets/dst_cluster_token").read_text().strip()
-room = RoomSpec(
+spec = RoomSpec(
     cluster=ClusterConfig(cluster_name="Forest 299", token=token),
+    # 目录属于 root 时，将容器内 UID/GID 1000 映射为宿主 root。
     deployment=DeploymentOptions(volume_idmap="uids=0-1000-1;gids=0-1000-1"),
 )
-host = LocalHost("/srv/dst", "/etc/containers/systemd")
-asyncio.run(host.create(299, room))
+asyncio.run(LocalHost("/srv/dst").create(room=299, source=spec))
 ```
-
-示例中的目录归 root 所有，卷映射允许容器内 UID/GID 为 1000 的游戏进程读写。
-其他宿主请按目录实际归属调整映射。
 
 ```sh
 dst-server host start 299
@@ -66,35 +69,19 @@ dst-server host status 299
 dst-server call list_players --socket /srv/dst/299/.dst-agent.sock
 ```
 
-## 日常操作
+## 文档与接口查询
 
-| 操作 | 命令 |
+用 `dst-server --help` 查看 CLI 命令，用 `dst-server describe` 查看 RPC 方法及参数。
+加 `--shard` 查看分片调用。
+仓库中提供 [Rust](tests/consumer/src/lib.rs) 和 [Python](tests/rust/consumer.py) SDK 调用示例。
+在源码目录下运行 `just` 查看开发任务。
+
+| 文档 | 内容范围 |
 | --- | --- |
-| 列出受管房间 | `dst-server host list` |
-| 请求游戏存档 | `dst-server call save --socket /srv/dst/299/.dst-agent.sock` |
-| 跟随房间日志 | `dst-server logs journal --unit dst-299.service --follow` |
-| 导出游戏存档 | `dst-server archive export 299 --output room-299.7z` |
-| 恢复前查看归档内容 | `dst-server archive import room-299.7z` |
-| 查看游戏调用及参数 | `dst-server describe` 或 `dst-server describe --shard` |
-
-如果需要 [完整恢复](docs/rooms.md#export-a-room)，请另行备份凭据、权限名单、本地 Mod 和服务状态。
-离线改配置前先停服务。
-通过 `host edit` 修改时，游戏原生配置和生成的 Quadlet 会一起更新。
-
-```sh
-dst-server host stop 299
-dst-server host edit 299 --set '/cluster/settings/max_players=12'
-dst-server host start 299
-```
-
-## 详细指南（英文）
-
-- [SDK 接口索引](docs/sdk.md) 列出 Rust 和 Python 新旧入口的对应关系，并演示如何覆写默认值。
-- [多机管理](docs/management.md) 介绍节点权限、房间部署、批量操作和存档下载。
-- [地图操作与生成](docs/maps.md) 介绍离线出图、Rust 批量生成和带 Mod 的专服生成。
-- [房间配置、SDK 和归档](docs/rooms.md) 涵盖模板、Mod、玩家管理和恢复存档。
-- [玩法历史与遥测](docs/observability.md) 介绍如何选择采集事件、按玩家统计行为。
-- [部署与维护](docs/deployment.md) 涵盖开闭房日程、自动恢复和现有房间的升级步骤。
-- [开发与验证](docs/testing.md) 列出 Rust、Python、Lua 测试及隔离游戏服的演练方法。
+| [房间托管与多机管理](docs/hosting.zh-Hans.md) | Quadlet 部署、配置与归档边界、日程与自动恢复、mTLS 远程节点、批量操作与镜像构建 |
+| [地图与世界生成](docs/maps.zh-Hans.md) | 分层出图、纯 Rust 离线生成、种子与地图搜索、带 Mod 专服生成 |
+| [原生存档解析](docs/saves.zh-Hans.md) | 世界/玩家快照解析、实体查询与 `KLEI 1` / `KLEI 1D` 容器编解码 |
+| [官方游戏资产与脚本](docs/assets.zh-Hans.md) | 配方、科技树、掉落、皮肤、KTEX/图集、骨骼动画、FMOD 音频（WAV/Opus）、`.po` 与脚本提取 |
+| [可观测性与玩法历史](docs/observability.zh-Hans.md) | 玩家统计、房间活动、实时订阅、历史完整性与 OTLP/Netdata 导出 |
 
 [Steam 玩家组](https://steamcommunity.com/groups/lst99) · [Discord](https://discord.gg/4N3aeNsFt8)
