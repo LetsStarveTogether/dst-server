@@ -1,6 +1,7 @@
 //! Native snapshot inspection and fixed-target recovery while the whole room is stopped.
 
 use std::collections::BTreeSet;
+use std::os::unix::process::ExitStatusExt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,8 +11,6 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout_at};
 
-use crate::operation::OperationContext;
-
 use crate::configuration::{self, Cluster};
 use crate::driver::{
     ControlEvent, DriverControl, DriverOptions, DriverState, OriginalSnapshot, Recording,
@@ -19,6 +18,8 @@ use crate::driver::{
 };
 use crate::files::RoomReader;
 use crate::model::{Error, ErrorCode, Result};
+use crate::operation::OperationContext;
+use crate::process::ExitReport;
 use crate::recovery::{
     self, Catalog, Catalogs, FixedTarget, RecoveryErrorReason as Reason, SavedShard, Snapshot,
 };
@@ -267,7 +268,7 @@ async fn native(
     let outcome = tokio::select! {
         result = timeout_at(deadline, driver.wait()) => match result {
             Ok(Ok(exit)) => {
-                if exit.status.success() && !exit.forced && exit.output_drained && exit.protocol_error.is_none() {
+                if exit_allows_receipt(&exit) {
                     validate_result(driver.snapshot(), driver.take_recovery())
                 } else {
                     Err(Error::new(ErrorCode::Transport, "native preloader did not exit cleanly").with_details(json!({"shard":shard,"reason":Reason::UncleanExit,"returncode":exit.returncode(),"forced":exit.forced,"output_drained":exit.output_drained})))
@@ -306,6 +307,14 @@ async fn native(
             Err(error)
         }
     }
+}
+
+pub(crate) fn exit_allows_receipt(exit: &ExitReport) -> bool {
+    // The offline game can segfault in Shutdown() after publishing a complete receipt.
+    (exit.status.success() || exit.status.signal() == Some(libc::SIGSEGV))
+        && !exit.forced
+        && exit.output_drained
+        && exit.protocol_error.is_none()
 }
 
 fn validate_result(state: DriverState, receipt: Option<Receipt>) -> Result<Output> {

@@ -716,6 +716,7 @@ async fn only_repeated_decode_failures_request_catalogs_and_retain_native_errors
     for repeat in [false, true] {
         let (_directory, cluster, controller) = failed_controller().await;
         seed_decode(&controller, 54, repeat);
+        fs::write(cluster.join("Master/catalog-segv"), "").unwrap();
         fs::write(cluster.join("catalog-fail-after"), "0").unwrap();
         let result = controller.recover(None).await;
         if repeat {

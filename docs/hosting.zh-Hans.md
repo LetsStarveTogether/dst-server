@@ -60,6 +60,7 @@ Python 的 `to_dict()` 和 Rust 的 `serde_json::to_value(&room)` 隐藏凭据�
   修复后运行 `dst-server host restart N`。
 - 同一世界文件连续两次在启动时解码失败后，Agent 会离线检查各分片的快照。
   自动回滚选择各分片最新的公共可用快照，最多回退 3 个快照号。
+  如果离线进程在退出时收到 `SIGSEGV`，只有完整且通过校验的快照目录或回滚回执才会被接受。
   下次自动回滚前需连续健康运行 30 分钟。
 - `policy.mod_auto_update` 默认每 5 分钟检查创意工坊版本。
   `host.get_mod_check(7)` 返回最近一次检查的结果。

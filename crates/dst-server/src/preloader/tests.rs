@@ -8,7 +8,7 @@ use std::{
 
 const META: &str = "return { clock={ cycles=2, segs={day=10,dusk=4,night=2}, phase=\"day\", totaltimeinphase=300, remainingtimeinphase=150 } }\0";
 const FAKE: &str = r#"#!/usr/bin/env python3
-import json, os, pathlib, sys, time
+import json, os, pathlib, resource, signal, sys, time
 def argument(key): return sys.argv[sys.argv.index(key) + 1]
 root = pathlib.Path(argument('-persistent_storage_root')) / argument('-cluster')
 shard = argument('-shard')
@@ -53,7 +53,12 @@ record.update(nonce=config['nonce'], generation=1)
 def emit(record): os.write(4, ('DST_CONTROL|' + json.dumps(record) + '\n').encode())
 if scenario == 'reverse_generation': emit(dict(record, generation=2))
 if scenario == 'shutdown_activity': emit(dict(record, event='shutdown_activity'))
-emit(record)
+if scenario != 'segv_before_receipt': emit(record)
+if scenario in ('segv_before_receipt', 'segv_after_receipt'):
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    signal.raise_signal(signal.SIGSEGV)
+if scenario == 'term_after_receipt': signal.raise_signal(signal.SIGTERM)
+if scenario == 'exit_139_after_receipt': sys.exit(139)
 if scenario == 'duplicate': emit(record)
 if scenario == 'generation': emit(dict(record, generation=2))
 if scenario == 'invalid_receipt': emit(dict(record, generation=0, event='recovery_applied'))
@@ -275,6 +280,7 @@ async fn requires_exactly_one_control_frame_and_no_world_activity() {
     let fixture = Fixture::new(&["Master"]).await;
     for scenario in [
         "empty",
+        "segv_before_receipt",
         "duplicate",
         "generation",
         "reverse_generation",
@@ -287,6 +293,11 @@ async fn requires_exactly_one_control_frame_and_no_world_activity() {
         let error = fixture.catalog().await.unwrap_err();
         assert_eq!(error.code, ErrorCode::Protocol, "{scenario}");
         assert_eq!(error.details()["reason"], "invalid_evidence", "{scenario}");
+    }
+    for scenario in ["term_after_receipt", "exit_139_after_receipt"] {
+        fixture.scenario("Master", scenario);
+        let error = fixture.catalog().await.unwrap_err();
+        assert_eq!(error.details()["reason"], "unclean_exit", "{scenario}");
     }
 }
 
@@ -382,6 +393,7 @@ async fn catalog_accepts_extra_snapshot_fields_but_rejects_positional_arrays() {
 #[tokio::test]
 async fn reads_native_catalog_without_metadata_and_rejects_unsafe_evidence() {
     let fixture = Fixture::new(&["Master", "Caves"]).await;
+    fixture.scenario("Master", "segv_after_receipt");
     fs::remove_file(
         fixture
             .root
@@ -468,6 +480,7 @@ async fn interrupted_preparation_rechecks_the_fixed_target_before_starting() {
         assert!(!fixture.root.join("Caves/applied").exists());
     }
     fs::write(&cave_file, b"native world").unwrap();
+    fixture.scenario("Master", "segv_after_receipt");
     fixture.scenario("Caves", "refuse_apply");
     assert!(fixture.recover().await.is_err());
     assert_eq!(

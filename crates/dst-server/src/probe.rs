@@ -310,7 +310,12 @@ impl Room {
                 self.pump(true).await?;
             }
             let shard = &mut self.shards[index];
-            shard.clean_exit().await?;
+            let exit = shard.process.wait().await?;
+            ensure!(
+                preloader::exit_allows_receipt(&exit),
+                "{} recovery process did not exit cleanly: {exit:?}",
+                shard.name
+            );
             let output = shard
                 .recovery_record
                 .take()
@@ -888,7 +893,7 @@ mod tests {
         write_executable(
             &game,
             r#"#!/usr/bin/env python3
-import json, os, pathlib, sys
+import json, os, pathlib, resource, signal, sys
 root = pathlib.Path(sys.argv[sys.argv.index('-persistent_storage_root') + 1])
 name = sys.argv[sys.argv.index('-shard') + 1]
 with (root / 'calls').open('a') as calls: calls.write(name + '\n')
@@ -908,6 +913,9 @@ if fault == 'session': os.write(5, b'DST_SessionId|' + b'x' * 129 + b'\n')
 if fault == 'lifecycle': os.write(5, b'DST_SessionId|\xff\n')
 if fault == 'control': os.write(4, b'DST_CONTROL|{"private":"\xff"}\n')
 if fault == 'exit': sys.exit(1)
+if fault == 'segv':
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    signal.raise_signal(signal.SIGSEGV)
 os.write(5, b'DST_Master_ReadyX\nDST_SavedX\n')
 os.write(4, b'DST_OTEL|\xff\n')
 "#,
@@ -932,7 +940,7 @@ os.write(4, b'DST_OTEL|\xff\n')
             assert!(format!("{error:#}").contains(expected), "{error:#}");
             assert_eq!(fs::read_to_string(&calls).unwrap(), "Master\n", "{fault}");
         }
-        fs::write(root.join("fault"), "").unwrap();
+        fs::write(root.join("fault"), "segv").unwrap();
         fs::write(&calls, "").unwrap();
         let caves = targets.remove("Caves").unwrap();
         assert!(

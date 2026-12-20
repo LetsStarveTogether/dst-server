@@ -134,6 +134,9 @@ if recovery_request is not None:
             "snapshots": snapshots,
         }
     control(record)
+    if (root / name / "catalog-segv").exists():
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        signal.raise_signal(signal.SIGSEGV)
     raise SystemExit(0)
 
 

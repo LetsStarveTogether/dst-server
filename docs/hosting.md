@@ -60,6 +60,7 @@ Keep `to_files()`, `render()`, Rust `room.to_value()` and `dst-server config fil
   Correct the error and run `dst-server host restart N`.
 - After two consecutive startup decode failures on the same world, the Agent checks snapshots offline.
   Rollback uses the newest valid snapshot common to all shards, at most three snapshot numbers back.
+  If the offline process exits on `SIGSEGV`, recovery still requires a complete, verified catalog or rollback receipt.
   Another automatic rollback requires 30 minutes of continuous healthy uptime.
 - `policy.mod_auto_update` defaults to checking Workshop versions every five minutes.
   `host.get_mod_check(7)` returns the latest result.
