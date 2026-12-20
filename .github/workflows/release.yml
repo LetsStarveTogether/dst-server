@@ -77,24 +77,20 @@ jobs:
       - name: Setup Python and uv
         uses: astral-sh/setup-uv@v10.3.3
 
-      - name: Build distributions against the game image libc
+      - name: Build distributions on the release glibc baseline
         shell: bash
         run: |
           set -euo pipefail
           podman build --target distributions --file Containerfile \
             --build-arg SOURCE_REVISION="$GITHUB_SHA" \
-            --tag dst-server-distributions .
-          container=$(podman create dst-server-distributions /bin/true)
-          trap 'podman rm "$container"' EXIT
-          mkdir dist
-          podman cp "$container:/out/." dist/
+            --output type=local,dest=dist .
 
       - name: Verify isolated release wheel
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends capnproto pkg-config libarchive-dev lua5.1 luajit
+          sudo apt-get install --yes --no-install-recommends lua5.1 luajit
           cargo build --locked -p dst-server --example rpc_fixture
           uv venv .wheel-check
           uv pip install --python .wheel-check/bin/python --no-deps dist/python/*.whl

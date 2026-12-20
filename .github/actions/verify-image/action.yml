@@ -21,7 +21,7 @@ runs:
         REAL_GAME_TESTS: ${{ inputs.real-game-tests }}
       run: |
         sudo apt-get update
-        sudo apt-get install --yes --no-install-recommends libarchive13t64 lua5.1 luajit
+        sudo apt-get install --yes --no-install-recommends lua5.1 luajit
         engine=(podman)
         if [[ "$REAL_GAME_TESTS" == true ]]; then engine=(sudo podman); fi
         dir="$RUNNER_TEMP/native-image"

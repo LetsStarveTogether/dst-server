@@ -39,7 +39,7 @@ jobs:
       - name: Prepare SDK build
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends capnproto pkg-config libarchive-dev lua5.1 luajit
+          sudo apt-get install --yes --no-install-recommends lua5.1 luajit
           uv sync --locked --only-group dev
           printf 'PYO3_PYTHON=%s\n' "$(uv python find)" >> "$GITHUB_ENV"
 

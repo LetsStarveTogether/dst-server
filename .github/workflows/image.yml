@@ -169,7 +169,7 @@ jobs:
       - name: Verify game image
         uses: ./.github/actions/verify-image
         env:
-          DST_IMAGE_TAG: ${{ matrix.version_tag }}
+          DST_IMAGE_CHANNEL: ${{ matrix.channel }}
         with:
           image: ${{ steps.build.outputs.image-with-tag }}
           real-game-tests: ${{ inputs.real_game_tests }}
