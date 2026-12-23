@@ -110,7 +110,13 @@ fn previews_keep_terrain_and_overlays_together_with_positive_z_up() -> anyhow::R
         ..RenderOptions::default()
     };
     assert_eq!(map.world_to_image(0.0, 0.0), [12.0, 4.0]);
-    let png = image::load_from_memory(&map.render(ImageFormat::Png, &options)?)?.to_rgb8();
+    let png = map.render(ImageFormat::Png, &options)?;
+    let webp = map.render(ImageFormat::WebP, &options)?;
+    assert!(ImageOrigin::read(&png)?.preview_patch);
+    assert_eq!(ImageOrigin::read(&webp)?, ImageOrigin::read(&png)?);
+    let png = image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.into_rgb8();
+    let webp = image::load_from_memory_with_format(&webp, image::ImageFormat::WebP)?.into_rgb8();
+    assert_eq!(webp, png);
     assert_eq!(png.dimensions(), (20, 12));
     assert_eq!(png.get_pixel(16, 3).0, [221, 62, 46]); // portal on a tile boundary
     assert!((4..=15).all(|x| png.get_pixel(x, 11).0 == [215, 189, 139]));
@@ -123,13 +129,6 @@ fn previews_keep_terrain_and_overlays_together_with_positive_z_up() -> anyhow::R
 
     assert!(map.render(ImageFormat::Svg, &options).is_err());
     options.scale = None;
-    let jpeg = map.render(ImageFormat::Jpeg, &options)?;
-    assert!(ImageOrigin::read(&jpeg)?.preview_patch);
-    assert_eq!(
-        image::load_from_memory(&jpeg)?.to_rgb8().dimensions(),
-        (20, 12)
-    );
-
     let svg = String::from_utf8(map.render(ImageFormat::Svg, &options)?)?;
     assert!(svg.contains(r#"width="20" height="12" viewBox="0 0 20 12""#));
     assert!(svg.contains(r#"transform="scale(4)""#));
@@ -142,7 +141,13 @@ fn previews_keep_terrain_and_overlays_together_with_positive_z_up() -> anyhow::R
     let embedded = map.render(ImageFormat::Svg, &options)?;
     assert!(ImageOrigin::read(&embedded)?.preview_patch);
     assert_eq!(MapView::from_svg(&embedded)?, map);
+    let declared = [b"<?xml version=\"1.0\"?>\n".as_slice(), &embedded].concat();
+    assert_eq!(ImageOrigin::read(&declared)?, ImageOrigin::read(&embedded)?);
+    let junk = [b"junk".as_slice(), &embedded].concat();
+    assert!(ImageOrigin::read(&junk).is_err());
+    assert!(MapView::from_svg(&junk).is_err());
     assert!(map.render(ImageFormat::Png, &options).is_err());
+    assert!(map.render(ImageFormat::WebP, &options).is_err());
     options.embed_map = false;
     for scale in [0, 600, u32::MAX] {
         assert!(
@@ -178,30 +183,40 @@ fn overlays_keep_world_positions_inside_a_single_tile() -> anyhow::Result<()> {
             "tree".into(),
             Layer::Present(vec![entity(-3.75, -0.25), entity(-0.75, -2.25)]),
         )]),
-        roads: Layer::Present(BTreeMap::from([(
-            1,
-            Road {
-                weight: 3.0,
-                points: vec![[-2.75, -3.5], [-2.75, -0.5]],
-            },
-        )])),
+        roads: Layer::Present(BTreeMap::from([
+            (
+                1,
+                Road {
+                    weight: 3.0,
+                    points: vec![[-2.75, -3.5], [-2.75, -0.5]],
+                },
+            ),
+            (
+                2,
+                Road {
+                    weight: 3.0,
+                    points: vec![[-0.5, -3.5]; 2],
+                },
+            ),
+        ])),
         ..Default::default()
     };
-    let render = |scale| -> anyhow::Result<_> {
+    let render = |format, scale| -> anyhow::Result<_> {
         let options = RenderOptions {
             scale: Some(scale),
             prefabs: BTreeSet::from(["tree".into()]),
             layers: Some([MapLayer::Roads].into()),
             ..Default::default()
         };
-        Ok(image::load_from_memory(&map.render(ImageFormat::Png, &options)?)?.to_rgb8())
+        Ok(image::load_from_memory(&map.render(format, &options)?)?.into_rgb8())
     };
-    let base = render(1)?;
+    let base = render(ImageFormat::Png, 1)?;
     assert_eq!(base.dimensions(), (4, 4));
     assert_eq!(base.get_pixel(0, 0).0, [221, 62, 46]);
     assert_eq!(base.get_pixel(3, 2).0, [221, 62, 46]);
     assert_eq!(base.get_pixel(3, 3).0, [113, 152, 73]);
-    let zoom = render(4)?;
+    let zoom = render(ImageFormat::Png, 4)?;
+    assert_eq!(zoom, render(ImageFormat::WebP, 4)?);
     assert_eq!(zoom.dimensions(), (16, 16));
     assert_eq!(zoom.get_pixel(3, 8).0, [215, 189, 139]);
     assert_eq!(zoom.get_pixel(14, 10).0, [221, 62, 46]);
@@ -223,12 +238,12 @@ fn dock_post_projects_inside_its_native_tile() {
 
 #[test]
 fn original_images_share_the_origin_including_unicode_and_string_seeds() -> anyhow::Result<()> {
-    let mut map = MapView {
+    let map = MapView {
         width: 1,
         height: 1,
         tiles: vec![2],
         origin: MapOrigin {
-            build: Some("763928".into()),
+            build_version: Some("763928".into()),
             shard: Some("森林<&> 🗺".into()),
             seed: Some("007".into()),
             ..Default::default()
@@ -237,7 +252,7 @@ fn original_images_share_the_origin_including_unicode_and_string_seeds() -> anyh
     };
     let options = RenderOptions::default();
     let portable = MapView::from_cbor(&map.to_cbor()?)?;
-    for format in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::Svg] {
+    for format in [ImageFormat::Png, ImageFormat::WebP, ImageFormat::Svg] {
         let info = ImageOrigin::read(&map.render(format, &options)?)?;
         assert_eq!(info.origin, portable.origin);
         let description = serde_json::to_value(info)?;
@@ -250,8 +265,6 @@ fn original_images_share_the_origin_including_unicode_and_string_seeds() -> anyh
         );
         assert!(!description.as_object().unwrap().contains_key("session"));
     }
-    map.origin.seed = Some("x".repeat(65_535).into());
-    assert!(map.render(ImageFormat::Jpeg, &options).is_err());
     Ok(())
 }
 
@@ -305,6 +318,17 @@ fn renamed_numeric_tiles_and_renumbered_wormhole_guids_keep_their_meaning() {
         diff.fields["roads"],
         FieldDifference::Unavailable { .. }
     ));
+    let ocean = MapFields {
+        layers: Some([MapLayer::Ocean].into()),
+        ..MapFields::default()
+    };
+    for island in [None, Some([-2., 0.])] {
+        right.hermit_island = island;
+        assert!(matches!(
+            left.compare(&right, &ocean).unwrap().fields["hermit_island"],
+            FieldDifference::Unavailable { .. }
+        ));
+    }
     let Layer::Present(records) = right.entities.get_mut("wormhole").unwrap() else {
         unreachable!()
     };

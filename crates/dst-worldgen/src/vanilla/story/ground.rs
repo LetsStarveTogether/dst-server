@@ -11,13 +11,20 @@ use crate::vanilla::SurfaceRoadSetting;
 use crate::vanilla::geometry::reservation::{self, Reservation};
 use crate::vanilla::placement::{LayoutEntity, PreparedLayout, prepare_layout};
 
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct LayoutSite {
+    /// Lower left tile of the reservation.
+    pub tile: [i32; 2],
+    /// World position at zero layout offset.
+    pub position: crate::Point,
+}
+
 /// A static layout attempted during `Graph:ConvertGround`, in native room traversal order.
 #[derive(Debug, Clone, Serialize)]
 pub struct GroundLayout {
     pub room: String,
     pub layout: &'static str,
-    /// Lower left tile of the reserved square. A failed placement has no origin.
-    pub origin: Option<[i32; 2]>,
+    pub site: Option<LayoutSite>,
     pub entities: Vec<GroundEntity>,
 }
 
@@ -191,7 +198,12 @@ fn place_layouts(
             placed.push(GroundLayout {
                 room: rule.room.to_owned(),
                 layout: layout.name,
-                origin,
+                site: origin.map(|tile| LayoutSite {
+                    tile,
+                    position: layout
+                        .center(tile)
+                        .map(|v| crate::spatial::world_axis(v, map.side)),
+                }),
                 entities,
             });
             if placed.len() == limit {

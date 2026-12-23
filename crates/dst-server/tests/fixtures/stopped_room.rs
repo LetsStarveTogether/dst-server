@@ -3,7 +3,7 @@ use std::{fs, sync::Arc};
 use dst_server::{runtime::driver::DriverOptions, runtime::room::Room, runtime::rpc::EventHub};
 use tempfile::TempDir;
 
-pub(super) fn open(
+pub(super) async fn open(
     telemetry: dst_server::runtime::telemetry::TelemetryConfig,
 ) -> anyhow::Result<(TempDir, Arc<Room>)> {
     let directory = tempfile::tempdir()?;
@@ -19,6 +19,7 @@ pub(super) fn open(
         DriverOptions::default(),
         EventHub::default(),
         telemetry,
-    )?;
+    )
+    .await?;
     Ok((directory, room))
 }

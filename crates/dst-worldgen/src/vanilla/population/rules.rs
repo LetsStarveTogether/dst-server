@@ -266,15 +266,20 @@ pub(super) fn allows(prefab: &str, tile: u16) -> bool {
         "deerspawningground" => matches!(tile, 5 | 8),
         "beefalo" | "beehive" | "wasphive" => matches!(tile, 3 | 8),
         "berrybush" | "berrybush_juicy" | "flower" => matches!(tile, 3 | 4 | 8 | 31 | 263),
-        "bullkelp_beachedroot" | "grass" => matches!(tile, 3 | 4 | 31 | 43 | 263),
+        "bullkelp_beachedroot" => matches!(tile, 3 | 4 | 31 | 43 | 263),
         "carrot_planted" => matches!(tile, 3..=5 | 8 | 31 | 263),
-        "blue_mushroom" | "green_mushroom" | "red_mushroom" | "deciduoustree" | "evergreen"
-        | "evergreen_sparse" | "moon_tree" | "twiggytree" => matches!(tile, 3 | 4 | 31 | 263),
+        "blue_mushroom" | "green_mushroom" | "red_mushroom" => matches!(tile, 3 | 31 | 263),
+        "deciduoustree" | "evergreen" | "evergreen_sparse" | "moon_tree" | "twiggytree" => {
+            matches!(tile, 3 | 4 | 31 | 263)
+        }
         "driftwood_log" => matches!(tile, 3 | 43),
         "flint" | "rock1" | "rock2" => tile == 43,
-        "marsh_bush" | "marsh_tree" | "pond" | "pond_mos" => matches!(tile, 3 | 263),
-        "molehill" | "rabbithole" => matches!(tile, 3 | 8 | 263),
-        "reeds" => matches!(tile, 3 | 43 | 263),
+        "depleted_grass" | "marsh_bush" | "marsh_tree" | "pond" | "pond_mos" => {
+            matches!(tile, 3 | 263)
+        }
+        "grass" | "reeds" => matches!(tile, 3 | 43 | 263),
+        "molehill" => matches!(tile, 8 | 263),
+        "rabbithole" => matches!(tile, 3 | 8 | 263),
         "rock_moon" => matches!(tile, 6 | 7 | 43),
         "rocks" => tile == 36,
         "sapling" => matches!(tile, 3 | 8 | 37 | 263),

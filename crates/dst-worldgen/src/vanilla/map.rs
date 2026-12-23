@@ -6,10 +6,7 @@ use super::{GAME_BUILD, GroundEntity, SurfaceTerrain, TerrainStage};
 use crate::decode::world::json_u64;
 use crate::{GridLayer, Layer, MapEntity, MapFields, MapOrigin, MapStage, MapView};
 
-/// TileGroupManager:IsLandTile on build 763928 includes both allocated ID ranges.
-pub(super) fn land(tile: u16) -> bool {
-    matches!(tile, 2..=127 | 256..=10_497)
-}
+pub(super) use crate::spatial::land;
 
 pub(super) fn impassable(tile: u16) -> bool {
     matches!(tile, 1 | 128..=200 | 14_595..=18_691)
@@ -126,7 +123,7 @@ impl SurfaceTerrain {
                 .map(|&(id, name)| (id, name.to_owned()))
                 .collect(),
             origin: MapOrigin {
-                build: Some(GAME_BUILD.to_string()),
+                build_version: Some(GAME_BUILD.to_string()),
                 seed: Some(self.seed.into()),
                 stage: match self.stage {
                     TerrainStage::Converted => MapStage::AfterTileConversion,

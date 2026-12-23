@@ -26,7 +26,7 @@ fn layout_digest(layouts: &[GroundLayout]) -> String {
     let mut rows = String::new();
     for layout in layouts {
         write!(rows, "L\t{}\t{}\t", layout.room, layout.layout).unwrap();
-        match layout.origin {
+        match layout.site.map(|s| s.tile) {
             Some([x, y]) => writeln!(rows, "{x},{y}").unwrap(),
             None => rows.push_str("-\n"),
         }

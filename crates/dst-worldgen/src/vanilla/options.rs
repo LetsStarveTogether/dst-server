@@ -11,7 +11,7 @@ use super::{StartingVariety, TaskSet};
 // The client also writes unchanged menu options. Even "default" can change
 // generation on other keys (e.g. islands), so match both the key and value.
 static MENU: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("menu-768513.json")).expect("stock menu defaults")
+    serde_json::from_str(include_str!("menu-768999.json")).expect("stock menu defaults")
 });
 
 pub(super) static DEFAULT_SURFACE: LazyLock<SurfaceOptions> = LazyLock::new(|| {

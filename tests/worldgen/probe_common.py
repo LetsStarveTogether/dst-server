@@ -1,4 +1,12 @@
-"""Shared bundle patching and log parsing helpers for worldgen reference probes."""
+"""Shared bundle patching and log parsing helpers for worldgen reference probes.
+
+To capture native fixtures, prepare an offline single-shard room with
+`tests/rust/prepare_probe.py`, patch a private copy of stock `scripts.zip`
+(`reference_probe.py` in `seed` mode plus the target stage probe), and mount it
+at `/install/data/databundles/scripts.zip`. Sample intermediate terrain via
+`GetTile` directly: `WorldSim:GetEncodedMap` repairs isolated tiles in place,
+so take encoded flag snapshots in a separate run stopped at that stage.
+"""
 
 from collections.abc import Iterator
 from pathlib import Path

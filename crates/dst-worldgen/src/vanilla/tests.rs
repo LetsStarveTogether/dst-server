@@ -101,11 +101,7 @@ struct ObservedTask {
 }
 
 pub(super) fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(out, "{byte:02x}").unwrap();
-    }
-    out
+    hex::encode(bytes)
 }
 
 pub(super) fn tile_digest(tiles: &[u16]) -> String {
@@ -121,7 +117,7 @@ pub(super) fn story_fixture<T: serde::de::DeserializeOwned>() -> T {
 }
 
 pub(super) fn native_fixture<T: serde::de::DeserializeOwned>() -> T {
-    serde_json::from_str(include_str!("../../tests/fixtures/native-768513.json")).unwrap()
+    serde_json::from_str(include_str!("../../tests/fixtures/native-768999.json")).unwrap()
 }
 
 pub(super) fn cave_fixture<T: serde::de::DeserializeOwned>() -> T {

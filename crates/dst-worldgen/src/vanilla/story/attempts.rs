@@ -3,14 +3,18 @@ use std::fmt;
 use anyhow::{Context, Result};
 
 use crate::vanilla::{
-    LayoutSelection, StartingVariety, TaskSet, WorldRng, layouts::select_layouts,
+    LayoutSelection, StartingVariety, TaskSelection, TaskSet, WorldRng, layouts::assign_layouts,
+    select_tasks,
 };
 
-/// Level is emitted once per seed, before its first story graph. Progress runs during
-/// spring layout and between expensive phases and retries. An error stops the entire seed.
+/// Tasks and Level precede the first graph. GroundLayouts follows validation of the
+/// successful attempt. Progress runs between expensive phases. An error stops the seed.
 #[derive(Clone, Copy, Debug)]
 pub enum GenerationCheckpoint<'a> {
+    Tasks(&'a TaskSelection),
     Level(&'a LayoutSelection),
+    /// Check `site` for placement. Entities have moved into the final world.
+    GroundLayouts(&'a [super::GroundLayout]),
     Progress,
 }
 
@@ -54,12 +58,12 @@ impl fmt::Display for CheckpointError {
     }
 }
 
-pub(super) fn check_progress(
-    visit: &impl Fn(GenerationCheckpoint<'_>) -> Result<()>,
+pub(super) fn check_attempt(
+    visit: &dyn Fn(GenerationCheckpoint<'_>) -> Result<()>,
+    point: GenerationCheckpoint<'_>,
 ) -> Result<()> {
     // A caller can return an earlier native rejection. Keep its provenance through this attempt.
-    visit(GenerationCheckpoint::Progress)
-        .map_err(|error| anyhow::Error::msg(CheckpointError(error)))
+    visit(point).map_err(|error| anyhow::Error::msg(CheckpointError(error)))
 }
 
 pub(in crate::vanilla) fn run_attempts<T>(
@@ -71,7 +75,9 @@ pub(in crate::vanilla) fn run_attempts<T>(
 ) -> Result<(u8, T)> {
     let mut rng = WorldRng::for_world(seed);
     // GenerateNew chooses the level's tasks and set pieces once; the retry loop replaces the map.
-    let level = select_layouts(seed, task_set, starting_variety, &mut rng)?;
+    let tasks = select_tasks(seed, task_set, starting_variety, &mut rng)?;
+    visit(GenerationCheckpoint::Tasks(&tasks))?;
+    let level = assign_layouts(tasks, task_set, &mut rng)?;
     visit(GenerationCheckpoint::Level(&level))?;
     let mut attempt = 1;
     loop {
@@ -112,6 +118,9 @@ mod tests {
             TaskSet::Cave,
             StartingVariety::Default,
             &|point| {
+                if matches!(point, GenerationCheckpoint::Tasks(_)) {
+                    return Ok(());
+                }
                 let GenerationCheckpoint::Level(level) = point else {
                     panic!("attempt began")
                 };
@@ -148,23 +157,19 @@ mod tests {
     fn callback_can_return_an_earlier_native_rejection_without_retrying() {
         let calls = std::cell::Cell::new(0);
         let result = super::super::surface_world_checked(
-            12346,
+            35,
             "0000000000000000",
             &Default::default(),
             |point| {
-                if matches!(point, GenerationCheckpoint::Progress) {
+                if matches!(point, GenerationCheckpoint::GroundLayouts(_)) {
                     calls.set(calls.get() + 1);
-                    // This seed finishes in one attempt with only eight phase checks.
-                    if calls.get() == 10 {
-                        return Err(AttemptRejected("earlier world".into()))
-                            .context("earlier seed");
-                    }
+                    return Err(AttemptRejected("earlier world".into())).context("earlier seed");
                 }
                 Ok(())
             },
         );
         let error = result.err().expect("the checkpoint stopped this seed");
-        assert_eq!(calls.get(), 10);
+        assert_eq!(calls.get(), 1);
         assert_eq!(error.to_string(), "earlier seed");
         assert!(error.is::<AttemptRejected>());
     }

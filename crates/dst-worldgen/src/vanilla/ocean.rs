@@ -30,10 +30,7 @@ const BRINE: u16 = 205;
 const HAZARDOUS: u16 = 207;
 const WATERLOG: u16 = 208;
 
-#[inline(always)]
-pub(super) fn ocean(tile: u16) -> bool {
-    (tile.wrapping_sub(201) <= 247 - 201) | (tile.wrapping_sub(10_498) <= 14_594 - 10_498)
-}
+pub(super) use crate::spatial::ocean;
 
 fn impassable(tile: u16) -> bool {
     matches!(tile, IMPASSABLE | 128..=200 | 14_595..=18_691)

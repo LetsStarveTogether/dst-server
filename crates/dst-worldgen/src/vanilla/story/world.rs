@@ -6,7 +6,7 @@ use serde_json::{Value, to_value};
 
 use super::{
     EncodedTopology, GroundEntity, PopulatedRoom, SurfaceRoads, SurfaceTerrain, WorldRng,
-    attempts::{GenerationCheckpoint, check_progress, run_attempts},
+    attempts::{GenerationCheckpoint, check_attempt, run_attempts},
     cave,
     populate::with_attempt_population,
     story_from_level,
@@ -258,7 +258,7 @@ impl VanillaWorld {
         self.validated_cells()?;
         let fields = requested.for_view();
         let origin = MapOrigin {
-            build: Some(self.meta.build_version),
+            build_version: Some(self.meta.build_version),
             seed: Some(self.meta.seed.into()),
             session: self.meta.session_identifier,
             stage: MapStage::AtGeneration,
@@ -382,8 +382,9 @@ pub fn surface_world_checked(
     options: &SurfaceOptions,
     visit: impl Fn(GenerationCheckpoint<'_>) -> Result<()>,
 ) -> Result<(u8, VanillaWorld)> {
-    let check = || check_progress(&visit);
+    let check = || check_attempt(&visit, GenerationCheckpoint::Progress);
     let writer = WorldWriter {
+        visit: &visit,
         prefab: "forest",
         name: "Together",
         overrides: &options.overrides,
@@ -416,9 +417,10 @@ pub fn surface_world_checked(
                         .ground
                         .as_mut()
                         .context("missing completed ground placement")?;
-                    let layouts = mem::take(&mut ground.layouts)
-                        .into_iter()
-                        .flat_map(|layout| layout.entities);
+                    let layouts = ground
+                        .layouts
+                        .iter_mut()
+                        .flat_map(|layout| mem::take(&mut layout.entities));
                     let entities = layouts.chain(take_room_entities(&mut rooms)).chain(ocean);
                     let groups = final_entities("wormhole", map.side, &map.tiles, entities, rng)?;
                     requirements::validate_forest(
@@ -450,8 +452,9 @@ pub fn cave_world_checked(
     options: &CaveOptions,
     visit: impl Fn(GenerationCheckpoint<'_>) -> Result<()>,
 ) -> Result<(u8, VanillaWorld)> {
-    let check = || check_progress(&visit);
+    let check = || check_attempt(&visit, GenerationCheckpoint::Progress);
     let writer = WorldWriter {
+        visit: &visit,
         prefab: "cave",
         name: "Underground",
         overrides: &options.overrides,
@@ -508,6 +511,7 @@ fn final_entities(
 }
 
 struct WorldWriter<'a> {
+    visit: &'a dyn Fn(GenerationCheckpoint<'_>) -> Result<()>,
     prefab: &'static str,
     name: &'static str,
     overrides: &'a Value,
@@ -539,6 +543,10 @@ impl WorldWriter<'_> {
                 rng.unit()
             })?;
         requirements::start_location(&entities)?;
+        check_attempt(
+            self.visit,
+            GenerationCheckpoint::GroundLayouts(&ground.layouts),
+        )?;
         let topology = saved_topology_data(
             &terrain.story,
             terrain.topology_graphs(),

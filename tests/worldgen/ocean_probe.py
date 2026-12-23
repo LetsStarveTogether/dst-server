@@ -1,6 +1,6 @@
 """Print scripts/map/ocean_gen.lua with read-only fixture observations.
 
-Use the private bundle and seed setup described in the native reference fixture README.
+Use the private bundle and seed setup described in `probe_common.py`.
 Capture the first OCEAN_ENTER and OCEAN_EXIT grids as row-major, 16-bit grayscale PNGs.
 The Rust golden hashes the exit pixels as little-endian u16. OCEAN_RNG prints the
 first and last actual outline draws. The first follows the six noise offsets.

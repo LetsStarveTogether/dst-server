@@ -3,7 +3,7 @@ use serde::Serialize;
 
 use super::layout_rules::{self, BOONS, POINTS_OF_INTEREST, PROTECTED, Pool, RANDOM, TRAPS};
 use super::table::LuaTable;
-use super::{PrefabSwaps, StartingVariety, TaskSet, WorldRng, select_tasks};
+use super::{PrefabSwaps, StartingVariety, TaskSelection, TaskSet, WorldRng, select_tasks};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LayoutSelection {
@@ -19,6 +19,35 @@ pub struct TaskLayouts {
     pub random_set_pieces: Vec<&'static str>,
     /// Layouts assigned by the task set, traps, points of interest and boons.
     pub set_pieces: Vec<&'static str>,
+}
+
+impl TaskLayouts {
+    pub fn has_layout(&self, name: &str) -> bool {
+        self.set_pieces.contains(&name) || self.random_set_pieces.contains(&name)
+    }
+
+    pub fn count_layout(&self, name: &str) -> usize {
+        self.set_pieces
+            .iter()
+            .chain(&self.random_set_pieces)
+            .filter(|&&piece| piece == name)
+            .count()
+    }
+}
+
+impl LayoutSelection {
+    pub fn has_task(&self, id: &str) -> bool {
+        self.tasks.iter().any(|task| task.id == id)
+    }
+
+    /// Assignment precedes placement and does not guarantee that the layout fits.
+    pub fn has_layout(&self, name: &str) -> bool {
+        self.tasks.iter().any(|task| task.has_layout(name))
+    }
+
+    pub fn count_layout(&self, name: &str) -> usize {
+        self.tasks.iter().map(|task| task.count_layout(name)).sum()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,6 +73,20 @@ pub fn choose_layouts(
     select_layouts(seed, task_set, variety, &mut rng)
 }
 
+/// Skip layout draws for rejected tasks, continuing the same random stream on a match.
+pub fn choose_layouts_if(
+    seed: u32,
+    task_set: TaskSet,
+    variety: StartingVariety,
+    accept: impl FnOnce(&TaskSelection) -> Result<bool>,
+) -> Result<Option<LayoutSelection>> {
+    let mut rng = WorldRng::for_world(seed);
+    let tasks = select_tasks(seed, task_set, variety, &mut rng)?;
+    accept(&tasks)?
+        .then(|| assign_layouts(tasks, task_set, &mut rng))
+        .transpose()
+}
+
 pub(super) fn select_layouts(
     seed: u32,
     task_set: TaskSet,
@@ -51,6 +94,14 @@ pub(super) fn select_layouts(
     rng: &mut WorldRng,
 ) -> Result<LayoutSelection> {
     let selection = select_tasks(seed, task_set, variety, rng)?;
+    assign_layouts(selection, task_set, rng)
+}
+
+pub(super) fn assign_layouts(
+    selection: TaskSelection,
+    task_set: TaskSet,
+    rng: &mut WorldRng,
+) -> Result<LayoutSelection> {
     let mut tasks: Vec<_> = selection
         .tasks
         .into_iter()
@@ -98,7 +149,7 @@ pub(super) fn select_layouts(
         }
     }
     Ok(LayoutSelection {
-        seed,
+        seed: selection.seed,
         prefab_swaps: selection.prefab_swaps,
         tasks,
     })

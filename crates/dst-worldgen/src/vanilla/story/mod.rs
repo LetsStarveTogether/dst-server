@@ -39,7 +39,7 @@ use super::{
     options::DEFAULT_SURFACE,
 };
 pub use background::{AddedRoom, Decorations, PlacedLayout, RoomTemplate};
-pub use ground::{GroundEntity, GroundLayout, GroundPlacement, surface_ground_layouts};
+pub use ground::{GroundEntity, GroundLayout, GroundPlacement, LayoutSite, surface_ground_layouts};
 use links::LayoutMode;
 pub use links::RegionLinks;
 pub use placement::{LayoutQuantity, LayoutRule};

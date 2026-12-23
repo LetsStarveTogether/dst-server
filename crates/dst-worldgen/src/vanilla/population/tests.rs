@@ -25,11 +25,17 @@ struct Sample {
 }
 
 #[test]
-fn marshes_allow_mushrooms_but_exclude_flowers() {
-    for mushroom in ["red_mushroom", "green_mushroom", "blue_mushroom"] {
-        let choices = super::Choices::on_tile_entries([(mushroom, 1.0), ("flower", 1.0)], 8);
+fn terrain_filters_apply_before_weighted_selection() {
+    for (tile, allowed, excluded) in [
+        (3, "molehill", "rabbithole"),
+        (4, "red_mushroom", "flower"),
+        (8, "green_mushroom", "flower"),
+        (31, "grass", "blue_mushroom"),
+        (43, "depleted_grass", "grass"),
+    ] {
+        let choices = super::Choices::on_tile_entries([(allowed, 1.0), (excluded, 1.0)], tile);
         for roll in [0.0, 1.0] {
-            assert_eq!(choices.pick(&mut || roll), Some(mushroom));
+            assert_eq!(choices.pick(&mut || roll), Some(allowed));
         }
     }
 }

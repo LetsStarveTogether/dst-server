@@ -129,7 +129,7 @@ fn reads_sparse_roads_and_file_local_entity_links() {
     assert_eq!(view.tile_names[&258], "MOD TILE");
     assert_eq!(view.origin.seed, Some(Value::String("007".to_owned())));
     assert_eq!(view.origin.session.as_deref(), Some("test-session"));
-    assert_eq!(view.origin.build.as_deref(), Some("763928"));
+    assert_eq!(view.origin.build_version.as_deref(), Some("763928"));
     let Layer::Present(roads) = view.roads else {
         panic!("missing roads")
     };
@@ -497,6 +497,33 @@ fn native_buffer_scales_with_instances_in_a_single_prefab() -> Result<()> {
     let bytes = world.to_bytes()?;
     assert!(bytes.capacity() < 4 * bytes.len());
     assert_eq!(GeneratedWorld::from_bytes(&bytes)?, world);
+    Ok(())
+}
+
+#[test]
+fn limited_entity_queries_validate_all_indices_and_follow_map_order() -> Result<()> {
+    let group = b"{[4]={x=4,z=0},[1]={x=1,z=0}}";
+    let points = entities_in(group, &mut lua::MAX_VALUES.clone())?;
+    assert_eq!(points[0].x, 1.);
+    for limit in [0, 1, usize::MAX] {
+        let result = inspect_entity_group(group, false, limit)?;
+        assert_eq!(result.count, 2);
+        assert_eq!(result.records.len(), limit.min(2));
+        for (record, point) in result.records.iter().zip(&points) {
+            assert_eq!(record.x, Some(point.x));
+        }
+        for bad in ["[1e0]={}", "[0]={}", "[-1]={}", "extra={}", "nil"] {
+            let raw = format!("{{{{x=1,z=0}},{bad}}}");
+            assert!(
+                inspect_entity_group(raw.as_bytes(), false, limit).is_err(),
+                "{bad}"
+            );
+            assert!(
+                entities_in(raw.as_bytes(), &mut lua::MAX_VALUES.clone()).is_err(),
+                "{bad}"
+            );
+        }
+    }
     Ok(())
 }
 

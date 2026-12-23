@@ -111,8 +111,8 @@ pub fn generation_metadata(
     }
     // worldgen_main.lua includes the upstream build stamps in the native save itself.
     Ok(GenerationMetadata {
-        build_date: "723",
-        build_time: "01:14:47",
+        build_date: "732",
+        build_time: "02:03:47",
         build_version: GAME_BUILD.to_string(),
         generated_on_saveversion: 5.27,
         level_id: level_id.into(),

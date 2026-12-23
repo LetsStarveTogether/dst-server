@@ -83,8 +83,13 @@ impl PreparedLayout {
 
     /// Tile coordinates passed to the entity callback for this placement mode.
     pub fn tile_position(&self, origin: [i32; 2], entity: &LayoutEntity) -> [f64; 2] {
+        let center = self.center(origin);
+        std::array::from_fn(|i| center[i] + entity.offset[i])
+    }
+
+    pub(in crate::vanilla) fn center(&self, origin: [i32; 2]) -> [f64; 2] {
         let shift = if self.positioned { 0.5 } else { -0.5 };
-        std::array::from_fn(|i| f64::from(origin[i]) + self.radius() + shift + entity.offset[i])
+        origin.map(|v| f64::from(v) + self.radius() + shift)
     }
 
     /// Paint a positioned layout, reserve its objects' tiles and emit their unjittered coordinates.
@@ -119,7 +124,7 @@ impl PreparedLayout {
                 if let Some(i) = index(position[0] as i32, position[1] as i32) {
                     map.tiledata[i] |= 0x4000;
                 }
-                let world = position.map(|v| (v - f64::from(side) / 2.0) * 4.0);
+                let world = position.map(|v| crate::spatial::world_axis(v, map.side));
                 GroundEntity::from_layout(item, world)
             })
             .collect()

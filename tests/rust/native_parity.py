@@ -219,6 +219,17 @@ def check_fields(fields: dict, shard: Shard, session: str, menu: bool) -> None:
     ), fields
 
 
+def compare_generated(binary: Path, left: Path, right: Path) -> dict:
+    result = subprocess.run(
+        [binary, "--json", "map", "compare-generated", "--details", left, right],
+        capture_output=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
 def compare_shard(
     binary: Path,
     cluster: Path,
@@ -232,14 +243,7 @@ def compare_shard(
     left = snapshot(cluster / "game", name, shard, game)
     right = snapshot(cluster / "rust", name, shard, rust)
     assert right.name == "0000000002", right
-    result = subprocess.run(
-        [binary, "--json", "map", "compare-generated", "--details", left, right],
-        capture_output=True,
-        check=False,
-        timeout=60,
-    )
-    assert result.returncode == 0, result.stderr
-    diff = json.loads(result.stdout)
+    diff = compare_generated(binary, left, right)
     before, after = diff.pop("left"), diff.pop("right")
     for fields, path, report in ((before, left, game), (after, right, rust)):
         if str(fields["meta"].get("build_version")) != BUILD:

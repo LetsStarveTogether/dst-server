@@ -1,5 +1,5 @@
 {
-  "target_build": "768513",
+  "target_build": "768999",
   "complete_worlds": [
     {"seed": 342893, "preset": "SURVIVAL_TOGETHER", "overrides": {"prefabswaps_start": "classic"}},
     {"seed": 427153, "preset": "SURVIVAL_TOGETHER", "overrides": {"prefabswaps_start": "highly random"}},

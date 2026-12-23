@@ -23,8 +23,10 @@ def arg(name: str) -> str:
 
 root = pathlib.Path(arg("-persistent_storage_root")) / arg("-cluster")
 name = arg("-shard")
-options = json.loads((root / name / "dst_server_driver.json").read_text())["driver"]
+driver_file = root / name / "dst_server_driver.json"
+options = json.loads(driver_file.read_text())["driver"]
 nonce = options["nonce"]
+seed = None
 snapshot, generation = 5, 1
 if (root / name / "initial-snapshot").exists():
     snapshot = int((root / name / "initial-snapshot").read_text())
@@ -37,7 +39,7 @@ for directory in root.iterdir():
     if (directory / "server.ini").is_file():
         settings = configparser.ConfigParser()
         settings.read(directory / "server.ini")
-        shards[directory.name] = settings["SHARD"]["id"]
+        shards[directory.name] = settings["SHARD"].get("id", "1")
 
 
 def emit(fd: int, prefix: bytes, record: dict[str, object]) -> None:
@@ -81,12 +83,12 @@ def presence() -> dict[str, object]:
 
 
 def health() -> dict[str, object]:
-    profile = options["profile"]
+    recording = options["recording"]
     return {
         "generation": generation,
-        "profile": profile,
+        "recording": recording,
         "control_ready": not (name == "Caves" and (root / "unhealthy").exists()),
-        "telemetry_status": "disabled" if profile == "off" else "active",
+        "telemetry_status": "disabled" if not any(recording.values()) else "active",
         "capabilities": {"connections": "active", "voting": "active"},
         "errors": 0,
         "revision": 2,
@@ -152,6 +154,43 @@ if not (save_dir / "shardindex").exists():
     )
 record_lifecycle("start")
 bootstrap()
+hold_exit = root / name / "hold-shard-left"
+if hold_exit.exists():
+    actor = {"guid": 17, "userid": "KU_test", "prefab": "wilson"}
+    for seq, (event, fields) in enumerate(
+        [
+            ("loaded", {"age_seconds": None, "is_ghost": False}),
+            (
+                "crafted",
+                {
+                    "kind": "item",
+                    "item": "rope",
+                    "recipe": "rope",
+                    "products": {"rope": 2},
+                },
+            ),
+            ("shard_left", {}),
+        ],
+        1,
+    ):
+        if event == "shard_left":
+            while hold_exit.exists():
+                time.sleep(0.005)
+        emit(
+            4,
+            b"DST_OTEL|",
+            {
+                "nonce": nonce,
+                "generation": generation,
+                "seq": seq,
+                "session_id": session,
+                "tick": seq,
+                "monotonic_ms": seq * 10,
+                "cycle": 0,
+                "event": "dst.player." + event,
+                "data": {"player": actor, **fields},
+            },
+        )
 while True:
     fault = root / name / "fault-mode"
     if fault.exists():
@@ -202,6 +241,13 @@ while True:
             if reload["regenerate"]:
                 session += "_NEW"
                 snapshot = 1
+                options = json.loads(driver_file.read_text())["driver"]
+                pending = options.get("control", {}).get("regenerate", {})
+                seed = (
+                    pending.get("seed")
+                    if pending.get("generation") == generation
+                    else None
+                )
             else:
                 snapshot = reload["snapshot_id"] + 1
             bootstrap()
@@ -269,8 +315,11 @@ while True:
         data = {
             "session_id": session,
             "snapshot": snapshot,
+            "seed": seed,
+            "app_version": "768999",
+            "seeded_regeneration": True,
             "shard_id": shards[name],
-            "is_master_shard": name == "Master",
+            "is_master_shard": shards[name] == "1",
         }
     if method == "health":
         data = health()

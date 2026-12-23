@@ -12,11 +12,12 @@ use crate::vanilla::geometry::{self, SiteCell, frame::TerrainSite};
 /// Terrain checkpoints shared by forest and cave generation.
 /// Ground includes authored layouts. Populated follows terrain cleanup and ordinary room placement.
 /// Ocean is only available on the forest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TerrainStage {
     Converted,
     Separated,
+    #[default]
     Connected,
     Ground,
     Populated,
@@ -55,7 +56,7 @@ impl SurfaceTerrain {
             return None;
         }
         self.tiledata[index] |= 0x4000;
-        Some(position.map(|v| (v - side / 2.0) * 4.0))
+        Some(position.map(|v| crate::spatial::world_axis(v, self.side)))
     }
 }
 

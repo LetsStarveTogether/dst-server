@@ -90,7 +90,7 @@ fn schema_records() -> Vec<LogEvent> {
             "tests/lua/event_contract.lua",
             ".",
             "dst-scripts/scripts",
-            "play",
+            "both",
         ])
         .output()
         .unwrap();
@@ -138,7 +138,7 @@ pub async fn dense_context() -> (serde_json::Map<String, Value>, String, String)
     let (mut low, mut high) = (0_usize, 4096);
     while low + 1 < high {
         let middle = (low + high) / 2;
-        match open(middle) {
+        match open(middle).await {
             Ok(room) => {
                 room.close_telemetry().await.unwrap();
                 low = middle;
