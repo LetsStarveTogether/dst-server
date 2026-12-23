@@ -1,6 +1,6 @@
 # Map and Worldgen Module Map
 
-`scripts/map/` contains **447 `.lua` files** (~140k lines) that drive both the isolated `worldgen_main.lua` map
+`scripts/map/` contains **447 `.lua` files** (~158k lines) that drive both the isolated `worldgen_main.lua` map
 generator (mirrored in Rust by `crates/dst-worldgen`) and live-world map retrofitting
 (`scripts/map/retrofit_savedata.lua`). An additional **18 root bridge files** (`worldgen_main.lua`, `tiledefs.lua`,
 `tilemanager.lua`, `worldsettings_overrides.lua`, etc.) are cataloged in

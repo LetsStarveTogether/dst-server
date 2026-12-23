@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 820" role="img" aria-labelledby="arch-title arch-desc">
-  <title id="arch-title">DST Lua Scripts Architecture Overview (Build 765779)</title>
-  <desc id="arch-desc">Layered map of Don't Starve Together's C++ engine singletons, dst-server -cloudserver IPC bridge, Main Sim Lua VM subsystems, Isolated Worldgen VM, and 4,113-file distribution.</desc>
+  <title id="arch-title">DST Lua Scripts Architecture Overview (Build 768999)</title>
+  <desc id="arch-desc">Layered map of Don't Starve Together's C++ engine singletons, dst-server -cloudserver IPC bridge, Main Sim Lua VM subsystems, Isolated Worldgen VM, and 4,134-file distribution.</desc>
   <defs>
     <style>
       .bg { fill: #f8f6f0; }
@@ -31,27 +31,27 @@
 
   <!-- Header -->
   <text x="32" y="40" class="h1">Don't Starve Together -- Lua Runtime &amp; Module Architecture</text>
-  <text x="32" y="62" class="sub">Snapshot: Klei Build 765779 (7694d415) | 4,113 Tracked Files (4,098 Lua Modules, ~1.44M Lines + 15 Localization/Config Files)</text>
+  <text x="32" y="62" class="sub">Snapshot: Klei Build 768999 (33d03c1f) | 4,134 Tracked Files (4,119 Lua Modules, ~1.47M Lines + 15 Localization/Config Files)</text>
 
   <!-- Proportional File Scale Bar (Width = 1176) -->
   <g transform="translate(32, 78)">
     <rect x="0" y="0" width="464" height="28" rx="5" fill="#0f766e"/>
-    <text x="12" y="18" class="bar-lbl">prefabs/ 1,624 (39.5%)</text>
+    <text x="12" y="18" class="bar-lbl">prefabs/ 1,637 (39.6%)</text>
 
     <rect x="467" y="0" width="239" height="28" rx="5" fill="#2563eb"/>
-    <text x="477" y="18" class="bar-lbl">components/ 835 (20.3%)</text>
+    <text x="477" y="18" class="bar-lbl">components/ 836 (20.2%)</text>
 
     <rect x="709" y="0" width="140" height="28" rx="5" fill="#7c3aed"/>
-    <text x="717" y="18" class="bar-lbl">AI/SG 492 (12.0%)</text>
+    <text x="717" y="18" class="bar-lbl">AI/SG 494 (11.9%)</text>
 
     <rect x="852" y="0" width="128" height="28" rx="5" fill="#15803d"/>
-    <text x="860" y="18" class="bar-lbl">map/ 447 (10.9%)</text>
+    <text x="860" y="18" class="bar-lbl">map/ 447 (10.8%)</text>
 
     <rect x="983" y="0" width="116" height="28" rx="5" fill="#c2410c"/>
-    <text x="991" y="18" class="bar-lbl">UI 410 (10.0%)</text>
+    <text x="991" y="18" class="bar-lbl">UI 414 (10.0%)</text>
 
     <rect x="1102" y="0" width="74" height="28" rx="5" fill="#475569"/>
-    <text x="1108" y="18" class="bar-lbl">root+ 305</text>
+    <text x="1108" y="18" class="bar-lbl">root+ 306</text>
   </g>
 
   <!-- Left Column: C++ Engine & dst-server Host Bridge -->
@@ -109,7 +109,7 @@
   <text x="422" y="234" class="mono">scheduler / networkclientrpc</text>
   <text x="422" y="255" class="cbody">- strict.lua + Class property setters</text>
   <text x="422" y="273" class="cbody">- DoTaskInTime(0) -&gt; tick n + 1</text>
-  <text x="422" y="291" class="cbody">- 136 RPC / 15 CLIENT / 15 SHARD</text>
+  <text x="422" y="291" class="cbody">- 82 RPC / 15 CLIENT / 12 SHARD</text>
   <text x="422" y="309" class="cbody">- RPC_Timeline per-tick causality</text>
   <text x="422" y="327" class="cbody">- SaveGame + DataDumper + v5.27</text>
   <text x="422" y="345" class="cbody">- ModManager isolated env sandbox</text>
@@ -118,7 +118,7 @@
   <text x="686" y="197" class="ctitle">entities/ -- ECS, Replicas &amp; Actions</text>
   <text x="686" y="216" class="mono">entityscript / entityreplica</text>
   <text x="686" y="234" class="mono">actions (308) / componentactions</text>
-  <text x="686" y="255" class="cbody">- 816 master components + 19 replicas</text>
+  <text x="686" y="255" class="cbody">- 817 primary modules + 19 replicas</text>
   <text x="686" y="273" class="cbody">- 15 SetClassifiedTarget prefabs</text>
   <text x="686" y="291" class="cbody">- 221 byte-ID action collectors</text>
   <text x="686" y="309" class="cbody">- SourceModifierList (117x usage)</text>
@@ -127,7 +127,7 @@
 
   <rect x="938" y="176" width="252" height="196" class="card" stroke="#c4b5fd"/>
   <text x="950" y="197" class="ctitle">ai/ -- StateGraphs &amp; Brains</text>
-  <text x="950" y="216" class="mono">stategraph (264) / brain (199)</text>
+  <text x="950" y="216" class="mono">stategraph (265) / brain (200)</text>
   <text x="950" y="234" class="mono">behaviourtree / behaviours (29)</text>
   <text x="950" y="255" class="cbody">- SGManager 4-bucket 0-idle scheduler</text>
   <text x="950" y="273" class="cbody">- State-stamped bufferedevents</text>
@@ -156,7 +156,7 @@
   <text x="686" y="483" class="cbody">- Physical vs Planar 13-step damage</text>
   <text x="686" y="501" class="cbody">- Sanity vs Lunacy &amp; Crock Pot priority</text>
   <text x="686" y="519" class="cbody">- Zero-sum 3-nutrient Giant Crops</text>
-  <text x="686" y="537" class="cbody">- 958 Recipe2 + 0.7^n boat mast decay</text>
+  <text x="686" y="537" class="cbody">- 968 Recipe2 calls, mast decay 0.7^n</text>
   <text x="686" y="555" class="cbody">- Lunar vs Shadow alignments &amp; Stage</text>
 
   <rect x="938" y="386" width="252" height="198" class="card" stroke="#fdba74"/>
@@ -165,10 +165,10 @@
   <text x="950" y="444" class="mono">tuning / strings / prefabskins</text>
   <text x="950" y="465" class="cbody">- TheFrontEnd consumes input before</text>
   <text x="950" y="483" class="cbody">  PlayerController; 7 controller schemes</text>
-  <text x="950" y="501" class="cbody">- 136 Screens + 274 Widgets (Redux)</text>
+  <text x="950" y="501" class="cbody">- 138 Screens + 276 Widgets (Redux)</text>
   <text x="950" y="519" class="cbody">- DoRecipeClick -&gt; builder_replica RPC</text>
-  <text x="950" y="537" class="cbody">- 1,846 skins (PREFAB_SKINS_IDS wire)</text>
-  <text x="950" y="555" class="cbody">- 1,915 Scrapbook + 10-bus FMOD + LUTs</text>
+  <text x="950" y="537" class="cbody">- 1,868 skins (PREFAB_SKINS_IDS wire)</text>
+  <text x="950" y="555" class="cbody">- 1,937 Scrapbook + 10-bus FMOD + LUTs</text>
 
   <!-- Right Bottom: Isolated Worldgen VM -->
   <rect x="392" y="622" width="816" height="170" class="panel" stroke="#15803d"/>

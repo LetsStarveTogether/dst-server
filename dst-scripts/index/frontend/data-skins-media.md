@@ -37,14 +37,14 @@ flowchart LR
 
 | Compendium Book | Dataset & Persistence Modules | Storage & Sync Format |
 | --- | --- | --- |
-| **Scrapbook** | `screens/redux/scrapbookdata.lua`, `scrapbook_prefabs.lua`, `scrapbookpartitions.lua` | **1,915 static entries** across 6 types (`creature`, `giant`, `item`, `food`, `thing`, `POI`) exported by `d_createscrapbookdata()`. `TheScrapbookPartitions` packs 24 character-inspection bits + 8 view flags per entry into **16 32-bit `TheInventory` hash buckets**. |
+| **Scrapbook** | `screens/redux/scrapbookdata.lua`, `scrapbook_prefabs.lua`, `scrapbookpartitions.lua` | **1,937 entries** across 6 types (`creature`, `giant`, `item`, `food`, `thing`, `POI`) exported by `d_createscrapbookdata()`. `TheScrapbookPartitions` packs 24 character-inspection bits + 8 view flags per entry into **16 32-bit `TheInventory` hash buckets**. |
 | **Cookbook** | `cookbookdata.lua` (`TheCookbook`), `components/cookbookupdater.lua` | JSON `"cookbook"` file + pipe-delimited `TheInventory:SetCookBookValue` cloud sync; records `has_eaten` and up to 6 sorted 4-ingredient combinations per dish. |
 | **Plant Registry** | `plantregistrydata.lua` (`ThePlantRegistry`), `components/plantregistryupdater.lua` | `DataDumper` `"plantregistry"` file + `TheInventory:SetPlantRegistryValue`; stores hex growth-stage bitmasks for 14 crops + 4 weeds, 12 fertilizers, and zipped personal-best `TakeOversizedPicture` snapshots. |
 
 ## 4. FX, Audio Bus Mixing, and Post-Processing Shaders
 
 - **Declarative FX & Particle Emitters (`fx.lua`, `prefabs/fx.lua`, `emitters.lua`)**: `scripts/fx.lua` declares
-  **468** bank/build/anim/sound/tint effect specs turned into prefabs by `prefabs/fx.lua`. `EmitterManager` ticks
+  **505** bank/build/anim/sound/tint effect specs turned into prefabs by `prefabs/fx.lua`. `EmitterManager` ticks
   geometric particle emitters (`Disc`, `Circle`, `Ring`, `Sphere`, `Box`, `Area`, `2DTri`) during `PostUpdate()`
   (paused when `TheNet:IsServerPaused()`).
 - **10-Bus Priority Audio Mixer (`mixer.lua`, `mixes.lua`, `preloadsounds.lua`)**: `TheMixer` maintains a

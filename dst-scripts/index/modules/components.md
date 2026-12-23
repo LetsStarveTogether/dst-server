@@ -1,6 +1,6 @@
 # Components Module Map
 
-`scripts/components/` contains **835 `.lua` files** (~162k lines): **816 primary component modules**
+`scripts/components/` contains **836 `.lua` files** (~163k lines): **817 primary component modules**
 (`inst.components.<name>`) and **19 network replica modules** (`inst.replica.<name>`, `*_replica.lua`).
 
 - **Authority rule**: Master-simulation components live in `inst.components.*` (`TheWorld.ismastersim == true`).
@@ -10,23 +10,23 @@
 - **Action bridge**: **221** component names register client/server action collectors in
   `scripts/componentactions.lua` via replicated byte IDs (`inst.actioncomponents`).
 
-## Lifecycle Hook Coverage Across 816 Primary Components
+## Lifecycle Hook Coverage Across 817 Primary Components
 
 | Lifecycle Method | Implementing Components | When Invoked |
 | --- | ---: | --- |
 | `:OnSave()` | 295 | `EntityScript:GetPersistData()` during `SaveGame` or Virtual Room unload. |
-| `:GetDebugString()` | 288 | Debug overlay / `DumpEntity` inspection. |
-| `:OnRemoveFromEntity()` | 287 | `EntityScript:RemoveComponent(name)` (component detached while entity lives). |
+| `:GetDebugString()` | 289 | Debug overlay / `DumpEntity` inspection. |
+| `:OnRemoveFromEntity()` | 290 | `EntityScript:RemoveComponent(name)` (component detached while entity lives). |
 | `:OnLoad(data, newents)` | 265 | Pass 1 of `SpawnSaveRecord` -> `SetPersistData` (`OnPreLoad` -> `cmp:OnLoad` -> `inst:OnLoad`). |
-| `:OnUpdate(dt)` | 175 | Sim-tick update loop in `Update(dt)` after `inst:StartUpdatingComponent(self)`. |
+| `:OnUpdate(dt)` | 176 | Sim-tick update loop in `Update(dt)` after `inst:StartUpdatingComponent(self)`. |
 | `:LoadPostPass(newents, data)` | 82 | Pass 2 after **all** saved entities exist in `newents`, reconnecting cross-entity GUIDs. |
-| `:OnRemoveEntity()` | 59 | `EntityScript:Remove()` when the owning entity itself is destroyed. |
+| `:OnRemoveEntity()` | 61 | `EntityScript:Remove()` when the owning entity itself is destroyed. |
 | `:LongUpdate(dt)` | 51 | Time-skip catch-up (`c_skip`, sleeping, cave/surface inactive time, Virtual Room reload). |
 
-## Complete Taxonomy of All 835 Component Files
+## Complete Taxonomy of All 836 Component Files
 
 Every file in `scripts/components/` belongs to exactly one of the 14 functional domains below
-(`19 + 21 + 65 + 76 + 56 + 66 + 83 + 75 + 88 + 56 + 74 + 59 + 77 + 20 = 835`).
+(`19 + 21 + 65 + 76 + 56 + 66 + 83 + 75 + 88 + 57 + 74 + 59 + 77 + 20 = 836`).
 
 | # | Domain | Files | Naming Patterns | Core & Representative Modules |
 | ---: | --- | ---: | --- | --- |
@@ -39,7 +39,7 @@ Every file in `scripts/components/` belongs to exactly one of the 14 functional 
 | 7 | Inventory, Containers & Durability | 83 | `inventory*`, `container*`, `fuel*`, `*repair*` | `inventory`, `container`, `container_proxy`, `inventoryitem`, `stackable`, `equippable`, `setbonus`, `finiteuses`, `fueled`, `fuel`, `rechargeable`, `cooldown`, `forgerepairable`, `repairable`, `bundlemaker`, `unwrappable`, `pocketwatch`, `floater`, `socketable`, `itemmimic`, `book` |
 | 8 | Crafting, Work, Structures & Tech | 75 | `construction*`, `work*`, `*terraformer*` | `builder`, `prototyper`, `craftingstation`, `constructionsite`, `placer`, `deployable`, `workable`, `worker`, `tool`, `terraformer`, `machine`, `activatable`, `portablestructure`, `upgradeable`, `channelable`, `circuitnode`, `teleporter`, `wardrobe`, `writeable`, `trap` |
 | 9 | Farming, Flora, Cooking & Husbandry | 88 | `farm*.lua`, `plant*`, `oceanfishing*`, `herd*` | `farming_manager`, `farmplantstress`, `farmplanttendable`, `plantable`, `pickable`, `growable`, `harvestable`, `fertilizable`, `witherable`, `edible`, `eater`, `cookable`, `stewer`, `dryer`, `fishingrod`, `oceanfishingrod`, `oceanfishable`, `leader`, `follower`, `petleash`, `domesticatable`, `rideable`, `rider`, `saddler`, `herd` |
-| 10 | Locomotion, Boats & Platform Physics | 56 | `boat*.lua`, `walkableplatform*`, `*physics*` | `locomotor`, `embarker`, `amphibiouscreature`, `carefulwalker`, `strafer`, `walkableplatform`, `walkableplatformmanager`, `walkableplatformplayer`, `boatphysics`, `boatdrag`, `hullhealth`, `boatleak`, `mast`, `anchor`, `steeringwheel`, `oar`, `walkingplank`, `boatcannon`, `winch` |
+| 10 | Locomotion, Boats & Platform Physics | 57 | `boat*.lua`, `walkableplatform*`, `*physics*` | `locomotor`, `iceskater`, `embarker`, `amphibiouscreature`, `carefulwalker`, `strafer`, `walkableplatform`, `walkableplatformmanager`, `walkableplatformplayer`, `boatphysics`, `boatdrag`, `hullhealth`, `boatleak`, `mast`, `anchor`, `steeringwheel`, `oar`, `walkingplank`, `boatcannon`, `winch` |
 | 11 | Player Control, Perks & Progression | 74 | `player*.lua`, `wx78_*`, `spell*`, `were*` | `playercontroller`, `playeractionpicker`, `playerspeedmult`, `skilltreeupdater`, `scrapbookable`, `inspectable`, `skinner`, `wisecracker`, `mightiness`, `upgrademoduleowner`, `wx78_shield`, `wereness`, `ghostlybond`, `singinginspiration`, `magician`, `spellbook`, `spellcaster`, `wobycourier` |
 | 12 | Client Visuals, Audio, Camera & FX | 59 | `*fade*`, `colour*`, `*tweener.lua`, `*talker*` | `focalpoint`, `camerafade`, `fader`, `hudindicatablemanager`, `uianim`, `ambientlighting`, `colourcube`, `colourtweener`, `bloomer`, `highlight`, `oceancolor`, `emitter`, `ambientsound`, `dynamicmusic`, `dsp`, `playervision`, `talker`, `npc_talker` |
 | 13 | Events, Minigames, Stage & Economy | 77 | `yot*_*`, `carnival*`, `quagmire_*`, `lavaarena*` | `lootdropper`, `deathloothandler`, `trader`, `tradable`, `questowner`, `minigame`, `stageactor`, `stageactingprop`, `playbill`, `wintersfeasttable`, `halloweenmoonmutable`, `carnivalevent`, `yotb_stagemanager`, `yotc_racecompetitor`, `boatrace_proximitychecker` |

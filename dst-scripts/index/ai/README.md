@@ -4,7 +4,7 @@ This directory documents **Layer 1C** of the DST Lua architecture: the separatio
 decision-making** (`Brain` + `BehaviourTree`) and **frame-accurate action/animation presentation** (`StateGraph` +
 `SGwilson_client` lag compensation).
 
-*(For the complete classification of all 264 `scripts/stategraphs/*.lua`, 199 `scripts/brains/*.lua`, and 29
+*(For the complete classification of all 265 `scripts/stategraphs/*.lua`, 200 `scripts/brains/*.lua`, and 29
 `scripts/behaviours/*.lua` files, see [AI and StateGraph Module Map](../modules/ai-catalog.md) and
 [Support Packages](../modules/support-packages.md#ai-behaviour-nodes).)*
 

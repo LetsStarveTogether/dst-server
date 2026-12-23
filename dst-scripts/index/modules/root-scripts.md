@@ -1,6 +1,6 @@
 # Root Scripts Module Map
 
-The `scripts/` root contains **225 tracked files** (**224 `.lua` modules** totaling ~311k lines plus
+The `scripts/` root contains **224 tracked files** (**223 `.lua` modules** totaling ~313k lines plus
 `controller.vdf`). Unlike subdirectories that hold homogeneous plugin assets (`prefabs/`, `components/`,
 `stategraphs/`), the root holds the VM entrypoints, OOP runtime, network/RPC registries, serialization codecs, and
 master static datasets.
@@ -16,7 +16,7 @@ flowchart LR
     Boot --> UI["Frontend & Media (25)\nfrontend / input / fx\nmixer / postprocesseffects"]
     Boot --> Data["Static Data & I18n (63)\nconstants / tuning / strings*\nspeech_* / skin_* / clothing"]
     Boot --> World["Tiles & WorldSettings (18)\ntiledefs / tilemanager\nworldsettings_overrides"]
-    Boot --> ModDbg["Mods & Debug (20)\nmods / modindex / modutil\nconsolecommands / reload"]
+    Boot --> ModDbg["Mods & Debug (19)\nmods / modindex / modutil\nconsolecommands / reload"]
 ```
 
 ## Module Group Summary
@@ -33,9 +33,9 @@ flowchart LR
 | 8 | Constants, Tuning, Math, and Serialization | 15 | `constants`, `TUNING`, `DataDumper`, `json`, vectors | [Data, Skins, and Media](../frontend/data-skins-media.md) |
 | 9 | Localization, Strings, and Survivor Speech | 27 | `STRINGS`, `.po` translator, 17 `speech_*.lua` tables | [Data, Skins, and Media](../frontend/data-skins-media.md) |
 | 10 | Skins, Cosmetics, Wardrobe, and Barter | 21 | `PREFAB_SKINS`, `CLOTHING`, rarity/trade helpers | [Data, Skins, and Media](../frontend/data-skins-media.md) |
-| 11 | Audio, FX, Shaders, Camera, and Fonts | 13 | 468 FX defs, `EmitterManager`, `TheMixer`, shaders | [Data, Skins, and Media](../frontend/data-skins-media.md) |
+| 11 | Audio, FX, Shaders, Camera, and Fonts | 13 | 505 FX defs, `EmitterManager`, `TheMixer`, shaders | [Data, Skins, and Media](../frontend/data-skins-media.md) |
 | 12 | Modding API and Mod Lifecycle | 4 | `ModManager`, `KnownModIndex`, `env.Add*` hooks | [Mods and Host Bridge](../runtime/mods-and-host-bridge.md) |
-| 13 | Console, Debugging, Profiling, and Reload | 16 | `c_*` / `d_*` commands, hot-reload, stacktrace, profiler | [Mods and Host Bridge](../runtime/mods-and-host-bridge.md) |
+| 13 | Console, Debugging, Profiling, and Reload | 15 | `c_*` / `d_*` commands, hot-reload, stacktrace, profiler | [Mods and Host Bridge](../runtime/mods-and-host-bridge.md) |
 
 ## 1. Bootstrap, VMs, OOP, and Lifecycle (19 Files)
 
@@ -73,7 +73,7 @@ These modules implement the Lua side of DST's hybrid C++/Lua Entity-Component-St
 | `entityscriptproxy.lua` | `EntityScriptProxy`, `ProxyClass` | Metatable proxy wrapping `EntityScript` for client-side optimistic stack size previews. |
 | `entityreplica.lua` | `REPLICATABLE_COMPONENTS` | Tag-gated (`_cmp` / `__cmp`) client/server `inst.replica.*` attachment and validation. |
 | `prefabs.lua` | `Prefab`, `Asset` | Descriptor classes pairing constructor functions, asset manifests, and prefab dependencies. |
-| `prefablist.lua` | `PREFABFILES` | Master array of 1,559 prefab module names under `scripts/prefabs/` loaded at startup. |
+| `prefablist.lua` | `PREFABFILES` | Master array of 1,571 prefab module names under `scripts/prefabs/` loaded at startup. |
 | `prefabutil.lua` | `MakePlacer`, `MakeDeployableKitItem` | Factory helpers generating client placement ghosts and structure kit item prefabs. |
 | `standardcomponents.lua` | `MakeSmallBurnable`, `MakeInventoryPhysics`, etc. | Shared `Make*` entity assembly helpers for physics, fire, freezing, hauling, and wax. |
 | `componentutil.lua` | `IsEntityDead`, `TryLuckRoll`, VRS checks | Cross-component helpers: combat tag filters, corpse mutation, tile/bridge/VRS queries. |
@@ -98,7 +98,7 @@ These modules define interactive verbs, crafting/cooking rules, container slot s
 | `curse_monkey_util.lua` | Monkey curse helpers | Accursed Trinket count thresholds transforming players into/out of `wonkey`. |
 | `messagebottletreasures.lua` | Treasure generator | Weighted sunken chest loot tables and layout builder for Message in a Bottle maps. |
 | `recipe.lua` | `Recipe2`, `DeconstructRecipe`, `AllRecipes` | Recipe class, deterministic `rpc_id` assignment, and character/tech ingredient types. |
-| `recipes.lua` | 958 `Recipe2` + 150 `DeconstructRecipe` | Official crafting recipe registrations and `PROTOTYPER_DEFS` station mappings. |
+| `recipes.lua` | 968 `Recipe2` + 191 `DeconstructRecipe` calls | Official crafting recipe registrations and `PROTOTYPER_DEFS` station mappings. |
 | `recipes_filter.lua` | `CRAFTING_FILTERS`, `CRAFTING_FILTER_DEFS` | 26 crafting menu filter tabs and default recipe ordering. |
 | `techtree.lua` | `TechTree`, `AVAILABLE_TECH`, `BONUS_TECH` | 41 crafting tech axes and `CanPrototypeRecipe` comparison logic. |
 | `crafting_sorting.lua` | `DefaultSort`, `CraftableSort`, etc. | `MetaClass` sorters powering the 4 sort modes in Redux `CraftingMenuWidget`. |
@@ -145,7 +145,7 @@ These modules define interactive verbs, crafting/cooking rules, container slot s
 | Script | Key Globals / Exports | Role |
 | --- | --- | --- |
 | `netvars.lua` | `net_event`, `GetIdealUnsignedNetVarForCount` | Lua wrappers around 13 C++ `net_*` replicated primitives and edge-triggered pulses. |
-| `networkclientrpc.lua` | `RPC` (136), `CLIENT_RPC` (15), `SHARD_RPC` (15) | Alphabetical ID assignment, untrusted input validators, rate limits, `RPC_Timeline` queue. |
+| `networkclientrpc.lua` | `RPC` (82), `CLIENT_RPC` (15), `SHARD_RPC` (12) | Alphabetical ID assignment, untrusted input validators, rate limits, `RPC_Timeline` queue. |
 | `networking.lua` | `StartDedicatedServer`, `Networking_*`, rollback | Server/client session setup, spawn/skin validation, chat hooks, snapshot rollback/reset. |
 | `shardnetworking.lua` | `Shard_UpdateWorldState`, `Shard_*` | Master/secondary shard state sync, migration portal binding, cross-shard item transfers. |
 | `usercommands.lua` | `UserCommands`, `AddUserCommand` | Slash/menu command registry (`smallhash`), privilege checks (`ADMIN`/`MODERATOR`/`USER`). |
@@ -274,7 +274,7 @@ These modules define interactive verbs, crafting/cooking rules, container slot s
 
 | Script | Key Globals / Exports | Role |
 | --- | --- | --- |
-| `fx.lua` | 468 FX specs | Declarative bank/build/anim/sound/tint/bloom FX array instantiated by `prefabs/fx.lua`. |
+| `fx.lua` | 505 FX specs | Declarative bank/build/anim/sound/tint/bloom FX array instantiated by `prefabs/fx.lua`. |
 | `emitters.lua` | `EmitterManager`, `Create*Emitter` | Particle emitter lifecycle (`PostUpdate`) and disc/ring/sphere/box/triangle generators. |
 | `mixer.lua` | `Mixer`, `Mix`, `TheMixer` | 10-bus FMOD priority snapshot stack, crossfader, and high/low-pass DSP filter controller. |
 | `mixes.lua` | Named audio mixes | Registers `normal`, `high`, `start`, `pause`, `serverpause`, `death`, `moonstorm`, etc. |
@@ -297,7 +297,7 @@ These modules define interactive verbs, crafting/cooking rules, container slot s
 | `modutil.lua` | `InsertPostInitFunctions` | Populates `env.Add*` modding API (`AddPrefabPostInit`, `AddComponentPostInit`, `AddRecipe2`). |
 | `modcompatability.lua` | Preset upgrader | Upgrades legacy v1 mod worldgen level/preset tables to v2 format. |
 
-## 13. Console, Debugging, Profiling, and Reload (16 Files)
+## 13. Console, Debugging, Profiling, and Reload (15 Files)
 
 | Script | Key Globals / Exports | Role |
 | --- | --- | --- |
@@ -316,4 +316,3 @@ These modules define interactive verbs, crafting/cooking rules, container slot s
 | `profiler.lua` | `newProfiler` | Pure-Lua Pepperfish profiler supporting `"time"` instruction sampling and `"call"` hooks. |
 | `perfutil.lua` | `CountEntities`, `GetProfilerMetaData` | Entity census by prefab and JSON metadata builders for profiling captures. |
 | `reload.lua` | `DoReload`, `hotswap`, `MonkeyPatchClasses` | Dev hot-reloader updating module tables in-place and re-copying `ClassRegistry` methods. |
-| `poc_feedback_stack.lua` | Security regression test | Internal test verifying C++ `CreateFeedback` line-number callstack whitelisting. |

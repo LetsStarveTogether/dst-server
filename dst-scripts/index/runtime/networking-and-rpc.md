@@ -28,9 +28,11 @@ always replicates (used by `net_event:push()` and `player_classified.currentstat
 
 ## RPC Pipeline, Validation, and Tick-Causal Timeline (`scripts/networkclientrpc.lua`)
 
-At load time, `networkclientrpc.lua` iterates `orderedPairs` over its handler tables to assign deterministic wire
-codes (`1..N`): **136 `RPC`** (Client -> Server), **15 `CLIENT_RPC`** (Server -> Client), and **15 `SHARD_RPC`**
-(Shard <-> Shard), plus two-level mod namespaces (`MOD_RPC[ns][name]`).
+At load time, `networkclientrpc.lua` uses `orderedPairs` to assign deterministic wire codes to each handler table.
+The dedicated server registers 82 client-to-server handlers in `RPC`, 15 server-to-client handlers in `CLIENT_RPC`,
+and 12 inter-shard handlers in `SHARD_RPC`.
+The skating requests `DriftFacing` and `PredictStopIceSkating` use `RPC`.
+Mods register separate namespaces under `MOD_RPC[ns][name]`.
 
 ```mermaid
 sequenceDiagram

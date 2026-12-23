@@ -1,16 +1,15 @@
 # Prefabs Module Map
 
-`scripts/prefabs/` is the largest directory in the repository, holding **1,624 `.lua` files** (~468.5k lines) of
-which **1,559** are listed in `PREFABFILES` (`scripts/prefablist.lua`) and **65** are shared factory/definition
+`scripts/prefabs/` is the largest directory in the repository, holding **1,637 `.lua` files** (~472.6k lines) of
+which **1,571** are listed in `PREFABFILES` (`scripts/prefablist.lua`) and **66** are shared factory/definition
 modules (`player_common.lua`, `skilltree_*.lua`, `farm_plant_defs.lua`, `ruinsrespawner.lua`, etc.).
 
-Across all 1,624 files, static registration calls account for:
+Across all 1,637 files, static registration calls account for:
 
-- **2,509** direct `Prefab(name, fn, assets, deps)` calls (plus table-driven loop expansions such as 316 spiced
+- **2,526** direct `Prefab(name, fn, assets, deps)` calls (plus table-driven loop expansions such as 316 spiced
   dishes, 68 Crock Pot foods, 28 farm plant/seed pairs, 23 WX-78 circuits, walls, and turfs).
-- **216** `MakePlacer(...)` placement ghost prefabs across 188 files (`scripts/prefabutil.lua`).
-- **1,846** `CreatePrefabSkin(...)` cosmetic prefabs (`prefabskins.lua` / `skinprefabs.lua`).
-- **85** shared factory or pure-definition modules returning helper functions/tables rather than a `Prefab`.
+- **218** `MakePlacer(...)` placement ghost prefabs across 190 files (`scripts/prefabutil.lua`).
+- **1,868** `CreatePrefabSkin(...)` cosmetic prefabs (`prefabskins.lua` / `skinprefabs.lua`).
 
 ```mermaid
 flowchart LR
@@ -23,24 +22,24 @@ flowchart LR
     Split -->|true: Master Sim| Master
 ```
 
-## Complete Partition of All 1,624 Prefab Files
+## Complete Partition of All 1,637 Prefab Files
 
 Every file in `scripts/prefabs/` maps to one of the 11 families below
-(`185 + 72 + 96 + 110 + 183 + 139 + 165 + 112 + 82 + 239 + 241 = 1,624`).
+(`185 + 72 + 98 + 110 + 183 + 139 + 165 + 112 + 82 + 247 + 244 = 1,637`).
 
 | # | Prefab Family | Files | Direct `Prefab()` | `MakePlacer()` | `Skins` | Key Factories & Representative Modules |
 | ---: | --- | ---: | ---: | ---: | ---: | --- |
 | 1 | Survivors, Skill Trees, Pets & Classifieds | 185 | 233 | 26 | 0 | `player_common.lua` (`MakePlayerCharacter` x19), `player_common_extensions.lua`, `skilltree_defs.lua` + 17 `skilltree_*.lua`, `player_classified.lua`, `abigail.lua`, `wobysmall`/`wobybig`, `bernie_*`, `wx78_*`, `winona_*`, `pocketwatch*`, `slingshot*`, `battlesongs.lua`, `books.lua` |
 | 2 | World, Shard, Network, Portals & Spawners | 72 | 105 | 1 | 0 | `world.lua`, `forest.lua`, `cave.lua`, `*_network.lua` (x6), `global.lua`, `hud.lua`, `multiplayer_portal.lua`, `migration_portal.lua`, `cave_entrance.lua`, `wormhole.lua`, `atrium_gate.lua`, `ruinsrespawner.lua` (`RuinsRespawner` x12), `pocketdimensioncontainers.lua` |
-| 3 | Giants, Raid Bosses & Multi-Phase Arenas | 96 | 178 | 3 | 0 | `dragonfly.lua`, `bearger.lua`, `deerclops.lua`, `moose.lua`, `antlion.lua`, `beequeen.lua`, `toadstool.lua`, `stalker.lua` (3 forms), `klaus.lua`, `malbatross.lua`, `crabking*.lua`, `alterguardian_phase1..4*.lua`, `eyeofterror.lua`, `daywalker*.lua`, `sharkboi.lua`, `worm_boss*.lua`, `wagboss*.lua`, `charlie_npc`/`charlie_boss` |
+| 3 | Giants, Raid Bosses & Multi-Phase Arenas | 98 | 179 | 3 | 0 | `sharkboi_arena_shadow.lua`, `sharkboi_arena_shadow_data.lua`, `dragonfly.lua`, `bearger.lua`, `deerclops.lua`, `moose.lua`, `antlion.lua`, `beequeen.lua`, `toadstool.lua`, `stalker.lua` (3 forms), `klaus.lua`, `malbatross.lua`, `crabking*.lua`, `alterguardian_phase1..4*.lua`, `eyeofterror.lua`, `daywalker*.lua`, `sharkboi.lua`, `worm_boss*.lua`, `wagboss*.lua`, `charlie_npc`/`charlie_boss` |
 | 4 | Land, Cave & Ocean Creatures, Herds & Dens | 110 | 174 | 3 | 0 | `clockwork_common.lua` (x5), `spider*.lua`, `hound*.lua`, `pigman.lua`, `bunnyman.lua`, `beefalo.lua`, `koalefant.lua`, `tallbird.lua`, `catcoon.lua`, `bat.lua`, `slurtle.lua`, `worm.lua`, `monkey.lua`, `tentacle*.lua`, `shadowcreature.lua`, `shark.lua`, `gnarwail.lua`, `squid.lua`, `critters.lua`, `chester.lua`, `hutch.lua` |
 | 5 | Weapons, Armor, Clothing, Tools & Magic | 183 | 269 | 8 | 0 | `hats.lua`, `armor_*.lua`, `staff.lua`, `amulet.lua`, `hambat.lua`, `nightsword.lua`, `ruins_bat.lua`, `glasscutter.lua`, `whip.lua`, `boomerang.lua`, `blowdart.lua`, `axe`/`pickaxe`/`shovel`/`hammer`, `floatinglantern.lua`, `torch.lua`, `umbrella.lua`, `backpack.lua`, `krampus_sack.lua`, `bundle.lua` |
 | 6 | Structures, Prototypers, Containers & Walls | 139 | 204 | 77 | 0 | `walls.lua` (`MakeWall`), `turfs.lua` (`MakeTurf`), `fence.lua`, `scienceprototyper.lua`, `magicprototyper.lua`, `altar_prototyper.lua`, `carpentry_station.lua`, `moon_altar.lua`, `cookpot.lua`, `icebox.lua`, `treasurechest.lua`, `meatrack*.lua`, `firepit.lua`, `firesuppressor.lua`, `tent.lua`, `wardrobe.lua`, `telebase.lua`, `townportal.lua` |
 | 7 | Flora, Trees, Farm Crops, Resources & Food | 165 | 297 | 11 | 0 | `farm_plants.lua` (`MakeFarmPlant`), `farm_plant_defs.lua`, `weed_defs.lua`, `fertilizer_nutrient_defs.lua`, `ancienttree_defs.lua`, `evergreens.lua`, `deciduoustrees.lua`, `mushtree*.lua`, `moontree.lua`, `berrybush.lua`, `grass.lua`, `sapling.lua`, `rock*.lua`, `veggies.lua`, `meats.lua`, `preparedfoods.lua`, `spicedfoods.lua` |
-| 8 | Boating, Seafaring, Ocean Fishing & Docks | 112 | 215 | 27 | 0 | `boat.lua` (6 hulls), `boat_bumpers.lua`, `boat_cannon.lua`, `boat_leak.lua`, `boat_magnet*.lua`, `boat_rotator.lua`, `mast.lua`, `oar.lua`, `anchor.lua`, `steeringwheel.lua`, `walkingplank.lua`, `winch.lua`, `oceanfishingrod.lua`, `oceanfish.lua`, `oceantree*.lua`, `waterplant*.lua`, `wave*.lua`, `dock_*.lua`, `powdermonkey.lua`, `hermitcrab.lua` |
+| 8 | Boating, Seafaring, Ocean Fishing & Docks | 112 | 218 | 27 | 0 | `boat.lua` (6 hulls), `boat_bumpers.lua`, `boat_cannon.lua`, `boat_leak.lua`, `boat_magnet*.lua`, `boat_rotator.lua`, `mast.lua`, `oar.lua`, `anchor.lua`, `steeringwheel.lua`, `walkingplank.lua`, `winch.lua`, `oceanfishingrod.lua`, `oceanfish.lua`, `oceantree*.lua`, `waterplant*.lua`, `wave*.lua`, `dock_*.lua`, `powdermonkey.lua`, `hermitcrab.lua` |
 | 9 | Lunar & Shadow Rifts, Thralls & Wagpunk | 82 | 140 | 6 | 0 | `rift_portal_defs.lua`, `lunarrift_portal.lua`, `shadowrift_portal.lua`, `lunarrift_crystals.lua`, `lunarthrall_plant*.lua`, `shadowthrall_*.lua`, `lunar_grazer.lua`, `fused_shadeling*.lua`, `gelblob*.lua`, `miasma_cloud_fx.lua`, `lunar_forge.lua`, `shadow_forge.lua`, `*lunarplant*`, `*voidcloth*`, `*dreadstone*`, `wagdrone_common.lua`, `wagpunk_*`, `itemmimic.lua` |
-| 10 | Festivals, Events, Archives/Vault & Stage | 239 | 384 | 53 | 0 | `wintersfeast*.lua`, `winter_tree.lua`, `halloween*.lua`, `pumpkincarver.lua`, `carnivalgame_common.lua` (x8), `yot*` shrines & race kits, `charlie_stage*.lua`, `costume_*.lua`, `mask_*.lua`, `playbill*.lua`, `archive_*.lua`, `vault*.lua`, `atrium_markers.lua`, `balatro_*.lua`, `lavaarena_*.lua`, `quagmire_*.lua` |
-| 11 | FX, Projectiles, Buffs, Skins & Shared Defs | 241 | 310 | 1 | 1,846 | `fx.lua` (instantiates 468 `scripts/fx.lua` entries), `skinprefabs.lua`, `torchfire_common.lua`, `lighterfire_common.lua`, `waxed_plant_common.lua`, `*_fx.lua`, `*_buff.lua`/`*_debuff.lua`, `hitsparks_fx.lua`, `damagenumber.lua`, reticule/warning prefabs |
+| 10 | Festivals, Events, Archives/Vault & Stage | 247 | 393 | 55 | 0 | `armor_wintersfeastbug.lua`, `singingshell_wintersfeastbug.lua`, `wintersfeast*.lua`, `winter_tree.lua`, `halloween*.lua`, `pumpkincarver.lua`, `carnivalgame_common.lua` (x8), `yot*` shrines & race kits, `charlie_stage*.lua`, `costume_*.lua`, `mask_*.lua`, `playbill*.lua`, `archive_*.lua`, `vault*.lua`, `atrium_markers.lua`, `balatro_*.lua`, `lavaarena_*.lua`, `quagmire_*.lua` |
+| 11 | FX, Projectiles, Buffs, Skins & Shared Defs | 244 | 314 | 1 | 1,868 | `iceskater_fx.lua`, `lantern_dessert_fx.lua`, `nightsword_dessert_fx.lua`, `fx.lua` (instantiates 505 `scripts/fx.lua` entries), `skinprefabs.lua`, `torchfire_common.lua`, `lighterfire_common.lua`, `waxed_plant_common.lua`, `*_fx.lua`, `*_buff.lua`/`*_debuff.lua`, `hitsparks_fx.lua`, `damagenumber.lua`, reticule/warning prefabs |
 
 ## Complete Target-Scoped Classified Prefabs (All 15 `*_classified.lua` Files)
 

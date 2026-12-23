@@ -126,7 +126,7 @@
 
   <!-- Bottom Return Channel: Client -> Server RPC -->
   <rect x="28" y="528" width="1164" height="68" class="panel" stroke="#c2410c"/>
-  <text x="48" y="553" class="sec" fill="#c2410c">Client -&gt; Server Untrusted Return Path: SendRPCToServer (136 RPC Handlers) &amp; Slash Commands</text>
+  <text x="48" y="553" class="sec" fill="#c2410c">Client -&gt; Server Untrusted Return Path: SendRPCToServer (82 RPC Handlers) &amp; Slash Commands</text>
   <text x="48" y="575" class="body">Rate-limited (&lt;= 20 + 5*mods queued/sender), tick-serialized via RPC_Timeline, range-checked (&lt;= 64u), boat-coord transformed, and skin-ownership verified.</text>
   <path d="M1030,508 L1030,526" class="edge" stroke="#c2410c"/>
   <path d="M170,528 L170,510" class="edge" stroke="#c2410c" marker-end="url(#arr-o)"/>

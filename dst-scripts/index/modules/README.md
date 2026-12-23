@@ -1,33 +1,29 @@
 # File and Module Maps
 
-This directory forms **Layer 0** of the DST Scripts Index: a complete, zero-omission decomposition of all **4,113
-tracked files** (**4,098 `.lua` modules** totaling ~1.47M lines + **15 non-Lua files**) in `dst-scripts/scripts` at
-Klei build **`765779`** (commit `7694d415`, 2026-12-02).
+Klei build **`768999`** (commit `33d03c1f`, 2026-12-22) contains 4,119 Lua files and 15 other tracked files.
+The module maps group these files by role and show which code runs on the server, client or isolated worldgen VM.
 
-Instead of dumping raw filename lists that duplicate `git ls-files`, every module map classifies files by
-architectural role, ownership boundary (server vs client vs isolated worldgen VM), and cross-module contracts.
+## Complete Source Tree Census (Build `768999`)
 
-## Complete Source Tree Census (Build `765779`)
-
-| Source Path | Tracked Files | Lua Files | Non-Lua | ~Lua Lines | Module Map |
+| Source Path | Tracked Files | Lua Files | Non-Lua | Lua Lines (LF) | Module Map |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `scripts/prefabs/` | 1,624 | 1,624 | 0 | 468,549 | [Prefabs Module Map](prefabs.md) |
-| `scripts/components/` | 835 | 835 | 0 | 162,211 | [Components Module Map](components.md) |
-| `scripts/map/**` | 447 | 447 | 0 | 139,852 | [Map and Worldgen Module Map](map-catalog.md) |
-| `scripts/widgets/**` | 274 | 274 | 0 | 79,703 | [Screens and Widgets Module Map](ui-catalog.md) |
-| `scripts/stategraphs/` | 264 | 264 | 0 | 179,554 | [AI and StateGraph Module Map](ai-catalog.md) |
-| `scripts/` *(root)* | 225 | 224 | 1 | 311,154 | [Root Scripts Module Map](root-scripts.md) |
-| `scripts/brains/` | 199 | 199 | 0 | 30,089 | [AI and StateGraph Module Map](ai-catalog.md) |
-| `scripts/screens/**` | 136 | 136 | 0 | 57,406 | [Screens and Widgets Module Map](ui-catalog.md) |
-| `scripts/scenarios/` | 50 | 50 | 0 | 3,127 | [Support Packages Module Map](support-packages.md#set-piece-scenarios) |
-| `scripts/behaviours/` | 29 | 29 | 0 | 2,845 | [Support Packages Module Map](support-packages.md#ai-behaviour-nodes) |
-| `scripts/languages/` | 15 | 2 | 13 | 207 | [Support Packages Module Map](support-packages.md#camera-cinematics-tools-and-languages) |
-| `scripts/util/` | 9 | 9 | 0 | 1,355 | [Support Packages Module Map](support-packages.md#utility-modules) |
-| `scripts/nis/` | 2 | 2 | 0 | 103 | [Support Packages Module Map](support-packages.md#camera-cinematics-tools-and-languages) |
-| `scripts/tools/` | 2 | 2 | 0 | 498 | [Support Packages Module Map](support-packages.md#camera-cinematics-tools-and-languages) |
-| `scripts/cameras/` | 1 | 1 | 0 | 599 | [Support Packages Module Map](support-packages.md#camera-cinematics-tools-and-languages) |
+| `scripts/prefabs/` | 1,637 | 1,637 | 0 | 472,641 | [Prefabs Module Map](prefabs.md) |
+| `scripts/components/` | 836 | 836 | 0 | 162,684 | [Components Module Map](components.md) |
+| `scripts/map/**` | 447 | 447 | 0 | 157,708 | [Map and Worldgen Module Map](map-catalog.md) |
+| `scripts/widgets/**` | 276 | 276 | 0 | 79,843 | [Screens and Widgets Module Map](ui-catalog.md) |
+| `scripts/stategraphs/` | 265 | 265 | 0 | 181,823 | [AI and StateGraph Module Map](ai-catalog.md) |
+| `scripts/` *(root)* | 224 | 223 | 1 | 312,792 | [Root Scripts Module Map](root-scripts.md) |
+| `scripts/brains/` | 200 | 200 | 0 | 30,122 | [AI and StateGraph Module Map](ai-catalog.md) |
+| `scripts/screens/**` | 138 | 138 | 0 | 58,570 | [Screens and Widgets Module Map](ui-catalog.md) |
+| `scripts/scenarios/` | 50 | 50 | 0 | 3,083 | [Support Packages Module Map](support-packages.md#set-piece-scenarios) |
+| `scripts/behaviours/` | 29 | 29 | 0 | 2,830 | [Support Packages Module Map](support-packages.md#ai-behaviour-nodes) |
+| `scripts/languages/` | 15 | 2 | 13 | 205 | [Support Packages Module Map](support-packages.md#camera-cinematics-tools-and-languages) |
+| `scripts/util/` | 11 | 11 | 0 | 1,720 | [Support Packages Module Map](support-packages.md#utility-modules) |
+| `scripts/nis/` | 2 | 2 | 0 | 101 | [Support Packages Module Map](support-packages.md#camera-cinematics-tools-and-languages) |
+| `scripts/tools/` | 2 | 2 | 0 | 496 | [Support Packages Module Map](support-packages.md#camera-cinematics-tools-and-languages) |
+| `scripts/cameras/` | 1 | 1 | 0 | 598 | [Support Packages Module Map](support-packages.md#camera-cinematics-tools-and-languages) |
 | `scripts/.github/workflows/` | 1 | 0 | 1 | 0 | [Support Packages Module Map](support-packages.md#camera-cinematics-tools-and-languages) |
-| **TOTAL** | **4,113** | **4,098** | **15** | **1,437,252** | **100% Tracked Coverage** |
+| **TOTAL** | **4,134** | **4,119** | **15** | **1,465,216** | **Tracked files** |
 
 *(Note: `scripts/nis/xbnyn.lua` is an 18.9 KB precompiled Lua 5.1 bytecode `.lua` file; the 15 non-Lua files are
 `scripts/controller.vdf`, `scripts/.github/workflows/update.yml`, `scripts/languages/strings.pot`, and 12
@@ -35,13 +31,13 @@ architectural role, ownership boundary (server vs client vs isolated worldgen VM
 
 ```mermaid
 flowchart TD
-    Root["scripts/ root (225)\nVM Boot, OOP, RPC, Data, Shaders"]
-    Util["Support Packages (109)\nutil (9) / behaviours (29) / scenarios (50)\nlanguages (15) / cameras / nis / tools"]
-    Comp["components/ (835)\n816 Authoritative + 19 *_replica"]
-    Pref["prefabs/ (1,624)\n2,509 Prefabs + 216 Placers + 1,846 Skins\n15 *_classified + 6 *_network"]
-    AI["stategraphs/ (264) & brains/ (199)\nPresentation FSMs + Decision BTs"]
+    Root["scripts/ root (224)\nVM Boot, OOP, RPC, Data, Shaders"]
+    Util["Support Packages (111)\nutil (11) / behaviours (29) / scenarios (50)\nlanguages (15) / cameras / nis / tools"]
+    Comp["components/ (836)\n817 Primary + 19 *_replica"]
+    Pref["prefabs/ (1,637)\n2,526 Prefab calls + 218 Placers + 1,868 Skins\n15 *_classified + 6 *_network"]
+    AI["stategraphs/ (265) & brains/ (200)\nPresentation FSMs + Decision BTs"]
     Map["map/ (447)\n44 Core + Levels/Tasks/Rooms + 343 Static Layouts"]
-    UI["screens/ (136) & widgets/ (274)\nFrontEnd Stack, Redux Menus, PlayerHud"]
+    UI["screens/ (138) & widgets/ (276)\nFrontEnd Stack, Redux Menus, PlayerHud"]
 
     Root --> Comp & Pref & AI & Map & UI
     Util --> Comp & AI & Map & UI
@@ -58,8 +54,8 @@ Use targeted `git` / `rg` queries instead of loading giant raw inventories into 
 git -C scripts log -1 --format='%h %as %s'
 git -C scripts ls-files | awk -F/ 'NF==1{print "(root)"} NF>1{print $1"/"}' | sort | uniq -c | sort -rn
 
-# 2. Diff changed Lua scripts since the indexed build (7694d415 / build 765779)
-git -C scripts diff --name-status 7694d415..HEAD
+# 2. Diff changed Lua scripts since the indexed build (33d03c1f / build 768999)
+git -C scripts diff --name-status 33d03c1f..HEAD
 
 # 3. Locate where a prefab, component, action, or RPC is defined
 rg -n 'Prefab\("dragonfly"' scripts/prefabs

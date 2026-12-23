@@ -6,21 +6,22 @@ and **human engineers**. All `scripts/...` paths and commands in this index are 
 
 | Snapshot Property | Value |
 | --- | --- |
-| Indexed Game Build | **`765779`** (`git -C scripts rev-parse --short=8 HEAD` -> `7694d415`, 2026-12-02) |
-| Source Scale | **4,113 tracked files** (**4,098 `.lua` modules**, ~1.44M lines + **15** `.po`/`.pot`/`.vdf`/`.yml` files) |
+| Indexed Game Build | **`768999`** (`git -C scripts rev-parse --short=8 HEAD` -> `33d03c1f`, 2026-12-22) |
+| Source Scale | **4,134 tracked files** (**4,119 `.lua` modules**, ~1.47M lines + **15** `.po`/`.pot`/`.vdf`/`.yml` files) |
+| Game bundle | The 4,133 files in `scripts.zip` match the checkout. The additional tracked file is `.github/workflows/update.yml`. |
 | Host Coupling | `crates/dst-worldgen` (offline generation & codec) + `resources/lua/` (`-cloudserver` FD 3/4 driver) |
 
 ![DST Lua Scripts Architecture Overview](assets/architecture-overview.svg)
 
 ## Two-Layer Index Map
 
-This index is organized **bottom-up**: **Layer 0 (`modules/`)** classifies every directory and file across all 4,113
+This index is organized **bottom-up**: **Layer 0 (`modules/`)** classifies every directory and file across all 4,134
 tracked files without raw `ls` dumps, and **Layer 1 (`runtime/`.. `frontend/`)** synthesizes cross-file runtime
 protocols, state machines, and mathematical pipelines.
 
 ```mermaid
 flowchart BT
-    M["Layer 0: modules/ (4,113 Files)\nroot-scripts | support-packages | components\nprefabs | ai | map | ui catalogs"]
+    M["Layer 0: modules/ (4,134 Files)\nroot-scripts | support-packages | components\nprefabs | ai | map | ui catalogs"]
 
     R["runtime/\nDual VMs, 30 Hz Loop,\nSaves, NetVars/RPC,\ndst-server FD 3/4 Bridge"]
     E["entities/\nEntityScript, SourceModifierList,\n3-Tier Replicas & Classifieds,\n308 Actions & 3 Topologies"]
@@ -34,7 +35,7 @@ flowchart BT
 
 | Directory | Layer | Scope & Visual Artifacts |
 | --- | --- | --- |
-| [`modules/`](modules/README.md) | Layer 0 | Complete census of all **4,113 files**: [225 Root Scripts](modules/root-scripts.md), [109 Support Files](modules/support-packages.md) (`util`, `behaviours`, `scenarios`, `languages`), [835 Components](modules/components.md), [1,624 Prefabs](modules/prefabs.md), [463 AI Files](modules/ai-catalog.md), [447 Map Files](modules/map-catalog.md), [410 UI Files](modules/ui-catalog.md). |
+| [`modules/`](modules/README.md) | Layer 0 | Complete census of all **4,134 files**: [224 Root Scripts](modules/root-scripts.md), [111 Support Files](modules/support-packages.md) (`util`, `behaviours`, `scenarios`, `languages`), [836 Components](modules/components.md), [1,637 Prefabs](modules/prefabs.md), [465 AI Files](modules/ai-catalog.md), [447 Map Files](modules/map-catalog.md), [414 UI Files](modules/ui-catalog.md). |
 | [`runtime/`](runtime/README.md) | Layer 1A | [Dual VMs & Boot](runtime/boot-and-vms.md), [30 Hz Loop & Schedulers](runtime/loop-and-schedulers.md) ([SVG](assets/frame-and-tick-loop.svg)), [C++ Bridges & Persistence](runtime/engine-and-persistence.md), [NetVars, RPCs & Shards](runtime/networking-and-rpc.md), [Mods & `dst-server` Bridge](runtime/mods-and-host-bridge.md). |
 | [`entities/`](entities/README.md) | Layer 1B | [EntityScript & Components](entities/entity-and-components.md), [3-Tier Replication & Classifieds](entities/replication-and-classifieds.md) ([SVG](assets/network-sync-topology.svg)), [Action Pipeline & 3 Topologies](entities/action-pipeline.md). |
 | [`ai/`](ai/README.md) | Layer 1C | [StateGraph Engine & `CommonStates`](ai/stategraphs.md), [`SGwilson` vs `SGwilson_client` Lag Sync](ai/client-prediction-sg.md), [Brains, Behaviour Trees & Tick Order](ai/brains-and-bt.md). |
@@ -44,7 +45,7 @@ flowchart BT
 
 ## Agent Task Router
 
-Jump straight to the governing guide and source anchor instead of broad-grepping 1.44M lines of Lua:
+Jump straight to the governing guide and source anchor instead of broad-grepping 1.47M lines of Lua:
 
 | Task / Investigation Goal | Read First | Primary `scripts/` Anchors |
 | --- | --- | --- |
@@ -75,13 +76,13 @@ Jump straight to the governing guide and source anchor instead of broad-grepping
 
 ## Submodule Upgrade Audit Playbook
 
-When `git submodule update --remote dst-scripts/scripts` advances to a new Klei build, run from `dst-scripts/`:
+After updating the submodule to the commit pinned by the parent repository, run these checks from `dst-scripts/`.
 
 ```sh
-# 1. Inspect new build version and changed/added/deleted Lua files since 7694d415
+# 1. Inspect new build version and changed/added/deleted Lua files since 33d03c1f
 git -C scripts log -1 --format='%H %as %s'
-git -C scripts diff --stat 7694d415..HEAD
-git -C scripts diff --diff-filter=ADR --name-status 7694d415..HEAD
+git -C scripts diff --stat 33d03c1f..HEAD
+git -C scripts diff --diff-filter=ADR --name-status 33d03c1f..HEAD
 
 # 2. Recompute directory file census for modules/README.md and root README.md
 git -C scripts ls-files | wc -l

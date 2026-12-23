@@ -1,6 +1,6 @@
 # Inventory, Crafting, Boating, Factions, and Events
 
-This guide connects DST's item/container storage, 958-recipe `Builder` engine, Newtonian boat & hull-leak physics,
+This guide connects DST's item/container storage, the `Builder` component, Newtonian boat & hull-leak physics,
 Lunar/Shadow rift alignments, 14 special events, and multi-actor stageplays.
 
 ## Inventory, Specialized Pockets, Containers, and Durability
@@ -23,9 +23,9 @@ Lunar/Shadow rift alignments, 14 special events, and multi-actor stageplays.
 
 ## Crafting and Prototyping (`recipe.lua`, `recipes.lua`, `techtree.lua`, `builder.lua`)
 
-- **Scale**: **958 `Recipe2`**, **150 `DeconstructRecipe`**, and **6 legacy `Recipe`** definitions across **26
-  `CRAFTING_FILTER_DEFS`** and **41 tech axes** (only 5 `BONUS_TECH` axes -- `SCIENCE`, `MAGIC`, `SEAFARING`,
-  `ANCIENT`, `MASHTURFCRAFTING` -- accept character/gear `*_bonus` offsets).
+- `recipes.lua` contains 968 `Recipe2`, 191 `DeconstructRecipe` and 5 legacy `Recipe` call sites outside line comments.
+  `recipes_filter.lua` groups the menu into 26 filters, including `SPECIAL_EVENT` for Winter's Feast items.
+  Of the 41 tech axes, `SCIENCE`, `MAGIC`, `SEAFARING`, `ANCIENT` and `MASHTURFCRAFTING` accept `*_bonus` offsets.
 - **`Builder` Authoritative Rules**:
   - Activates nearest `prototyper` within `RESEARCH_MACHINE_DIST`, checks `builder_tag` / `builder_skill` /
     `limitedamount` / `TheInventory` skin ownership.

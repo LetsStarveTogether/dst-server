@@ -1,7 +1,7 @@
 # Gameplay Systems
 
 This directory documents **Layer 1E** of the DST Lua architecture: how player characters, skill trees,
-physical/planar combat math, vitals, cooking, cyclic soil-nutrient farming, 958-recipe crafting, boat physics, and
+physical/planar combat math, vitals, cooking, cyclic soil-nutrient farming, crafting, boat physics, and
 Lunar/Shadow rift ecosystems compose `Prefab` s, `Component` s, `Action` s, `StateGraph` s, and `Replica` s.
 
 *(For file-level prefab and component inventories, see [Prefabs Module Map](../modules/prefabs.md) and

@@ -44,6 +44,8 @@ flowchart LR
 
 `crates/dst-server/src/scripts.rs` embeds 23 Lua modules into `databundles/scripts.zip` and replaces
 `scripts/globalvariableoverrides.lua` (loaded at `main.lua:372`) with `require("dst_server.bootstrap").start()`.
+The bundle also connects the two VMs for [seeded regeneration](../world/worldgen-pipeline.md#reproducing-a-world).
+Verification and clean script extraction reverse both generation hooks.
 The dedicated server runs with `-cloudserver` over three pipes:
 
 - **FD 3 (Agent -> Lua)**: Native `-cloudserver` reads atomic `<= 4096` -byte lines and invokes

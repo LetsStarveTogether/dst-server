@@ -1,8 +1,8 @@
 # Support Packages Module Map
 
-This page provides a **100% file-by-file breakdown** of the smaller directories under `scripts/`: `util/` (9),
+This page provides a **100% file-by-file breakdown** of the smaller directories under `scripts/`: `util/` (11),
 `behaviours/` (29), `scenarios/` (50), `languages/` (15), `cameras/` (1), `nis/` (2), `tools/` (2), and `.github/`
-(1) -- **109 tracked files** in total.
+(1) -- **111 tracked files** in total.
 
 ## Utility Modules
 
@@ -10,11 +10,13 @@ This page provides a **100% file-by-file breakdown** of the smaller directories 
 | --- | --- | --- |
 | `util/emoji.lua` | `GetWordPredictionDictionary` | Checks `EMOJI_ITEMS` ownership and builds `:emoji:` -> UTF-8 PUA completion maps. |
 | `util/hitbox.lua` | `HitBox` | 2D XZ compound geometric collider (circles, triangles, rects) with `DebugRender` drawing. |
+| `util/pool.lua` | `Pool` | Reuses objects through creation, restart and recycling callbacks. |
 | `util/profanityfilter.lua` | `ProfanityFilter` | `smallhash` exact-word and `DecodeKleiData` loose-substring profanity matcher. |
 | `util/savedata.lua` | `SaveData` | Persistent-string wrapper over `DataDumper` + `RunInSandbox` with `_dev` branch suffixing. |
 | `util/screenshotter.lua` | `TheScreenshotter` | Single-flight wrapper over `TheSim:RequestScreenshot()` and `OnScreenshotReady()`. |
 | `util/sourcemodifierlist.lua` | `SourceModifierList` | `(source, key)`-indexed `multiply` / `additive` / `boolean` aggregator with `"onremove"` auto-cleanup. |
 | `util/textcompleter.lua` | `TextCompleter` | Up/Down command history, delimiter suggestions, and live `_G` Lua Tab-reflection for console/chat. |
+| `util/tickrate.lua` | `TickRate` | Measures packet or update intervals in simulation ticks and seconds over a sliding window. |
 | `util/weighted_list.lua` | `weighted_list` | Flat interleaved `[weight, item, ...]` random choice and highest-weight pop container. |
 | `util/wordpredictor.lua` | `WordPredictor` | Cursor-aware delimiter word completion engine backing `WordPredictionWidget`. |
 
