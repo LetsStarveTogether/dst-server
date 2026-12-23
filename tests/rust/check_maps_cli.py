@@ -23,6 +23,7 @@ from dst_server.maps import (
     MapBatch,
     MapFields,
     MapView,
+    SeedFilter,
     compare_generated,
     generate,
     generate_many,
@@ -31,6 +32,7 @@ from dst_server.maps import (
     read_image_origin,
 )
 from dst_server.maps.seeds import (
+    LayoutSelection,
     SurfaceStory,
     choose_layouts,
     choose_tasks,
@@ -40,7 +42,7 @@ from dst_server.maps.seeds import (
     surface_stories,
     surface_story,
 )
-from dst_server.saves import Save, SnapshotRef, export_snapshots
+from dst_server.saves import Save, SnapshotRef, encode_klei, export_snapshots
 
 SESSION = "0123456789ABCDEF"
 WORLD = b"""return {map={width=2,height=1,tiles="VlJTTgABAAAAAQACAA==",
@@ -49,19 +51,17 @@ roads={[2]={3,{0,0},{4,-2}}},
 world_tile_map={GRASS=1,FOREST=2}},ents={wormhole={{x=1,z=2}}}}"""
 
 
-def preview_options(palette: dict[int | str, str]) -> dict[str, object]:
+def preview_patch(palette: dict[int | str, str]) -> maps.TilePatch:
     return {
-        "patch": {
-            "x": 0,
-            "y": 0,
-            "width": 1,
-            "height": 1,
-            "tiles": {"palette": palette, "indices": [3]},
-        }
+        "x": 0,
+        "y": 0,
+        "width": 1,
+        "height": 1,
+        "tiles": {"palette": palette, "indices": [3]},
     }
 
 
-PREVIEW = preview_options({3: "FOREST"})
+PATCH = preview_patch({3: "FOREST"})
 
 
 def make_archive(path: Path) -> None:
@@ -117,9 +117,31 @@ async def check_receipt_paths(room: Path, original: Path, disk: MapView) -> None
     assert await asyncio.to_thread(invalid.read_bytes) == b"existing preview"
 
 
+async def check_world_containers(root: Path) -> None:
+    plain = await maps.decode(WORLD)
+    index = f'return {{server={{}},session_id="{SESSION}"}}'.encode()
+    for encoding in ("plain", "klei_1", "klei_1d"):
+        wrapped = await encode_klei(WORLD, encoding=encoding)
+        path = root / encoding
+        await asyncio.to_thread(path.write_bytes, wrapped)
+        assert (await maps.decode(wrapped)).to_dict() == plain.to_dict()
+        assert json.loads(await map_cli("read", str(path)))["width"] == plain.width
+        assert (await compare_generated(path, WORLD)).to_dict() == {
+            "sections": [],
+            "prefabs": [],
+        }
+        save = Save.from_files({
+            "Master/server.ini": b"",
+            "Master/save/shardindex": await encode_klei(index, encoding=encoding),
+            f"Master/save/session/{SESSION}/0000000001": wrapped,
+        })
+        assert (await save.read_map("Master")).tiles == plain.tiles
+
+
 async def check() -> None:
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
+        await check_world_containers(root)
         archive = root / "world.zip"
         await asyncio.to_thread(make_archive, archive)
         imported = await import_cluster(archive)
@@ -147,7 +169,7 @@ async def check() -> None:
         destination = root / "selected"
         save = await Save.open(room)
         assert (await read(save, shard="Master", snapshot=1)).tiles == disk.tiles
-        await export_snapshots(save, [SnapshotRef("Master", SESSION, 1)], destination)
+        await export_snapshots(room, [SnapshotRef("Master", SESSION, 1)], destination)
         original = destination / "Master/save/session" / SESSION / "0000000001"
         assert await asyncio.to_thread(original.read_bytes) == WORLD
         await check_node_grid(original, disk, memory)
@@ -168,8 +190,8 @@ async def check() -> None:
             root / "preview.png",
             "--shard",
             "Master",
-            "--overlays",
-            json.dumps(PREVIEW),
+            "--patch",
+            json.dumps(PATCH),
         )
 
         await check_batch_inputs(GenerateOptions(source=root / "missing"))
@@ -199,7 +221,7 @@ async def check() -> None:
 
 async def check_preview(memory: MapView, expected_png: bytes) -> None:
     palette: dict[int | str, str] = {3: "FOREST"}
-    pending = memory.render("png", options=preview_options(palette))
+    pending = memory.render(patch=preview_patch(palette))
     palette[3] = "GRASS"
     image = await pending
     assert isinstance(image, bytes)
@@ -209,21 +231,19 @@ async def check_preview(memory: MapView, expected_png: bytes) -> None:
         "game": "Don't Starve Together",
         "preview_patch": True,
     }
-    assert image == await memory.render("png", scale=1, options=PREVIEW)
+    assert image == await memory.render(scale=1, patch=PATCH)
     assert unpack_from(">II", image, 16) == (8, 4)
-    scaled = await memory.render("png", scale=3, options=PREVIEW)
+    scaled = await memory.render(scale=3, patch=PATCH)
     assert unpack_from(">II", scaled, 16) == (24, 12)
-    assert scaled == await memory.render("png", options={**PREVIEW, "scale": 3})
+    assert scaled == await memory.render(scale=3, patch={**PATCH, "tiles": ["FOREST"]})
     assert await read_image_origin(scaled) == await read_image_origin(image)
     for scale in (0, -1, True, 0.5, 1.5):
         with assert_raises(DstError, match="scale"):
             await memory.render("png", scale=scale)  # ty: ignore[invalid-argument-type]
     for key in ("3", "03"):
-        conflict = preview_options({3: "GRASS", key: "FOREST"})
+        conflict = preview_patch({3: "GRASS", key: "FOREST"})
         with assert_raises(DstError, match="duplicate" if key == "3" else None):
-            await memory.render("png", options=conflict)
-        with assert_raises(DstError):
-            await memory.render("png", options=json.dumps(conflict).encode())
+            await memory.render(patch=conflict)
 
 
 async def check_seed_inputs(root: Path) -> None:
@@ -328,6 +348,7 @@ async def check_generation(root: Path) -> None:
     await check_vanilla_room(root)
     await check_menu_options(root)
     await check_seed_search(root)
+    await check_map_search(root)
     assert choose_layouts(7).tasks
     story = await surface_story(12_346)
     assert story.mainland.graphs
@@ -358,32 +379,38 @@ async def check_portable_map(
         str(path),
     )
     assert await asyncio.to_thread(path.read_bytes) == data
-    svg = await render_cli(
-        path, root / "embedded.svg", "--embed-map", "--overlays", json.dumps(PREVIEW)
-    )
-    options = {**PREVIEW, "embed_map": True}
-    assert svg == await view.render("svg", options=options)
-    assert svg == await view.render("svg", options=json.dumps(options).encode())
-    assert json.loads(await map_cli("image-origin", str(root / "embedded.svg"))) == {
-        key: value
-        for key, value in (await read_image_origin(svg)).to_dict().items()
-        if value is not None
-    }
+    with assert_raises(TypeError):
+        await maps.decode(path)  # ty: ignore[invalid-argument-type]
+    assert await (await maps.read(path)).encode() == data
+    embedded = root / "embedded.svg"
+    svg = await render_cli(path, embedded, "--embed-map", "--patch", json.dumps(PATCH))
+    assert svg == await view.render("svg", patch=PATCH, embed_map=True)
+    preview = root / "preview.WEBP"
+    webp = await render_cli(path, preview, "--scale", "2", "--patch", json.dumps(PATCH))
+    assert webp == await view.render("webp", scale=2, patch=PATCH)
+    origin = await read_image_origin(svg)
+    assert await read_image_origin(webp) == origin
+    for output in (embedded, preview):
+        assert json.loads(await map_cli("image-origin", str(output))) == {
+            key: value for key, value in origin.to_dict().items() if value is not None
+        }
     for restored in await asyncio.gather(maps.decode(data), maps.decode(svg)):
         assert await restored.encode() == data
     with assert_raises(TypeError):
         await maps.decode(bytearray(data))  # ty: ignore[invalid-argument-type]
     with assert_raises(TypeError):
-        await view.render("svg", options=bytearray(b"{}"))  # ty: ignore[invalid-argument-type]
-    assert await render_cli(
-        root / "embedded.svg", root / "original.png"
-    ) == await view.render("png")
-    jpeg = await render_cli(
-        path, root / "scaled.jpg", "--scale", "2", "--overlays", '{"scale":1}'
+        await view.render("svg", patch=bytearray(b"{}"))  # ty: ignore[invalid-argument-type]
+    await map_cli(
+        "render", str(embedded), "--output", str(embedded), error=b"already exists"
     )
-    assert jpeg == await view.render("jpeg", options=b'{"scale":2}')
-    assert jpeg == await view.render("jpg", scale=2, options={"scale": 1})
-    assert jpeg != await view.render("jpeg")
+    assert await asyncio.to_thread(embedded.read_bytes) == svg
+    original = await render_cli(embedded, root / "original.png")
+    assert original == await view.render()
+    scaled = await render_cli(
+        path, root / "original.png", "--overwrite", "--scale", "2"
+    )
+    assert scaled == await view.render(scale=2)
+    assert scaled != original
     selected = await render_cli(
         path,
         root / "selected.svg",
@@ -400,8 +427,8 @@ async def check_portable_map(
     assert b'id="wormholes"' in selected
     assert b'id="roads"' not in selected
     assert await render_cli(
-        path, root / "terrain.jpg", "--layers", "terrain"
-    ) == await view.render("jpeg", layers=[])
+        path, root / "terrain.png", "--layers", "terrain"
+    ) == await view.render(layers=[])
     with assert_raises(DstError, match="unknown variant"):
         await view.render("png", layers=["bogus"])  # ty: ignore[invalid-argument-type]
     await map_cli(
@@ -409,9 +436,7 @@ async def check_portable_map(
         str(path),
         "--output",
         str(root / "scaled.cbor"),
-        "--scale",
-        "4",
-        error=b"Drawing options require image output",
+        error=b"unknown map image format",
     )
 
 
@@ -456,6 +481,8 @@ async def check_surface_terrain(seed: int, image: Path) -> None:
         "value"
     ]
     assert view.grid("nav") is None
+    with assert_raises(DstError, match="unavailable"):
+        view.entities("wormhole")
     with assert_raises(DstError, match="not requested"):
         view.grid("nodeidtilemap")
     assert await asyncio.to_thread(image.read_bytes) == await view.render("png")
@@ -467,6 +494,14 @@ async def check_surface_terrain(seed: int, image: Path) -> None:
     assert separated.origin.stage == "after_island_separation"
     assert separated.grid("tiledata") is not None
 
+    cave = await preview(seed, location="cave")
+    async with preview_many([seed], location="cave") as batch:
+        _, other = await anext(batch)
+    assert isinstance(other, MapView)
+    assert cave.tiles == other.tiles != view.tiles
+    with assert_raises(DstError, match="ocean"):
+        await preview(seed, location="cave", stage="ocean")
+
 
 async def check_seed_search(root: Path) -> None:
     source = root / "seeds.jsonl"
@@ -475,7 +510,9 @@ async def check_seed_search(root: Path) -> None:
     task, layout = "Frogs and bugs", "Maxwell6"
     expected = {1: 4, 4: 7}
     async with search(
-        values, required_tasks=[task], required_layouts=[layout], concurrency=2
+        values,
+        seed_filter=SeedFilter(tasks=[task], assigned_layouts=[layout]),
+        concurrency=2,
     ) as matches:
         assert dict([entry async for entry in matches]) == expected
     output = await map_cli(
@@ -494,6 +531,104 @@ async def check_seed_search(root: Path) -> None:
         json.loads(await map_cli("seeds", "choose-layouts", "7"))
         == choose_layouts(7).to_dict()
     )
+
+    required = ContextVar("required", default="")
+
+    def same_task(level: LayoutSelection) -> bool:
+        assert required.get() == task
+        required.set("changed")
+        return any(t.id == task and t.has_layout(layout) for t in level.tasks)
+
+    with required.set(task):
+        matches = search(
+            [4, 7], seed_filter=SeedFilter(accept=same_task), concurrency=2
+        )
+    async with matches as hits:
+        assert [entry async for entry in hits] == [(1, 7)]
+    assert required.get() == ""
+
+    def skip_first(level: LayoutSelection) -> bool:
+        if level.seed == 4:
+            raise asyncio.CancelledError
+        return True
+
+    async with search(
+        [4, 7], seed_filter=SeedFilter(accept=skip_first), concurrency=1
+    ) as hits:
+        with assert_raises(asyncio.CancelledError):
+            await anext(hits)
+        assert await anext(hits) == (1, 7)
+
+    with assert_raises(DstError, match="twigs"):
+        search(values, seed_filter=SeedFilter(twigs="twiggy tree"))  # ty: ignore[invalid-argument-type]
+
+    await asyncio.to_thread(source.write_text, "973\n")
+    flags = ("seeds", "search", str(source), "--twigs", "twiggy trees")
+    assert json.loads(await map_cli(*flags)) == [0, 973]
+    assert not await map_cli(*flags, "--starting-variety", "classic")
+
+
+async def check_map_search(root: Path) -> None:
+    config = ClusterConfig()
+    surface = config.shards["Master"].world
+    assert isinstance(surface, WorldgenOverride)
+    surface.overrides = ForestOverrides(prefabswaps_start="classic")
+    selection = SeedFilter(tasks=["The hunters"], twigs="twiggy trees")
+    async with maps.search([973], source=config, seed_filter=selection) as hits:
+        assert await anext(hits, None) is None
+
+    async with maps.search(
+        [973, 129, 973],
+        seed_filter=selection,
+        accept=lambda m: m.near("multiplayer_portal", "moonbase", 250),
+        concurrency=2,
+    ) as hits:
+        results = dict([entry async for entry in hits])
+    assert results.keys() == {0, 2}
+    for result in results.values():
+        assert isinstance(result, maps.GeneratedShard)
+        assert result.requested_seed == 973
+        assert result.attempts
+        assert result.attempts.retries == 1
+        assert result.map.count("walrus_camp") == 4
+
+    async with maps.search(
+        [4_827_569], location="cave", source=root / "default.json"
+    ) as hits:
+        _, cave = await anext(hits)
+    assert isinstance(cave, maps.GeneratedShard)
+    view = cave.map
+    assert view.origin.shard == "Caves"
+    assert len(view.links("tentacle_pillar")) == 8
+    assert len(view.passages("tentacle_pillar")) == 5
+    a, b = view.links("tentacle_pillar_atrium")[0]
+    assert view.count_within(a, "tentacle_pillar_atrium", a.distance_to(b)) == 2
+    assert view.count("wormhole") == 0
+    assert view.entities("wormhole") == []
+    # Reuse the measured distance as an inclusive search radius.
+    (altar,) = view.entities("ancient_altar_spawner")
+    (switch,) = view.entities("archive_switch_base")
+    radius = altar.distance_to(switch)
+    assert view.near("ancient_altar_spawner", "archive_switch_base", radius)
+    assert view.count_within(altar, "archive_switch_base", radius) == 1
+
+    def select(level: LayoutSelection) -> bool:
+        if level.seed == 7:
+            raise LookupError(level.seed)
+        return level.has_task("The hunters") and level.has_layout("tenticle_reeds")
+
+    async with maps.search(
+        [7, 120, 35, -1],
+        seed_filter=SeedFilter(accept=select),
+        placed_layouts=["tenticle_reeds"],
+        fields={"layers": []},
+        accept=lambda m: m.count("walrus_camp") == 4,
+    ) as hits:
+        errors = dict([entry async for entry in hits])
+    assert errors.keys() == {0, 2, 3}
+    assert isinstance(errors[0], LookupError)
+    assert isinstance(errors[2], DstError)
+    assert isinstance(errors[3], DstError)
 
 
 def write_room(
@@ -595,11 +730,14 @@ async def check_vanilla_room(root: Path) -> None:
     result = await generate(
         source=source, seeds=seeds, fields=fields, playable=playable
     )
-    assert all(shard.map.origin.build == "768513" for shard in result.shards.values())
+    assert all(
+        shard.map.origin.build_version == "768999" for shard in result.shards.values()
+    )
     assert result.shards.keys() == seeds.keys()
     sessions = set()
     for name, seed in seeds.items():
         view = result.shards[name].map
+        assert view.origin.build_version == view.to_dict()["origin"]["build_version"]
         restored = await read(playable, shard=name, fields=fields)
         assert (restored.origin.session, restored.origin.snapshot_id) == (
             view.origin.session,
@@ -609,7 +747,6 @@ async def check_vanilla_room(root: Path) -> None:
         assert restored.tiles == view.tiles
         sessions.add(view.origin.session)
         portals = view.entities("cave_exit" if name == "cave" else "cave_entrance")
-        assert portals is not None
         assert len(portals) == 10
     assert len(sessions) == 2
     async with maps.Generator(source=source, fields=fields).generate_many(
@@ -787,9 +924,12 @@ async def check_configured_batch(root: Path) -> None:
     image = root / "roads.png"
     await asyncio.to_thread(write_room, source, "default")
     output = root / "generated-maps"
+    await asyncio.to_thread(image.write_bytes, b"existing")
     for name, scale, error in (
-        ("invalid.svg", "2", b"scale requires PNG or JPEG output"),
+        (image.name, "1", b"output already exists"),
+        ("invalid.svg", "2", b"scale requires PNG or WebP output"),
         ("invalid.png", "4096", b"image scale is too large"),
+        ("invalid.webp", "4096", b"image scale is too large"),
     ):
         await map_cli(
             "generate-surface",
@@ -810,6 +950,7 @@ async def check_configured_batch(root: Path) -> None:
         str(source),
         "--output",
         str(image),
+        "--overwrite",
         "--layers",
         "roads",
         "--scale",
@@ -833,32 +974,37 @@ async def check_configured_batch(root: Path) -> None:
         assert second.shards["Island"].map.roads == view.roads
 
 
+class _Delivery:
+    delivered = False
+
+    def __init__(self) -> None:
+        self.ready = asyncio.get_running_loop().create_future()
+        self.failure = RuntimeError("cleanup failed")
+
+    def claim_input(self) -> bool:
+        return True
+
+    def next(self) -> asyncio.Future[tuple[int, Exception]]:
+        assert not self.ready.done(), "resuming should return the pending item"
+        return self.ready
+
+    def acknowledge(self) -> None:
+        self.delivered = True
+
+    async def close(self) -> None:
+        if not self.delivered:
+            raise self.failure
+
+
 async def check_batch_delivery() -> None:
-    class Worker:
-        delivered = False
-
-        def __init__(self) -> None:
-            self.ready = asyncio.get_running_loop().create_future()
-            self.failure = RuntimeError("cleanup failed")
-
-        def next(self) -> asyncio.Future[tuple[int, Exception]]:
-            return self.ready
-
-        def acknowledge(self) -> None:
-            self.delivered = True
-
-        async def close(self) -> None:
-            if not self.delivered:
-                raise self.failure
-
     for resume in (False, True):
-        worker = Worker()
+        worker = _Delivery()
         batch = MapBatch[None](worker)  # ty: ignore[invalid-argument-type]
         read = asyncio.create_task(anext(batch), eager_start=True)
-        read.cancel()
+        worker.ready.set_result((7, worker.failure))
+        asyncio.get_running_loop().call_soon(read.cancel)
         with assert_raises(asyncio.CancelledError):
             await read
-        worker.ready.set_result((7, worker.failure))
         if resume:
             assert await anext(batch) == (7, worker.failure)
             await batch.aclose()
@@ -867,7 +1013,7 @@ async def check_batch_delivery() -> None:
                 await batch.aclose()
 
     for ready in (False, True):
-        worker = Worker()
+        worker = _Delivery()
         batch = MapBatch[None](worker)  # ty: ignore[invalid-argument-type]
         read = asyncio.create_task(anext(batch), eager_start=True)
         if ready:
@@ -995,11 +1141,9 @@ async def check_generator_ownership() -> None:
     assert source.get() == 0
 
     stream = seeds()
-    async with surface_stories(stream) as batch:
+    async with search(stream, concurrency=2) as batch:
         assert next(stream) == 12_346
-        await anext(batch)
-    assert source.get() == 1
-    stream.close()
+        assert [item async for item in batch] == [(0, 12_346)]
     assert source.get() == 0
 
     class InterruptedSeed:

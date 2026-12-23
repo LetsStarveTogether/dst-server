@@ -3,6 +3,7 @@
 # Local disposable HTTP servers and trusted CLI subprocesses belong to tests.
 # ruff: file-ignore[suspicious-subprocess-import, subprocess-without-shell-equals-true]
 
+import json
 import subprocess
 import sys
 import threading
@@ -91,6 +92,10 @@ def run_cli(
         check=check,
         timeout=timeout,
     )
+
+
+def cli_json(cli: str, *args: str | Path) -> object:
+    return json.loads(run_cli([cli, "--json", *map(str, args)], check=True).stdout)
 
 
 def wait_until(
